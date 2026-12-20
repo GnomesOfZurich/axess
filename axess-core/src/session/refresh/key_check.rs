@@ -38,7 +38,21 @@ impl<D: DeviceStore> KeyGate for ProvedBy<'_, D> {
                 Err(DeviceKeyError::Proof(_)) => Err(KeyRefusal::Invalid),
                 Err(DeviceKeyError::Ended) => Err(KeyRefusal::Ended),
                 Err(DeviceKeyError::Store(error)) => Err(KeyRefusal::Store(error.to_string())),
-                Err(other) => Err(KeyRefusal::Store(other.to_string())),
+                // The row kept changing under the write: nothing was decided,
+                // and the refresh is answered as one the store could not
+                // serve, with nothing revoked.
+                Err(contended @ DeviceKeyError::Contended) => {
+                    Err(KeyRefusal::Store(contended.to_string()))
+                }
+                // Proving a held key refuses in none of these ways; were one
+                // to come, it is answered as the store's, revoking nothing.
+                Err(
+                    other @ (DeviceKeyError::Registered
+                    | DeviceKeyError::NotOwner
+                    | DeviceKeyError::Replayed
+                    | DeviceKeyError::ReplayStore(_)
+                    | DeviceKeyError::RequestProofsOff),
+                ) => Err(KeyRefusal::Store(other.to_string())),
             }
         })
     }
@@ -54,9 +68,11 @@ impl<'a, F, C> Refresh<'a, F, C> {
     /// - A proof that is the key's and answers a stale challenge changes
     ///   nothing: [`RefreshError::KeyProofRequired`] carries the challenge
     ///   to sign.
-    /// - No proof, or one that is not the key's, means the token is held
-    ///   without the key. The family is revoked and the compromise hook
-    ///   runs, as for a rotated-out token that comes back, and the answer is
+    /// - No proof, one that is not the key's, or one in the browser shape
+    ///   (made for the session layer's key paths, the one place a browser's
+    ///   key signs) means the token is held without the key. The family is
+    ///   revoked and the compromise hook runs, as for a rotated-out token
+    ///   that comes back, and the answer is
     ///   [`RefreshError::KeyProofInvalid`].
     /// - A revoked or missing device is [`RefreshError::DeviceRevoked`], and
     ///   a device store that cannot answer is [`RefreshError::DeviceStore`].
@@ -77,3 +93,6 @@ impl<'a, F, C> Refresh<'a, F, C> {
         self.key_gate(Box::new(ProvedBy { keys, proof }))
     }
 }
+
+#[cfg(test)]
+mod tests;

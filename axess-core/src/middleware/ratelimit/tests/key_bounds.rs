@@ -39,13 +39,13 @@ fn a_cut_inside_a_multibyte_character_stays_valid_and_bounded() {
     assert_ne!(out, bound_key(format!("{key}x")));
 }
 
-fn user_request(user: &str, value: &str) -> Request<Body> {
-    let mut req = Request::new(Body::empty());
-    req.headers_mut()
-        .insert("x-api-key", HeaderValue::from_str(value).unwrap());
-    req.extensions_mut()
-        .insert(RateLimitUserId(user.parse().unwrap()));
-    req
+fn user_key(user: &str, value: &str) -> String {
+    keys::header_target(
+        &user.parse().unwrap(),
+        Some(&HeaderValue::from_str(value).unwrap()),
+    )
+    .key
+    .to_string()
 }
 
 const USER: &str = "00000000-0000-4000-8000-00000000000a";
@@ -56,9 +56,8 @@ const OTHER: &str = "00000000-0000-4000-8000-00000000000b";
 /// identity.
 #[test]
 fn distinct_header_values_of_one_user_map_to_a_bounded_set_of_keys() {
-    let extractor = KeyExtractor::Header("x-api-key".into());
     let keys: std::collections::HashSet<String> = (0..5_000)
-        .map(|i| extract_key(&user_request(USER, &format!("value-{i}")), &extractor))
+        .map(|i| user_key(USER, &format!("value-{i}")))
         .collect();
     assert!(
         keys.len() as u64 <= HEADER_SLOTS,
@@ -71,10 +70,7 @@ fn distinct_header_values_of_one_user_map_to_a_bounded_set_of_keys() {
 /// A second user's slots are not the first user's.
 #[test]
 fn header_slots_are_per_user() {
-    let extractor = KeyExtractor::Header("x-api-key".into());
-    let a = extract_key(&user_request(USER, "v"), &extractor);
-    let b = extract_key(&user_request(OTHER, "v"), &extractor);
-    assert_ne!(a, b);
+    assert_ne!(user_key(USER, "v"), user_key(OTHER, "v"));
 }
 
 /// Spreading one user's header values cannot create more buckets in the
@@ -82,21 +78,26 @@ fn header_slots_are_per_user() {
 #[test]
 fn a_header_flood_by_one_user_adds_at_most_the_slot_count_of_buckets() {
     let store = test_store(10, Duration::from_secs(60));
-    let extractor = KeyExtractor::Header("x-api-key".into());
     for i in 0..5_000 {
-        let key = extract_key(&user_request(USER, &format!("v{i}")), &extractor);
-        store.try_acquire_at(&key, t_zero());
+        store.try_acquire_at(&user_key(USER, &format!("v{i}")), t_zero());
     }
-    assert!(crate::locked::lock(&store.buckets).len() as u64 <= HEADER_SLOTS);
+    assert!(store.entries() as u64 <= HEADER_SLOTS);
 }
 
-/// Through the real extractor: many addresses of one /64 share one bucket.
+/// Many addresses of one /64 share one bucket.
 #[test]
-fn the_client_ip_extractor_buckets_a_slash_64_together() {
-    let extractor = KeyExtractor::ClientIp;
-    let a = extract_key(&make_request_with_ip("2001:db8::1"), &extractor);
-    let b = extract_key(&make_request_with_ip("2001:db8::2"), &extractor);
-    assert_eq!(a, b);
+fn the_client_address_key_buckets_a_slash_64_together() {
+    let a = Target::address(
+        "2001:db8::1".parse().unwrap(),
+        Ipv6Grouping::default(),
+        "ip:",
+    );
+    let b = Target::address(
+        "2001:db8::2".parse().unwrap(),
+        Ipv6Grouping::default(),
+        "ip:",
+    );
+    assert_eq!(a.key, b.key);
 }
 
 /// The debug log carries a fingerprint, not the raw key.
@@ -109,4 +110,68 @@ fn the_fingerprint_hides_the_key_and_is_stable() {
     assert_eq!(fp, keys::fingerprint(&secret, "alice@example.com"));
     assert_ne!(fp, keys::fingerprint(&secret, "bob@example.com"));
     assert_ne!(fp, keys::fingerprint(&[8u8; 32], "alice@example.com"));
+}
+
+/// Every key marker is a zero-sized type that is `Clone` and `Copy`, as the
+/// markers of a type parameter are: what a key reads with (a header's name,
+/// a custom key's function, the login limit's bound) is held by the limiter,
+/// never by its marker.
+#[test]
+fn every_key_marker_is_zero_sized_and_copy() {
+    use crate::middleware::ratelimit::limit_key;
+    fn size<K: Copy + Eq + std::fmt::Debug + Send + Sync + 'static>() -> usize {
+        std::mem::size_of::<K>()
+    }
+    let sizes = [
+        size::<limit_key::ClientAddress>(),
+        size::<limit_key::Peer>(),
+        size::<limit_key::User>(),
+        size::<limit_key::Tenant>(),
+        size::<limit_key::LoginIdentifier>(),
+        size::<limit_key::Header>(),
+        size::<limit_key::Custom<crate::stack::Guarded>>(),
+        size::<limit_key::WorkloadPrincipal>(),
+    ];
+    assert_eq!(sizes, [0; 8]);
+}
+
+/// The bound as a whole string reads it: kept up to the natural length, else
+/// cut at a character boundary and suffixed with the digest of the whole.
+fn bounded_whole(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let natural = MAX_KEY_LEN - 69;
+    if key.len() <= natural {
+        return key.to_owned();
+    }
+    let mut cut = MAX_KEY_LEN - 65;
+    while !key.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let digest: String = Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{}:{digest}", &key[..cut])
+}
+
+/// A key written in several pieces, at every length around the cut and with
+/// characters of every width straddling it, is bounded exactly as the whole
+/// string would be.
+#[test]
+fn a_key_written_in_pieces_is_bounded_as_the_whole_string() {
+    for filler in ["a", "é", "€", "🚀"] {
+        for count in 40..280 {
+            let body = filler.repeat(count / filler.len() + 1);
+            let body = &body[..body
+                .char_indices()
+                .map(|(i, _)| i)
+                .take_while(|&i| i <= count)
+                .last()
+                .unwrap_or(0)];
+            let whole = format!("ip:{body}:{count}");
+            let pieces = super::super::bucket_key::BucketKey::of(format_args!("ip:{body}:{count}"));
+            assert_eq!(pieces.as_str(), bounded_whole(&whole), "{filler} x {count}");
+            assert!(pieces.len() <= MAX_KEY_LEN, "{filler} x {count}");
+        }
+    }
 }

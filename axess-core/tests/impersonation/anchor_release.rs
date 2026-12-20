@@ -2,6 +2,7 @@
 //! a release that fails is reported even when the refusal row fails too, and
 //! an impersonation dropped before it stands ends the entries it registered.
 
+use axess_core::SessionRegistry;
 use axess_core::session::SessionKey;
 use axess_core::testing::fixtures as common;
 
@@ -154,4 +155,77 @@ async fn a_dropped_impersonation_ends_the_entries_it_registered() {
         taken,
         entries(&registry, RegistryOp::InvalidateSession)
     );
+}
+
+/// A registry that takes the administrator's anchor entry, refuses the
+/// target's session, and fails the first `failures` ends of the anchor: a
+/// registry that came back after a short outage.
+fn briefly_unreleasing_registry(
+    admin: axess_core::authn::UserId,
+    failures: usize,
+) -> RegistryDouble {
+    let anchor = std::sync::Arc::new(std::sync::Mutex::new(None::<SessionKey>));
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    RegistryDouble::new().before(move |call, _| {
+        let (anchor, failed) = (anchor.clone(), failed.clone());
+        async move {
+            match call {
+                RegistryCall::Register { user, session, .. } if user == admin => {
+                    *anchor.lock().expect("unpoisoned") = Some(session);
+                    Step::Forward
+                }
+                RegistryCall::Register { .. } => Step::Fail("registry unreachable"),
+                RegistryCall::InvalidateSession { session, .. }
+                    if *anchor.lock().expect("unpoisoned") == Some(session)
+                        && failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < failures =>
+                {
+                    Step::Fail("registry unreachable")
+                }
+                _ => Step::Forward,
+            }
+        }
+    })
+}
+
+/// An anchor entry whose release failed is released again in the
+/// background once the registry answers: it does not wait for the
+/// registry's lifetime or for an operator to end the administrator's
+/// sessions.
+#[tokio::test(start_paused = true)]
+async fn a_failed_anchor_release_is_retried_until_the_registry_answers() {
+    let admin = test_user("admin", "ops").id;
+    let registry = briefly_unreleasing_registry(admin, 2);
+    let r = rig_with(|b| b.with_registry(registry.clone()));
+    let session = test_session();
+    session
+        .set_authenticated(r.admin.id, r.admin.tenant_id, r.clock.now())
+        .await;
+
+    let res = r
+        .svc
+        .begin_impersonation(&r.admin, &r.target, &session)
+        .await;
+    assert!(
+        matches!(&res, Err(AuthnError::ExternalService(m)) if m.contains("anchor")),
+        "the first release failed: {res:?}"
+    );
+
+    let anchor = entries(&registry, RegistryOp::Register)
+        .into_iter()
+        .find(|(user, _)| *user == admin)
+        .map(|(_, key)| key)
+        .expect("the anchor was registered");
+    let released = axess_testing::stall::eventually(|| {
+        let registry = registry.clone();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            !registry
+                .inner()
+                .is_valid(&admin, &anchor)
+                .await
+                .expect("an answer")
+        }
+    })
+    .await;
+    assert!(released, "the anchor entry stayed registered");
 }

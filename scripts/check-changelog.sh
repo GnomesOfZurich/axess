@@ -19,11 +19,11 @@
 #     over; any other abbreviation is written out);
 #   - an entry is MAX_CHARS characters at most, the `- ` not counted;
 #   - an entry stands once in its section;
-#   - an entry names no tracker row, seat or person. A tracker row is two to
-#     four capitals, a hyphen and two to four digits, unless the capitals are
-#     in STANDARDS (`SHA-256`, `RFC-9449`). A seat, package or ruling label
-#     is a capital and one or two digits, read outside code spans. A person
-#     is an author this repository records: each name in the `authors` of
+#   - an entry names no tracker row, internal label or person. A tracker row
+#     is two to four capitals, a hyphen and two to four digits, unless the
+#     capitals are in STANDARDS (`SHA-256`, `RFC-9449`). An internal label is
+#     a capital and one or two digits, read outside code spans. A person is
+#     an author this repository records: each name in the `authors` of
 #     Cargo.toml's [workspace.package] and each author name of a commit, as a
 #     whole name. The names are read from there, so this file holds none.
 #
@@ -128,7 +128,7 @@ def entry_faults(text, names):
         if row.group(1) not in STANDARDS:
             faults.append(f"names a tracker row, '{row.group(0)}'")
     for label in LABEL.finditer(CODE_SPAN.sub(" ", text)):
-        faults.append(f"names a seat, package or ruling, '{label.group(0)}'")
+        faults.append(f"names an internal label, '{label.group(0)}'")
     for name in names:
         if re.search(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", text, re.I):
             faults.append(f"names an author this repository records, '{name}'")

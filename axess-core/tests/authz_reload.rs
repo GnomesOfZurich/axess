@@ -3,15 +3,21 @@
 //! accepted one decides the next request, caches are dropped, and followers
 //! converge from their source.
 
+use axess_core::authn::AuthnService;
 use axess_core::authz::{
-    AuthzDecision, AuthzEntityProvider, AuthzError, AuthzStore, PolicyEvaluator, PolicyStore,
+    AuthzDecision, AuthzEntityProvider, AuthzError, AuthzGates, AuthzStore, PolicyEvaluator,
+    PolicyStore, RequestEntityProvider,
     cache::CacheInvalidator,
     make_entity_uid,
     reload::{InProcessCoordinator, PolicyBundle, PolicySource, ReloadCoordinator, ReloadFuture},
 };
 use axess_core::metrics::{AuthzCacheMetrics, MetricSinks};
+use axess_core::session::ReadOnlySession;
+use axess_core::testing::{MockClock, MockFactorStore, MockIdentityStore};
 use cedar_policy::{Context, Entities, EntityUid, Schema};
+use std::future::Future;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -514,7 +520,7 @@ async fn reloads_racing_decisions_never_expose_a_missing_or_bad_set() {
 }
 
 /// An evaluator of an adopter's own: it decides with a policy set but is not
-/// a `PolicyStore`, and keeps the trait's `adopt` as it comes.
+/// a `PolicyStore`, and keeps the trait's provided methods as they come.
 struct OwnEvaluator(PolicyStore);
 
 impl PolicyEvaluator for OwnEvaluator {
@@ -539,18 +545,12 @@ impl PolicyEvaluator for OwnEvaluator {
     }
 }
 
-/// An evaluator that is not a `PolicyStore` has nothing shared to update: it
-/// hands the new set back, and the reload replaces it in the store, which
-/// decides on the new set from then on.
+/// An evaluator that is not a `PolicyStore` has nothing shared to update:
+/// the reload replaces it in the store, which decides on the new set from
+/// then on.
 #[tokio::test]
 async fn a_reload_replaces_an_evaluator_that_cannot_take_the_new_set() {
     let policy = |doc: &str| PolicyStore::from_text(&permit(doc), SCHEMA).expect("policy");
-    let offered = Arc::new(policy("doc2"));
-    let handed_back = OwnEvaluator(policy("doc1"))
-        .adopt(offered.clone())
-        .expect_err("an evaluator of one's own does not adopt");
-    assert!(Arc::ptr_eq(&handed_back, &offered));
-
     let store = Arc::new(
         AuthzStore::try_new(
             Arc::new(OwnEvaluator(policy("doc1"))),
@@ -568,4 +568,281 @@ async fn a_reload_replaces_an_evaluator_that_cannot_take_the_new_set() {
 
     assert!(allowed(&store, "doc2").await, "the new set decides");
     assert!(!allowed(&store, "doc1").await, "the retired grant is gone");
+}
+
+/// The schema of the group below: `View` takes an optional `mfa_verified`.
+const CONTEXT_SCHEMA: &str = r#"{
+    "App": {
+        "entityTypes": {
+            "User": { "memberOfTypes": [] },
+            "Resource": { "memberOfTypes": [] }
+        },
+        "actions": {
+            "View": {
+                "appliesTo": {
+                    "principalTypes": ["User"],
+                    "resourceTypes": ["Resource"],
+                    "context": {
+                        "type": "Record",
+                        "attributes": {
+                            "mfa_verified": { "type": "Boolean", "required": false }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}"#;
+
+const READS_NOTHING: &str = "permit (principal, action, resource);";
+
+/// A forbid that guards an optional attribute: on an empty context it
+/// matches nothing and the permit beside it allows, so no gate may decide it
+/// without a context provider.
+const READS_CONTEXT: &str = r#"
+    permit (principal, action, resource);
+    forbid (principal, action, resource)
+        when { context has mfa_verified && !context.mfa_verified };
+"#;
+
+/// The entities of a handle that is built and never asked.
+struct NoEntities;
+
+impl RequestEntityProvider for NoEntities {
+    fn entities_for<'a>(
+        &'a self,
+        session: &'a ReadOnlySession,
+        principal: &'a EntityUid,
+        resource: &'a EntityUid,
+        action: &'a EntityUid,
+    ) -> Pin<Box<dyn Future<Output = Result<Entities, AuthzError>> + Send + 'a>> {
+        let _ = (session, principal, resource, action);
+        Box::pin(async { Ok(Entities::empty()) })
+    }
+}
+
+/// A gates handle without a context provider, over `policies`, its
+/// validator on `clock`.
+fn without_a_context_provider(
+    policies: &Arc<PolicyStore>,
+    clock: &MockClock,
+) -> Result<AuthzGates, AuthzError> {
+    let validator = AuthnService::builder(
+        MockIdentityStore::new().with_clock(clock.clone()),
+        MockFactorStore::new(),
+    )
+    .with_clock(clock.clone())
+    .build()
+    .session_validator();
+    AuthzGates::new(
+        Arc::clone(policies),
+        Arc::new(NoEntities),
+        None,
+        validator,
+        "App",
+    )
+}
+
+/// A gate of a handle without a context provider decides on an empty
+/// context, so the store it holds refuses a reload to a set that reads
+/// `context` for as long as the handle lives. The refusal reaches the
+/// reload's caller, the set in force stays, and the `AuthzStore`'s own slot
+/// is not given the refused set either: it still decides a session begun
+/// without a context, which it would refuse under a set that reads one.
+#[tokio::test]
+async fn a_set_that_reads_context_is_refused_while_a_handle_without_a_provider_lives() {
+    let clock = MockClock::at_reference();
+    let policies = Arc::new(PolicyStore::from_text(READS_NOTHING, CONTEXT_SCHEMA).expect("policy"));
+    let store =
+        Arc::new(AuthzStore::try_new(policies.clone(), Arc::new(Provider), "App").expect("store"));
+    let gates = without_a_context_provider(&policies, &clock).expect("no read in force");
+    let in_force = store.policy_digest();
+
+    let refused = store.reload_policies(READS_CONTEXT, CONTEXT_SCHEMA).await;
+
+    assert!(
+        matches!(refused, Err(AuthzError::ContextProviderRequired)),
+        "{:?}",
+        refused.map(|reloaded| reloaded.digest)
+    );
+    assert!(
+        !gates.store().mentions_context(),
+        "the handle still decides with a set that reads no `context`"
+    );
+    assert_eq!(store.policy_digest(), in_force, "the set in force stays");
+    assert!(
+        allowed(&store, "doc1").await,
+        "the store's slot still decides a session begun without a context"
+    );
+
+    drop(gates);
+    store
+        .reload_policies(READS_CONTEXT, CONTEXT_SCHEMA)
+        .await
+        .expect("no handle without a provider holds the store now");
+    assert!(policies.mentions_context(), "the same set is in force now");
+}
+
+/// A store whose set in force reads `context` after a reload refuses a
+/// handle without a context provider: the set judged is the one the store
+/// decides with, its successor, not the text it was built from.
+#[tokio::test]
+async fn a_handle_without_a_provider_is_refused_over_a_store_whose_successor_reads_context() {
+    let clock = MockClock::at_reference();
+    let policies = Arc::new(PolicyStore::from_text(READS_NOTHING, CONTEXT_SCHEMA).expect("policy"));
+    let store =
+        Arc::new(AuthzStore::try_new(policies.clone(), Arc::new(Provider), "App").expect("store"));
+    store
+        .reload_policies(READS_CONTEXT, CONTEXT_SCHEMA)
+        .await
+        .expect("no handle holds the store");
+
+    let refused = without_a_context_provider(&policies, &clock);
+
+    assert!(
+        matches!(refused, Err(AuthzError::ContextProviderRequired)),
+        "{refused:?}"
+    );
+}
+
+/// A handle derived for another namespace holds the store as the first
+/// does: with the first dropped, the derived one still refuses a reload to
+/// a set that reads `context`, and once it is dropped too the set is taken.
+#[tokio::test]
+async fn a_derived_handle_holds_the_store_like_the_first() {
+    let clock = MockClock::at_reference();
+    let policies = Arc::new(PolicyStore::from_text(READS_NOTHING, CONTEXT_SCHEMA).expect("policy"));
+    let store =
+        Arc::new(AuthzStore::try_new(policies.clone(), Arc::new(Provider), "App").expect("store"));
+    let gates = without_a_context_provider(&policies, &clock).expect("no read in force");
+    let derived = gates.in_namespace("Other").expect("a Cedar name");
+    drop(gates);
+
+    let refused = store.reload_policies(READS_CONTEXT, CONTEXT_SCHEMA).await;
+    assert!(
+        matches!(refused, Err(AuthzError::ContextProviderRequired)),
+        "the derived handle holds the store: {:?}",
+        refused.map(|reloaded| reloaded.digest)
+    );
+
+    drop(derived);
+    store
+        .reload_policies(READS_CONTEXT, CONTEXT_SCHEMA)
+        .await
+        .expect("no handle without a provider holds the store now");
+}
+
+/// A refused reload is counted on the refused counter, as every other
+/// refusal is, and a follower that reads such a set from its source keeps
+/// the set it has.
+#[tokio::test]
+async fn a_follower_refuses_a_set_that_reads_context_under_a_handle_without_a_provider() {
+    let clock = MockClock::at_reference();
+    let bus = coordinator();
+    let metrics = Arc::new(CountingMetrics::default());
+    let policies = Arc::new(PolicyStore::from_text(READS_NOTHING, CONTEXT_SCHEMA).expect("policy"));
+    let store = Arc::new(
+        AuthzStore::try_new(policies.clone(), Arc::new(Provider), "App")
+            .expect("store")
+            .with_coordinator(bus.clone())
+            .with_metrics(MetricSinks::noop().with_authz_cache(metrics.clone())),
+    );
+    let gates = without_a_context_provider(&policies, &clock).expect("no read in force");
+    let source = Arc::new(FixedSource(Mutex::new(PolicyBundle {
+        policy_text: READS_CONTEXT.to_string(),
+        schema_json: CONTEXT_SCHEMA.to_string(),
+    })));
+    let follower = store
+        .follow_reloads(source, Duration::from_secs(3600))
+        .await
+        .expect("follow");
+
+    eventually("the refusal is counted", async || {
+        metrics.refused.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert!(!gates.store().mentions_context());
+    assert_eq!(metrics.reloaded.load(Ordering::SeqCst), 0);
+    drop(follower);
+}
+
+/// Bound: 4 threads that each build a handle without a context provider,
+/// read the set in force 8 times while it lives, drop it and rest for 200
+/// microseconds, against one task that reloads between a set that reads
+/// `context` and one that does not, for at least 500 ms and until each kind
+/// of outcome has been seen, at most 10 s. No handle ever sees a set that
+/// reads `context` while it lives; every refusal is
+/// `ContextProviderRequired`, on either side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handles_and_reloads_racing_never_show_a_context_read_to_a_handle_without_a_provider() {
+    let clock = MockClock::at_reference();
+    let policies = Arc::new(PolicyStore::from_text(READS_NOTHING, CONTEXT_SCHEMA).expect("policy"));
+    let store =
+        Arc::new(AuthzStore::try_new(policies.clone(), Arc::new(Provider), "App").expect("store"));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let holders: Vec<_> = (0..4)
+        .map(|_| {
+            let policies = Arc::clone(&policies);
+            let stop = Arc::clone(&stop);
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                let (mut held, mut refused) = (0u64, 0u64);
+                while !stop.load(Ordering::Relaxed) {
+                    match without_a_context_provider(&policies, &clock) {
+                        Ok(gates) => {
+                            for _ in 0..8 {
+                                assert!(
+                                    !gates.store().mentions_context(),
+                                    "a handle without a provider sees a set that reads `context`"
+                                );
+                                std::thread::yield_now();
+                            }
+                            held += 1;
+                        }
+                        Err(AuthzError::ContextProviderRequired) => refused += 1,
+                        Err(other) => panic!("a handle was refused for {other}"),
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                (held, refused)
+            })
+        })
+        .collect();
+
+    let started = axess_testing::stopwatch::Stopwatch::start();
+    let (mut accepted_reads, mut refused_reads, mut reloads) = (0u64, 0u64, 0u64);
+    while started.elapsed() < Duration::from_secs(10)
+        && (started.elapsed() < Duration::from_millis(500)
+            || accepted_reads == 0
+            || refused_reads == 0)
+    {
+        match store.reload_policies(READS_CONTEXT, CONTEXT_SCHEMA).await {
+            Ok(_) => accepted_reads += 1,
+            Err(AuthzError::ContextProviderRequired) => refused_reads += 1,
+            Err(other) => panic!("a reload was refused for {other}"),
+        }
+        store
+            .reload_policies(READS_NOTHING, CONTEXT_SCHEMA)
+            .await
+            .expect("a set that reads no `context` is never refused");
+        reloads += 2;
+        tokio::task::yield_now().await;
+    }
+    stop.store(true, Ordering::Relaxed);
+
+    let (mut held, mut refused) = (0u64, 0u64);
+    for holder in holders {
+        let (h, r) = holder.join().expect("a handle thread panicked");
+        held += h;
+        refused += r;
+    }
+    assert!(
+        accepted_reads > 0 && refused_reads > 0,
+        "both outcomes within 10 s: {accepted_reads} accepted, {refused_reads} refused of {reloads} reloads"
+    );
+    assert!(
+        held > 0,
+        "handles were built: {held} held, {refused} refused"
+    );
 }

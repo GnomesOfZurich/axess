@@ -4,7 +4,8 @@
 use super::pending_ends::PendingEnds;
 use crate::authn::ids::TenantId;
 use crate::authn::ids::UserId;
-use crate::federation::sid_map::{DisplacedSid, SidEntry, SidKey, SidMap};
+use crate::authn::service::builder::OwedEnds;
+use crate::federation::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidMap};
 use crate::federation::sid_store::{SidFuture, SidStore};
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::{SessionRegistry, SessionRegistryAdapter, SessionRegistryHandle};
@@ -55,7 +56,11 @@ async fn fixture(delay: Duration) -> Fixture {
         SessionKey::of(&SessionId::new(&rng)),
     );
     for s in [&aged, &displaced, &newcomer] {
-        registry.inner().register(&user, s).await.unwrap();
+        registry
+            .inner()
+            .register(&user, s, crate::Admission::immediate())
+            .await
+            .unwrap();
         sid_map.register_subject_session(ISS, &user.to_string(), None, user, *s);
     }
     let now = at();
@@ -80,7 +85,11 @@ async fn fixture(delay: Duration) -> Fixture {
 fn pending_for(f: &Fixture, newcomer_user: UserId) -> PendingEnds {
     let handle: Arc<dyn SessionRegistryHandle> =
         Arc::new(SessionRegistryAdapter(f.registry.clone()));
-    let mut pending = PendingEnds::new(Some(handle), std::sync::Arc::new(f.sid_map.clone()));
+    let mut pending = PendingEnds::new(
+        Some(handle),
+        std::sync::Arc::new(f.sid_map.clone()),
+        OwedEnds::default(),
+    );
     pending.age_out((ISS.to_string(), f.user, f.aged));
     let key = (ISS.to_string(), "sid-1".to_string());
     let rng = MockRng::new(99);
@@ -181,11 +190,27 @@ impl SidStore for StallingSid {
             .insert_displacing(key, subject, tenant, user, session, inserted_at)
     }
 
-    fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> SidFuture<'_, bool> {
+    fn restore_if_vacant(
+        &self,
+        key: SidKey,
+        displaced: DisplacedSid,
+    ) -> SidFuture<'_, RestoreOutcome> {
         Box::pin(async move {
             self.gate.wait().await;
             self.inner.restore_if_vacant(key, displaced).await
         })
+    }
+
+    fn owed_ends_before(
+        &self,
+        cutoff: Timestamp,
+        max: usize,
+    ) -> SidFuture<'_, Vec<(String, UserId, SessionKey)>> {
+        self.inner.owed_ends_before(cutoff, max)
+    }
+
+    fn settle_owed_end<'a>(&'a self, session: &'a SessionKey) -> SidFuture<'a, bool> {
+        self.inner.settle_owed_end(session)
     }
 
     fn get<'a>(
@@ -276,8 +301,8 @@ async fn aborting_the_caller_during_refuse_still_ends_the_aged_session() {
     });
     let registry: Arc<dyn SessionRegistryHandle> =
         Arc::new(SessionRegistryAdapter(f.registry.clone()));
-    let mut pending =
-        PendingEnds::new(Some(registry), stalling).restore_timeout(Duration::from_millis(100));
+    let mut pending = PendingEnds::new(Some(registry), stalling, OwedEnds::default())
+        .restore_timeout(Duration::from_millis(100));
     pending.age_out((ISS.to_string(), f.user, f.aged));
     let key = (ISS.to_string(), "sid-1".to_string());
     let newcomer = axess_identity::testing::user("newcomer");
@@ -337,8 +362,8 @@ async fn a_refused_login_logs_the_displaced_session_by_a_prefix_only() {
     });
     let registry: Arc<dyn SessionRegistryHandle> =
         Arc::new(SessionRegistryAdapter(g.registry.clone()));
-    let mut pending =
-        PendingEnds::new(Some(registry), stalling).restore_timeout(Duration::from_millis(100));
+    let mut pending = PendingEnds::new(Some(registry), stalling, OwedEnds::default())
+        .restore_timeout(Duration::from_millis(100));
     let key = (ISS.to_string(), "sid-1".to_string());
     let displaced = g
         .sid_map

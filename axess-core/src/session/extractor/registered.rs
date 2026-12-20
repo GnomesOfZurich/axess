@@ -9,12 +9,12 @@
 //! the entry, after the row has moved. Whatever asks the registry about the
 //! session during the request asks for the key it holds.
 
-use super::AuthSession;
+use super::ReadOnlySession;
 use crate::authn::ids::UserId;
 use crate::session::id::SessionKey;
 use crate::session::layer::{LayerSessionEnded, SessionEndReason};
 
-impl AuthSession {
+impl ReadOnlySession {
     /// The key the registry holds this session under, as far as this
     /// request knows: the key the request arrived with, or the one a login
     /// in this request registered, whatever was rotated since. What a
@@ -27,7 +27,7 @@ impl AuthSession {
     /// marks the session as needed beyond this request, as `session_key`
     /// does.
     pub async fn registered_key(&self) -> SessionKey {
-        let mut guard = self.0.0.write().await;
+        let mut guard = self.handle().0.write().await;
         guard.needs_persist = true;
         guard.registered_key()
     }
@@ -35,7 +35,7 @@ impl AuthSession {
     /// The entry behind [`registered_key`](Self::registered_key), when one
     /// is known.
     pub(crate) async fn registered(&self) -> Option<(UserId, SessionKey)> {
-        self.0.0.read().await.registered
+        self.handle().0.read().await.registered
     }
 
     /// A handler registered, or moved, the session's entry under `key`
@@ -47,7 +47,7 @@ impl AuthSession {
         user_id: &UserId,
         key: SessionKey,
     ) -> Option<(UserId, SessionKey)> {
-        let mut guard = self.0.0.write().await;
+        let mut guard = self.handle().0.write().await;
         guard
             .registered
             .replace((*user_id, key))
@@ -56,7 +56,7 @@ impl AuthSession {
 
     /// Whether the layer moves the entry of a rotated session.
     pub(crate) async fn layer_moves_registry(&self) -> bool {
-        self.0.0.read().await.layer_moves_registry
+        self.handle().0.read().await.layer_moves_registry
     }
 
     /// End the session through the layer: the handle becomes a guest's at
@@ -68,6 +68,6 @@ impl AuthSession {
         &self,
         reason: SessionEndReason,
     ) -> Option<LayerSessionEnded> {
-        self.0.0.write().await.end_through_layer(reason)
+        self.handle().0.write().await.end_through_layer(reason)
     }
 }

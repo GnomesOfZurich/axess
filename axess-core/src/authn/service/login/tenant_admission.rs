@@ -195,17 +195,18 @@ where
             // compliant with it than a known one, and those deployments are
             // unaffected.
             //
-            // `ip_source` separates the two ways to get here. `Unknown`
-            // means `client_ip::layer` is not installed, which is a
-            // deployment fault and the likely cause. Any other source means
-            // the transport genuinely has no address to offer.
+            // A request's audit context carries the address the edge
+            // resolved, so a login gets here only through a flow that
+            // attributes no client (`ip_source` is `Unknown`), one run
+            // through `AuthnService::without_client()`.
             None if policy.restricts() => {
                 tracing::error!(
                     tenant = %tenant.id,
                     ip_source = self.audit.ip_source.as_str(),
-                    "tenant has an IP policy and this request has no resolved \
-                     client address, so the policy cannot be satisfied; install \
-                     axess::client_ip::layer on the router"
+                    "tenant has an IP policy and this flow attributes no client \
+                     address, so the policy cannot be satisfied; a login run through \
+                     AuthnService::without_client() is refused so: a handler takes its \
+                     request's RequestAudit and calls with_audit_context"
                 );
                 return self
                     .reject_pre_user(

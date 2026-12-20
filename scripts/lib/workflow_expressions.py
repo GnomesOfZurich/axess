@@ -13,9 +13,10 @@ A name is a context only where it starts a reference: not after a `.`
 `secrets` names a secret in every use. `github` does in every use but one:
 a property of it other than `token` (`github.ref`, `github.event.name`).
 `github.token`, `github.*`, `github['...']` and the whole context
-(`toJSON(github)`) each hand the job's token on. In a workflow another one
-calls, `inputs` may carry a secret the caller passed in, so it counts as
-one there, in every use.
+(`toJSON(github)`) each hand the job's token on. `inputs` names nothing,
+in a workflow another one calls too: the runner refuses the `secrets`
+context in the `with:` of a call, and the pin check refuses a call whose
+`with:` hands the job's token on.
 """
 
 import re
@@ -81,9 +82,8 @@ def tokens(expression):
     return out
 
 
-def names_secret(expression, inputs=False):
-    """Whether one expression names a secret or hands on the job's token;
-    with `inputs`, whether it names the inputs of a called workflow."""
+def names_secret(expression):
+    """Whether one expression names a secret or hands on the job's token."""
     toks = tokens(expression)
     for k, (_, text) in enumerate(toks):
         if k > 0 and toks[k - 1] == ("op", "."):
@@ -91,7 +91,7 @@ def names_secret(expression, inputs=False):
         if k + 1 < len(toks) and toks[k + 1] == ("op", "("):
             continue
         name = text.lower()
-        if name == "secrets" or (inputs and name == "inputs"):
+        if name == "secrets":
             return True
         if name == "github":
             after = toks[k + 1:k + 3]

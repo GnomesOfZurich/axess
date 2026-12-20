@@ -92,7 +92,12 @@ pub trait RefreshTokenStore: Send + Sync {
     /// user or family it belongs to. The revoke-by-device counterpart of
     /// [`revoke_user_tokens`](Self::revoke_user_tokens): what "this device was
     /// lost" needs, and what
-    /// [`revoke_device`](crate::device::revoke_device) calls after it marks
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`revoke_device`](crate::device::revoke_device)"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`revoke_device`")]
+    /// calls after it marks
     /// the device revoked.
     ///
     /// Implementations MUST scope by tenant and perform it as one statement
@@ -107,8 +112,21 @@ pub trait RefreshTokenStore: Send + Sync {
     ///
     /// There is no provided body: a store that cannot revoke by device must
     /// say so by returning [`DeviceTokenRevocation::Unsupported`], which
-    /// revokes nothing and which [`revoke_device`](crate::device::revoke_device)
-    /// turns into [`RevokeDeviceError::TokensUnsupported`](crate::device::RevokeDeviceError::TokensUnsupported).
+    /// revokes nothing and which
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`revoke_device`](crate::device::revoke_device)"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`revoke_device`")]
+    /// turns into
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`RevokeDeviceError::TokensUnsupported`](crate::device::RevokeDeviceError::TokensUnsupported)."
+    )]
+    #[cfg_attr(
+        not(feature = "device"),
+        doc = "`RevokeDeviceError::TokensUnsupported`."
+    )]
     /// The caller must not treat that as a revocation. A default that
     /// answered it for you let a store compile and silently leave a lost
     /// device's tokens usable.
@@ -256,16 +274,38 @@ pub trait RefreshTokenStore: Send + Sync {
     /// already-revoked token under reuse plus any sibling members that
     /// were still active when reuse was detected. Production overrides
     /// SHOULD pass these to
-    /// [`cascade_revoke_devices_and_tokens`](crate::device::cascade_revoke_devices_and_tokens)
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`cascade_revoke_devices_and_tokens`](crate::device::cascade_revoke_devices_and_tokens)"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`cascade_revoke_devices_and_tokens`")]
     /// so every device that participated in the family transitions to
-    /// [`DeviceTrustLevel::Revoked`](crate::device::DeviceTrustLevel::Revoked)
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`DeviceTrustLevel::Revoked`](crate::device::DeviceTrustLevel::Revoked)"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`DeviceTrustLevel::Revoked`")]
     /// and its refresh tokens are revoked, as
-    /// [`CascadingRefreshStore`](crate::device::CascadingRefreshStore) does
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`CascadingRefreshStore`](crate::device::CascadingRefreshStore)"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`CascadingRefreshStore`")]
+    /// does
     /// (a store that cannot revoke tokens uses
-    /// [`cascade_revoke_devices`](crate::device::cascade_revoke_devices)).
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`cascade_revoke_devices`](crate::device::cascade_revoke_devices))."
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`cascade_revoke_devices`).")]
     /// The default implementation logs the number of devices alongside the
     /// family id; it does NOT perform the cascade itself because the
-    /// trait has no access to a [`DeviceStore`](crate::device::DeviceStore).
+    /// trait has no access to a
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`DeviceStore`](crate::device::DeviceStore)."
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`DeviceStore`.")]
     /// The cascade primitive lives outside the refresh path so a single
     /// application can wire its own DeviceStore once and reuse it from
     /// any number of compromise hooks.

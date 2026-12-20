@@ -21,35 +21,14 @@ mod owned {
 
     /// The id of a session as an event written before 0.20.0 recorded it.
     ///
-    /// A value of this type comes from one place: the reader of a stored
-    /// event (the `serde` and `rkyv` decoders of
-    /// [`EventSubject`](crate::EventSubject)). It has no constructor, from
-    /// a `SessionId`, a `Uuid`, bytes or text, so a new event cannot name a
-    /// session by an id; it names it by its key
+    /// Only the `serde` and `rkyv` decoders of
+    /// [`EventSubject`](crate::EventSubject) produce one: there is no
+    /// constructor, `From`, `FromStr` or `Default`. A new event names a
+    /// session by its key
     /// ([`EventSubject::SessionKey`](crate::EventSubject::SessionKey)).
     ///
-    /// Why nothing else can build one:
-    ///
-    /// 1. Its field is private to this module, and this module holds no
-    ///    function that makes one from another value: no `new`, no `From`,
-    ///    no `TryFrom`, no `FromStr`, no `Default`. `Clone` and `Copy` copy
-    ///    one that exists.
-    /// 2. The only functions that return one are the two derived decoders,
-    ///    `serde::Deserialize` and `rkyv::Deserialize`, and each turns
-    ///    stored bytes into the value: they are the reader of stored events.
-    /// 3. [`EventSubject::as_ref`](crate::EventSubject::as_ref) lends a
-    ///    recorded id and
-    ///    [`EventSubjectRef::to_owned`](crate::EventSubjectRef::to_owned)
-    ///    copies the one it was lent.
-    ///
-    /// So code that holds a `SessionId` can put it into an event only by
-    /// writing it out in the stored form and reading that back, and no API
-    /// of the session layer hands out the id of a live session.
-    /// `Serialize` stays on purpose: an event read from one store is written
-    /// to another unchanged; what the type forbids is building one, not
-    /// carrying one. `serde(transparent)` keeps the text an earlier event
-    /// holds (`{"Session":"<uuid>"}`), and the `rkyv` form is the 16 bytes a
-    /// `SessionId` archives as.
+    /// It serialises unchanged (`{"Session":"<uuid>"}` in JSON, 16 bytes
+    /// in rkyv), so a stored event can be copied to another store.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[cfg_attr(feature = "serde", serde(transparent))]
@@ -60,9 +39,7 @@ mod owned {
     pub struct RecordedSessionId(SessionId);
 
     impl RecordedSessionId {
-        /// The key of the recorded session: the name the records of this
-        /// release give the same session, so events of both forms
-        /// correlate.
+        /// The key of the recorded session, the name newer events give it.
         #[must_use]
         pub fn key(&self) -> SessionKey {
             SessionKey::of(&self.0)
@@ -75,26 +52,19 @@ mod owned {
             self.0.as_bytes()
         }
 
-        /// A recorded id for this crate's own tests, which need an event of
-        /// the earlier form without a stored one to read.
+        /// A recorded id for this crate's own tests.
         #[cfg(test)]
         pub(crate) fn recorded(id: SessionId) -> Self {
             Self(id)
         }
     }
 
-    /// Tagged identifier for an entity referenced by an event.
+    /// The entity an event refers to.
     ///
-    /// The typed variants cover the identifiers shared across the
-    /// workspace (a session by its key, or by the id an earlier event
-    /// recorded); [`EventSubject::Other`] is the escape hatch for
-    /// domain-specific subjects (governance object id, valuation grid id,
-    /// …) that the envelope crate doesn't need to understand.
-    ///
-    /// Owned form: use in envelope fields and anywhere the subject
-    /// out-lives the event borrow. For zero-allocation *introspection* on
-    /// the hot path: routing, per-tenant filtering, tracing, fan-out:
-    /// see the borrowed pair [`EventSubjectRef`](crate::EventSubjectRef) and
+    /// The typed variants cover the workspace's ids;
+    /// [`EventSubject::Other`] holds an application's own kind and id. To
+    /// inspect a subject without allocating (routing, filtering, tracing),
+    /// borrow it as an [`EventSubjectRef`](crate::EventSubjectRef) with
     /// [`EventSubject::as_ref`].
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[cfg_attr(
@@ -114,9 +84,8 @@ mod owned {
         Session(RecordedSessionId),
         /// Subject is a session, named by its key.
         SessionKey(SessionKey),
-        /// Domain-specific subject. `kind` describes the entity class
-        /// (e.g. `"governance.constraint"`); `id` is its opaque
-        /// identifier in that domain.
+        /// An application's own subject: `kind` names the entity class
+        /// (such as `"billing.invoice"`), `id` its id.
         Other {
             /// Entity-class discriminator.
             kind: KindTag,
@@ -131,14 +100,7 @@ pub use owned::{ArchivedEventSubject, ArchivedRecordedSessionId};
 pub use owned::{EventSubject, RecordedSessionId};
 
 impl EventSubject {
-    /// Borrowed view of this subject. Cheap: each typed variant projects
-    /// to a `&`-reference; the `Other` variant's `KindTag`/`ShortString`
-    /// deref to `&str`.
-    ///
-    /// Prefer this over hand-constructing an [`EventSubjectRef`] when
-    /// you already hold an owned [`EventSubject`]. Consumers that need
-    /// to *build* a subject from an unowned payload field construct
-    /// [`EventSubjectRef`] directly.
+    /// Borrowed view of this subject, without allocating.
     #[must_use]
     pub fn as_ref(&self) -> EventSubjectRef<'_> {
         match self {
@@ -161,42 +123,18 @@ impl<'a> From<&'a EventSubject> for EventSubjectRef<'a> {
     }
 }
 
-/// Borrowed view of an [`EventSubject`]: the zero-allocation pair for
-/// hot-path subject introspection.
+/// Borrowed view of an [`EventSubject`], for routing, filtering and
+/// tracing without allocating.
 ///
-/// Every non-trivial event-bus consumer needs to answer *"what is this
-/// event about?"* cheaply: for routing, per-tenant filtering,
-/// distributed-log fan-out, tracing spans, per-subject bucketing.
-/// [`EventSubjectRef`] is the primitive those consumers reach for.
-///
-/// Owned↔borrowed pairing mirrors the standard-library idiom
-/// ([`String`]/[`str`], [`std::path::PathBuf`]/[`std::path::Path`],
-/// [`Vec<T>`]/`[T]`): [`EventSubject`] stores; [`EventSubjectRef`]
-/// borrows.
-///
-/// The variants mirror [`EventSubject`] one-to-one so pattern-match
-/// consumers keep type discipline, a `User`-subject event is never
-/// mistaken for an `Other`-subject event just because both got squashed
-/// into a `{kind: &str, id: &str}` shape.
-///
-/// # Constructing
-///
-/// From an owned subject you already hold, use [`EventSubject::as_ref`]
-/// or the `From<&EventSubject>` impl. When *building* a subject from a
-/// payload's own field (a `String` or `ShortString` you'd rather not
-/// clone into an owned `EventSubject`), construct the borrowed form
-/// directly: the payload's inherent
+/// Its variants match [`EventSubject`]'s one for one. Get one from an owned
+/// subject with [`EventSubject::as_ref`], or build it from a payload's own
+/// field, as an
 /// [`EventPayload::subject_ref`](crate::EventPayload::subject_ref)
-/// method typically returns
-/// `EventSubjectRef::Other { kind: "Instrument", id: &v.instrument_id }`
-/// or similar.
+/// implementation does: `EventSubjectRef::Other { kind: "billing.invoice",
+/// id: &invoice.id }`.
 ///
-/// # Compatibility
-///
-/// [`EventSubjectRef`] intentionally derives neither `serde` nor `rkyv`:
-/// it is a transient *view*, never a wire type. Only the owned
-/// [`EventSubject`] is serialisable. If a consumer needs to persist a
-/// subject seen through this ref, call [`EventSubjectRef::to_owned`].
+/// It is not serialisable; to store one, call
+/// [`EventSubjectRef::to_owned`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventSubjectRef<'a> {
     /// Subject is a user.
@@ -210,9 +148,7 @@ pub enum EventSubjectRef<'a> {
     Session(&'a RecordedSessionId),
     /// Subject is a session, named by its key.
     SessionKey(&'a SessionKey),
-    /// Domain-opaque subject; mirrors [`EventSubject::Other`]. `kind`
-    /// discriminates entity class (e.g. `"Instrument"`, `"Case"`,
-    /// `"governance.constraint"`); `id` is the class-scoped identifier.
+    /// An application's own subject; matches [`EventSubject::Other`].
     Other {
         /// Entity-class discriminator.
         kind: &'a str,
@@ -222,10 +158,8 @@ pub enum EventSubjectRef<'a> {
 }
 
 impl EventSubjectRef<'_> {
-    /// Materialise the borrowed view into an owned [`EventSubject`].
-    /// Allocates for the `Other` variant (its `kind`/`id` bytes become
-    /// `KindTag`/`ShortString`); the typed variants copy their
-    /// identifier by value.
+    /// An owned copy. Allocates only for `Other` when its strings are
+    /// longer than the inline capacity.
     #[must_use]
     pub fn to_owned(&self) -> EventSubject {
         match *self {

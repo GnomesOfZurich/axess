@@ -48,9 +48,27 @@
 //! ```sql
 //! DELETE FROM sessions WHERE length(id) <> 64;
 //! ```
+//!
+//! # Isolation
+//!
+//! The store is correct whatever isolation the server, role or database
+//! defaults to (`default_transaction_isolation`), and on CockroachDB. Its
+//! writes are written for READ COMMITTED, where a write that waited on a
+//! row a concurrent transaction changed checks its condition against the
+//! committed row; at REPEATABLE READ and SERIALIZABLE PostgreSQL refuses
+//! such a write as a serialization failure (SQLSTATE 40001) instead. So a
+//! rotation's transaction begins at READ COMMITTED, and every other
+//! statement runs at the default, in one round trip, and runs again when
+//! the server refuses it, a write in a transaction begun at READ COMMITTED.
+//! CockroachDB runs a transaction at SERIALIZABLE unless READ COMMITTED is
+//! asked for and enabled on the cluster; a run it refuses runs again, up to
+//! ten times in all.
 
 use crate::session::storage::session_codec::{
     DEFAULT_MAX_PAYLOAD_BYTES, Decoded, SessionCodec, SqlStoreError, expires_at,
+};
+use crate::session::storage::sql_helpers::serialization::{
+    POSTGRES_ATTEMPTS, READ_COMMITTED, execute_postgres, retry_serialization_failures,
 };
 use crate::session::storage::sql_helpers::{log_cleanup_outcome, require_cleanup_interval};
 use crate::session::{
@@ -66,7 +84,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Backward-compatible type alias. Use [`SqlStoreError`] directly in new code.
+/// [`SqlStoreError`] under the name of this store.
 pub type PostgresStoreError = SqlStoreError;
 
 /// PostgreSQL-backed session store with AES-256-GCM encryption at rest.
@@ -151,6 +169,13 @@ impl PostgresSessionStore {
     }
 
     /// Create the `sessions` table and index if they don't already exist.
+    /// Idempotent: safe to call on every startup.
+    ///
+    /// The two statements run one by one, not in one transaction:
+    /// CockroachDB, which this store also serves, by default commits an open
+    /// transaction before each schema change (its autocommit_before_ddl
+    /// session setting). Each is `IF NOT EXISTS`, so a crash between them
+    /// leaves the table, and the next call adds the index.
     pub async fn init_schema(&self) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
@@ -172,8 +197,10 @@ impl PostgresSessionStore {
         Ok(())
     }
 
-    /// Re-seal under the current key a row whose blob only the previous key
-    /// opened. Best effort: the write is conditional on the row still
+    /// Re-seal in the current form, under the current key, a row the codec
+    /// marked for a re-seal: one whose blob only the previous key opened, or
+    /// one sealed in the form the previous release wrote. Best effort: the
+    /// write is conditional on the row still
     /// holding exactly the bytes that were read, so a save that landed
     /// meanwhile is never overwritten, and the row keeps its expiry. A
     /// failure is logged and the row is re-sealed by its next save.
@@ -185,15 +212,19 @@ impl PostgresSessionStore {
                 return;
             }
         };
-        let result = sqlx::query(
-            "UPDATE sessions SET data = '', data_bin = $1 \
-             WHERE id = $2 AND expires_at > $3 AND data_bin = $4",
-        )
-        .bind(&sealed)
-        .bind(key.to_string())
-        .bind(now)
-        .bind(old)
-        .execute(&self.pool)
+        let key_text = key.to_string();
+        // One row, on the condition that it holds the bytes read: at READ
+        // COMMITTED a save that landed meanwhile makes it match nothing.
+        let result = execute_postgres(&self.pool, || {
+            sqlx::query(
+                "UPDATE sessions SET data = '', data_bin = $1 \
+                 WHERE id = $2 AND expires_at > $3 AND data_bin = $4",
+            )
+            .bind(&sealed)
+            .bind(&key_text)
+            .bind(now)
+            .bind(old)
+        })
         .await;
         if let Err(e) = result {
             tracing::warn!(error = %e, "could not re-seal a stale session row");
@@ -204,11 +235,108 @@ impl PostgresSessionStore {
     /// instant from which `load` no longer returns them.
     pub async fn cleanup_expired(&self) -> Result<u64, sqlx::Error> {
         let now = self.clock.now().unix_seconds();
-        let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
+        // The expiry is checked against each row as committed, so a row a
+        // save brought back to life meanwhile is kept. CockroachDB may order
+        // the cleanup first instead and refuse the save, which then runs
+        // again and writes the row anew. One statement: a refused run has
+        // removed nothing.
+        let result = execute_postgres(&self.pool, || {
+            sqlx::query("DELETE FROM sessions WHERE expires_at <= $1").bind(now)
+        })
+        .await?;
         Ok(result.rows_affected())
+    }
+
+    /// [`rotate`](Self::rotate) until the server does not refuse it as a
+    /// serialization failure, [`POSTGRES_ATTEMPTS`] runs at most: a refused
+    /// transaction has written nothing, so it runs again from its start.
+    /// Each run's transaction begins with `begin`.
+    async fn rotate_retried(
+        &self,
+        r: &Rotation<'_>,
+        begin: &'static str,
+    ) -> Result<CycleOutcome, sqlx::Error> {
+        retry_serialization_failures(POSTGRES_ATTEMPTS, move || self.rotate(r, begin)).await
+    }
+
+    /// One run of [`cycle`](SessionStore::cycle)'s transaction, for a ttl
+    /// that is not zero, begun with `begin`.
+    ///
+    /// `cycle` begins it at READ COMMITTED whatever the server, role or
+    /// database defaults to, the level its first statement is written for:
+    /// a delete or update that waited on a logout's delete of the old row
+    /// finds no live row once the logout commits, and the rotation is
+    /// refused, where REPEATABLE READ and SERIALIZABLE would refuse the
+    /// statement as a serialization failure. CockroachDB runs it at
+    /// SERIALIZABLE on a cluster that has READ COMMITTED switched off, and
+    /// may refuse it there, at a statement or at the commit;
+    /// [`rotate_retried`](Self::rotate_retried) then runs it again. The live
+    /// tests begin it at SERIALIZABLE to run it as such a cluster does.
+    async fn rotate(
+        &self,
+        r: &Rotation<'_>,
+        begin: &'static str,
+    ) -> Result<CycleOutcome, sqlx::Error> {
+        let mut tx = self.pool.begin_with(begin).await?;
+
+        // The delete of the old row comes first and decides whether the
+        // rotation may proceed: it takes the row lock, so a logout that
+        // deleted the row first leaves nothing to remove here, and a logout
+        // that arrives later waits for this transaction. With `require_old`
+        // a delete that removed no live row rolls the transaction back (by
+        // dropping it) instead of writing the authenticated data under the
+        // new key.
+        if r.old == r.new {
+            if r.require_old {
+                let replaced = sqlx::query(
+                    "UPDATE sessions SET data = '', data_bin = $1, expires_at = $2 \
+                     WHERE id = $3 AND expires_at > $4",
+                )
+                .bind(r.sealed)
+                .bind(r.expires_at)
+                .bind(r.new)
+                .bind(r.now)
+                .execute(&mut *tx)
+                .await?;
+                if replaced.rows_affected() == 0 {
+                    return Ok(CycleOutcome::SessionGone);
+                }
+                tx.commit().await?;
+                return Ok(CycleOutcome::Rotated);
+            }
+        } else {
+            let removed = sqlx::query("DELETE FROM sessions WHERE id = $1 AND expires_at > $2")
+                .bind(r.old)
+                .bind(r.now)
+                .execute(&mut *tx)
+                .await?;
+            if r.require_old && removed.rows_affected() == 0 {
+                return Ok(CycleOutcome::SessionGone);
+            }
+            if removed.rows_affected() == 0 {
+                // An expired remnant of the old key is removed too.
+                sqlx::query("DELETE FROM sessions WHERE id = $1")
+                    .bind(r.old)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO sessions (id, data, data_bin, expires_at)
+            VALUES ($1, '', $2, $3)
+            ON CONFLICT (id) DO UPDATE SET data = '', data_bin = EXCLUDED.data_bin, expires_at = EXCLUDED.expires_at
+            "#,
+        )
+        .bind(r.new)
+        .bind(r.sealed)
+        .bind(r.expires_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(CycleOutcome::Rotated)
     }
 
     /// Spawn a background task that calls [`cleanup_expired`](Self::cleanup_expired) on a fixed interval.
@@ -253,6 +381,18 @@ impl PostgresSessionStore {
     }
 }
 
+/// What a rotation writes: the rows by their key's text, the new row's
+/// sealed blob and expiry, the instant a row is live against, and whether
+/// the old row must be live.
+struct Rotation<'a> {
+    old: &'a str,
+    new: &'a str,
+    sealed: &'a [u8],
+    expires_at: i64,
+    now: i64,
+    require_old: bool,
+}
+
 impl SessionStore for PostgresSessionStore {
     /// SQL rows hold the session as one sealed blob with no user column, so
     /// they cannot be listed by user.
@@ -270,12 +410,17 @@ impl SessionStore for PostgresSessionStore {
         let key_text = key.to_string();
         let now = self.clock.now().unix_seconds();
 
-        let row: Option<(Option<Vec<u8>>,)> =
-            sqlx::query_as("SELECT data_bin FROM sessions WHERE id = $1 AND expires_at > $2")
-                .bind(&key_text)
-                .bind(now)
-                .fetch_optional(&self.pool)
-                .await?;
+        // A lone read, which PostgreSQL may refuse at SERIALIZABLE: it runs
+        // again as it is.
+        let row = retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+            sqlx::query_as::<_, (Option<Vec<u8>>,)>(
+                "SELECT data_bin FROM sessions WHERE id = $1 AND expires_at > $2",
+            )
+            .bind(&key_text)
+            .bind(now)
+            .fetch_optional(&self.pool)
+        })
+        .await?;
 
         match row {
             Some((binary,)) => {
@@ -307,17 +452,20 @@ impl SessionStore for PostgresSessionStore {
             .encode_bytes_within(key, data, self.max_payload_bytes)?;
         let exp = expires_at(&*self.clock, ttl);
 
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (id, data, data_bin, expires_at)
-            VALUES ($1, '', $2, $3)
-            ON CONFLICT (id) DO UPDATE SET data = '', data_bin = EXCLUDED.data_bin, expires_at = EXCLUDED.expires_at
-            "#,
-        )
-        .bind(&key_text)
-        .bind(&encoded)
-        .bind(exp)
-        .execute(&self.pool)
+        // An upsert by key: at READ COMMITTED it lands over whatever a
+        // concurrent write left in the row, as the last save wins.
+        execute_postgres(&self.pool, || {
+            sqlx::query(
+                r#"
+                INSERT INTO sessions (id, data, data_bin, expires_at)
+                VALUES ($1, '', $2, $3)
+                ON CONFLICT (id) DO UPDATE SET data = '', data_bin = EXCLUDED.data_bin, expires_at = EXCLUDED.expires_at
+                "#,
+            )
+            .bind(&key_text)
+            .bind(&encoded)
+            .bind(exp)
+        })
         .await?;
 
         Ok(())
@@ -325,10 +473,12 @@ impl SessionStore for PostgresSessionStore {
 
     async fn delete(&self, key: &SessionKey) -> Result<(), Self::Error> {
         let key_text = key.to_string();
-        sqlx::query("DELETE FROM sessions WHERE id = $1")
-            .bind(&key_text)
-            .execute(&self.pool)
-            .await?;
+        // By key: at READ COMMITTED it removes what a concurrent write left,
+        // and finds nothing behind a concurrent delete.
+        execute_postgres(&self.pool, || {
+            sqlx::query("DELETE FROM sessions WHERE id = $1").bind(&key_text)
+        })
+        .await?;
         Ok(())
     }
 
@@ -351,15 +501,18 @@ impl SessionStore for PostgresSessionStore {
         let exp = expires_at(&*self.clock, ttl);
         let now = self.clock.now().unix_seconds();
 
-        let result = sqlx::query(
-            "UPDATE sessions SET data = '', data_bin = $1, expires_at = $2 \
-             WHERE id = $3 AND expires_at > $4",
-        )
-        .bind(&encoded)
-        .bind(exp)
-        .bind(&key_text)
-        .bind(now)
-        .execute(&self.pool)
+        // A live row only, checked against the row as committed: a logout
+        // that landed meanwhile leaves nothing to update.
+        let result = execute_postgres(&self.pool, || {
+            sqlx::query(
+                "UPDATE sessions SET data = '', data_bin = $1, expires_at = $2 \
+                 WHERE id = $3 AND expires_at > $4",
+            )
+            .bind(&encoded)
+            .bind(exp)
+            .bind(&key_text)
+            .bind(now)
+        })
         .await?;
 
         Ok(result.rows_affected() > 0)
@@ -388,79 +541,29 @@ impl SessionStore for PostgresSessionStore {
         if ttl.is_zero() {
             // Already expired: the rotated session is stored nowhere, so both
             // rows go and the session is reported gone, never as rotated.
-            sqlx::query("DELETE FROM sessions WHERE id IN ($1, $2)")
-                .bind(&old_text)
-                .bind(&new_text)
-                .execute(&self.pool)
-                .await?;
+            // By key, whatever a concurrent write left in either row.
+            execute_postgres(&self.pool, || {
+                sqlx::query("DELETE FROM sessions WHERE id IN ($1, $2)")
+                    .bind(&old_text)
+                    .bind(&new_text)
+            })
+            .await?;
             return Ok(CycleOutcome::SessionGone);
         }
         let encoded = self
             .codec
             .encode_bytes_within(new, data, self.max_payload_bytes)?;
-        let exp = expires_at(&*self.clock, ttl);
-        let now = self.clock.now().unix_seconds();
-
-        let mut tx = self.pool.begin().await?;
-
-        // The delete of the old row comes first and decides whether the
-        // rotation may proceed: it takes the row lock, so a logout that
-        // deleted the row first leaves nothing to remove here, and a logout
-        // that arrives later waits for this transaction. With `require_old`
-        // a delete that removed no live row rolls the transaction back (by
-        // dropping it) instead of writing the authenticated data under the
-        // new key.
-        if old_text == new_text {
-            if require_old {
-                let replaced = sqlx::query(
-                    "UPDATE sessions SET data = '', data_bin = $1, expires_at = $2 \
-                     WHERE id = $3 AND expires_at > $4",
-                )
-                .bind(&encoded)
-                .bind(exp)
-                .bind(&new_text)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-                if replaced.rows_affected() == 0 {
-                    return Ok(CycleOutcome::SessionGone);
-                }
-                tx.commit().await?;
-                return Ok(CycleOutcome::Rotated);
-            }
-        } else {
-            let removed = sqlx::query("DELETE FROM sessions WHERE id = $1 AND expires_at > $2")
-                .bind(&old_text)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            if require_old && removed.rows_affected() == 0 {
-                return Ok(CycleOutcome::SessionGone);
-            }
-            if removed.rows_affected() == 0 {
-                // An expired remnant of the old key is removed too.
-                sqlx::query("DELETE FROM sessions WHERE id = $1")
-                    .bind(&old_text)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (id, data, data_bin, expires_at)
-            VALUES ($1, '', $2, $3)
-            ON CONFLICT (id) DO UPDATE SET data = '', data_bin = EXCLUDED.data_bin, expires_at = EXCLUDED.expires_at
-            "#,
-        )
-        .bind(&new_text)
-        .bind(&encoded)
-        .bind(exp)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        Ok(CycleOutcome::Rotated)
+        let rotation = Rotation {
+            old: &old_text,
+            new: &new_text,
+            sealed: &encoded,
+            expires_at: expires_at(&*self.clock, ttl),
+            now: self.clock.now().unix_seconds(),
+            require_old,
+        };
+        // READ COMMITTED, the level the rotation's statements are written
+        // for; see `rotate`.
+        Ok(self.rotate_retried(&rotation, READ_COMMITTED).await?)
     }
 
     async fn cycle_if_revision(
@@ -490,12 +593,17 @@ impl CasRow for PostgresSessionStore {
     type Error = SqlStoreError;
 
     async fn read(&self, key: &SessionKey) -> Result<Option<(u64, Self::Seen)>, Self::Error> {
-        let row: Option<(Option<Vec<u8>>,)> =
-            sqlx::query_as("SELECT data_bin FROM sessions WHERE id = $1 AND expires_at > $2")
-                .bind(key.to_string())
-                .bind(self.clock.now().unix_seconds())
-                .fetch_optional(&self.pool)
-                .await?;
+        let (key_text, now) = (key.to_string(), self.clock.now().unix_seconds());
+        // A lone read, run again as it is when refused (see `load`).
+        let row = retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+            sqlx::query_as::<_, (Option<Vec<u8>>,)>(
+                "SELECT data_bin FROM sessions WHERE id = $1 AND expires_at > $2",
+            )
+            .bind(&key_text)
+            .bind(now)
+            .fetch_optional(&self.pool)
+        })
+        .await?;
         let Some((binary,)) = row else {
             return Ok(None);
         };
@@ -509,11 +617,16 @@ impl CasRow for PostgresSessionStore {
         key: &SessionKey,
         blob: &Self::Seen,
     ) -> Result<CasWrite, Self::Error> {
-        let removed = sqlx::query("DELETE FROM sessions WHERE id = $1 AND data_bin = $2")
-            .bind(key.to_string())
-            .bind(blob)
-            .execute(&self.pool)
-            .await?;
+        let key_text = key.to_string();
+        // On the condition that the row holds the bytes read: at READ
+        // COMMITTED a write that landed meanwhile makes it a miss, which the
+        // caller answers by reading the row again.
+        let removed = execute_postgres(&self.pool, || {
+            sqlx::query("DELETE FROM sessions WHERE id = $1 AND data_bin = $2")
+                .bind(&key_text)
+                .bind(blob)
+        })
+        .await?;
         Ok(if removed.rows_affected() > 0 {
             CasWrite::Done
         } else {
@@ -533,16 +646,21 @@ impl CasRow for PostgresSessionStore {
         let encoded = self
             .codec
             .encode_bytes_within(key, data, self.max_payload_bytes)?;
-        let replaced = sqlx::query(
-            "UPDATE sessions SET data = '', data_bin = $1, expires_at = $2 \
-             WHERE id = $3 AND expires_at > $4 AND data_bin = $5",
-        )
-        .bind(&encoded)
-        .bind(expires_at(&*self.clock, ttl))
-        .bind(key.to_string())
-        .bind(self.clock.now().unix_seconds())
-        .bind(blob)
-        .execute(&self.pool)
+        let (exp, key_text) = (expires_at(&*self.clock, ttl), key.to_string());
+        let now = self.clock.now().unix_seconds();
+        // On the condition that the row holds the bytes read, as in
+        // `delete_if`.
+        let replaced = execute_postgres(&self.pool, || {
+            sqlx::query(
+                "UPDATE sessions SET data = '', data_bin = $1, expires_at = $2 \
+                 WHERE id = $3 AND expires_at > $4 AND data_bin = $5",
+            )
+            .bind(&encoded)
+            .bind(exp)
+            .bind(&key_text)
+            .bind(now)
+            .bind(blob)
+        })
         .await?;
         Ok(if replaced.rows_affected() > 0 {
             CasWrite::Done
@@ -563,7 +681,7 @@ impl HealthCheck for PostgresSessionStore {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send + '_>> {
         Box::pin(sql_health_probe(
             "postgres",
-            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool),
+            sqlx::query("SELECT 1").execute(&self.pool),
         ))
     }
 }
@@ -606,6 +724,9 @@ impl crate::store::Store<SessionKey, SessionData> for PostgresSessionStore {
 
 #[cfg(test)]
 mod live_tests;
+
+#[cfg(test)]
+mod isolation_tests;
 
 #[cfg(test)]
 mod postgres_tests {

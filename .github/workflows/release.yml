@@ -9,56 +9,71 @@ name: Release
 #      main or on a release/X.Y.x branch, the tag equals the workspace
 #      version and CHANGELOG.md has that version's dated section;
 #   2. "CI": the whole of ci.yml passes on the tagged commit;
-#   3. "Audit the lockfile at release": cargo-audit, installed and run in a
-#      job that holds no secret, passes the lockfile against the advisory
-#      database as it stands on the day;
+#   3. "Audit the lockfiles at release": cargo-audit, installed and run in
+#      a job that holds no secret, passes Cargo.lock and fuzz/Cargo.lock
+#      against the advisory database as it stands on the day;
 #   4. "Hardening at release": the workflow pin check and
 #      scripts/supply-chain.sh pass on the tagged commit, in a job that
-#      holds no secret. hardening.yml runs the same gates on the tag push,
-#      but a workflow cannot wait for another workflow's run (`needs` does
-#      not cross workflows, and a `workflow_run` trigger fires for the
-#      default branch only), so the gates run here too and publish waits
-#      for them;
+#      holds no secret. hardening.yml runs the same gates on a tag pushed
+#      by hand, but the tag tag.yml creates with the workflow's token starts
+#      no run of it, and a workflow cannot wait for another workflow's run
+#      in any case (`needs` does not cross workflows, and a `workflow_run`
+#      trigger fires for the default branch only), so the gates run here
+#      and publish waits for them;
 #   5. "Hardening and Mutants runs on the release commit": a Hardening run
 #      on the release commit itself ended in success, and the Mutants run
 #      on it is read and reported without stopping the publish
-#      (scripts/check-scheduled-runs.sh --mutants-report-only); both run on
-#      the push of the release commit to its release branch, beside CI, and
-#      publish could not otherwise wait for them;
+#      (scripts/check-scheduled-runs.sh --mutants-report-only); both run
+#      beside CI, Hardening on the release pull request or the push to a
+#      patch line, Mutants on that push or a dispatch, and publish could not
+#      otherwise wait for them;
 #   6. "Publish to crates.io": the maintainer approves the deployment to the
 #      `crates-io` environment, and the job publishes by trusted publishing.
 #      No registry token is stored anywhere: for each `cargo publish` the
 #      job hands its OIDC token to crates.io and is answered with a token
 #      that is short-lived, which crates.io issues only to a job of this
 #      workflow file, in this repository and that environment, and which
-#      the job revokes when cargo returns. The exchange is written out in
-#      the publish step, with curl and jq from the runner's image, and the
-#      job runs no repository script. Its two actions are GitHub's own
-#      (checkout, download-artifact). It installs one thing, without an
-#      action: its cargo is the runner image's rustup, which reads
-#      rust-toolchain.toml in the checkout and fetches the release pinned
-#      there from static.rust-lang.org the first time cargo runs.
-#      rustup does that by default from 1.28.1 on, and the job sets
-#      RUSTUP_AUTO_INSTALL=1 for a runner configured otherwise; its first
-#      step stops the job by name unless the toolchain is that release.
+#      the job revokes when cargo returns. Before the first upload it asks
+#      crates.io, crate by crate, whether its token covers that crate, and
+#      stops by name, with nothing published, when one is not. Before each
+#      upload it packages that crate alone, as `cargo publish` is about to,
+#      and stops before the upload unless the file is the attested one. The
+#      exchange is written out in the publish step, with curl and jq from
+#      the runner's image, and the job runs no repository script. Its two
+#      actions are GitHub's own (checkout, download-artifact). It installs
+#      one thing, without an action: its cargo is the runner image's rustup,
+#      which takes the release the run resolved (below) from the job's
+#      RUSTUP_TOOLCHAIN over rust-toolchain.toml, and fetches it from
+#      static.rust-lang.org the first time cargo runs. rustup does that by
+#      default from 1.28.1 on, and the job sets RUSTUP_AUTO_INSTALL=1 for a
+#      runner configured otherwise; its first step stops the job by name
+#      unless the toolchain is that release.
 #      scripts/check-workflow-pins.sh refuses a job that names a secret, or
 #      may ask for an OIDC token, and runs `cargo install`, a program it
 #      does not name, or a build without `--locked`.
 #
-# Every job builds with the release rust-toolchain.toml pins: what this
-# workflow packages, attests and publishes is built by a release named here,
-# not by whatever `stable` is on the day of the run. The toolchain steps
-# write that release out, because scripts/check-workflow-pins.sh refuses a
-# toolchain that is not an exact release (an expression among them) in a
-# workflow with a job that names a secret or may ask for an OIDC token, and
-# it refuses a release in any workflow that is not the one the file pins,
-# so moving the pin without these lines fails that check.
+# One release builds, packages and publishes the crates. rust-toolchain.toml
+# names the stable channel, which moves; the "Resolve the stable release"
+# job reads the release that channel resolves to at this run from `rustc
+# --version` and hands it on as X.Y.Z, and the package, audit, hardening
+# and publish jobs take it in RUSTUP_TOOLCHAIN, which rustup takes over the
+# file, so a stable release that ships while the run is under way changes
+# nothing in what they build or publish, and their logs name the compiler.
+# The CI job runs ci.yml as a pull request does: each of its jobs installs
+# the stable channel when it starts and prints the release it resolved to,
+# so a stable release that ships during the run can reach some of the
+# gates and not the package job, and their logs show which. The publish
+# job, which may ask for an OIDC token, checks the release before it
+# packages anything. scripts/check-workflow-pins.sh refuses, in such a job
+# and in every job it needs, the package job among them, a toolchain that
+# is not an exact release or the release a job it needs resolved, and a
+# program of the toolchain run with the file's channel.
 #
 # workflow_dispatch re-runs an existing tag, for instance after a publish
 # that stopped part-way (the publish step skips crates already uploaded).
 # Run it from the tag, not from a branch:
 #
-#   gh workflow run release.yml --repo GnomesOfZurich/axess --ref vX.Y.Z
+#   gh workflow run release.yml --repo GnomesOfZurich/axess --ref refs/tags/vX.Y.Z
 #
 # A dispatch from a branch is refused by step 1, and the `crates-io`
 # environment admits tags only, so the publish job would not start anyway.
@@ -87,10 +102,17 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Every job but publish stops after a time limit, at least twice its longest
+# run so far or, for a job no release has run yet, that of the CI job doing
+# the same work, so that a hung step fails by name instead of holding its
+# runner for GitHub's default of six hours. The ci job takes the limits ci.yml
+# sets. Publish sets none: a limit could stop it between two uploads and
+# leave the release published in part.
 jobs:
   verify:
     name: Verify release tag
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       on_main: ${{ steps.branch.outputs.on_main }}
@@ -102,7 +124,7 @@ jobs:
           case "$GITHUB_REF" in
             refs/tags/v*) ;;
             *)
-              echo "::error::refused: this workflow releases a tag, and it ran for $GITHUB_REF. Re-run a tag with: gh workflow run release.yml --ref vX.Y.Z"
+              echo "::error::refused: this workflow releases a tag, and it ran for $GITHUB_REF. Re-run a tag with: gh workflow run release.yml --ref refs/tags/vX.Y.Z"
               exit 1 ;;
           esac
           echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
@@ -116,43 +138,58 @@ jobs:
       # never went through the pull-request gate into main, or through the
       # patch line it claims to belong to. The branches are read from origin
       # as they are now, so a branch that was force-moved since tagging is
-      # judged as it stands.
+      # judged as it stands. scripts/check-release-branch.sh says what it
+      # admits; its crafted cases run in CI.
       - name: The tag's commit is on main or on a release/X.Y.x branch
         id: branch
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -eu
-          tag_commit=$(git rev-parse "refs/tags/${TAG}^{commit}")
-          if [ "$tag_commit" != "$(git rev-parse HEAD)" ]; then
-            echo "::error::refused: the checkout is $(git rev-parse HEAD), not the commit of ${TAG} (${tag_commit})."
-            exit 1
-          fi
           git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' \
             '+refs/heads/release/*:refs/remotes/origin/release/*'
-          on=""
-          on_main=false
-          if git merge-base --is-ancestor "$tag_commit" origin/main; then
-            on="main"
-            on_main=true
-          fi
-          echo "on_main=$on_main" >> "$GITHUB_OUTPUT"
-          for branch in $(git for-each-ref --format='%(refname:short)' 'refs/remotes/origin/release/'); do
-            if [[ "$branch" =~ ^origin/release/[0-9]+\.[0-9]+\.x$ ]] \
-               && git merge-base --is-ancestor "$tag_commit" "$branch"; then
-              on="${on:+$on, }${branch#origin/}"
-            fi
-          done
-          if [ -z "$on" ]; then
-            echo "::error::refused: ${TAG} (${tag_commit}) is on neither main nor a release/X.Y.x branch. Releases are cut from main or from a patch line."
-            exit 1
-          fi
-          echo "OK: ${TAG} (${tag_commit}) is on ${on}."
+          ./scripts/check-release-branch.sh "$TAG"
 
       - name: The tag equals the workspace version and CHANGELOG.md has its dated section
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: ./scripts/check-release-version.sh --tag "$TAG"
+
+  # The release of the stable channel at this run, handed on by number to
+  # the package, audit, hardening and publish jobs. The channel is the one
+  # rust-toolchain.toml names, installed as CI installs it; the job holds no
+  # secret and a token that can only read, and its one output is checked to
+  # be a release, X.Y.Z, before it is written.
+  toolchain:
+    name: Resolve the stable release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.resolve.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - id: resolve
+        name: The release the stable channel resolves to
+        run: |
+          set -eu
+          found=$(rustc --version) || {
+            echo "::error::refused: rustc did not run, so no stable release was resolved."
+            exit 1
+          }
+          echo "$found"
+          release=$(cut -d ' ' -f 2 <<<"$found")
+          if ! [[ "$found" =~ ^rustc\ [0-9]+[.][0-9]+[.][0-9]+\  ]] || ! [[ "$release" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo "::error::refused: rustc names no release X.Y.Z ($found); nothing was resolved."
+            exit 1
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "OK: the stable channel resolved to $release."
 
   # The full CI suite on the tagged commit, including the "Release Version"
   # job in its strict mode.
@@ -171,25 +208,28 @@ jobs:
   # a signature and an upload starts from the sources and the lockfile.
   package:
     name: Package the crates and the SBOM
-    needs: [verify, ci]
+    needs: [verify, toolchain, ci]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.toolchain.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: 1.100.0
+          toolchain: ${{ needs.toolchain.outputs.release }}
 
       # --locked: the verify build of each package resolves from the
       # Cargo.lock CI tested. The sums are the record the later jobs check
       # their own packaging against.
       - name: Package every published crate
         run: |
-          set -eu
-          cargo package --workspace --exclude "axess-example-*" --locked
+          set -euo pipefail
+          cargo package --workspace --exclude "axess-example-*" --exclude axess-check-validation-no-dev-deps --locked
           cd target/package
           sha256sum -- *.crate | tee crates.sha256
 
@@ -228,6 +268,7 @@ jobs:
     name: Attest the packaged crates and the SBOM
     needs: [verify, package]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write      # OIDC token for Sigstore keyless signing
@@ -244,58 +285,72 @@ jobs:
             sbom/*.cdx.json
 
   # The advisory database as it stands now, against the Cargo.lock the
-  # crates are about to be published from: CI audited the lock when the
+  # crates are about to be published from, and against fuzz/Cargo.lock for
+  # the packages only the fuzz crate uses: CI audited the locks when the
   # pull request ran, and an advisory can land between that run and the
   # approval of the deployment. The tool is installed and run in a job of
   # its own, with no secret and no environment, because `cargo install`
   # builds and runs whatever the registry serves that day, and the runner
   # that does so must not be the one the registry token reaches. The
   # ignore list is the one .cargo/audit.toml carries, so this refuses what
-  # CI refuses; publish waits for it.
+  # CI refuses; publish waits for it. The age check on the advisory
+  # databases (scripts/check-advisory-db-fresh.sh) does not run here: this
+  # runner holds no clone before cargo audit makes one, and the check reads
+  # cargo deny's clone too, which this job does not make. It runs in
+  # hardening-at-release, inside scripts/supply-chain.sh, after both tools
+  # on the same commit, and publish waits for that job as well.
   audit-at-release:
-    name: Audit the lockfile at release
-    needs: [verify, ci]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.100.0
-      - name: Audit the lockfile against the current advisory database
-        run: |
-          cargo install cargo-audit@0.22.2 --locked
-          cargo audit --file Cargo.lock --deny warnings
-
-  # The hardening gates on the tagged commit: the workflow pin check and
-  # scripts/supply-chain.sh (audit, deny with advisories, unsafe and unused
-  # dependency reports, duplicate crypto crates, the release-build feature
-  # guard), as hardening.yml runs them on every push. That run is a
-  # separate workflow and publish cannot wait for it, so the same steps run
-  # here, in a job with no secret and no environment, and publish waits
-  # for this one. The tools are installed at the versions hardening.yml
-  # pins, --locked.
-  hardening-at-release:
-    name: Hardening at release
-    needs: [verify, ci]
+    name: Audit the lockfiles at release
+    needs: [verify, toolchain, ci]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.toolchain.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: 1.100.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          toolchain: ${{ needs.toolchain.outputs.release }}
+      - name: Audit the lockfiles against the current advisory database
+        run: |
+          cargo install cargo-audit@0.23.0 --locked
+          cargo audit --file Cargo.lock --deny warnings
+          cargo audit --file fuzz/Cargo.lock --deny warnings
+
+  # The hardening gates on the tagged commit: the workflow pin check and
+  # scripts/supply-chain.sh (audit, deny with advisories, the age of the
+  # advisory databases they read, unsafe and unused dependency reports,
+  # duplicate crypto crates, the release-build feature guard), as
+  # hardening.yml runs them on the release commit. That run is a
+  # separate workflow and publish cannot wait for it, so the same steps run
+  # here, in a job with no secret and no environment, and publish waits
+  # for this one. The tools are installed at the versions hardening.yml
+  # pins, --locked. No cache is restored, as in the package job: a cache
+  # written by another run could hold a cargo-audit or cargo-deny binary
+  # that `cargo install` would then keep, and the gate would run it.
+  hardening-at-release:
+    name: Hardening at release
+    needs: [verify, toolchain, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.toolchain.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ needs.toolchain.outputs.release }}
       - name: Install the supply-chain tools (exact versions, --locked)
         run: |
-          cargo install --locked cargo-audit@0.22.2 cargo-deny@0.20.2 cargo-geiger@0.14.0
+          cargo install --locked cargo-audit@0.23.0 cargo-deny@0.22.3 cargo-geiger@0.14.0
       - name: Crafted cases for the workflow pin check
         run: scripts/check-workflow-pins-tests.sh
       - name: Actions pinned to commits, images to digests, no tool install beside a secret
@@ -303,8 +358,9 @@ jobs:
       - name: Run scripts/supply-chain.sh
         run: scripts/supply-chain.sh
 
-  # hardening.yml and mutants.yml run on the push of the release commit to
-  # its release branch, beside CI, and no workflow waits for another's run.
+  # hardening.yml runs on the release commit (the release pull request's
+  # head, or the push to a patch line), mutants.yml on a push to a patch
+  # line or a dispatch, beside CI, and no workflow waits for another's run.
   # So this job reads their runs, and publish waits for it: the newest
   # Hardening run that counts on the release commit itself (for the squash
   # merge into main, the head of the release pull request) must have ended
@@ -336,7 +392,7 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    needs: [verify, ci, package, attest, audit-at-release, hardening-at-release, scheduled-runs]
+    needs: [verify, toolchain, ci, package, attest, audit-at-release, hardening-at-release, scheduled-runs]
     runs-on: ubuntu-latest
     # The maintainer is the environment's required reviewer, and its deployment
     # policy admits `v*` tags only: the job waits here for that approval.
@@ -349,48 +405,50 @@ jobs:
     # and verified every crate, so here packaging and publishing run with
     # `--no-verify`, and no build script of a dependency runs beside the OIDC
     # permission. No toolchain action runs here either: cargo is the runner
-    # image's rustup, which takes the release rust-toolchain.toml pins.
+    # image's rustup, which takes the release the run resolved from
+    # RUSTUP_TOOLCHAIN, over rust-toolchain.toml, as the package job did.
     environment:
       name: crates-io
       url: https://crates.io/crates/axess
     permissions:
       contents: read
       id-token: write      # the OIDC token crates.io exchanges for a publish token
-    # rustup installs the toolchain rust-toolchain.toml names on first use by
-    # default from 1.28.1 on (1.28.0 alone did not); this overrides a runner
-    # whose rustup was configured not to.
+    # rustup installs the toolchain RUSTUP_TOOLCHAIN names on first use by
+    # default from 1.28.1 on (1.28.0 alone did not); RUSTUP_AUTO_INSTALL
+    # overrides a runner whose rustup was configured not to.
     env:
       RUSTUP_AUTO_INSTALL: "1"
+      RUSTUP_TOOLCHAIN: ${{ needs.toolchain.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The toolchain of this job is the release rust-toolchain.toml pins,
-      # read from that file and written nowhere else: any other stops the
-      # job here, before anything is packaged or published. The release is
-      # read from cargo (`cargo -vV`), which rustup runs from the same
-      # toolchain as rustc; this job never runs rustc itself, and
-      # scripts/check-workflow-pins.sh lets no program it does not name run
-      # beside the OIDC permission.
-      - name: The toolchain is the release rust-toolchain.toml pins
+      # The toolchain of this job is the release the run resolved, which the
+      # job's env hands to rustup, and which the package job built and
+      # packaged with: any other stops the job here, before anything is
+      # packaged or published. The release is read from cargo (`cargo -vV`),
+      # which rustup runs from the same toolchain as rustc; this job never
+      # runs rustc itself, and scripts/check-workflow-pins.sh lets no program
+      # it does not name run beside the OIDC permission.
+      - name: The toolchain is the release this run resolved
         run: |
           set -eu
-          pinned=$(grep -E '^channel *= *"[0-9]+[.][0-9]+[.][0-9]+"' rust-toolchain.toml | cut -d '"' -f 2 || true)
-          if [ -z "$pinned" ]; then
-            echo "::error::refused: rust-toolchain.toml names no exact release (channel = \"X.Y.Z\"); nothing was packaged or published."
+          release="${RUSTUP_TOOLCHAIN:-}"
+          if ! [[ "$release" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo "::error::refused: this run resolved no exact release (${release:-none}); nothing was packaged or published."
             exit 1
           fi
           found=$(cargo -vV) || {
-            echo "::error::refused: cargo did not run, so the toolchain $pinned is not installed; nothing was packaged or published."
+            echo "::error::refused: cargo did not run, so the toolchain $release is not installed; nothing was packaged or published."
             exit 1
           }
           echo "$found"
-          release=$(grep -E '^release: ' <<<"$found" | cut -d ' ' -f 2 || true)
-          if [ "$release" != "$pinned" ]; then
-            echo "::error::refused: the toolchain is ${release:-of no release cargo names} and rust-toolchain.toml pins $pinned; nothing was packaged or published."
+          got=$(grep -E '^release: ' <<<"$found" | cut -d ' ' -f 2 || true)
+          if [ "$got" != "$release" ]; then
+            echo "::error::refused: the toolchain is ${got:-of no release cargo names} and this run resolved $release; nothing was packaged or published."
             exit 1
           fi
-          echo "OK: the toolchain is $release, the release rust-toolchain.toml pins."
+          echo "OK: the toolchain is $got, the release this run resolved."
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
@@ -401,11 +459,15 @@ jobs:
       # cargo that will publish, and their sums compared with the attested
       # ones, and the job stops by name before anything is uploaded if a
       # single byte differs. What crates.io then holds is compared with the
-      # attested files crate by crate, in the publish step.
+      # attested files crate by crate, in the publish step. Packaged
+      # together, the crates read one another from the packages this
+      # command makes, which carry no publish time, so the minimum publish
+      # age .cargo/config.toml sets meets none of them and the command
+      # carries no exemption from it.
       - name: The crates packaged here are the attested crates
         run: |
           set -eu
-          cargo package --workspace --exclude "axess-example-*" --locked --no-verify
+          cargo package --workspace --exclude "axess-example-*" --exclude axess-check-validation-no-dev-deps --locked --no-verify
           # The sums are written to the runner's temporary directory: this job
           # may ask for an OIDC token, and scripts/check-workflow-pins.sh lets
           # such a job write no file into its checkout.
@@ -427,12 +489,33 @@ jobs:
       # on every other way out of the step too, a cancelled or timed-out run
       # included. A failed exchange ends the job by name before that crate is
       # published. The exchange names no crate: crates.io answers it when any
-      # crate's settings name this workflow and environment. So the first
-      # exchange stops a release no crate trusts before anything is uploaded,
-      # but a crate whose settings are missing is refused at its own upload,
-      # after the crates before it (docs/project/publishing.md, The publish).
-      # The exchange is not retried, so a lost answer never sends one OIDC
-      # token twice.
+      # crate's settings name this workflow and environment. So before the
+      # first upload the step takes one token and asks crates.io, for every
+      # crate, whether it takes that token, with cargo's publish request cut
+      # short after its metadata: it carries no package, so nothing can be
+      # published by it. crates.io checks a trusted-publishing token against
+      # the crate before it reads the package, so a crate whose settings are
+      # missing, or one not on crates.io, stops the job by name with nothing
+      # published. Any other answer is a warning, and that crate's own upload
+      # is refused if its settings are missing, after the crates before it
+      # (docs/project/publishing.md, The publish). The exchange is not
+      # retried, so a lost answer never sends one OIDC token twice.
+      #
+      # .cargo/config.toml sets a minimum publish age, and a crate packaged
+      # alone, as `cargo publish -p` packages it, reads the workspace crates
+      # it depends on from crates.io, where this run put them minutes before:
+      # at 0.20.0 cargo refused axess-identity because axess-rng was too new.
+      # So each crate is first packaged alone with
+      # CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow, before a token is
+      # asked for, and the step stops by name unless that file is the
+      # attested one; then it is published with the same exemption. The two
+      # per-crate commands carry it and nothing else does. It removes the age
+      # filter and nothing more: --locked holds every entry of Cargo.lock at
+      # its version and refuses a run in which the lock would change, the
+      # internal crates are required at exactly this version, and the
+      # attested file was packaged with the cooldown in force and holds the
+      # lock, so an entry that moved would change its SHA-256.
+      # scripts/check-publish-age.sh holds the workflow to this.
       #
       # `cargo publish` packages once more before it uploads, and a crate a
       # second run of the tag finds already there was uploaded by an earlier
@@ -476,10 +559,11 @@ jobs:
               curl --silent --show-error --fail-with-body --max-time 5 --output "$RUNNER_TEMP/answer" \
                 --request DELETE --user-agent "$agent" --header "@$RUNNER_TEMP/crates-io.header" \
                 --url https://crates.io/api/v1/trusted_publishing/tokens \
-                || echo "::warning::the token issued to publish $current was not revoked on the way out; it ends by itself when its short lifetime runs out."
+                || echo "::warning::the token issued for $current was not revoked on the way out; it ends by itself when its short lifetime runs out."
             fi
             rm -f "$RUNNER_TEMP/github.header" "$RUNNER_TEMP/crates-io.header" \
-              "$RUNNER_TEMP/exchange.json" "$RUNNER_TEMP/answer" "$RUNNER_TEMP/cargo.out"
+              "$RUNNER_TEMP/exchange.json" "$RUNNER_TEMP/answer" "$RUNNER_TEMP/cargo.out" \
+              "$RUNNER_TEMP/precheck.body"
           ' EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
@@ -548,8 +632,9 @@ jobs:
             echo "::add-mask::$token"
           }
 
-          # Revoke $token, issued to publish crate $1: it ends with that
-          # publish, not when its lifetime runs out.
+          # Revoke $token, issued for $1 (a crate, or the check before the
+          # first upload): it ends with that use, not when its lifetime runs
+          # out.
           revoke() {
             local answer status=0 held="$token"
             token=""
@@ -560,7 +645,7 @@ jobs:
             answered
             rm -f "$RUNNER_TEMP/crates-io.header"
             if [ "$status" -ne 0 ]; then
-              echo "::warning::the token issued to publish $1 was not revoked (curl exit $status): $(reason "$answer"); it ends by itself when its short lifetime runs out."
+              echo "::warning::the token issued for $1 was not revoked (curl exit $status): $(reason "$answer"); it ends by itself when its short lifetime runs out."
             fi
           }
 
@@ -577,7 +662,7 @@ jobs:
               echo "::error::refused: the attested files hold $count packages of $1, not one."
               return 1
             fi
-            version=${file##*/$1-}
+            version=${file##*/"$1"-}
             version=${version%.crate}
           }
 
@@ -615,9 +700,113 @@ jobs:
             echo "OK: crates.io holds the attested $crate $version ($want)."
           }
 
+          # cargo packages crate $1 alone, as `cargo publish` is about to,
+          # against crates.io as it stands, and the step stops by name before
+          # the upload, and before a token is asked for, unless the file is
+          # the attested one. The crates before it were published minutes
+          # ago, newer than the minimum publish age, and the exemption admits
+          # them on this command and on `cargo publish` alone. The step before
+          # left the attested bytes at the path cargo writes, so that file is
+          # removed first: only a package this command wrote is compared.
+          prepare() {
+            local crate="$1" file version want got out status=0
+            attested "$crate" || return 1
+            want=$(sha256sum -- "$file")
+            want="${want%% *}"
+            rm -f "target/package/$crate-$version.crate"
+            CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo package --locked --no-verify -p "$crate" > "$RUNNER_TEMP/cargo.out" 2>&1 &
+            child=$!
+            wait "$child" || status=$?
+            child=""
+            out=$(cat "$RUNNER_TEMP/cargo.out")
+            rm -f "$RUNNER_TEMP/cargo.out"
+            echo "$out"
+            if [ "$status" -ne 0 ]; then
+              if grep -q "is too new" <<<"$out"; then
+                echo "::error::refused: cargo took a dependency of $crate for newer than the minimum publish age although the command carries the exemption. $crate was not published, and no crate after it (docs/project/publishing.md, The publish)."
+              else
+                echo "::error::refused: cargo could not package $crate alone against crates.io. $crate was not published, and no crate after it."
+              fi
+              return 1
+            fi
+            got=$(sha256sum -- "target/package/$crate-$version.crate" 2>/dev/null) || got=""
+            got="${got%% *}"
+            if [ "$got" != "$want" ]; then
+              echo "::error::refused: cargo would upload $crate $version with SHA-256 ${got:-of no file}, and the attested file has $want. $crate was not published, and no crate after it (docs/project/publishing.md, The publish)."
+              return 1
+            fi
+            echo "OK: $crate $version packaged alone against crates.io is the attested file ($want)."
+          }
+
+          # Whether crates.io takes $token for crate $1 at its attested
+          # version, asked without a package: the request is cargo's publish
+          # request cut short after the metadata (its length in four bytes,
+          # little-endian, then the JSON), so nothing can be published by it.
+          # crates.io checks a trusted-publishing token against the crate
+          # before it reads the package (`publish` in crates.io's
+          # src/controllers/krate/publish.rs): a crate the token covers is
+          # answered "invalid tarball length", one it does not "The provided
+          # access token is not valid for crate `CRATE`", and one not on
+          # crates.io "Trusted Publishing tokens do not support creating new
+          # crates". The detail decides, not the status. Only the last two
+          # refuse; any other answer is a warning, and the crate's own upload
+          # asks again.
+          takes() {
+            local crate="$1" file version meta hex answer detail status=0 tick='`'
+            attested "$crate" || return 1
+            meta=$(jq -cn --arg name "$crate" --arg vers "$version" '{name: $name, vers: $vers}')
+            if [ "${#meta}" -gt 255 ]; then
+              echo "::error::refused: the metadata of $crate is longer than this step writes."
+              return 1
+            fi
+            printf -v hex '%02x' "${#meta}"
+            printf '%b%s' "\\x$hex\\x00\\x00\\x00" "$meta" > "$RUNNER_TEMP/precheck.body"
+            printf 'Authorization: Bearer %s\n' "$token" > "$RUNNER_TEMP/crates-io.header"
+            curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/answer" \
+              --request PUT --user-agent "$agent" --header "@$RUNNER_TEMP/crates-io.header" \
+              --data-binary "@$RUNNER_TEMP/precheck.body" --url https://crates.io/api/v1/crates/new || status=$?
+            answered
+            rm -f "$RUNNER_TEMP/crates-io.header" "$RUNNER_TEMP/precheck.body"
+            detail=$(jq -r '[.errors[]?.detail] | join("; ")' <<<"$answer" 2>/dev/null || true)
+            case "$detail" in
+              "invalid tarball length")
+                echo "OK: crates.io takes this job's token for $crate."
+                return 0 ;;
+              "The provided access token is not valid for crate ${tick}${crate}${tick}")
+                echo "::error::crates.io does not take this job's token for $crate: its Trusted Publishing settings do not name this repository, release.yml and the crates-io environment (docs/project/publishing.md, settings step 5)."
+                return 1 ;;
+              "Trusted Publishing tokens do not support creating new crates"*)
+                echo "::error::$crate is not on crates.io, and a trusted-publishing token cannot create a crate: its placeholder is published by hand first (docs/project/publishing.md, settings step 5)."
+                return 1 ;;
+            esac
+            echo "::warning::crates.io's answer about $crate before the first upload is not one this step reads (curl exit $status): $(reason "$answer"); its own upload asks again."
+          }
+
+          # One token, every crate asked with it, then revoked; 1 and every
+          # crate crates.io does not take by name, with nothing published.
+          precheck() {
+            local c refused=""
+            current="the check before the first upload"
+            if ! exchange; then
+              echo "::error::nothing was published."
+              return 1
+            fi
+            for c in $crates; do
+              takes "$c" || refused="${refused:+$refused }$c"
+              sleep 1
+            done
+            revoke "the check before the first upload"
+            if [ -n "$refused" ]; then
+              echo "::error::refused: crates.io does not take this job's token for: $refused. Nothing was published."
+              return 1
+            fi
+            echo "OK: crates.io takes this job's token for every crate."
+          }
+
           publish() {
             local crate="$1" attempt=0 out status after target now wait
             current="$crate"
+            prepare "$crate" || return 1
             while [ "$attempt" -lt 10 ]; do
               attempt=$((attempt + 1))
               if ! exchange; then
@@ -627,7 +816,7 @@ jobs:
               # cargo runs behind `wait`, which a signal ends at once, so a
               # run stopped in the middle of an upload leaves by the trap.
               status=0
-              CARGO_REGISTRY_TOKEN="$token" cargo publish --locked --no-verify -p "$crate" > "$RUNNER_TEMP/cargo.out" 2>&1 &
+              CARGO_REGISTRY_TOKEN="$token" CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish --locked --no-verify -p "$crate" > "$RUNNER_TEMP/cargo.out" 2>&1 &
               child=$!
               wait "$child" || status=$?
               child=""
@@ -663,11 +852,13 @@ jobs:
             echo "::error::publishing $crate exhausted retries"; return 1
           }
 
-          crates="axess-strings axess-clock axess-rng axess-testing axess-identity axess-events axess-cache axess-factors axess-core axess-macros axess"
+          crates="axess-strings axess-clock axess-rng axess-testing axess-identity axess-events axess-cache axess-factors axess-core axess"
           # Every crate has its attested file before the first is published.
           for c in $crates; do
             attested "$c" || exit 1
           done
+          # Every crate takes this job's token before the first is published.
+          precheck || exit 1
           for c in $crates; do
             publish "$c" || exit 1
             sleep 30
@@ -678,6 +869,7 @@ jobs:
     name: GitHub Release
     needs: [verify, attest, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write      # create the GitHub release
     steps:
@@ -685,14 +877,22 @@ jobs:
         with:
           name: release-files
 
+      # gh, which the runner carries, in place of a release action: the
+      # job's write token reaches no code from outside the repository. The
+      # tag must exist (--verify-tag), so the step never creates one. A
+      # re-run finds the release the first run made and uploads the files
+      # to it again, each replacing its namesake.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          tag_name: ${{ needs.verify.outputs.tag }}
-          generate_release_notes: true
-          files: |
-            target/package/*.crate
-            sbom/*.cdx.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber target/package/*.crate sbom/*.cdx.json
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes target/package/*.crate sbom/*.cdx.json
+          fi
 
   # ── release/next follows main after a release from main ──────────
   # After a publish from main, release/next has to start from the released
@@ -702,13 +902,15 @@ jobs:
   # into it, and a conflict ends the job by name for the maintainer to merge
   # by hand. A patch release (a tag on release/X.Y.x) leaves release/next
   # alone: the patch line is merged forward by hand, as publishing.md says.
-  # The push is made with the workflow's own token, so it starts no
-  # workflow on release/next; the next push to the branch does.
+  # The push is made with the workflow's own token, and starts no workflow
+  # on release/next; a push there starts none in any case, and the next
+  # pull request into the branch runs CI.
   level:
     name: Level release/next with main
     needs: [verify, publish]
     if: needs.verify.outputs.on_main == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write      # move or merge release/next
     steps:
@@ -723,7 +925,7 @@ jobs:
           TAG: ${{ needs.verify.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
+          set -euo pipefail
           # The checkout keeps no credential (persist-credentials: false), so
           # the token reaches git only for the push below, as a header on
           # that one command and in no file under .git. The push is written
@@ -739,11 +941,14 @@ jobs:
           }
           git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' \
             '+refs/heads/release/next:refs/remotes/origin/release/next' || {
-            echo "::error::release/next does not exist on origin; create it from main: git push origin main:refs/heads/release/next"
+            echo "::error::release/next does not exist on origin; create it from main: git fetch origin && git push origin refs/remotes/origin/main:refs/heads/release/next"
             exit 1
           }
-          main=$(git rev-parse origin/main)
-          next=$(git rev-parse origin/release/next)
+          # Both are read by their full names: git reads origin/main as a
+          # tag or a local branch of that name first, and the checkout
+          # holds every tag.
+          main=$(git rev-parse --verify "refs/remotes/origin/main^{commit}")
+          next=$(git rev-parse --verify "refs/remotes/origin/release/next^{commit}")
           if [ "$next" = "$main" ]; then
             echo "OK: release/next is already at main ($main)."
             exit 0
@@ -764,7 +969,7 @@ jobs:
           git checkout -b release/next "$next"
           if ! git merge --no-ff --no-edit -m "Merge main into release/next after ${TAG}" "$main"; then
             git merge --abort || true
-            echo "::error::release/next and main conflict after ${TAG}; merge main into release/next by hand (git checkout release/next && git merge main) and push."
+            echo "::error::release/next and main conflict after ${TAG}; merge main into release/next by hand (git fetch origin && git checkout release/next && git merge refs/remotes/origin/main) and push."
             exit 1
           fi
           push

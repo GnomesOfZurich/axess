@@ -91,7 +91,7 @@ async fn the_logout_row_names_the_key_whose_registry_entry_the_logout_ended() {
                 panic!("{path}: one logout row, got {}", rows.len());
             };
             assert_eq!(
-                row.session_id.as_ref(),
+                row.session_key.as_ref(),
                 Some(held),
                 "layer with a registry: {layer_registry}, {path}: the row names the key the \
                  registry entry was under (the session carried {own})"

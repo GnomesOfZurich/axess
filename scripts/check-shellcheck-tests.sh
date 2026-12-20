@@ -113,9 +113,13 @@ case_ "a script named by its first line alone is read" 1 "In tools/run line 2" \
   tools/run '#!/bin/sh
 cd "$1"
 echo here'
-case_ "a script that names its shell after env -S is read" 1 "SC2034" \
+# The finding is a variable read and never assigned: ShellCheck 0.12.0
+# reads the word after `env -S` as shell options, so `bash` turns on
+# allexport (its `a`) and an unused variable is no longer reported, and `-e`
+# silences a `cd` with no fallback.
+case_ "a script that names its shell after env -S is read" 1 "SC2154" \
   tools/run '#!/usr/bin/env -S bash -e
-unused=1'
+echo "$never_assigned"'
 case_ "a sourced file named by its directive alone is read" 1 "In lib/env line 2" \
   lib/env '# shellcheck shell=bash
 cd "$1"'

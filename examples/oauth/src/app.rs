@@ -4,19 +4,26 @@
 //! the environment, binds a port and serves what comes back.
 
 use crate::identities::MemoryFederatedIdentities;
-use crate::provisioning::{Provisioner, Provisioning, Resolution, ResolveError, TenantPolicy};
-use axess::authn::{
-    AuditContext, AuthnService, EntityState, IdentityLookup, Tenant, TenantId, UserId,
+use crate::provisioning::{
+    EmailVerification, Provisioner, Provisioning, Resolution, ResolveError, TenantPolicy,
 };
+use crate::refresh_tokens::{RefreshGrant, RefreshTokens};
+use axess::authn::{
+    AuthnService, EntityState, IdentityLookup, LockoutPolicy, RequestAudit, RequestAuthnService,
+    Tenant, TenantId, UserId, ZeroizedString,
+};
+use axess::client_address::TrustedProxies;
 use axess::federation::oauth::OAuthCallbackRoute;
 use axess::federation::oauth::{
-    BackChannelLogoutHandler, ClientAssertionSigner, DpopKey, EgressPolicy, OAuthError,
+    BackChannelLogoutHandler, ClientAssertionSigner, DpopKey, EgressPolicy, JwsPolicy, OAuthError,
     OAuthLoginOptions, OAuthProvider, OAuthProviderConfig,
 };
+use axess::profile::SecurityProfile;
 use axess::testing::{MockFactorStore, MockIdentityStore};
 use axess::{
-    AuthSession, Clock, MemorySessionRegistry, MemorySessionStore, SecureRng, SessionLayer,
-    SessionRegistryAdapter, SystemClock, SystemRng,
+    AuthSession, AuthStack, Clock, Edge, MemorySessionRegistry, MemorySessionStore, SecureRng,
+    Served, SessionKey, SessionOnly, SessionRegistry, SessionRegistryAdapter, SessionStore,
+    Sessionless, SignedDuration, SigningKey, Stacked, SystemClock, SystemRng,
 };
 use axum::{
     Router,
@@ -29,11 +36,7 @@ use jsonwebtoken::Algorithm;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// Session limits tighter than the library's defaults (24 hours idle, 7 days
-/// in all), as a bank would set them; the README says why.
-const STRICT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
-const STRICT_MAX_SESSION_AGE: Duration = Duration::from_secs(10 * 60 * 60);
+use tokio::task::JoinHandle;
 
 /// The authentication service the example runs.
 pub type Service = AuthnService<MockIdentityStore, MockFactorStore>;
@@ -42,34 +45,13 @@ pub type Service = AuthnService<MockIdentityStore, MockFactorStore>;
 const SESSION_PROVIDER: &str = "example.provider";
 /// Session key for the ID token, kept for RP-initiated logout.
 const SESSION_ID_TOKEN_HINT: &str = "example.id_token_hint";
-/// Session keys for what a refresh needs: the IdP's refresh token, the
-/// subject the login recorded and the nonce of the login's ID token. A
-/// production application keeps a refresh token sealed in its own store, not
-/// in the session; the example's session store is memory and so is the token.
-const SESSION_REFRESH_TOKEN: &str = "example.refresh_token";
+/// Session keys for what a refresh needs beside the refresh token: the
+/// subject the login recorded and the nonce of the login's ID token. The
+/// refresh token itself, and the DPoP key the tokens are bound to, are kept
+/// in [`RefreshTokens`], keyed by the session: see that module for why the
+/// session is the wrong place for them.
 const SESSION_SUBJECT: &str = "example.subject";
 const SESSION_NONCE: &str = "example.nonce";
-/// Session key for the seed of the DPoP key the tokens are bound to, when the
-/// provider binds them (by default, wherever the IdP advertises DPoP). The
-/// tokens work with this key and no other, so it is kept as carefully as the
-/// refresh token beside it, and restored by whichever process refreshes.
-const SESSION_DPOP_KEY: &str = "example.dpop_key";
-/// The session spelling of a DPoP key: its seed, in hex.
-fn dpop_key_to_text(key: &DpopKey) -> String {
-    key.to_seed_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// The key [`dpop_key_to_text`] spelled, or `None` for anything else.
-fn dpop_key_from_text(text: &str) -> Option<DpopKey> {
-    let bytes: Vec<u8> = (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect::<Option<_>>()?;
-    Some(DpopKey::from_seed(bytes.try_into().ok()?))
-}
 
 /// How the application authenticates to the IdP's token endpoint.
 #[derive(Clone)]
@@ -106,22 +88,37 @@ impl std::fmt::Debug for ClientAuth {
     }
 }
 
-/// The ID token algorithms from `OAUTH_ID_TOKEN_ALGS` (comma separated):
-/// `RS256` when it is unset or blank, the algorithm OpenID Connect registers
-/// by default. An empty list would accept whatever the provider's discovery
-/// document advertises.
-pub fn id_token_algs_from_setting(value: Option<&str>) -> Vec<String> {
-    let algs: Vec<String> = value
+/// The ID-token policy from `OAUTH_ID_TOKEN_ALGS`, comma-separated JOSE
+/// names: `RS256` alone when it is unset or blank, the algorithm OpenID
+/// Connect registers by default, so a provider that advertises other
+/// algorithms is not trusted to choose.
+///
+/// # Errors
+///
+/// A name that is not an asymmetric signature algorithm the provider verifies
+/// (`HS256`, `none`, `ES512`, a misspelling): the start stops instead of
+/// dropping it.
+pub fn id_token_policy_from_setting(value: Option<&str>) -> Result<JwsPolicy, String> {
+    let algorithms = value
         .unwrap_or_default()
         .split(',')
-        .map(|a| a.trim().to_string())
+        .map(str::trim)
         .filter(|a| !a.is_empty())
-        .collect();
-    if algs.is_empty() {
-        vec!["RS256".to_string()]
+        .map(|a| {
+            a.parse::<Algorithm>().map_err(|_| {
+                format!(
+                    "OAUTH_ID_TOKEN_ALGS: `{a}` is not an asymmetric signature algorithm \
+                     the provider verifies"
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let algorithms = if algorithms.is_empty() {
+        vec![Algorithm::RS256]
     } else {
-        algs
-    }
+        algorithms
+    };
+    JwsPolicy::new(algorithms).map_err(|e| format!("OAUTH_ID_TOKEN_ALGS: {e}"))
 }
 
 /// One identity-provider registration, in one place.
@@ -147,11 +144,9 @@ pub struct ProviderSettings {
     /// The origin the application is served from, e.g. `http://localhost:3000`.
     pub base_url: String,
     /// The signature algorithms the provider's tokens may use, as registered
-    /// (`id_token_signed_response_alg`). Empty accepts what the provider
-    /// advertises; name one (`RS256` is the OpenID Connect default) to refuse
-    /// every other. `main.rs` fills it from [`id_token_algs_from_setting`],
-    /// which never leaves it empty.
-    pub id_token_algs: Vec<String>,
+    /// (`id_token_signed_response_alg`): `RS256` alone is the OpenID Connect
+    /// default. `main.rs` fills it from [`id_token_policy_from_setting`].
+    pub id_token_policy: JwsPolicy,
 }
 
 impl ProviderSettings {
@@ -211,13 +206,7 @@ impl ProviderSettings {
         // is dropped: only an exact match is forwarded.
         .with_allowed_post_logout_redirect_uris([self.post_logout_redirect.as_str()])
         .with_clock(clock);
-        if self.id_token_algs.is_empty() {
-            config.build()
-        } else {
-            config
-                .with_id_token_signing_algs(&self.id_token_algs)
-                .build()
-        }
+        config.with_id_token_policy(self.id_token_policy).build()
     }
 }
 
@@ -228,8 +217,9 @@ pub struct Config {
     pub providers: Vec<ProviderSettings>,
     /// Whether the tenant creates users on first login.
     pub provisioning: Provisioning,
-    /// Refuse to create a user whose e-mail address the provider did not verify.
-    pub require_verified_email: bool,
+    /// Whether a user is created only for an e-mail address the provider
+    /// verified ([`EmailVerification::Required`], the default).
+    pub email_verification: EmailVerification,
     /// Send the session cookie with `Secure`. Off only for a browser that
     /// refuses `Secure` cookies over plain HTTP on localhost.
     pub secure_cookies: bool,
@@ -237,10 +227,12 @@ pub struct Config {
 
 /// The built application and the handles a caller may want to inspect.
 pub struct App {
-    /// The routes, with the session layer on. Serve it with
-    /// `into_make_service_with_connect_info::<SocketAddr>()` behind
-    /// [`axess::client_ip::layer`], as `main.rs` does.
-    pub router: Router,
+    /// The stack: the application's state and the edge it is served
+    /// through.
+    stack: AuthStack<AppState>,
+    /// The routes, with the sessions on: what [`served`](Self::served)
+    /// serves through the edge.
+    routes: Router<Stacked<Sessionless, AppState>>,
     /// The authentication service.
     pub authn: Arc<Service>,
     /// The identity store the users are created in.
@@ -252,8 +244,35 @@ pub struct App {
     /// Finds or creates the users; also how an administrator links an identity
     /// beforehand for a tenant that creates no one on first login.
     pub provisioner: Arc<Provisioner<MockIdentityStore, MemoryFederatedIdentities>>,
+    /// What [`refresh_token_sweep`](Self::refresh_token_sweep) reads: the
+    /// refresh tokens, the session store, the registry and the clock.
+    sweep: RefreshTokenSweep,
 }
 
+impl App {
+    /// The sweep that ends the refresh token of every session that has
+    /// ended: `main.rs` runs it on a timer beside the server.
+    pub fn refresh_token_sweep(&self) -> RefreshTokenSweep {
+        self.sweep.clone()
+    }
+
+    /// The routes served through the stack's edge: what `main.rs` hands
+    /// `axum::serve`.
+    pub fn served(self) -> Served<std::net::SocketAddr> {
+        self.stack.edge(self.routes).serve()
+    }
+
+    /// The served routes for a test, each request from the loopback peer
+    /// unless it carries a connect info of its own.
+    pub fn test_router(&self) -> Router {
+        self.stack
+            .edge(self.routes.clone())
+            .serve()
+            .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)))
+    }
+}
+
+/// The application's state, which the handlers read with `axess::App`.
 #[derive(Clone)]
 struct AppState {
     authn: Arc<Service>,
@@ -261,6 +280,8 @@ struct AppState {
     provisioner: Arc<Provisioner<MockIdentityStore, MemoryFederatedIdentities>>,
     tenant: TenantId,
     providers: Arc<Vec<ProviderSettings>>,
+    refresh_tokens: Arc<RefreshTokens>,
+    clock: Arc<dyn Clock>,
 }
 
 /// Why [`build`] failed.
@@ -293,6 +314,10 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
 /// mock set to the instant its tokens are signed at.
 pub async fn build_on(config: Config, clock: Arc<dyn Clock>) -> Result<App, BuildError> {
     let rng: Arc<dyn SecureRng> = Arc::new(SystemRng);
+    // The strict profile: the values a deployment that holds money or
+    // regulated data runs with, for the service, the store's lockout policy
+    // and the sessions. The README says why.
+    let strict = SecurityProfile::Strict.values();
 
     // The tenant the federated users belong to. A real application reads it
     // from its tenant table; the in-memory store is seeded here.
@@ -306,12 +331,22 @@ pub async fn build_on(config: Config, clock: Arc<dyn Clock>) -> Result<App, Buil
         clock.now(),
     )
     .map_err(BuildError::Setup)?;
+    // The store's lockout policy is the profile's, so the service built
+    // under the profile serves it as it stands.
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
+        .with_lockout_policy(strict.lockout_policy(LockoutPolicy::default()))
         .with_tenant(tenant);
     let registry = MemorySessionRegistry::new().with_clock(clock.clone());
 
-    let mut builder = AuthnService::builder(identity.clone(), MockFactorStore::new())
+    // Under the profile: its Argon2id cost, reset lifetimes and recency
+    // checks, applied first so the settings after them stay as written; the
+    // service refuses to build with one looser than the profile's.
+    let mut builder = strict
+        .authn_service_builder(AuthnService::builder(
+            identity.clone(),
+            MockFactorStore::new(),
+        ))
         .with_clock(clock.clone())
         .with_registry(registry.clone());
     let mut for_logout = Vec::new();
@@ -349,7 +384,7 @@ pub async fn build_on(config: Config, clock: Arc<dyn Clock>) -> Result<App, Buil
         TenantPolicy {
             tenant: tenant_id,
             provisioning: config.provisioning,
-            require_verified_email: config.require_verified_email,
+            email_verification: config.email_verification,
         },
         clock.clone(),
         rng,
@@ -357,22 +392,22 @@ pub async fn build_on(config: Config, clock: Arc<dyn Clock>) -> Result<App, Buil
 
     // Generate a fresh random key; sessions reset on restart (OK for dev).
     // In production, load a persistent key from a secret store.
-    let mut signing_key = [0u8; 32];
-    SystemRng.fill_bytes(&mut signing_key);
-    // A session the registry no longer holds (back-channel logout, a forced
-    // logout) is refused on its next request, and the service's sink writes
-    // the audit row of each session the layer ends that way or at the age
-    // cap.
-    let session_layer = SessionLayer::new(
-        MemorySessionStore::new().with_clock(clock.clone()),
-        signing_key,
-        Arc::new(SessionRegistryAdapter(registry)),
-        authn.session_end_audit(),
-    )
-    .with_clock(clock)
-    .with_ttl(STRICT_IDLE_TTL)
-    .with_max_session_age(Some(STRICT_MAX_SESSION_AGE))
-    .with_secure(config.secure_cookies);
+    let mut key = [0u8; 32];
+    SystemRng.fill_bytes(&mut key);
+    let signing_key = SigningKey::try_from(key)
+        .map_err(|e| BuildError::Setup(format!("session signing key: {e}")))?;
+    // The sessions are built from the service: a session its registry no
+    // longer holds (back-channel logout, a forced logout) is refused on its
+    // next request, and the service's sink writes the audit row of each
+    // session they end that way or at the age cap.
+    let session_store = MemorySessionStore::new().with_clock(clock.clone());
+    let sessions = authn
+        .sessions(session_store.clone(), signing_key)
+        .map_err(|e| BuildError::Setup(e.to_string()))?
+        // The profile's lifetimes: 15 minutes idle and 8 hours from the
+        // login, where the library's defaults are 24 hours and 7 days.
+        .with_config(strict.session_config_builder().build())
+        .with_secure(config.secure_cookies);
 
     // The application's own origin: what a browser sends as `Origin` from this
     // application's pages. Every provider is served from the same one.
@@ -382,14 +417,26 @@ pub async fn build_on(config: Config, clock: Arc<dyn Clock>) -> Result<App, Buil
         .map(|p| p.base_url.trim_end_matches('/').to_string())
         .ok_or_else(|| BuildError::Setup("no provider configured".into()))?
         .into();
+    let refresh_tokens = Arc::new(RefreshTokens::new());
+    let sweep = RefreshTokenSweep {
+        authn: authn.clone(),
+        tokens: refresh_tokens.clone(),
+        sessions: session_store,
+        registry,
+        clock: clock.clone(),
+    };
     let state = AppState {
         authn: authn.clone(),
         identity: identity.clone(),
         provisioner: provisioner.clone(),
         tenant: tenant_id,
         providers: Arc::new(config.providers),
+        refresh_tokens,
+        clock: clock.clone(),
     };
 
+    // The back-channel logout reads no session: the IdP calls it, with a
+    // signed logout token, so it stands outside the sessions.
     let logout_routes = Router::new()
         .route(
             "/auth/backchannel-logout",
@@ -406,23 +453,35 @@ pub async fn build_on(config: Config, clock: Arc<dyn Clock>) -> Result<App, Buil
             origin,
             same_origin_only,
         ));
-    let router = Router::new()
+    let session_routes: Router<Stacked<SessionOnly, AppState>> = Router::new()
         .route("/", get(home))
         .route("/auth/login/{provider}", get(login))
         .route("/auth/callback/{provider}", get(callback))
         .route("/profile", get(profile))
-        .merge(own_forms)
-        .with_state(state)
-        .merge(logout_routes)
-        .layer(session_layer);
+        .merge(own_forms);
+
+    // The edge resolves the client address once, outside everything that
+    // reads one. `loopback_only` suits a dev server bound to 127.0.0.1; name
+    // the proxy's ranges in a real deployment.
+    let stack = AuthStack::new(state, Edge::new(TrustedProxies::loopback_only()));
+    // The pages render no form a CSRF token could go in, and the two forms
+    // they post are held to the application's own origin instead
+    // (`same_origin_only`): the routes say so by name.
+    let routes = stack
+        .session_without_csrf(session_routes)
+        .sessions(sessions, axess::SessionPrincipals::session())
+        .map_err(|e| BuildError::Setup(e.to_string()))?
+        .merge(logout_routes);
 
     Ok(App {
-        router,
+        stack,
+        routes,
         authn,
         identity,
         identities,
         tenant: tenant_id,
         provisioner,
+        sweep,
     })
 }
 
@@ -462,7 +521,7 @@ async fn same_origin_only(
     next.run(req).await
 }
 
-async fn home(State(state): State<AppState>) -> Html<String> {
+async fn home(axess::App(state): axess::App<AppState>) -> Html<String> {
     let links: String = state
         .providers
         .iter()
@@ -486,7 +545,7 @@ async fn home(State(state): State<AppState>) -> Html<String> {
 /// Start the login: the browser goes to the IdP. The login is begun for the
 /// example's tenant, so completion refuses a user from any other.
 async fn login(
-    State(state): State<AppState>,
+    axess::App(state): axess::App<AppState>,
     Path(provider): Path<String>,
     session: AuthSession,
 ) -> Response {
@@ -538,11 +597,11 @@ struct CallbackParams {
 ///    1 returned for this session do not complete.
 // ANCHOR: callback
 async fn callback(
-    State(state): State<AppState>,
+    axess::App(state): axess::App<AppState>,
     Path(provider): Path<String>,
     Query(params): Query<CallbackParams>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
 ) -> Response {
     let authn = state.authn.with_audit_context(audit);
     let claims = match authn
@@ -649,12 +708,15 @@ async fn callback(
             .await;
     }
     if let Some(refresh) = &claims.refresh_token {
-        session
-            .set_custom(
-                SESSION_REFRESH_TOKEN,
-                serde_json::Value::String(String::from(&**refresh)),
-            )
-            .await;
+        state.refresh_tokens.insert(
+            session.session_key().await,
+            RefreshGrant {
+                provider: claims.provider.to_string(),
+                token: String::from(&**refresh).into(),
+                dpop_key: claims.dpop_key.clone(),
+            },
+            state.clock.now(),
+        );
         session
             .set_custom(
                 SESSION_SUBJECT,
@@ -663,14 +725,6 @@ async fn callback(
             .await;
         if let Some(nonce) = claims.additional_claims.get("nonce") {
             session.set_custom(SESSION_NONCE, nonce.clone()).await;
-        }
-        if let Some(key) = &claims.dpop_key {
-            session
-                .set_custom(
-                    SESSION_DPOP_KEY,
-                    serde_json::Value::String(dpop_key_to_text(key)),
-                )
-                .await;
         }
     }
     let landing = match resolution {
@@ -685,9 +739,9 @@ async fn callback(
 /// so its session ends too (RP-initiated logout). The other direction, the IdP
 /// telling us, is the back-channel route.
 async fn logout(
-    State(state): State<AppState>,
+    axess::App(state): axess::App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
 ) -> Response {
     let provider = session
         .get_custom(SESSION_PROVIDER)
@@ -701,6 +755,7 @@ async fn logout(
     // The logout URL comes from the registration the session logged in
     // through, so the scope is read before the session is cleared.
     let oauth = authn.oauth_for_session(&session).await;
+    state.refresh_tokens.remove(&session.session_key().await);
     if let Err(e) = authn.logout(&session).await {
         // The session is ended whatever the audit store did.
         tracing::error!(error = %e, "logout audit failed");
@@ -736,19 +791,20 @@ async fn logout(
     }
 }
 
-/// Refresh on demand: exchange the stored refresh token at the IdP for new
-/// tokens, keep the token the IdP rotated to, and ask the userinfo endpoint,
-/// with the new access token, about the same subject. Tokens bound to a DPoP
-/// key are refreshed with the key the login returned, restored from the
-/// session. A refresh response the library refuses (another issuer, another
-/// subject, a nonce that does not match the login's) answers 502 and changes
-/// nothing; a userinfo answer for another subject answers 502 and ends the
-/// session.
+/// Refresh on demand: exchange the session's refresh token at the IdP for
+/// new tokens, keep the token the IdP rotated to, and ask the userinfo
+/// endpoint, with the new access token, about the same subject. Tokens bound
+/// to a DPoP key are refreshed with the key the login returned, kept beside
+/// the token. A refresh response the library refuses (another issuer,
+/// another subject, a nonce that does not match the login's) answers 502 and
+/// leaves the session without a refresh token, since the IdP may have spent
+/// the one that was sent; a userinfo answer for another subject answers 502
+/// and ends the session.
 // ANCHOR: refresh
 async fn refresh(
-    State(state): State<AppState>,
+    axess::App(state): axess::App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
 ) -> Response {
     if session.authenticated_ids().await.is_none() {
         return Redirect::to("/").into_response();
@@ -762,23 +818,35 @@ async fn refresh(
                 .and_then(|v| v.as_str().map(str::to_owned))
         }
     };
-    let (Some(provider), Some(subject)) =
-        (text(SESSION_PROVIDER).await, text(SESSION_SUBJECT).await)
-    else {
+    // Everything the exchange reads from the session is read here, before
+    // the grant is taken: `start_exchange` takes it and hands it to a task
+    // with nothing awaited in between, so a browser that gives up on the
+    // request cannot drop the handler while it holds the grant.
+    let (Some(provider), Some(subject), nonce) = (
+        text(SESSION_PROVIDER).await,
+        text(SESSION_SUBJECT).await,
+        text(SESSION_NONCE).await,
+    ) else {
         return page(
             StatusCode::CONFLICT,
             "No refresh token",
             "The provider issued no refresh token for this session.",
         );
     };
-    // The token is taken out of the session, not read: of two refreshes that
-    // arrive together exactly one gets it, so the IdP never sees a refresh
-    // token twice (a rotating IdP treats that as theft and revokes the whole
-    // family). The other answers 409 and the browser may retry.
-    let Some(token) = session
-        .take_custom(SESSION_REFRESH_TOKEN)
-        .await
-        .and_then(|v| v.as_str().map(str::to_owned))
+    let key = session.session_key().await;
+    let authn = state.authn.with_audit_context(audit);
+    let request = Exchange {
+        authn: authn.clone(),
+        session: session.clone(),
+        provider: provider.clone(),
+        subject: subject.clone(),
+        nonce,
+    };
+    // Of two refreshes that arrive together exactly one gets the grant, so
+    // the IdP never sees a refresh token twice (a rotating IdP treats that as
+    // theft and revokes the whole family). The other answers 409 and the
+    // browser may retry.
+    let Some(Started { task, dpop_key }) = start_exchange(&state.refresh_tokens, key, request)
     else {
         return page(
             StatusCode::CONFLICT,
@@ -786,45 +854,32 @@ async fn refresh(
             "No refresh token is available: none was issued, or a refresh is already under way.",
         );
     };
-    let nonce = text(SESSION_NONCE).await;
-    let dpop_key = text(SESSION_DPOP_KEY)
-        .await
-        .as_deref()
-        .and_then(dpop_key_from_text);
-    let authn = state.authn.with_audit_context(audit);
-    // The registration this session logged in through: a tenant's provider
-    // when the login used one, the global registration otherwise.
-    let oauth = authn.oauth_for_session(&session).await;
-    let outcome = match oauth
-        .refresh_oauth_token(
-            &provider,
-            &token,
-            &subject,
-            nonce.as_deref(),
-            dpop_key.as_ref(),
-        )
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => {
+    let outcome = match task.await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
             tracing::error!(error = %e, "refresh_oauth_token failed");
-            // Nothing was accepted, so the session keeps the token it had.
-            session
-                .set_custom(SESSION_REFRESH_TOKEN, serde_json::Value::String(token))
-                .await;
             return page(
                 StatusCode::BAD_GATEWAY,
                 "Refresh failed",
                 "The provider's answer could not be accepted.",
             );
         }
+        Err(e) => {
+            tracing::error!(error = %e, "the refresh task did not finish");
+            return page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Refresh failed",
+                "The refresh could not be completed.",
+            );
+        }
     };
+    let oauth = authn.oauth_for_session(&session).await;
     match oauth
         .fetch_userinfo(
             &provider,
             &outcome.access_token,
             &subject,
-            dpop_key.as_ref(),
+            dpop_key.as_deref(),
         )
         .await
     {
@@ -833,6 +888,7 @@ async fn refresh(
             // The IdP now vouches for another subject under this session's
             // tokens: nothing from this refresh is kept, and the session ends.
             tracing::error!("userinfo described another subject after the refresh");
+            state.refresh_tokens.remove(&key);
             // The new tokens are live at the IdP until it is told otherwise.
             // `revoke_oauth_token` posts to the discovery document's
             // revocation endpoint; a failure is logged and the logout goes on.
@@ -840,9 +896,7 @@ async fn refresh(
                 (&*outcome.refresh_token, "refresh_token"),
                 (&*outcome.access_token, "access_token"),
             ] {
-                if let Err(e) = authn
-                    .oauth_for_session(&session)
-                    .await
+                if let Err(e) = oauth
                     .revoke_oauth_token(&provider, token, Some(hint), None)
                     .await
                 {
@@ -860,23 +914,231 @@ async fn refresh(
         }
         Err(e) => tracing::debug!(error = %e, "userinfo not used"),
     }
-    // The IdP may have spent the token that was sent; keep the one it returns.
-    session
-        .set_custom(
-            SESSION_REFRESH_TOKEN,
-            serde_json::Value::String(String::from(&*outcome.refresh_token)),
-        )
-        .await;
     page(StatusCode::OK, "Refreshed", "The tokens were refreshed.")
 }
+
+/// A refresh's exchange under way.
+struct Started {
+    /// The exchange and the write-back of its answer.
+    task: JoinHandle<Result<Refreshed, OAuthError>>,
+    /// The DPoP key the tokens are bound to, when they are.
+    dpop_key: Option<Arc<DpopKey>>,
+}
+
+/// Take the session's grant and start its exchange. `None` when the session
+/// holds no grant or a refresh already took it.
+///
+/// The grant is taken, not read, and handed to the task at once. This
+/// function is not `async`, so nothing can be awaited in between: a handler
+/// dropped there would drop the grant with it and leave the entry under way
+/// for good. The exchange and the write-back of its answer run in the task,
+/// which the handler awaits; a browser that gives up on the request drops
+/// the handler, not the task, so the token the IdP rotated to is kept all
+/// the same and the next refresh presents it.
+fn start_exchange(
+    tokens: &Arc<RefreshTokens>,
+    key: SessionKey,
+    request: Exchange,
+) -> Option<Started> {
+    let grant = tokens.take(&key)?;
+    let dpop_key = grant.dpop_key.clone();
+    let task = tokio::spawn(exchange(request, Arc::clone(tokens), key, grant));
+    Some(Started { task, dpop_key })
+}
+
+/// What a refresh's exchange reads besides the grant: the request's
+/// authentication handle, the session the registration is chosen by, and
+/// what the refreshed ID token is held to.
+struct Exchange {
+    authn: RequestAuthnService<MockIdentityStore, MockFactorStore>,
+    session: AuthSession,
+    provider: String,
+    subject: String,
+    nonce: Option<String>,
+}
+
+/// The tokens a refresh brought.
+struct Refreshed {
+    access_token: ZeroizedString,
+    refresh_token: ZeroizedString,
+}
+
+/// Exchange `grant` at the IdP and write the answer back to `tokens`: the
+/// rotated token in place of the one sent; the one sent, back, when the
+/// library refused before sending anything; nothing, when the IdP was asked
+/// and the answer refused, because the IdP may have spent the token.
+async fn exchange(
+    exchange: Exchange,
+    tokens: Arc<RefreshTokens>,
+    key: axess::SessionKey,
+    grant: RefreshGrant,
+) -> Result<Refreshed, OAuthError> {
+    let Exchange {
+        authn,
+        session,
+        provider,
+        subject,
+        nonce,
+    } = exchange;
+    // The registration this session logged in through: a tenant's provider
+    // when the login used one, the global registration otherwise.
+    let oauth = authn.oauth_for_session(&session).await;
+    // The token as sent, to compare the entry with once the IdP has
+    // answered; zeroized on drop, as the grant's own copy is.
+    let sent = grant.token.clone();
+    let answer = oauth
+        .refresh_oauth_token(
+            &provider,
+            &sent,
+            &subject,
+            nonce.as_deref(),
+            grant.dpop_key.as_deref(),
+        )
+        .await;
+    match answer {
+        Ok(outcome) => {
+            let rotated = RefreshGrant {
+                provider: grant.provider,
+                token: outcome.refresh_token.clone(),
+                dpop_key: grant.dpop_key,
+            };
+            if !tokens.replace_if(&key, &sent, rotated) {
+                // The session ended while the IdP answered: the rotated token
+                // belongs to no session, so the IdP is told to drop it.
+                tracing::warn!("the session ended during its refresh; revoking the rotated token");
+                if let Err(e) = oauth
+                    .revoke_oauth_token(
+                        &provider,
+                        &outcome.refresh_token,
+                        Some("refresh_token"),
+                        None,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, "could not revoke the rotated token");
+                }
+            }
+            Ok(Refreshed {
+                access_token: outcome.access_token,
+                refresh_token: outcome.refresh_token,
+            })
+        }
+        Err(e) if sent_nothing(&e) => {
+            tokens.replace_if(&key, &sent, grant);
+            Err(e)
+        }
+        Err(e) => {
+            tokens.remove_if(&key, &sent);
+            Err(e)
+        }
+    }
+}
+
+/// Whether the library refused the refresh before sending it to the IdP, so
+/// the token was not spent: the provider is not registered, or the tokens
+/// are bound to a DPoP key the call was not given or whose curve the
+/// provider's profile does not permit. Any other error may come after the
+/// IdP rotated the token.
+fn sent_nothing(error: &OAuthError) -> bool {
+    matches!(
+        error,
+        OAuthError::UnknownProvider(_)
+            | OAuthError::DpopKeyRequired
+            | OAuthError::DpopKeyAlgorithm { .. }
+    )
+}
 // ANCHOR_END: refresh
+
+/// How long an entry of [`RefreshTokens`] waits before a sweep asks about
+/// its session: the login that made it stores its session when its response
+/// is written, a moment after the entry.
+const SETTLED_AFTER: SignedDuration = SignedDuration::minutes(1);
+
+/// Ends the refresh token of every session that has ended where no handler
+/// saw it: at its idle timeout or its cap, which take it out of the session
+/// store, or by a back-channel or forced logout, which take it out of the
+/// registry while its row waits for a request that may never come. Its
+/// entry is dropped and its token revoked at the IdP, so no live token
+/// outlasts its session in memory.
+#[derive(Clone)]
+pub struct RefreshTokenSweep {
+    authn: Arc<Service>,
+    tokens: Arc<RefreshTokens>,
+    sessions: MemorySessionStore,
+    registry: MemorySessionRegistry,
+    clock: Arc<dyn Clock>,
+}
+
+impl RefreshTokenSweep {
+    /// Sweep once; how many sessions' entries were dropped.
+    pub async fn sweep(&self) -> usize {
+        let mut ended = 0;
+        for key in self.tokens.settled(self.clock.now(), SETTLED_AFTER) {
+            if !self.has_ended(&key).await {
+                continue;
+            }
+            ended += 1;
+            // `None` when a refresh holds the grant: its exchange finds no
+            // entry to write back to and revokes the token it got.
+            let Some(grant) = self.tokens.remove(&key) else {
+                continue;
+            };
+            // The provider is the global registration the login used: this
+            // example registers its providers globally. No client asked for
+            // this, so the audit rows name none.
+            if let Err(e) = self
+                .authn
+                .without_client()
+                .oauth_global()
+                .revoke_oauth_token(
+                    &grant.provider,
+                    &grant.token,
+                    Some("refresh_token"),
+                    grant.dpop_key.as_deref(),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "could not revoke an ended session's refresh token");
+            }
+        }
+        ended
+    }
+
+    /// Whether the session under `key` has ended: the store no longer holds
+    /// it, it is signed in no more, or the registry no longer holds it valid,
+    /// which is what the session layer refuses it for on its next request.
+    ///
+    /// The in-memory store and registry cannot fail to answer. A pair that
+    /// can keeps the entry on an error, and the next sweep asks again: an
+    /// entry is dropped only for a session known to have ended.
+    async fn has_ended(&self, key: &SessionKey) -> bool {
+        let Ok(stored) = self.sessions.load(key).await;
+        let Some(user) = stored
+            .as_ref()
+            .and_then(|data| data.auth_state.authenticated_user_id())
+        else {
+            return true;
+        };
+        let Ok(valid) = self.registry.is_valid(user, key).await;
+        !valid
+    }
+
+    /// Sweep every `every`, for as long as the process runs.
+    pub async fn run(self, every: Duration) {
+        let mut tick = tokio::time::interval(every);
+        loop {
+            tick.tick().await;
+            self.sweep().await;
+        }
+    }
+}
 
 /// Protected page. It reads the axess session (who is signed in, in which
 /// tenant) and loads the user from the identity store; the IdP's claims are
 /// gone by now and the page does not need them.
 // ANCHOR: profile
 async fn profile(
-    State(state): State<AppState>,
+    axess::App(state): axess::App<AppState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
     session: AuthSession,
 ) -> Response {

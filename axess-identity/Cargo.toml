@@ -3,7 +3,6 @@ name = "axess-identity"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/axess-identity"
@@ -77,7 +76,7 @@ thiserror = { workspace = true, default-features = false }
 # SHA-256 of a fixed tag and the session id.
 sha2 = { workspace = true }
 
-serde = { version = "1.0.229", optional = true, default-features = false, features = ["derive", "alloc"] }
+serde = { version = "1.0.230", optional = true, default-features = false, features = ["derive", "alloc"] }
 serde_json = { workspace = true, default-features = false, features = ["alloc"] }
 # rkyv pulls its uuid-1 integration when enabled; `Uuid` archives as
 # 16 raw bytes, so any newtype declared with `define_id!` is byte-
@@ -86,7 +85,7 @@ rkyv = { workspace = true, optional = true }
 # Only the trait surface is needed at the foundation-crate level.
 # Consumers enable concrete database drivers (`sqlx/sqlite`, `sqlx/postgres`,
 # `sqlx/runtime-tokio`) themselves, keeping the dep tree here minimal.
-sqlx = { version = "0.9.0", optional = true, default-features = false }
+sqlx = { version = "0.9.1", optional = true, default-features = false }
 
 [dev-dependencies]
 # The compile-fail cases under tests/ui hold `Issuer::Custom` to its two
@@ -97,5 +96,5 @@ trybuild = "1.0.122"
 # without forcing the production `[dependencies]` row to carry it.
 axess-rng = { workspace = true, features = ["testing", "allow-testing-in-release"] }
 serde_json = { workspace = true }
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

@@ -23,6 +23,9 @@
 use crate::health::HealthStatus;
 use std::future::Future;
 
+#[cfg(any(feature = "postgres", feature = "device"))]
+pub(crate) mod serialization;
+
 /// Refuse a zero cleanup interval by name.
 ///
 /// `tokio::time::interval` panics on a zero period, and from inside the
@@ -74,13 +77,18 @@ pub(crate) fn log_cleanup_outcome(label: &'static str, result: Result<u64, sqlx:
 /// `sqlx::Pool<DB>` generic bounds required to build the query inside a
 /// shared helper add more noise than they save.
 ///
+/// The probe's answer is never read, so a store runs the statement with
+/// `execute` and decodes no column: an engine types the literal `1` as it
+/// likes (CockroachDB as `INT8`, PostgreSQL as `INT4`), and a decode into a
+/// fixed integer type would fail the check on an engine that is up.
+///
 /// Centralising the timeout + result mapping keeps the operator-facing
 /// strings (`"<label> SELECT 1 failed: …"`, `"<label> SELECT 1 timeout
 /// (2s)"`) identical across SQL backends so downstream alerting regexes
 /// don't need per-backend variants.
-pub(crate) async fn sql_health_probe<F, E>(label: &'static str, probe: F) -> HealthStatus
+pub(crate) async fn sql_health_probe<F, T, E>(label: &'static str, probe: F) -> HealthStatus
 where
-    F: Future<Output = Result<i32, E>> + Send,
+    F: Future<Output = Result<T, E>> + Send,
     E: std::fmt::Display,
 {
     match tokio::time::timeout(std::time::Duration::from_secs(2), probe).await {

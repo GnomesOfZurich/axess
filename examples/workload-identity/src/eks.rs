@@ -18,10 +18,15 @@
 //!   axess-platform`) and pin that on the verifier.
 //!
 //! ```ignore
+//! // Under the strict profile's clock-skew tolerance. Not
+//! // `access_token_verifier`: these tokens are not access tokens and carry
+//! // no `at+jwt` type.
 //! let verifier = Arc::new(
-//!     JwtVerifier::new(cluster_jwks_handle)
-//!         .with_issuer(axess_example_workload_identity::eks::issuer("eu-west-1", "ABCDEF0123456789"))
-//!         .with_audience("axess-platform"),
+//!     SecurityProfile::Strict.values().jwt_leeway_only(
+//!         JwtVerifier::new(cluster_jwks_handle)
+//!             .with_issuer(axess_example_workload_identity::eks::issuer("eu-west-1", "ABCDEF0123456789"))
+//!             .with_audience("axess-platform"),
+//!     ),
 //! );
 //! // then k8s_sa_mapper_pinned(pins) as in the kubernetes module
 //! ```

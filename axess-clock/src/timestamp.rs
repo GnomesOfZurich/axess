@@ -262,6 +262,15 @@ impl Timestamp {
     /// `Timestamp::try_from(time)` is the conversion that refuses a time
     /// outside the range. Neither reads a clock: the time is the caller's.
     ///
+    /// A time past the range reads as [`Timestamp::MAX`], which is
+    /// [`Until::LEGACY_FOREVER`]: an end computed from it with
+    /// [`Until::after`] is `Forever`, whatever the lifetime, and so is the
+    /// end it stands for through [`Until::from_timestamp`].
+    ///
+    /// [`Until::after`]: crate::Until::after
+    /// [`Until::from_timestamp`]: crate::Until::from_timestamp
+    /// [`Until::LEGACY_FOREVER`]: crate::Until::LEGACY_FOREVER
+    ///
     /// ```
     /// use axess_clock::Timestamp;
     /// use std::time::{Duration, SystemTime};

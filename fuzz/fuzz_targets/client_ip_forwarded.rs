@@ -2,13 +2,13 @@
 // peer is untrusted, and with a trusted peer it is exactly the right-most
 // X-Forwarded-For entry that is not a trusted hop (or the peer when there is
 // none / an entry is malformed). Real public API:
-// axess_core::{TrustedProxies, ClientIp}::client_ip(&HeaderMap, Option<IpAddr>).
-// Reference model written from client_ip.rs (X-Real-IP is not
+// axess_core::TrustedProxies::resolve(&HeaderMap, Option<IpAddr>).
+// Reference model written from client_address.rs (X-Real-IP is not
 // enabled here, so it is ignored).
 #![no_main]
 
 use axess_core::TrustedProxies;
-use axess_core::client_ip::Source;
+use axess_core::client_address::Source;
 use axum::http::{HeaderMap, HeaderValue};
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
@@ -54,15 +54,14 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
         }
     }
 
-    let got = trusted.client_ip(&headers, Some(peer));
+    let got = trusted.resolve(&headers, Some(peer));
     let peer_c = peer.to_canonical();
     if !trusted.trusts_peer(peer_c) {
         assert_eq!(
-            got.get(),
-            Some(peer_c),
+            got,
+            Some((peer_c, Source::Peer)),
             "untrusted peer: forwarded header must be ignored"
         );
-        assert_eq!(got.source(), Source::Peer);
         return Ok(());
     }
     // Reference walk, right to left.
@@ -77,14 +76,12 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
             Err(_) => break,
         }
     }
-    assert_eq!(got.get(), Some(want), "peer={peer} xff={entries:?}");
-    if let Some(a) = got.get() {
-        if got.source() == Source::Forwarded {
-            assert!(
-                !trusted.trusts_hop(a),
-                "resolved a trusted hop as the client"
-            );
-        }
+    assert_eq!(got.map(|(ip, _)| ip), Some(want), "peer={peer} xff={entries:?}");
+    if let Some((a, Source::Forwarded)) = got {
+        assert!(
+            !trusted.trusts_hop(a),
+            "resolved a trusted hop as the client"
+        );
     }
     Ok(())
 }

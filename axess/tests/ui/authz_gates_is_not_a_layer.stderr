@@ -1,0 +1,44 @@
+error[E0277]: the trait bound `AuthzGates: tower_layer::Layer<Route>` is not satisfied
+ --> tests/ui/authz_gates_is_not_a_layer.rs:8:63
+  |
+8 |     let _: Router<Stacked<SessionOnly>> = Router::new().layer(gates);
+  |                                                         ----- ^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `AuthzGates`
+  |                                                         |
+  |                                                         required by a bound introduced by this call
+  |
+  = help: the following other types implement trait `tower_layer::Layer<S>`:
+            `&'a T` implements `tower_layer::Layer<S>`
+            `()` implements `tower_layer::Layer<S>`
+            `(L1,)` implements `tower_layer::Layer<S>`
+            `(L1, L2)` implements `tower_layer::Layer<S>`
+            `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+            `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+            `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+            `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+          and $N others
+note: required by a bound in `Router::<S>::layer`
+ --> $CARGO/axum-$VERSION/src/routing/mod.rs
+  |
+  | impl<S> Router<S>
+...
+  |     pub fn layer<L>(self, layer: L) -> Router<S>
+  |     where
+  |         L: Layer<Route> + Clone + Send + Sync + 'static,
+  |            ^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `AuthzGates: tower_layer::Layer<Route>` is not satisfied
+ --> tests/ui/authz_gates_is_not_a_layer.rs:8:43
+  |
+8 |     let _: Router<Stacked<SessionOnly>> = Router::new().layer(gates);
+  |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `AuthzGates`
+  |
+  = help: the following other types implement trait `tower_layer::Layer<S>`:
+            `&'a T` implements `tower_layer::Layer<S>`
+            `()` implements `tower_layer::Layer<S>`
+            `(L1,)` implements `tower_layer::Layer<S>`
+            `(L1, L2)` implements `tower_layer::Layer<S>`
+            `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+            `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+            `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+            `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+          and $N others

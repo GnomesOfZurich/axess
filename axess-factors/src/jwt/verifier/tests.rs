@@ -3,15 +3,15 @@ use crate::jwt::encode;
 use axess_clock::SignedDuration;
 use axess_clock::testing::Shift;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{EncodingKey, Header};
-use rsa::RsaPrivateKey;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 use serde::Deserialize;
 use std::sync::Mutex;
 
 pub(super) fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("key generation");
     let public_key = private_key.to_public_key();
     let kid = "test-key-1".to_string();
@@ -22,8 +22,8 @@ pub(super) fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
         .as_bytes()
         .to_vec();
 
-    let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+    let n = URL_SAFE_NO_PAD.encode(public_key.n_bytes());
+    let e = URL_SAFE_NO_PAD.encode(public_key.e_bytes());
 
     let jwk_json = serde_json::json!({
         "keys": [{
@@ -214,10 +214,11 @@ struct InMemReplay {
 impl JtiReplayStore for InMemReplay {
     fn check_and_record(
         &self,
+        sender: &str,
         jti: &str,
         _: Duration,
     ) -> impl Future<Output = Result<(), JtiReplayError>> + Send {
-        let key = jti.to_string();
+        let key = format!("{sender}{jti}");
         let result = {
             let mut seen = self.seen.lock().unwrap();
             if seen.contains(&key) {
@@ -463,16 +464,14 @@ async fn nbf_validation_uses_injected_clock() {
         .expect("token must verify after MockClock advance past nbf");
 }
 
-/// `PS256` is outside the conservative default but
-/// `with_algorithms` opens the door for FAPI 2.0 / Entra adopters.
-/// The pair of sub-tests pins both halves of the contract: default
-/// rejects, opt-in accepts.
+/// The verifier's default policy holds `PS256`, and a policy that leaves it
+/// out refuses it by its algorithm.
 #[tokio::test]
-async fn ps256_opt_in_via_with_algorithms() {
+async fn the_default_policy_verifies_ps256() {
     // Build an RSA keypair, then publish it under `alg: PS256` so
     // the verifier's defense-in-depth alg-vs-JWK match passes when
     // the token header says PS256 too.
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("key generation");
     let public_key = private_key.to_public_key();
     let kid = "ps256-key".to_string();
@@ -481,8 +480,8 @@ async fn ps256_opt_in_via_with_algorithms() {
         .expect("PKCS1 DER encode")
         .as_bytes()
         .to_vec();
-    let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+    let n = URL_SAFE_NO_PAD.encode(public_key.n_bytes());
+    let e = URL_SAFE_NO_PAD.encode(public_key.e_bytes());
     let jwk_json = serde_json::json!({
         "keys": [{
             "kty": "RSA",
@@ -508,35 +507,34 @@ async fn ps256_opt_in_via_with_algorithms() {
     let signing_key = EncodingKey::from_rsa_der(&private_der);
     let token = encode(&header, &claims, &signing_key).expect("PS256 JWT encode");
 
-    // Default allowlist rejects PS256; proves the conservative
-    // default still excludes it.
+    // The default policy verifies it.
     let default_verifier = JwtVerifier::new(handle(jwks.clone()))
         .with_clock(std::sync::Arc::new(
             axess_clock::testing::MockClock::at_reference(),
         ))
         .with_issuer("https://idp.example.com")
         .with_audience("my-svc");
-    let err = default_verifier
+    default_verifier
         .verify::<serde_json::Value>(&token)
         .await
-        .expect_err("PS256 must be rejected by default");
-    assert!(
-        matches!(err, JwtError::DisallowedAlgorithm(Algorithm::PS256)),
-        "expected DisallowedAlgorithm(PS256), got {err:?}"
-    );
+        .expect("PS256 is in the default policy");
 
-    // Opt in via `with_algorithms`; verification now succeeds.
-    let opt_in_verifier = JwtVerifier::new(handle(jwks))
+    // A policy without PS256 refuses it by its algorithm.
+    let rs256_only = JwtVerifier::new(handle(jwks))
         .with_clock(std::sync::Arc::new(
             axess_clock::testing::MockClock::at_reference(),
         ))
         .with_issuer("https://idp.example.com")
         .with_audience("my-svc")
-        .with_algorithms([Algorithm::PS256]);
-    opt_in_verifier
+        .with_policy(JwsPolicy::new([Algorithm::RS256]).expect("asymmetric"));
+    let err = rs256_only
         .verify::<serde_json::Value>(&token)
         .await
-        .expect("PS256 must verify after with_algorithms opt-in");
+        .expect_err("PS256 is outside the policy");
+    assert!(
+        matches!(err, JwtError::DisallowedAlgorithm(Algorithm::PS256)),
+        "expected DisallowedAlgorithm(PS256), got {err:?}"
+    );
 }
 
 /// `aud` as a JSON Array must round-trip into `VerifiedClaims.aud`
@@ -877,4 +875,61 @@ fn the_required_typ_is_reported() {
         typed.with_replay_store(NoReplay).expected_typ(),
         Some("at+jwt")
     );
+}
+
+/// Under the CNSA transition policy the verifier refuses an `ES256` token by
+/// its algorithm and an `RS384` token whose key has 2048 bits by its key;
+/// the same `RS384` token verifies under the default policy.
+#[tokio::test]
+async fn cnsa_transition_refuses_es256_and_a_2048_bit_rs384_key() {
+    let (der, mut jwks, kid) = rsa_keypair();
+    jwks.keys[0].common.key_algorithm = None;
+    let now = now_secs();
+    let claims = serde_json::json!({
+        "iss": "https://idp.example.com",
+        "sub": "workload-42",
+        "aud": "my-svc",
+        "exp": now + 3600,
+        "iat": now,
+    });
+    let mut header = Header::new(Algorithm::RS384);
+    header.kid = Some(kid.clone());
+    let rs384 = encode(&header, &claims, &EncodingKey::from_rsa_der(&der)).expect("JWT encode");
+    let es256 = format!(
+        "{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::json!({"alg": "ES256", "kid": kid}).to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string()),
+        URL_SAFE_NO_PAD.encode([0u8; 64])
+    );
+    let verifier = |policy: JwsPolicy| {
+        JwtVerifier::new(handle(jwks.clone()))
+            .with_clock(std::sync::Arc::new(
+                axess_clock::testing::MockClock::at_reference(),
+            ))
+            .with_issuer("https://idp.example.com")
+            .with_audience("my-svc")
+            .with_policy(policy)
+    };
+    let cnsa = verifier(JwsPolicy::cnsa_transition());
+
+    let result = cnsa.verify::<serde_json::Value>(&rs384).await;
+    assert!(
+        matches!(
+            result,
+            Err(JwtError::WeakRsaKey {
+                bits: 2048,
+                min_bits: 3072
+            })
+        ),
+        "{result:?}"
+    );
+    let result = cnsa.verify::<serde_json::Value>(&es256).await;
+    assert!(
+        matches!(result, Err(JwtError::DisallowedAlgorithm(Algorithm::ES256))),
+        "{result:?}"
+    );
+    verifier(JwsPolicy::default())
+        .verify::<serde_json::Value>(&rs384)
+        .await
+        .expect("2048 bits meet the default floor");
 }

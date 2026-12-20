@@ -219,7 +219,14 @@ impl OAuthProvider for OAuthProviderConfig {
     }
 
     fn binds_to_dpop(&self) -> bool {
-        self.dpop
+        self.dpop.is_some()
+    }
+
+    /// The algorithm [`build`](super::OAuthProviderBuilder::build) resolved:
+    /// `ES256` under the FAPI profile, and outside it `ES384` when the IdP
+    /// lists it, else `ES256`. `ES256` for a provider that binds no tokens.
+    fn dpop_algorithm(&self) -> DpopAlgorithm {
+        self.dpop.unwrap_or(DpopAlgorithm::Es256)
     }
 
     fn push_authorization_request<'a>(
@@ -241,6 +248,7 @@ impl OAuthProvider for OAuthProviderConfig {
         iat: i64,
         jti_bytes: [u8; 16],
     ) -> Result<DpopProof, OAuthError> {
+        self.permit_dpop_key(key)?;
         super::dpop::generate_dpop_proof(key, http_method, http_url, access_token, iat, jti_bytes)
     }
 

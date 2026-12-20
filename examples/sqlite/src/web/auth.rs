@@ -2,12 +2,11 @@
 
 use crate::web::app::AppState;
 use crate::web::{csrf_hidden_input, html_escape};
-use axess::AuthSession;
-use axess::authn::{AuditContext, FactorCredential, FactorKind, FactorOutcome, IdentityLookup};
-use axess::csrf::CsrfToken;
+use axess::authn::{FactorCredential, FactorKind, FactorOutcome, IdentityLookup, RequestAudit};
+use axess::csrf::CsrfFormToken;
+use axess::{App, AuthSession};
 use axum::{
-    Extension, Form,
-    extract::State,
+    Form,
     http::StatusCode,
     response::{Html, IntoResponse, Redirect},
 };
@@ -21,11 +20,11 @@ use serde::Deserialize;
 // (HTML-escaped defensively even though the token is a URL-safe base64
 // string with no special characters).
 //
-// The value comes from the `CsrfToken` request extension injected by
-// [`axess::middleware::csrf::CsrfLayer`], which the app wires inside
-// the session layer in [`crate::web::app::build_router`].
+// The value is the handler's `CsrfFormToken`, which the guarded routes'
+// CSRF step issues (`stack.guarded(..).csrf(..)` in
+// [`crate::web::app::build_router`]).
 
-fn render_with_csrf(template: &'static str, csrf: &CsrfToken) -> Html<String> {
+fn render_with_csrf(template: &'static str, csrf: &CsrfFormToken) -> Html<String> {
     Html(
         template
             .replace("__RECOVERY_FORM__", RECOVERY_FORM)
@@ -71,17 +70,17 @@ pub struct TotpForm {
 
 // ── GET /login ────────────────────────────────────────────────────────────────
 
-pub async fn login_page(Extension(csrf): Extension<CsrfToken>) -> Html<String> {
+pub async fn login_page(csrf: CsrfFormToken) -> Html<String> {
     render_with_csrf(LOGIN_HTML, &csrf)
 }
 
 // ── POST /login ───────────────────────────────────────────────────────────────
 
 pub async fn post_login(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    Extension(csrf): Extension<CsrfToken>,
-    audit: AuditContext,
+    csrf: CsrfFormToken,
+    audit: RequestAudit,
     Form(form): Form<LoginForm>,
 ) -> impl IntoResponse {
     // Derive the request-scoped handle: `login_with_password` lives on
@@ -154,17 +153,17 @@ pub fn next_factor_response(next: FactorKind) -> axum::response::Response {
 
 // ── GET /totp ─────────────────────────────────────────────────────────────────
 
-pub async fn totp_page(Extension(csrf): Extension<CsrfToken>) -> Html<String> {
+pub async fn totp_page(csrf: CsrfFormToken) -> Html<String> {
     render_with_csrf(TOTP_HTML, &csrf)
 }
 
 // ── POST /totp ────────────────────────────────────────────────────────────────
 
 pub async fn post_totp(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    Extension(csrf): Extension<CsrfToken>,
-    audit: AuditContext,
+    csrf: CsrfFormToken,
+    audit: RequestAudit,
     Form(form): Form<TotpForm>,
 ) -> impl IntoResponse {
     let cred = FactorCredential::OtpCode(form.code.into());
@@ -178,10 +177,10 @@ pub async fn post_totp(
 /// picks the choice the credential's shape fits, and spends the code it
 /// matched so it cannot be used again.
 pub async fn post_recovery_code(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    Extension(csrf): Extension<CsrfToken>,
-    audit: AuditContext,
+    csrf: CsrfFormToken,
+    audit: RequestAudit,
     Form(form): Form<TotpForm>,
 ) -> impl IntoResponse {
     let cred = FactorCredential::RecoveryCode(form.code.into());
@@ -191,8 +190,8 @@ pub async fn post_recovery_code(
 async fn second_factor(
     state: AppState,
     session: AuthSession,
-    csrf: CsrfToken,
-    audit: AuditContext,
+    csrf: CsrfFormToken,
+    audit: RequestAudit,
     cred: FactorCredential,
 ) -> axum::response::Response {
     // Second-factor failures are the half of a credential-stuffing run that
@@ -230,9 +229,9 @@ async fn second_factor(
 // ── POST /logout ──────────────────────────────────────────────────────────────
 
 pub async fn logout(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
 ) -> impl IntoResponse {
     let service = state.service.with_audit_context(audit);
     if let Err(err) = service.logout(&session).await {
@@ -243,7 +242,7 @@ pub async fn logout(
 
 // ── GET /signup ──────────────────────────────────────────────────────────────
 
-pub async fn signup_page(Extension(csrf): Extension<CsrfToken>) -> Html<String> {
+pub async fn signup_page(csrf: CsrfFormToken) -> Html<String> {
     render_with_csrf(SIGNUP_HTML, &csrf)
 }
 
@@ -258,13 +257,13 @@ pub struct SignupForm {
 }
 
 pub async fn post_signup(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    Extension(csrf): Extension<CsrfToken>,
-    audit: AuditContext,
+    csrf: CsrfFormToken,
+    audit: RequestAudit,
     Form(form): Form<SignupForm>,
 ) -> impl IntoResponse {
-    use axess::authn::{AuthnScope, EntityState, PasswordRules, SignupOutcome, User};
+    use axess::authn::{EntityState, SignupOutcome, User};
 
     // The tenant a new account joins is the application's decision (here
     // the single seeded tenant; a multi-tenant app derives it from the
@@ -272,39 +271,14 @@ pub async fn post_signup(
     // otherwise anyone could create an account inside any tenant by naming it.
     let tenant = SIGNUP_TENANT;
 
-    // The form's `minlength` is a hint to the browser. The service admits the
-    // password on the server, where a script that skips the form is checked
-    // too: the rules first, then the breached-password check it was built
-    // with. Before `begin_signup`, so a refused password creates nothing.
-    let rules = PasswordRules::default();
-    if let Err(refusal) = state
-        .service
-        .check_chosen_password(&form.password, &rules)
-        .await
-    {
-        use axess::NewPasswordError;
-        let sentence = match refusal {
-            NewPasswordError::TooLong | NewPasswordError::RulesNotMet => {
-                "The password must be at least 12 characters with upper case, lower case and a digit."
-                    .to_owned()
-            }
-            // The library's own sentence: the password is known from a
-            // breach, or the check could not answer and the service refuses
-            // an unscreened password.
-            NewPasswordError::Breached | NewPasswordError::BreachCheckUnavailable => {
-                format!("Not accepted: {refusal}.")
-            }
-        };
-        return Html(signup_with_error(&sentence, &csrf)).into_response();
-    }
-
-    // Build a Candidate user; not yet activated.
+    // Build the account the signup creates once the address is verified.
     // Self-service signup: the signup flow itself is the creator, but at
-    // this moment the user row has no authenticated session yet. Attribute
-    // the `created_by` to the system actor; once the user completes
-    // activation their own actions carry their own `updated_by`.
-    // The id is a fresh UUID. The tenant id here is a placeholder:
-    // `begin_signup` resolves `tenant` by name and stores the user there.
+    // this moment there is no authenticated session yet. Attribute the
+    // `created_by` to the system actor; once the user completes activation
+    // their own actions carry their own `updated_by`. The id is a fresh UUID.
+    // The tenant id and the status here are placeholders: `begin_signup`
+    // resolves `tenant` by name, and `complete_signup` creates the account
+    // there, already active.
     let user = match User::new(
         uuid::Uuid::new_v4().to_string(),
         axess::authn::TenantId::system().to_string(),
@@ -324,72 +298,58 @@ pub async fn post_signup(
     // abuse is spotted by grouping those rows by address.
     let service = state.service.with_audit_context(audit);
 
-    let pending_before = session.pending_user_id().await;
-    match service.begin_signup(user, tenant, &session).await {
+    // The service admits the password on the server (the form's `minlength`
+    // is a hint to the browser), under the tenant's rules and the
+    // breached-password check it was built with, and hashes it once. It
+    // writes nothing: the account and its password are stored by
+    // `complete_signup`, once the address is verified. A taken username
+    // costs the same store calls and the same hash as a free one, so neither
+    // the page nor the time taken says who has an account.
+    match service
+        .begin_signup(user, Some(form.password.as_str()), tenant, &session)
+        .await
+    {
         Ok(SignupOutcome::Started(verification)) => {
-            // `Started` without a verification secret means nothing was
-            // created: the username is taken, and the service answers it like
-            // a free one so the form cannot be used to learn who has an
-            // account. The visitor gets the same page a signup awaiting its
-            // mail would, after the same hashing work: the free path spends
-            // one Argon2 hash on the password, so this one does too, and the
-            // response time does not tell them apart.
-            let Some(verification) = verification else {
-                if let Err(e) = service.burn_password_check(&form.password).await {
-                    tracing::warn!(error = %e, "password check burn failed");
+            // `Started` without a verification secret means the username is
+            // taken: there is no secret to mail, and the visitor gets the
+            // same page a signup awaiting its mail would.
+            if let Some(verification) = verification {
+                // The account is created when the person proves they can
+                // read the address: `complete_signup` takes the secret the
+                // link carries, and the session keeps only its digest. The
+                // link is opened in the same browser. In production, hand the
+                // mail to a queue or a spawned task, off the request path, so
+                // the time a mail server takes does not tell a free username
+                // from a taken one; this example has no mailer, so a DEBUG
+                // BUILD writes the link to the `dev_mail` log target (the
+                // secret is a bearer credential and never reaches an
+                // info-level log).
+                if cfg!(debug_assertions) {
+                    tracing::debug!(
+                        target: "dev_mail",
+                        "email verification link for {}: /verify-email?token={}",
+                        form.email,
+                        verification.secret()
+                    );
                 }
-                return Html(SIGNUP_CHECK_EMAIL).into_response();
-            };
-            let Some(user_id) = session.pending_user_id().await else {
-                return error_page("Signup session lost its user.").into_response();
-            };
-            let tenant_id = match session.pending_tenant_id().await {
-                Some(t) => t,
-                None => return error_page("Signup session lost tenant.").into_response(),
-            };
-
-            // The session that submits its own signup again keeps the account
-            // and the password it stored the first time; it only gets a new
-            // secret (the earlier one no longer works).
-            let resumed = pending_before == Some(user_id);
-            if !resumed {
-                // Every step from here on can fail, and the user row exists
-                // already, holding the username: any failure removes it again.
-                if let Err(msg) = store_signup_credentials(
-                    &state,
-                    AuthnScope::User { tenant_id, user_id },
-                    &form.password,
-                )
-                .await
-                {
-                    abandon_signup(&state, &session, &user_id).await;
-                    return error_page(msg).into_response();
-                }
-                if !session
-                    .set_custom(PENDING_SIGNUP, serde_json::json!({ "email": form.email }))
-                    .await
-                {
-                    abandon_signup(&state, &session, &user_id).await;
-                    return error_page("Signup failed.").into_response();
-                }
-            }
-
-            // The account stays a candidate until the person proves they can
-            // read the address: `complete_signup` takes the secret the link
-            // carries, and the session keeps only its digest. The link is
-            // opened in the same browser. In production, mail the link; this
-            // example has no mailer, so a DEBUG BUILD writes it to the
-            // `dev_mail` log target (the secret is a bearer credential and
-            // never reaches an info-level log).
-            if cfg!(debug_assertions) {
-                tracing::debug!(
-                    target: "dev_mail",
-                    "email verification link for {}: /verify-email?token={}",
-                    form.email,
-                    verification.secret()
-                );
             }
             Html(SIGNUP_CHECK_EMAIL).into_response()
+        }
+        Ok(SignupOutcome::PasswordRefused(refusal)) => {
+            use axess::NewPasswordError;
+            let sentence = match refusal {
+                NewPasswordError::TooLong | NewPasswordError::RulesNotMet => {
+                    "The password must be at least 12 characters with upper case, lower case and a digit."
+                        .to_owned()
+                }
+                // The library's own sentence: the password is known from a
+                // breach, or the check could not answer and the service
+                // refuses an unscreened password.
+                NewPasswordError::Breached | NewPasswordError::BreachCheckUnavailable => {
+                    format!("Not accepted: {refusal}.")
+                }
+            };
+            Html(signup_with_error(&sentence, &csrf)).into_response()
         }
         // Only a service built with `with_signup_conflicts_revealed` answers
         // this; the example's service does not, and shows the same page as
@@ -409,9 +369,6 @@ pub async fn post_signup(
 
 // ── GET /verify-email ────────────────────────────────────────────────────────
 
-/// The session key holding a signup's address.
-const PENDING_SIGNUP: &str = "pending_signup";
-
 #[derive(Deserialize)]
 pub struct VerifyEmailQuery {
     pub token: String,
@@ -422,22 +379,39 @@ pub struct VerifyEmailQuery {
 /// or with any other secret, or after the secret expired, it completes
 /// nothing.
 pub async fn verify_email(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     axum::extract::Query(query): axum::extract::Query<VerifyEmailQuery>,
 ) -> axum::response::Response {
     // Completing the signup checks the secret against the digest the session
-    // holds (in constant time), activates the user and signs the session in;
-    // it also drops the pending data with the rest of the session's custom
-    // data.
+    // holds (in constant time), creates the user, already active, stores the
+    // password the signup chose and signs the session in.
     match state
         .service
         .with_audit_context(audit)
         .complete_signup(&session, &query.token)
         .await
     {
-        Ok(()) => Redirect::to("/dashboard").into_response(),
+        Ok(()) => {
+            // The rows of this example's own that refer to the user go in
+            // once the user exists: its auth method. An account without one
+            // could not sign in again, so a failure removes the account and
+            // signs the session out, and the person signs up again.
+            let (Some(user_id), Some(tenant_id)) =
+                (session.user_id().await, session.tenant_id().await)
+            else {
+                return error_page("Signup completion failed.").into_response();
+            };
+            if store_password_method(&state, &user_id, &tenant_id)
+                .await
+                .is_err()
+            {
+                remove_new_account(&state, &session, &user_id).await;
+                return error_page("Signup failed; please sign up again.").into_response();
+            }
+            Redirect::to("/dashboard").into_response()
+        }
         Err(axess::authn::AuthnError::NoFlow | axess::authn::AuthnError::InvalidAssertion) => (
             StatusCode::BAD_REQUEST,
             error_page(
@@ -452,49 +426,37 @@ pub async fn verify_email(
     }
 }
 
-/// Stores the new user's password factor and its password-only auth method.
-/// The error is the message to show; the cause is logged.
-async fn store_signup_credentials(
+/// Removes an account whose signup could not store its auth method, with
+/// the password `complete_signup` stored for it, and signs the session out.
+/// Best effort: a failure here is logged, and the row is the application's to
+/// purge.
+async fn remove_new_account(
     state: &AppState,
-    scope: axess::authn::AuthnScope,
-    password: &str,
-) -> Result<(), &'static str> {
-    use axess::authn::{FactorConfig, FactorStore, PasswordConfig, PasswordRules, ZeroizedString};
-    let axess::authn::AuthnScope::User { tenant_id, user_id } = scope else {
-        return Err("Signup failed.");
-    };
-
-    // Hash the password under the rules it was checked against, and store it
-    // as a factor. `hash_chosen_password` admits the password again (the
-    // rules and the service's breached-password check) before hashing it on
-    // the service's executor, so a caller that skipped the check above still
-    // cannot enrol a refused password.
-    let rules = PasswordRules::default();
-    let hash = match state.service.hash_chosen_password(password, &rules).await {
-        Ok(hash) => hash,
-        Err(e) => {
-            tracing::warn!(error = %e, "signup password refused");
-            return Err("Signup failed; the password was not accepted.");
-        }
-    };
-    let pw_config = FactorConfig::Password(PasswordConfig {
-        hash: ZeroizedString::new(hash),
-        rules,
-        password_id: None,
-    });
-    if let Err(e) = state.backend.save_factor(&scope, pw_config).await {
-        tracing::warn!(error = %e, "failed to store password factor");
-        return Err("Signup failed; could not save credentials.");
+    session: &AuthSession,
+    user_id: &axess::authn::UserId,
+) {
+    use axess::authn::IdentityAdmin;
+    if let Err(e) = state.backend.delete_user(user_id).await {
+        tracing::warn!(error = %e, "could not remove the account of a failed signup");
     }
+    session.clear().await;
+}
 
-    // Store the user's auth method: the password alone. Enrolling TOTP
-    // (`/setup-totp`) replaces it with the password followed by a TOTP or
-    // recovery code.
+/// Stores the new user's auth method: the password alone. Enrolling TOTP
+/// (`/setup-totp`) replaces it with the password followed by a TOTP or
+/// recovery code. A signup an earlier release of this example began stored
+/// that method when it began, so a user that holds one already keeps it.
+/// The error is a short reason; the cause is logged.
+async fn store_password_method(
+    state: &AppState,
+    user_id: &axess::authn::UserId,
+    tenant_id: &axess::authn::TenantId,
+) -> Result<(), &'static str> {
     let method_json = serde_json::json!([{"Required": "Password"}]).to_string();
     if let Err(e) = sqlx::query(
         "INSERT INTO auth_methods (id, name, steps_json, user_id, tenant_id, enabled)
          VALUES (?1, 'password', ?2, ?3, ?4, 1)
-         ON CONFLICT(id) DO NOTHING",
+         ON CONFLICT(user_id, tenant_id, name) DO NOTHING",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(&method_json)
@@ -504,28 +466,17 @@ async fn store_signup_credentials(
     .await
     {
         tracing::warn!(error = %e, "failed to store auth method");
-        return Err("Signup failed; could not save auth method.");
+        return Err("auth method not stored");
     }
     Ok(())
-}
-
-/// Removes a signup that did not finish: the candidate user and whatever
-/// credentials were written for it, then the pending session. Best effort:
-/// a failure here is logged, and the row is the application's to purge.
-async fn abandon_signup(state: &AppState, session: &AuthSession, user_id: &axess::authn::UserId) {
-    use axess::authn::IdentityAdmin;
-    if let Err(e) = state.backend.delete_user(user_id).await {
-        tracing::warn!(error = %e, "could not remove the half-built signup user");
-    }
-    session.clear().await;
 }
 
 // ── GET /setup-totp ──────────────────────────────────────────────────────────
 
 pub async fn setup_totp_page(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    Extension(csrf): Extension<CsrfToken>,
+    csrf: CsrfFormToken,
 ) -> impl IntoResponse {
     use axess::authn::{AuthnScope, FactorKind, FactorStore};
 
@@ -559,7 +510,7 @@ pub async fn setup_totp_page(
     {
         return error_page("Could not start the enrolment.").into_response();
     }
-    totp_setup_page(&session, &csrf, &secret, None)
+    totp_setup_page(&session, csrf_hidden_input(&csrf), &secret, None)
         .await
         .into_response()
 }
@@ -587,10 +538,11 @@ async fn current_password_matches(
 /// store once the user proves they hold it.
 const PENDING_TOTP_SECRET: &str = "pending_totp_secret";
 
-/// The enrolment page for `secret`: QR code, manual secret and the code form.
+/// The enrolment page for `secret`: QR code, manual secret and the code form,
+/// which carries `csrf_input`, the hidden field of the request's token.
 async fn totp_setup_page(
     session: &AuthSession,
-    csrf: &CsrfToken,
+    csrf_input: String,
     secret: &str,
     error: Option<&str>,
 ) -> Html<String> {
@@ -608,7 +560,6 @@ async fn totp_setup_page(
     )
     .expect("6 digits and a 30 second period are a valid configuration");
     let qr_svg = totp_qr_svg(&uri);
-    let csrf_input = csrf_hidden_input(csrf);
     let error = error
         .map(|msg| format!(r#"<p style="color:red">{}</p>"#, html_escape(msg)))
         .unwrap_or_default();
@@ -667,9 +618,9 @@ pub struct SetupTotpForm {
 }
 
 pub async fn post_setup_totp(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    Extension(csrf): Extension<CsrfToken>,
+    csrf: CsrfFormToken,
     Form(form): Form<SetupTotpForm>,
 ) -> impl IntoResponse {
     use axess::authn::{
@@ -718,7 +669,7 @@ pub async fn post_setup_totp(
     if !current_password_matches(&state, &scope, form.current_password).await {
         return totp_setup_page(
             &session,
-            &csrf,
+            csrf_hidden_input(&csrf),
             &secret,
             Some("The current password is wrong."),
         )
@@ -738,7 +689,7 @@ pub async fn post_setup_totp(
         None => {
             return totp_setup_page(
                 &session,
-                &csrf,
+                csrf_hidden_input(&csrf),
                 &secret,
                 Some("Invalid code; please try again."),
             )
@@ -828,7 +779,7 @@ only time they are shown.</p>
 
 // ── GET /forgot-password ─────────────────────────────────────────────────────
 
-pub async fn forgot_password_page(Extension(csrf): Extension<CsrfToken>) -> Html<String> {
+pub async fn forgot_password_page(csrf: CsrfFormToken) -> Html<String> {
     render_with_csrf(FORGOT_PASSWORD_HTML, &csrf)
 }
 
@@ -841,8 +792,8 @@ pub struct ForgotPasswordForm {
 }
 
 pub async fn post_forgot_password(
-    State(state): State<AppState>,
-    audit: AuditContext,
+    App(state): App<AppState>,
+    audit: RequestAudit,
     Form(form): Form<ForgotPasswordForm>,
 ) -> impl IntoResponse {
     let tenant = form
@@ -910,7 +861,7 @@ pub struct ResetLinkQuery {
 }
 
 pub async fn reset_password_page(
-    Extension(csrf): Extension<CsrfToken>,
+    csrf: CsrfFormToken,
     axum::extract::Query(link): axum::extract::Query<ResetLinkQuery>,
 ) -> Html<String> {
     // The emailed link carries the user, tenant and token; the person only
@@ -936,8 +887,8 @@ pub struct ResetPasswordForm {
 }
 
 pub async fn post_reset_password(
-    State(state): State<AppState>,
-    audit: AuditContext,
+    App(state): App<AppState>,
+    audit: RequestAudit,
     Form(form): Form<ResetPasswordForm>,
 ) -> impl IntoResponse {
     let ids = (
@@ -1008,7 +959,7 @@ pub async fn post_reset_password(
 
 // ── HTML helpers ──────────────────────────────────────────────────────────────
 
-fn login_with_error(msg: &str, csrf: &CsrfToken) -> String {
+fn login_with_error(msg: &str, csrf: &CsrfFormToken) -> String {
     let msg = html_escape(msg);
     let form = LOGIN_FORM.replace("__CSRF_INPUT__", &csrf_hidden_input(csrf));
     format!(
@@ -1020,7 +971,7 @@ fn login_with_error(msg: &str, csrf: &CsrfToken) -> String {
     )
 }
 
-fn totp_with_error(msg: &str, csrf: &CsrfToken) -> String {
+fn totp_with_error(msg: &str, csrf: &CsrfFormToken) -> String {
     let msg = html_escape(msg);
     let form =
         format!("{TOTP_FORM}\n{RECOVERY_FORM}").replace("__CSRF_INPUT__", &csrf_hidden_input(csrf));
@@ -1125,7 +1076,7 @@ const SIGNUP_CHECK_EMAIL: &str = r#"<!doctype html><html><head><title>Sign Up</t
 <p><a href="/login">Back to login</a></p>
 </body></html>"#;
 
-fn signup_with_error(msg: &str, csrf: &CsrfToken) -> String {
+fn signup_with_error(msg: &str, csrf: &CsrfFormToken) -> String {
     let msg = html_escape(msg);
     let form = SIGNUP_FORM.replace("__CSRF_INPUT__", &csrf_hidden_input(csrf));
     format!(

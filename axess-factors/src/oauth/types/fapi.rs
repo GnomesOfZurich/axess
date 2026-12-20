@@ -2,11 +2,8 @@
 //! Pushed Authorization Requests (RFC 9126), DPoP proofs (RFC 9449).
 
 use super::dpop_key::DpopKey;
+use crate::jwt::policy::JwsPolicy;
 use serde::Deserialize;
-
-/// The ID-token signature algorithms FAPI 2.0 permits: `PS256`, `ES256` and
-/// `EdDSA`. The default of [`FapiConfig::allowed_id_token_algs`].
-pub const FAPI_ID_TOKEN_ALGS: [&str; 3] = ["PS256", "ES256", "EdDSA"];
 
 /// Sender-constraint mechanism for FAPI 2.0.
 ///
@@ -15,8 +12,12 @@ pub const FAPI_ID_TOKEN_ALGS: [&str; 3] = ["PS256", "ES256", "EdDSA"];
 #[derive(Debug, Clone)]
 pub enum SenderConstraint {
     /// DPoP (RFC 9449): one key per login, a proof JWT on the token request
-    /// and on every call made with the token. Preferred for browser-based and
-    /// mobile clients.
+    /// and on every call made with the token. The key is P-256 and the
+    /// proofs are signed `ES256`, which FAPI 2.0 permits, even where the
+    /// server also lists `ES384`; a caller's key on P-384 is refused with
+    /// [`OAuthError::DpopKeyAlgorithm`](crate::oauth::OAuthError::DpopKeyAlgorithm)
+    /// before anything is sent. Preferred for browser-based and mobile
+    /// clients.
     DPoP,
     /// MTLS (RFC 8705): the client certificate is presented on the TLS
     /// handshake of every request to the authorization server, and the client
@@ -56,7 +57,9 @@ impl SenderConstraint {
 /// - JARM (JWT-secured authorization responses) when `require_jarm` is set
 /// - Stricter token lifetimes (ID token `exp` ≤ 5 minutes)
 /// - An ID token `nbf` no more than 60 seconds in the future, when present
-/// - A short allow-list of ID-token signature algorithms
+/// - One JWS policy for every signature the profile covers: the ID token,
+///   the back-channel logout token, the JARM response and the client
+///   assertion
 #[derive(Debug, Clone)]
 pub struct FapiConfig {
     /// How tokens are bound to the client.
@@ -71,11 +74,28 @@ pub struct FapiConfig {
     /// span exactly when it is within the span's whole seconds, so the cap is
     /// read as its whole seconds.
     pub max_id_token_lifetime: std::time::Duration,
-    /// The JWS algorithms an ID token may be signed with, by their JOSE
-    /// names. Default: [`FAPI_ID_TOKEN_ALGS`]. A deployment against an IdP
-    /// that cannot sign with those names widens it here, knowingly: the
-    /// profile does not accept `RS256`.
-    pub allowed_id_token_algs: Vec<String>,
+    /// The algorithms, and the smallest RSA key, of every signature the
+    /// profile covers: the ID token, the back-channel logout token, the JARM
+    /// response and the client assertion. Default: [`JwsPolicy::fapi2()`],
+    /// `PS256`, `ES256` and `EdDSA` with RSA keys of at least 2048 bits.
+    /// Raise the floor of all four here ([`JwsPolicy::with_min_rsa_bits`]).
+    /// A deployment against an IdP that cannot sign with those algorithms
+    /// widens it here, knowingly: the profile does not accept `RS256`.
+    ///
+    /// To hold the IdP's tokens to the algorithm it signs with, pin them with
+    /// [`with_id_token_policy`](crate::oauth::OAuthProviderBuilder::with_id_token_policy):
+    /// the pin narrows this policy for the ID token, the logout token and the
+    /// JARM response, and the client assertion stays under this policy.
+    /// Narrowing this policy itself ([`JwsPolicy::restrict_to`]) narrows the
+    /// client assertion too: a policy narrowed to the IdP's `PS256` refuses
+    /// a client assertion signed `ES256`.
+    ///
+    /// An ID token verifies under those of its algorithms that the IdP
+    /// advertises. A client assertion's RSA key is measured as
+    /// [`ClientAssertionSigner::rsa_bits`](crate::client_assertion::ClientAssertionSigner::rsa_bits)
+    /// gives it: exactly for a key read from PEM, and in whole bytes for one
+    /// given as an `EncodingKey`.
+    pub jws_policy: JwsPolicy,
 }
 
 impl Default for FapiConfig {
@@ -84,10 +104,7 @@ impl Default for FapiConfig {
             sender_constraint: SenderConstraint::DPoP,
             require_jarm: false,
             max_id_token_lifetime: std::time::Duration::from_secs(300),
-            allowed_id_token_algs: FAPI_ID_TOKEN_ALGS
-                .iter()
-                .map(|a| (*a).to_string())
-                .collect(),
+            jws_policy: JwsPolicy::fapi2(),
         }
     }
 }

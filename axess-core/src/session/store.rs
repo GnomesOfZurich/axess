@@ -49,7 +49,10 @@ pub enum ConditionalUpdate {
 
 /// Typed, async session storage backend.
 ///
-/// Implementors: [`MemorySessionStore`], `SqliteSessionStore`,
+/// Implementors:
+#[cfg_attr(feature = "memory", doc = "[`MemorySessionStore`],")]
+#[cfg_attr(not(feature = "memory"), doc = "`MemorySessionStore`,")]
+/// `SqliteSessionStore`,
 /// `PostgresSessionStore`, `MysqlSessionStore`, `ValkeySessionStore`.
 ///
 /// All methods accept `&self`; implementations are expected to use
@@ -306,7 +309,10 @@ pub use handles::{
     OtherSessionsEnded, RevocationError, SessionLiveness, SessionRegistryAdapter,
     SessionRegistryHandle, SessionRevoker,
 };
-pub use registry::{CutOff, MAX_MOVE_RECORDS_PER_USER, MoveOutcome, SessionRegistry};
+pub use registry::{
+    Admission, CutOff, MAX_MOVE_RECORDS_PER_USER, MissedNotice, MoveOutcome, RegisterOutcome,
+    SessionRegistry,
+};
 
 // ── MemorySessionStore ────────────────────────────────────────────────────────
 //

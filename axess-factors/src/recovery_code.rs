@@ -1,4 +1,5 @@
-//! Recovery codes: one-time fallback credentials for a second factor.
+//! Recovery codes: one-time fallback credentials for a second factor, their
+//! generation and their verification (`recovery_code` feature).
 //!
 //! A user who enrols an authenticator app receives a set of codes to keep
 //! somewhere safe. Each one can stand in for the second factor exactly once,

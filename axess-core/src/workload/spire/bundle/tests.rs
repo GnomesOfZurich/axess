@@ -155,6 +155,58 @@ fn an_authority_past_its_validity_is_no_trust_anchor() {
 }
 
 #[test]
+fn an_authority_before_its_not_before_is_no_trust_anchor() {
+    // Listed ahead of the day it takes over, the second of January.
+    let next = TestCa::valid_from("next", Day(2));
+    let current = TestCa::new("current");
+    let der = [current.bundle_der(), next.bundle_der()].concat();
+    let bundle = X509Bundle::from_der(trust_domain("example.org"), &der, now())
+        .expect("one authority valid on the first");
+    let anchors = |at: Timestamp| -> Vec<Vec<u8>> {
+        bundle
+            .valid_at(at)
+            .map(|authority| authority.as_ref().to_vec())
+            .collect()
+    };
+    let takeover = Timestamp::from_unix_seconds(REFERENCE + 86_400).expect("in range");
+    assert_eq!(anchors(now()), [current.bundle_der()]);
+    assert_eq!(
+        anchors(takeover.minus(axess_clock::SignedDuration::seconds(1))),
+        [current.bundle_der()],
+        "not trusted in the last second before its validity"
+    );
+    assert_eq!(anchors(takeover), [current.bundle_der(), next.bundle_der()]);
+    // Every authority the agent served is listed, the one not valid yet
+    // included.
+    assert_eq!(bundle.authorities().len(), 2);
+}
+
+#[test]
+fn a_bundle_whose_authorities_are_none_of_them_valid_yet_is_refused() {
+    let next = TestCa::valid_from("next", Day(2));
+    let refused = X509Bundle::from_der(trust_domain("example.org"), &next.bundle_der(), now());
+    assert_eq!(
+        refused,
+        Err(SpireError::AuthoritiesNotYetValid(trust_domain(
+            "example.org"
+        )))
+    );
+}
+
+#[test]
+fn a_bundle_of_one_expired_authority_and_one_not_valid_yet_is_refused_as_not_valid_yet() {
+    let retired = TestCa::expiring("retired", Day(1));
+    let next = TestCa::valid_from("next", Day(2));
+    let der = [retired.bundle_der(), next.bundle_der()].concat();
+    assert_eq!(
+        X509Bundle::from_der(trust_domain("example.org"), &der, now()),
+        Err(SpireError::AuthoritiesNotYetValid(trust_domain(
+            "example.org"
+        )))
+    );
+}
+
+#[test]
 fn a_bundle_made_by_hand_reads_the_validity_of_its_authorities() {
     let current = TestCa::new("current");
     let bundle = X509Bundle::new(

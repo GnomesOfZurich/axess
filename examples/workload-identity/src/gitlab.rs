@@ -30,14 +30,20 @@
 //!     gitlab_mapper, GitLabAllowlist, GitLabClaims,
 //! };
 //! use axess_factors::federation::workload::WorkloadResolver;
+//! use axess::profile::SecurityProfile;
 //! use axess_factors::jwt::verifier::JwtVerifier;
 //! use axess_identity::{Issuer, TrustDomain};
 //! use std::sync::Arc;
 //!
+//! // Under the strict profile's clock-skew tolerance. Not
+//! // `access_token_verifier`: these tokens are not access tokens and carry
+//! // no `at+jwt` type.
 //! let verifier = Arc::new(
-//!     JwtVerifier::new(gitlab_jwks_handle)
-//!         .with_issuer("https://gitlab.example.com")
-//!         .with_audience("https://axess.example.com"),
+//!     SecurityProfile::Strict.values().jwt_leeway_only(
+//!         JwtVerifier::new(gitlab_jwks_handle)
+//!             .with_issuer("https://gitlab.example.com")
+//!             .with_audience("https://axess.example.com"),
+//!     ),
 //! );
 //! let trust_domain = TrustDomain::new("gitlab.ci").unwrap();
 //!

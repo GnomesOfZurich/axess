@@ -1,54 +1,49 @@
-//! Workload-identity federation.
+//! Workload-identity federation (`jwt` feature).
 //!
-//! One generic [`WorkloadResolver`](crate::federation::workload::WorkloadResolver) that
-//! verifies any JWT-bearer workload token (GitHub Actions OIDC,
-//! Kubernetes service-account projected tokens, GitLab CI OIDC,
-//! Okta / Azure AD / Auth0, axess `LocalIdP`, etc.) against a
-//! configured [`JwtVerifier`](crate::jwt::verifier::JwtVerifier) and
-//! dispatches the verified claims through a caller-supplied
-//! claim-mapping closure to produce a
+//! [`WorkloadResolver`](crate::federation::workload::WorkloadResolver)
+//! verifies a workload's bearer JWT (GitHub Actions OIDC, Kubernetes
+//! service-account tokens, a hosted IdP, axess's `LocalIdP`) with a
+//! [`JwtVerifier`](crate::jwt::verifier::JwtVerifier), then passes the
+//! verified claims to your mapping closure, which yields a
 //! [`Principal::Workload`](axess_identity::Principal::Workload) with a
-//! synthesized SPIFFE-shape [`WorkloadId`](axess_identity::WorkloadId).
+//! SPIFFE-shaped [`WorkloadId`](axess_identity::WorkloadId).
 //!
-//! # Design
+//! There are no per-issuer adapters: which claim names the workload, how it
+//! maps to a service and tenant, and which claims become attributes are
+//! yours to write.
 //!
-//! axess deliberately ships *no* per-issuer adapters. The differences
-//! between issuers (which JWT claim carries the workload identity,
-//! how it maps to `(service, tenant_slug)`, which extra fields are
-//! preserved as Cedar attributes) are adopter-owned data. Hardcoding
-//! per-company adapters would invite endless additions (`wif-gitlab`,
-//! `wif-circleci`, `wif-buildkite`, …) without any reuse benefit
-//! beyond what a small claim parser + mapping closure already provides.
+//! You supply the [`TenantId`](axess_identity::TenantId) when you build the
+//! resolver, as for
+#![cfg_attr(feature = "mtls", doc = "[`MtlsResolver`](crate::mtls::MtlsResolver)")]
+#![cfg_attr(not(feature = "mtls"), doc = "`MtlsResolver`")]
+//! (`mtls` feature); middleware that needs the token to choose a tenant
+//! reads it first.
 //!
-//! The typed [`TenantId`](axess_identity::TenantId) is adopter-supplied
-//! at resolver construction; the same registry-agnostic pattern as
-//! [`MtlsResolver`]. Adopter middleware
-//! peeks at the JWT (or whatever issuer-specific claim drives tenant
-//! selection) to look up the tenant id before constructing the resolver.
+//! # Examples
 //!
-//! # Recipes
-//!
-//! Ready-made claim parsers + mappers for GitHub Actions and
-//! Kubernetes service-account tokens live in the
-//! `axess-example-workload-identity` crate. Adopters copy the recipe
-//! that matches their IdP and wire it against
-//! [`WorkloadResolver`](crate::federation::workload::WorkloadResolver) here.
+//! `examples/workload-identity` (the `axess-example-workload-identity`
+//! crate) has claim mappings for GitHub Actions and Kubernetes
+//! service-account tokens.
 //!
 //! # SPIFFE-spec adapter
 //!
-//! [`JwtSvidResolver`](crate::jwt::svid::JwtSvidResolver) is the one
-//! exception to the generic pattern. It implements the SPIFFE JWT-SVID
-//! *spec* (mandatory `spiffe://` URI in `sub`, trust-domain extracted
-//! from the URI), not just a claim shape, so it earns its own module
-//! gated on the `jwt-svid` feature.
+#![cfg_attr(
+    feature = "jwt-svid",
+    doc = "[`JwtSvidResolver`](crate::jwt::svid::JwtSvidResolver)"
+)]
+#![cfg_attr(not(feature = "jwt-svid"), doc = "`JwtSvidResolver`")]
+//! is the one exception to the generic pattern. It
+//! implements the SPIFFE JWT-SVID *spec* (mandatory `spiffe://` URI in
+//! `sub`, trust-domain extracted from the URI), not only a claim shape, so
+//! it has its own module, gated on the `jwt-svid` feature.
 //!
-//! # Out of scope here
+//! # Cloud token exchanges
 //!
-//! AWS STS, GCP WIF, and Azure FIC are *exchange flows* (the cloud STS
-//! exchanges a presented token for cloud credentials) where axess is
-//! the relying party feeding into the exchange, not the verifier
-//! consuming its output. Different shape, lands when a concrete
-//! adopter forces the design.
+//! AWS STS, GCP workload identity federation and Azure federated
+//! credentials exchange a token axess presents for cloud credentials, so
+//! axess is the client there, not the verifier. They are in
+//! `workload::outbound::cloud_sts`, behind the axess-core features `aws-sts`,
+//! `gcp-wif` and `azure-fic`.
 
 #[cfg(feature = "jwt")]
 pub mod workload;

@@ -46,7 +46,7 @@
 //!
 //! axess does **not** reach into the device subsystem from
 //! `begin_login`. `Device` resolution is a middleware concern
-//! ([`SessionLayer::with_device_resolver`](crate::session::SessionLayer::with_device_resolver))
+//! ([`Sessions::with_device_resolver`](crate::session::Sessions::with_device_resolver))
 //! and the application owns the substitution above.
 //!
 //! [`Device`]: crate::device::types::Device
@@ -98,6 +98,16 @@ use crate::device::types::{Device, DeviceTrustLevel};
 /// An empty `revoked` list does not mean "no step-up": a revoked device is
 /// judged with the `Unknown` list, so a policy that sets `revoked` to
 /// nothing cannot let a revoked device through more easily than a stranger.
+///
+/// # Under a security profile
+///
+/// [`ProfileValues::step_up_policy`](crate::profile::ProfileValues::step_up_policy)
+/// applies a profile to a policy: every trust level the profile asks
+/// step-up for asks for it in the result, a level with a list of its own
+/// keeping that list. Both profiles ask for the default's possession factor
+/// at every level, so an empty `trusted` list does not survive either; the
+/// application that means it applies no profile to its step-up policy, or
+/// empties that level on the profile's values first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepUpPolicy {
     /// Factor kinds accepted for an `Unknown` device. Empty = no

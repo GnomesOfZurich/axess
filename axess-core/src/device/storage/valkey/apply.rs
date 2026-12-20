@@ -3,7 +3,7 @@
 
 use axess_clock::Timestamp;
 
-use super::index::plan_indexes;
+use super::index::{IndexOp, plan_indexes};
 use super::read::StoredRowState;
 use super::row::{
     device_key, fingerprint_hex, fingerprint_key, fingerprint_set_key, fingerprint_zset_key,
@@ -97,8 +97,10 @@ impl ValkeyDeviceStore {
     ///
     /// A row that does not decode is deleted too, against the exact bytes
     /// found: it is the way to clear a row nobody can read (see
-    /// [`save_row`](Self::save_row)). Its fingerprint and index entries are not
-    /// known, so the readers prune them when they find the members stale.
+    /// [`save_row`](Self::save_row)). The same script takes the device out
+    /// of its tenant's index, which needs nothing from the row. Its
+    /// fingerprint, user and family entries are not known, so the readers
+    /// prune them when they find the members stale.
     pub(super) async fn remove_row(
         &self,
         tenant: &str,
@@ -118,14 +120,11 @@ impl ValkeyDeviceStore {
                 fingerprint_zset_key(&self.prefix, tenant, &hex),
                 fingerprint_set_key(&self.prefix, tenant, &hex),
                 fingerprint_key(&self.prefix, tenant, &hex),
+                tenant_index_key(&self.prefix, tenant),
             ];
-            let args = remove_args(Some(&raw), id, &[]);
+            let args = remove_args(Some(&raw), id, &[IndexOp::Remove.code()]);
             match self.run_script(REMOVE_DEVICE, keys.to_vec(), args).await? {
-                ScriptStatus::Ok => {
-                    let tenant_idx = tenant_index_key(&self.prefix, tenant);
-                    let _: () = self.client.srem(&tenant_idx, id).await?;
-                    return Ok(Applied::Removed);
-                }
+                ScriptStatus::Ok => return Ok(Applied::Removed),
                 ScriptStatus::Missing => return Ok(Applied::Missing),
                 ScriptStatus::Conflict => continue,
             }

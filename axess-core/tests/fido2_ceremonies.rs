@@ -8,6 +8,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_core::Clock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::assurance::{CredentialBinding, StepUp};
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::{
@@ -103,7 +104,7 @@ fn registration() -> RegisterPublicKeyCredential {
 /// A trust anchor holding one self-signed root.
 fn roots() -> AttestationCaList {
     let params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let der = params.self_signed(&key).unwrap().der().to_vec();
     let mut builder = AttestationCaListBuilder::new();
     builder
@@ -243,7 +244,7 @@ fn fixture(
         .with_clock(clock.clone())
         .with_fido2_options(options)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Fixture {
         service,
         provider,
@@ -579,7 +580,7 @@ async fn a_passkey_registration_asks_for_the_discoverable_credential_the_options
     let user = test_user("u1", "alice");
     let session = session_for(&user).await;
 
-    let (challenge, _) = f
+    let challenge = f
         .service
         .begin_fido2_registration(&user, &session)
         .await
@@ -595,7 +596,7 @@ async fn a_passkey_registration_asks_for_the_discoverable_credential_the_options
     assert!(matches!(stored(&f).await[0].key, Fido2Key::Passkey(_)));
 
     let security_key = Fido2Ceremony::SecurityKey(SecurityKeyVerification::Preferred);
-    let (challenge, _) = f
+    let challenge = f
         .service
         .begin_fido2_registration_with(&user, &session, &security_key)
         .await
@@ -615,7 +616,7 @@ async fn a_passkey_registration_leaves_storage_to_the_authenticator_by_default()
     );
     let user = test_user("u1", "alice");
     let session = session_for(&user).await;
-    let (challenge, _) = f
+    let challenge = f
         .service
         .begin_fido2_registration(&user, &session)
         .await

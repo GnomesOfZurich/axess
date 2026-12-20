@@ -4,12 +4,13 @@
 #
 # hardening.yml (the supply-chain gate, fuzzing and Miri) and mutants.yml
 # (the whole-workspace mutation sweep) run beside CI, and no workflow can
-# wait for another's run. Both run on a push to a release branch, which in
-# this project receives one squashed commit per release: the release
-# commit. The release workflow runs this script before publish, and it
-# refuses unless a run of each on that exact commit ended in success, or,
-# with --mutants-report-only (which the release workflow passes for now),
-# unless the Hardening run did.
+# wait for another's run. A release branch receives one squashed commit
+# per release, the release commit: Hardening runs on it through the release
+# pull request into main, or on the push to a patch line; Mutants on that
+# push or a dispatch. The release workflow runs this script before
+# publish, and it refuses unless a run of each on that exact commit ended
+# in success, or, with --mutants-report-only (which the release workflow
+# passes for now), unless the Hardening run did.
 #
 #   --tag TAG    (the release workflow) The release commit is the commit of
 #                a fetched origin/release/* branch, not on origin/main, whose
@@ -228,7 +229,7 @@ judge() {
     return
   done < <(jq -r --arg sha "$release" "(.workflow_runs |= map(select(.head_sha == \$sha))) | $RUNS" <<<"$answer")
   start="gh workflow run $2 --ref ${branch:-<the release branch whose head is $release>}${5:+ $5}"
-  halt "$rule" "$1: no run on $release that counts. Push the release commit to its release branch, or start one: $start"
+  halt "$rule" "$1: no run on $release that counts. Start one: $start"
 }
 
 judge Hardening hardening.yml yes required

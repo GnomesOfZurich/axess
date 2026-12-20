@@ -12,6 +12,7 @@ use super::super::*;
 use super::support::CustomClaims;
 use crate::testing::MockClock;
 use axess_clock::{SignedDuration, Timestamp};
+use axess_factors::jwt::policy::JwsPolicy;
 use axess_factors::jwt::verifier::JwtVerifier;
 use jsonwebtoken::Header;
 
@@ -70,7 +71,7 @@ async fn from_key_store_rsa_mint_roundtrips_through_verifier() {
         .with_clock(Arc::new(clock.clone()))
         .with_issuer("https://idp.local")
         .with_audience("https://api")
-        .with_algorithms(idp.verifier_algorithms().await);
+        .with_policy(JwsPolicy::new(idp.verifier_algorithms().await).expect("asymmetric"));
     let verified = verifier
         .verify::<CustomClaims>(&token)
         .await
@@ -102,7 +103,7 @@ async fn from_key_store_es256_mint_roundtrips_through_verifier() {
         .with_clock(Arc::new(clock.clone()))
         .with_audience("https://api")
         .allow_any_issuer()
-        .with_algorithms(idp.verifier_algorithms().await);
+        .with_policy(JwsPolicy::new(idp.verifier_algorithms().await).expect("asymmetric"));
     let verified = verifier
         .verify::<CustomClaims>(&token)
         .await

@@ -1,29 +1,19 @@
-//!  Phase 4: tests for the outbound mTLS client.
+//! Tests for the outbound mTLS client.
 //!
 //! Cert generation uses `rcgen` (dev-dep) so each test owns its
 //! cert/key material. End-to-end TLS handshake testing is out of
 //! scope: that's rustls's own test surface; here we exercise the
-//! construction API + error cases.
+//! construction API + error cases. No test installs a process
+//! provider: each configuration takes the one it is given.
 
 use super::*;
 use rcgen::{CertificateParams, KeyPair};
 
-/// Install a `CryptoProvider` exactly once for the whole test run.
-/// Without it, [`rustls::ClientConfig::builder`] panics. Using
-/// `aws_lc_rs` here matches axess-core's `oauth` feature path; tests
-/// don't drive the handshake so the choice is cosmetic.
-fn install_default_provider() {
-    use std::sync::Once;
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
-}
-
 fn self_signed_pem() -> (String, String) {
     let params = CertificateParams::new(vec!["axess-test.example".to_string()])
         .expect("CertificateParams::new");
-    let key_pair = KeyPair::generate().expect("KeyPair::generate");
+    let key_pair =
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("KeyPair::generate_for");
     let cert = params.self_signed(&key_pair).expect("self_signed");
     (cert.pem(), key_pair.serialize_pem())
 }
@@ -102,13 +92,12 @@ fn with_server_roots_pem_rejects_empty_bundle() {
 
 #[test]
 fn rustls_client_config_requires_server_roots() {
-    install_default_provider();
     let (cert_pem, key_pem) = self_signed_pem();
     let client = OutboundMtlsClient::new_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())
         .expect("parse client material");
 
     let err = client
-        .rustls_client_config()
+        .rustls_client_config(crate::tls::default_provider())
         .expect_err("missing server roots must reject");
     assert!(
         matches!(err, MtlsClientError::ClientConfig(_)),
@@ -118,7 +107,6 @@ fn rustls_client_config_requires_server_roots() {
 
 #[test]
 fn rustls_client_config_builds_with_cert_chain_and_roots() {
-    install_default_provider();
     let (cert_pem, key_pem) = self_signed_pem();
     let client = OutboundMtlsClient::new_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())
         .expect("parse client material")
@@ -127,13 +115,49 @@ fn rustls_client_config_builds_with_cert_chain_and_roots() {
 
     drop(
         client
-            .rustls_client_config()
+            .rustls_client_config(crate::tls::default_provider())
             .expect("ClientConfig must build with valid material + roots"),
     );
     // `ClientConfig` exposes very little for direct inspection; the
     // fact that `with_client_auth_cert` accepted the pair is the
     // contract we care about here (key matches cert, signature
-    // algorithm is supported by the installed CryptoProvider).
+    // algorithm is supported by the provider passed).
+}
+
+#[test]
+fn rustls_client_config_is_built_with_the_provider_it_is_given() {
+    let (cert_pem, key_pem) = self_signed_pem();
+    let client = OutboundMtlsClient::new_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())
+        .expect("parse client material")
+        .with_server_roots_pem(cert_pem.as_bytes())
+        .expect("roots parse");
+    let provider = crate::tls::default_provider();
+
+    let config = client
+        .rustls_client_config(Arc::clone(&provider))
+        .expect("a configuration");
+    assert!(Arc::ptr_eq(config.crypto_provider(), &provider));
+}
+
+#[test]
+fn a_provider_that_serves_no_tls_version_is_an_error_and_no_panic() {
+    let (cert_pem, key_pem) = self_signed_pem();
+    let client = OutboundMtlsClient::new_from_pem(cert_pem.as_bytes(), key_pem.as_bytes())
+        .expect("parse client material")
+        .with_server_roots_pem(cert_pem.as_bytes())
+        .expect("roots parse");
+    let no_suites = rustls::crypto::CryptoProvider {
+        cipher_suites: Vec::new(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+
+    let err = client
+        .rustls_client_config(Arc::new(no_suites))
+        .expect_err("a provider with no cipher suite builds nothing");
+    assert!(
+        matches!(err, MtlsClientError::ClientConfig(_)),
+        "expected ClientConfig, got {err:?}"
+    );
 }
 
 #[test]

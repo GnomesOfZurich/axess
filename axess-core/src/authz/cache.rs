@@ -11,7 +11,7 @@
 //! layer. They are themselves `RequestEntityProvider` implementations,
 //! so they compose: stack the in-process cache over a valkey-backed
 //! cache over your concrete provider, and the consumer
-//! (the `require_authz!` macro from `axess_macros`,
+//! (the `require_authz!` gates,
 //! [`AuthzStore`](super::session::AuthzStore)) sees a single provider
 //! whose `entities_for` is now multi-tier cached.
 //!
@@ -43,7 +43,14 @@
 //! | Decorator | Tier | Backing crate | Feature |
 //! |---|---|---|---|
 //! | [`EntityCache`] | in-process (per-pod) | `axess-cache` | always available |
-//! | [`ValkeyEntityCache`] | cluster (network) | [`fred`] | `valkey-cache` (opt-in; needs Valkey/Redis) |
+#![cfg_attr(
+    feature = "valkey-cache",
+    doc = "| [`ValkeyEntityCache`] | cluster (network) | [`fred`] | `valkey-cache` (opt-in; needs Valkey/Redis) |"
+)]
+#![cfg_attr(
+    not(feature = "valkey-cache"),
+    doc = "| `ValkeyEntityCache` | cluster (network) | [`fred`] | `valkey-cache` (opt-in; needs Valkey/Redis) |"
+)]
 //!
 //! Production deployments typically compose both: `EntityCache` over
 //! `ValkeyEntityCache` over the concrete provider. The in-process cache

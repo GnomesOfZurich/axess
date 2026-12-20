@@ -440,3 +440,240 @@ fn a_new_identifier_is_held_to_the_stricter_rule() {
     assert!(is_acceptable_identifier("admin "));
     assert!(is_acceptable_identifier("admin\u{00A0}"));
 }
+
+// ── The patterns the format helpers were written as ───────────────────
+//
+// `is_valid_email`, `is_valid_language_code`, `is_valid_url_format` and
+// `is_valid_name` were regular expressions. They are hand-written now, and
+// the patterns stay here, run by `regex`, as the oracle each one is held to
+// (`fuzz/fuzz_targets/validation_predicates.rs` holds them to it on
+// generated input). Where a helper answers otherwise, the difference is a
+// stated rule: an email address is ASCII, and a character a later Unicode
+// release than the oracle's assigns is judged by the later release.
+
+/// The four patterns, as they were written.
+const EMAIL_PATTERN: &str = r#"(?i)^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"#;
+const LANGUAGE_PATTERN: &str = r#"^[a-z]{2}(-[A-Z]{2})?$"#;
+const URL_PATTERN: &str = r#"^(https?://)([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+)(:[0-9]{1,5})?(/[^\s?#]*)?(\?[^\s#]*)?(\#[^\s]*)?$"#;
+const NAME_PATTERN: &str = r#"^[\p{L}\p{M}\p{N} ._''\-]{2,128}$"#;
+
+fn pattern(source: &str) -> regex::Regex {
+    regex::Regex::new(source).unwrap()
+}
+
+/// The answer each helper gave as a pattern, with the stated rules applied.
+struct Oracle {
+    email: regex::Regex,
+    language: regex::Regex,
+    url: regex::Regex,
+    name: regex::Regex,
+    /// A character no Unicode release up to the oracle's assigns.
+    unassigned: regex::Regex,
+}
+
+impl Oracle {
+    fn new() -> Self {
+        Self {
+            email: pattern(EMAIL_PATTERN),
+            language: pattern(LANGUAGE_PATTERN),
+            url: pattern(URL_PATTERN),
+            name: pattern(NAME_PATTERN),
+            unassigned: pattern(r"\p{Cn}"),
+        }
+    }
+
+    /// The pattern's case folding also matched `\u{17F}` (long s) and
+    /// `\u{212A}` (Kelvin sign) for `s` and `k`; an address is ASCII.
+    fn email(&self, s: &str) -> bool {
+        s.len() <= 254 && s.is_ascii() && self.email.is_match(s)
+    }
+
+    fn language(&self, s: &str) -> bool {
+        matches!(s.len(), 2 | 5) && self.language.is_match(s)
+    }
+
+    fn url(&self, s: &str) -> bool {
+        s.len() <= 2048 && self.url.is_match(s.trim())
+    }
+
+    /// `None` where the text holds a character the oracle's Unicode does
+    /// not assign: the helper judges it by its own, later, tables.
+    fn name(&self, s: &str) -> Option<bool> {
+        (!self.unassigned.is_match(s)).then(|| self.name.is_match(s))
+    }
+}
+
+/// Inputs at each edge of the four patterns: case folding, label lengths
+/// and ends, ports, whitespace of every kind, the end of the text, and
+/// names spelled with combining marks, in other scripts, and with symbols
+/// Unicode counts as alphabetic.
+fn seeded_corpus() -> Vec<String> {
+    let mut corpus: Vec<String> = [
+        "alice@example.com",
+        "Alice@Example.COM",
+        "a.b-c+d@sub.example.co",
+        "!#$%&'*+/=?^_`{|}~-@x",
+        "\u{17F}@example.com",
+        "alice@\u{212A}.example",
+        "alice@example.com\n",
+        "alice@example.com.",
+        "alice@.example.com",
+        "alice@-example.com",
+        "alice@example-.com",
+        "alice@exa_mple.com",
+        "alice@@example.com",
+        "@example.com",
+        "alice@",
+        "al ice@example.com",
+        "\u{e9}@example.com",
+        "en",
+        "en-US",
+        "EN",
+        "en-us",
+        "en_US",
+        "e\u{301}",
+        "en-U\u{301}",
+        "https://example.com",
+        "http://a.b",
+        "HTTPS://example.com",
+        "https://localhost",
+        "https://example.com:443/a?b=c#d",
+        "https://example.com:65535",
+        "https://example.com:123456",
+        "https://example.com:",
+        "https://example.com:8a",
+        "https://example.com/a b",
+        "https://example.com/a\u{3000}b",
+        "https://example.com/a\u{85}b",
+        "https://example.com/\u{a0}",
+        " https://example.com/ ",
+        "\u{2028}https://example.com\u{2029}",
+        "https://example.com?q#f?#",
+        "https://example.com#",
+        "https://example.com/a#b c",
+        "https://ex--ample.com",
+        "https://-example.com",
+        "https://example.com.",
+        "https://.example.com",
+        "https://exa mple.com",
+        "https://example.com@evil.example",
+        "https://example.com\\x",
+        "https://\u{e9}xample.com",
+        "Alice Liddell",
+        "Mc'Donald",
+        "Zo\u{eb} \u{c5}str\u{f6}m",
+        "Zoe\u{308} A\u{30a}stro\u{308}m",
+        "e\u{301}",
+        "\u{301}\u{301}",
+        "\u{20dd}\u{20dd}",
+        "\u{900}\u{903}",
+        "\u{915}\u{94d}\u{937}",
+        "\u{5d0}\u{5b8}",
+        "\u{4e2d}\u{6587}",
+        "\u{2160}\u{2161}",
+        "\u{bd}\u{bc}",
+        "\u{24b6}\u{24b7}",
+        "\u{1f130}\u{1f131}",
+        "\u{345}\u{345}",
+        "a\u{200d}b",
+        "a\tb",
+        "a\u{a0}b",
+        "ab\n",
+        "a<b>",
+        "a",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    corpus.push(format!("a@{}.com", "b".repeat(63)));
+    corpus.push(format!("a@{}.com", "b".repeat(64)));
+    corpus.push(format!("https://{}.com", "b".repeat(63)));
+    corpus.push(format!("https://{}.com", "b".repeat(64)));
+    corpus.push("n".repeat(128));
+    corpus.push("n".repeat(129));
+    corpus.push("\u{e9}".repeat(128));
+    corpus.push("e\u{301}".repeat(64));
+    corpus.push("e\u{301}".repeat(65));
+    corpus
+}
+
+#[test]
+fn each_format_helper_agrees_with_its_pattern_on_the_seeded_corpus() {
+    let oracle = Oracle::new();
+    for input in seeded_corpus() {
+        assert_eq!(
+            is_valid_email(&input),
+            oracle.email(&input),
+            "email {input:?}"
+        );
+        assert_eq!(
+            is_valid_language_code(&input),
+            oracle.language(&input),
+            "language {input:?}"
+        );
+        assert_eq!(
+            is_valid_url_format(&input),
+            oracle.url(&input),
+            "url {input:?}"
+        );
+        if let Some(expected) = oracle.name(&input) {
+            assert_eq!(is_valid_name(&input), expected, "name {input:?}");
+        }
+    }
+}
+
+/// Every character in the local part, in a domain label, and in a URL's
+/// path: the classes the email and URL patterns are built from.
+#[test]
+fn the_email_and_url_helpers_agree_with_their_patterns_on_every_character() {
+    let oracle = Oracle::new();
+    for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+        let local = format!("{c}@example.com");
+        assert_eq!(is_valid_email(&local), oracle.email(&local), "{local:?}");
+        let label = format!("a@x{c}y.example");
+        assert_eq!(is_valid_email(&label), oracle.email(&label), "{label:?}");
+        let path = format!("https://example.com/{c}");
+        assert_eq!(is_valid_url_format(&path), oracle.url(&path), "{path:?}");
+    }
+}
+
+/// Every character in a name: a letter, a mark or a number by general
+/// category, or one of the five punctuation characters, and nothing else.
+#[test]
+fn the_name_helper_agrees_with_its_pattern_on_every_assigned_character() {
+    let oracle = Oracle::new();
+    for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+        let name = format!("a{c}");
+        if let Some(expected) = oracle.name(&name) {
+            assert_eq!(
+                is_valid_name(&name),
+                expected,
+                "{c:?} U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
+}
+
+/// The email helper reads ASCII letters in either case and no other
+/// letters: the pattern's Unicode case folding also took the long s and
+/// the Kelvin sign for `s` and `k`.
+#[test]
+fn an_email_address_is_ascii_whatever_the_case_folding() {
+    assert!(is_valid_email("sk@example.com"));
+    assert!(is_valid_email("SK@EXAMPLE.COM"));
+    assert!(!is_valid_email("\u{17F}k@example.com"));
+    assert!(!is_valid_email("s\u{212A}@example.com"));
+    assert!(!is_valid_email("sk@\u{212A}.example"));
+}
+
+/// A name spelled with combining marks, as a decomposed (NFD) form spells
+/// an accented letter, is a name; a circled letter is a symbol.
+#[test]
+fn a_name_takes_combining_marks_and_refuses_circled_letters() {
+    assert!(is_valid_name("Zoe\u{308} A\u{30a}stro\u{308}m"));
+    assert!(is_valid_name("e\u{301}"));
+    assert!(is_valid_name("\u{915}\u{94d}\u{937}"));
+    assert!(!is_valid_name("\u{24b6}\u{24b7}"));
+    assert!(!is_valid_name("\u{1f130}\u{1f131}"));
+}

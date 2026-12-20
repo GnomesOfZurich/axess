@@ -109,10 +109,10 @@ case_ "a thumbprint by ThumbprintHash is refused" 1 "src/w.rs:1: ThumbprintHash"
   src/w.rs 'fn f() { let _ = jwk.thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256); }'
 case_ "a manifest that renames the crate is refused" 1 "x/Cargo.toml:2: jsonwebtoken under another name" -- \
   x/Cargo.toml '[dependencies]
-jwt = { package = "jsonwebtoken", version = "11.1.0" }'
+jwt = { package = "jsonwebtoken", version = "12.0.0" }'
 case_ "a manifest that names the crate passes" 0 "$OK" -- \
   x/Cargo.toml '[dependencies]
-jsonwebtoken = { version = "11.1.0", default-features = false }  # package = "jsonwebtoken"'
+jsonwebtoken = { version = "12.0.0", default-features = false }  # package = "jsonwebtoken"'
 
 # Comments and strings are not code.
 case_ "a comment and a string pass" 0 "$OK" -- \

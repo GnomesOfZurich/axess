@@ -4,6 +4,7 @@
 
 use axess::Clock;
 use axess::authn::{IdentityAuthnLog, TenantId, Throttle, ThrottleSubject, UserId};
+use axess::client_address::Ipv6Grouping;
 use axess_clock::Timestamp;
 use axess_clock::testing::Shift;
 use axess_example_sqlite::models::backend::{OurBackend, seed};
@@ -67,6 +68,7 @@ fn subject(tenant: &TenantId, user: &UserId, last: u8) -> ThrottleSubject {
         tenant,
         user,
         Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last))),
+        Ipv6Grouping::default(),
     )
 }
 
@@ -96,7 +98,12 @@ async fn a_failure_is_recorded_under_its_key_and_read_back() {
     );
     assert_eq!(
         backend
-            .throttle_state(&Throttle::default().subject(&tenant, &user, None))
+            .throttle_state(&Throttle::default().subject(
+                &tenant,
+                &user,
+                None,
+                Ipv6Grouping::default()
+            ))
             .await
             .unwrap(),
         None,

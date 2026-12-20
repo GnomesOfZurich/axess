@@ -1,10 +1,11 @@
-//! Bounded reads of HTTP response bodies from a remote party.
+//! Bounded reads of HTTP response bodies from a remote party (`http-body`
+//! feature, on with every feature that makes outbound requests).
 //!
 //! Every endpoint axess calls (token, userinfo, discovery, JWKS, cloud STS) is
 //! configured by the adopter but answers over the network, so a body is read
 //! in chunks and stops at a cap instead of being buffered whole. A success
 //! body is small JSON and gets a cap that refuses anything larger; an error
-//! body only feeds logs, so its first [`ERROR_BODY_BYTES`](crate::http_body::ERROR_BODY_BYTES) are kept and the
+//! body only feeds logs, so its first [`ERROR_BODY_BYTES`] are kept and the
 //! rest is never read.
 
 use std::fmt;

@@ -7,7 +7,9 @@ use axess::device_key::key_proof::testing::SoftwareKey;
 use axess::device_key::key_proof::{KeyProofShape, ProofTarget, browser_draft as draft};
 use axess_clock::testing::MockClock;
 use axess_example_sqlite::models::backend::{SEED_PASSWORD, seed};
-use axess_example_sqlite::web::app::{Serving, build_router_serving, factor_secret_cipher_on};
+use axess_example_sqlite::web::app::{
+    Serving, StartError, build_router_serving, factor_secret_cipher_on,
+};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
@@ -50,7 +52,7 @@ async fn app() -> axum::Router {
     seed(
         &clock,
         &pool,
-        &factor_secret_cipher_on(Arc::new(clock.clone())),
+        &factor_secret_cipher_on(Arc::new(clock.clone())).expect("cipher"),
     )
     .await
     .expect("seed");
@@ -58,7 +60,11 @@ async fn app() -> axum::Router {
         secure: true,
         origin: Some(ORIGIN.to_owned()),
     };
-    build_router_serving(pool, Arc::new(clock), serving).await.0
+    build_router_serving(pool, Arc::new(clock), serving)
+        .await
+        .expect("start")
+        .0
+        .into_test_router("127.0.0.1:50000".parse().unwrap())
 }
 
 /// Send a request with the browser's cookies and keep what the answer sets.
@@ -249,4 +255,32 @@ async fn the_offers_and_the_registrations_are_exported() {
         registered["axess_device_keys_registered_total"], 1,
         "{registered}"
     );
+}
+
+/// An `AXESS_ORIGIN` the device keys cannot be served at stops the start
+/// with the reason, as an error `main` prints, rather than a panic.
+#[tokio::test]
+async fn a_refused_origin_stops_the_start_with_an_error() {
+    let clock = MockClock::at_reference();
+    let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+        .expect("url")
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .expect("connect");
+    sqlx::migrate!().run(&pool).await.expect("migrations");
+    let serving = Serving {
+        secure: true,
+        origin: Some("app.example".to_owned()),
+    };
+
+    let started = build_router_serving(pool, Arc::new(clock), serving).await;
+
+    match started {
+        Err(StartError::DeviceKeys(reason)) => assert!(!reason.is_empty()),
+        Err(other) => panic!("stopped for another reason: {other}"),
+        Ok(_) => panic!("started with an origin that is not one"),
+    }
 }

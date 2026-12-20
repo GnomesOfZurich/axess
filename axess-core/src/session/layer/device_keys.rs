@@ -9,8 +9,8 @@
 //!    guest and the row is left alone. Under `Require`, a signed-in session
 //!    that is not bound and whose window has passed is ended, through the
 //!    layer's ending protocol.
-//! 2. The device resolver runs with what was proven
-//!    ([`KeyCheck`](crate::device_key::KeyCheck)).
+//! 2. The device resolver runs with what was proven, through the request's
+//!    [`ResolveContext::keys`](crate::device::ResolveContext::keys).
 //! 3. After the handler, [`bind_after_handler`] binds a session that is
 //!    inside its registration window on a request that proved its device by
 //!    key, and [`offer`] adds the registration offer when the session has
@@ -46,7 +46,7 @@ use super::signing::SigningKeyRing;
 use crate::authn::event::{AuthEventBuilder, AuthEventType};
 use crate::authn::ids::{DeviceId, TenantId, UserId};
 use crate::device_key::cookie::{self as key_cookie, KeyCookieKeys};
-use crate::device_key::erased::{ErasedDeviceKeys, Registration};
+use crate::device_key::erased::{ErasedDeviceKeys, HeldKeys, Registration};
 use crate::device_key::{
     DeviceKeyError, KeyBindingPolicy, KeyChallenge, KeyCheck, KeyProof, KeyProofShape,
     KeyThumbprint, ProvenKey, RequestHead, RequestProof, RequestProofSender, SessionKeyBinding,
@@ -64,6 +64,9 @@ const APP_CHALLENGE_HEADER: &str = "dpop-nonce";
 /// What the layer needs to enforce device keys, built once per service.
 pub(crate) struct KeyGate {
     keys: Arc<dyn ErasedDeviceKeys>,
+    /// Whether the layer's assembly mounts the key routes: only then is a
+    /// `POST` to either path marked for CSRF to let through.
+    marks_key_paths: bool,
     cookie_keys: KeyCookieKeys,
     clock: Arc<dyn Clock>,
     same_site: SameSite,
@@ -87,18 +90,19 @@ impl KeyGate {
     /// `None` when the policy is `Off`: the layer then does nothing about
     /// keys and serves bound rows as bearer sessions.
     pub(crate) fn new(
-        keys: Arc<dyn ErasedDeviceKeys>,
+        held: HeldKeys,
         ring: &SigningKeyRing,
         clock: Arc<dyn Clock>,
         same_site: SameSite,
         ending: LayerEnding,
     ) -> Option<Arc<Self>> {
-        if keys.config().policy() == KeyBindingPolicy::Off {
+        if held.service.config().policy() == KeyBindingPolicy::Off {
             return None;
         }
         Some(Arc::new(Self {
             cookie_keys: ring.device_key_cookie_keys(),
-            keys,
+            keys: held.service,
+            marks_key_paths: held.routes_mounted,
             clock,
             same_site,
             ending,
@@ -158,10 +162,18 @@ where
     let config = gate.keys.config();
     let now = gate.now();
     let grace = config.acceptance_grace();
+    // A binding made for another person than the one at the session's
+    // browser binds nothing: such a session is judged as an unbound one.
+    let binding = load.data.key_binding_in_force().copied();
+    // The bound device's cookie is read first, so cookies another page set
+    // beside it cannot push its proof out.
     let mut proven = key_cookie::read_proofs(
         &gate.cookie_keys,
         req.headers(),
         config.proof_cookie_name(),
+        binding
+            .as_ref()
+            .map(|binding| (&binding.tenant_id, &binding.device_id)),
         now,
         grace,
     );
@@ -186,9 +198,6 @@ where
     // The layer's own verdict, kept for the request: whether this request
     // proved the key the session is bound to. It does not depend on the
     // device resolver or on the device token being presented.
-    // A binding made for another person than the one at the session's
-    // browser binds nothing: such a session is judged as an unbound one.
-    let binding = load.data.key_binding_in_force().copied();
     load.data.key_proven =
         binding.is_some_and(|binding| proven.iter().any(|key| binding.is_met_by(key)));
     if binding.is_some() && !load.data.key_proven {
@@ -208,7 +217,7 @@ where
         load = end_unbound(gate, load, store, now, rng).await;
     }
 
-    if gate.is_key_path(req) {
+    if gate.marks_key_paths && gate.is_key_path(req) {
         req.extensions_mut().insert(SignedKeyRequest);
     }
     req.extensions_mut().insert(KeyCheck::new(proven));
@@ -547,8 +556,12 @@ pub(crate) async fn offer<B>(
         &device,
         expires,
     );
+    // A browser signs with the algorithm offered, and the browser shape
+    // takes one: `ES256`.
     let value = draft::registration_header_value(
-        axess_factors::key_proof::KEY_PROOF_ALG,
+        &axess_factors::key_proof::KeyProofShape::Browser
+            .algorithms()
+            .join(" "),
         config.registration_path(),
         &offer,
     );

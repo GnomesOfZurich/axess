@@ -2,10 +2,10 @@
 //! token: the back-channel logout token and the JARM authorization
 //! response. Both are checked the same way here: against the cached key set
 //! while it is within its maximum age, with `aud` the client id and `iss` the
-//! issuer, under the algorithm list the provider accepts.
+//! issuer, under the provider's JWS policy.
 
 use super::OAuthProviderConfig;
-use crate::jwt::validation::{ALLOWED_ALGORITHMS, JwtError, ValidationConfig, verify_jwt};
+use crate::jwt::validation::{JwtError, ValidationConfig, verify_jwt};
 use crate::oauth::types::OAuthError;
 use std::sync::{Arc, RwLock};
 
@@ -35,6 +35,9 @@ pub(super) fn jwt_error(e: JwtError) -> OAuthError {
         JwtError::KeyConstruction(msg) => {
             OAuthError::IdTokenValidation(format!("failed to build key from JWK: {msg}"))
         }
+        JwtError::WeakRsaKey { bits, min_bits } => OAuthError::IdTokenValidation(format!(
+            "the RSA key is {bits} bits, under the {min_bits}-bit minimum"
+        )),
         JwtError::VerificationFailed(msg) => {
             OAuthError::IdTokenValidation(format!("JWT signature verification failed: {msg}"))
         }
@@ -52,21 +55,11 @@ impl OAuthProviderConfig {
         })
     }
 
-    /// The JWS algorithms a token from the issuer may be signed with: the
-    /// provider's pinned list (FAPI, or `with_id_token_signing_algs`), or
-    /// the asymmetric defaults.
-    pub(super) fn allowed_algs(&self) -> &[jsonwebtoken::Algorithm] {
-        match &self.id_token_algs {
-            Some(algs) => algs.jwt.as_slice(),
-            None => ALLOWED_ALGORITHMS,
-        }
-    }
-
     /// Verify a JWT the issuer signed and return its payload: the signature
     /// under a key of the cached set, an `aud` naming the client, an `iss`
     /// equal to the issuer (so a token another issuer signed with a key this
     /// set holds is refused), the time claims under the provider's clock, and
-    /// an algorithm from [`allowed_algs`](Self::allowed_algs).
+    /// an algorithm and a key of [`jws_policy`](Self::jws_policy).
     pub(super) fn verify_issuer_jwt(&self, token: &str) -> Result<serde_json::Value, OAuthError> {
         let handle = self.cached_jwks()?;
         // Recover from a poisoned lock. The data may be stale, but
@@ -79,6 +72,6 @@ impl OAuthProviderConfig {
         let mut config = ValidationConfig::new();
         config.audience = Some(self.client_id.as_str().to_string());
         config.issuer = Some(self.metadata.issuer().as_str().to_string());
-        verify_jwt(token, &jwks, &config, self.allowed_algs(), &*self.clock).map_err(jwt_error)
+        verify_jwt(token, &jwks, &config, &self.jws_policy, &*self.clock).map_err(jwt_error)
     }
 }

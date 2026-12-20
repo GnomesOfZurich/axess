@@ -2,7 +2,7 @@ name: Mutants
 
 # Mutation testing. On a pull request it mutates only the lines the PR
 # touches (`--in-diff`) and fails on a survivor; on the weekly schedule and
-# on a push to a release branch it mutates the whole workspace in shards
+# on a push to a patch line it mutates the whole workspace in shards
 # and reports the kill rate per file. The shard size is to keep every shard
 # inside the job limit at a measured per-mutant cost; the size in force is
 # provisional, set to fit GitHub's matrix cap before that cost was measured
@@ -24,15 +24,18 @@ name: Mutants
 # service, on the lib tests named `valkey` with the ignored ones included.
 
 on:
-  # A push to a release branch is a release commit: those branches receive
-  # one squashed commit per release, and the release workflow reads the
-  # full sweep on that commit and reports its address and ending
+  # A push to a patch line is a release commit, and the release workflow
+  # reads the full sweep on that commit and reports its address and ending
   # (scripts/check-scheduled-runs.sh --mutants-report-only). It does not
   # wait for the sweep until a full sweep has passed at the shard size
   # scripts/mutants-sweep.sh plans; then the requirement returns. The sweep
-  # takes days (docs/production/release.md).
+  # takes days (docs/production/release.md). A push to release/next starts
+  # none: the release workflow does not wait for it, and its 16 shards
+  # would hold the runners the release pull request's checks need. The
+  # weekly sweep reads main, which holds the release once it is merged,
+  # and a dispatch with full_sweep sweeps release/next on demand.
   push:
-    branches: [release/next, 'release/*.x']
+    branches: ['release/*.x']
   # Pull requests into the working branches, where a change arrives one at a
   # time. A release pull request into main carries every change of the
   # release, already swept change by change here and whole by the weekly
@@ -45,7 +48,7 @@ on:
   workflow_dispatch:
     inputs:
       full_sweep:
-        description: 'Run the full sweep across all files (vs PR-diff only)'
+        description: 'Run the full sweep across all files (a dispatch without it has no pull request to diff and is refused)'
         required: false
         type: boolean
         default: false
@@ -61,9 +64,9 @@ env:
   # How many shards run at a time: the width of the sweep. A free
   # organisation has 20 concurrent jobs, and every job of every workflow of
   # the repository shares them, so each shard taken here is one the other
-  # workflows wait for. The sweep a push to a release branch starts is the
-  # one on the release commit, so it takes 16 and leaves 4 for the release
-  # pull request's CI and the Hardening runs on the release commit. The
+  # workflows wait for. The sweep a push to a patch line starts is the one
+  # on the release commit, so it takes 16 and leaves 4 for that commit's CI
+  # and Hardening runs. The
   # weekly sweep and a dispatched one take 10, half, so that pull-request
   # CI is not queued behind them for days. `scripts/mutants-sweep.sh width`
   # picks the value for the event; the plan job hands it to the shards.
@@ -94,7 +97,7 @@ jobs:
           # `--in-diff` needs the merge base to diff against.
           fetch-depth: 0
 
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
 
       - name: Prove the summary's refusals
         run: python3 scripts/mutants-summary.py --self-test
@@ -110,7 +113,7 @@ jobs:
       # tests: the baseline, the shards, their second runs and the live job.
       # This job only lists mutants, which runs no test tool.
       - name: Install cargo-mutants
-        run: cargo install cargo-mutants@27.0.0 --locked
+        run: cargo install cargo-mutants@27.1.0 --locked
 
       # The event, the input and the name of the base branch reach the script
       # as variables: a branch name pasted into the script would be read by
@@ -128,9 +131,19 @@ jobs:
             echo "mode=full" >> "$GITHUB_OUTPUT"
             : > plan/args
           else
+            # Only a pull request has a base branch; a dispatch without
+            # full_sweep has nothing to diff against. scripts/mutants-scope-tests.sh
+            # runs this step.
+            if [ -z "$BASE_REF" ]; then
+              echo "::error::a $EVENT run has no pull request to diff against; start the full sweep with: gh workflow run mutants.yml --ref <branch> -f full_sweep=true"
+              exit 1
+            fi
             echo "mode=in-diff" >> "$GITHUB_OUTPUT"
-            git fetch origin "$BASE_REF"
-            git diff "origin/$BASE_REF"...HEAD > plan/pr.diff
+            # The base is read by its full name: git reads origin/main as a
+            # tag or a local branch of that name first, and the checkout
+            # holds every tag.
+            git fetch origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+            git diff "refs/remotes/origin/$BASE_REF...HEAD" -- > plan/pr.diff
             wc -l plan/pr.diff
             echo "--in-diff plan/pr.diff" > plan/args
           fi
@@ -158,6 +171,7 @@ jobs:
             echo "::error::the full sweep listed no mutants: the cargo-mutants config selects nothing."
             exit 1
           fi
+          # shellcheck disable=SC2129
           echo "total=$total" >> "$GITHUB_OUTPUT"
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
           echo "matrix=$(python3 -c "import json; print(json.dumps(list(range($shards))))")" >> "$GITHUB_OUTPUT"
@@ -194,13 +208,13 @@ jobs:
       # libclang and the system SQLite header: every feature on switches
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutants
       # The version the shards install.
       - name: Install cargo-nextest
-        run: cargo install cargo-nextest@0.9.151 --locked
+        run: cargo install cargo-nextest@0.9.152 --locked
       # The test binaries, in a step of their own so that the free space is
       # read between the build and the run: nextest builds with this same
       # `cargo test --no-run`, which then has nothing left to build.
@@ -253,7 +267,7 @@ jobs:
       # libclang and the system SQLite header: every feature on switches
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutants
@@ -265,10 +279,10 @@ jobs:
           path: plan
       # The version the plan job installs.
       - name: Install cargo-mutants
-        run: cargo install cargo-mutants@27.0.0 --locked
+        run: cargo install cargo-mutants@27.1.0 --locked
       # The version the baseline job installs.
       - name: Install cargo-nextest
-        run: cargo install cargo-nextest@0.9.151 --locked
+        run: cargo install cargo-nextest@0.9.152 --locked
       # Each mutant is built and tested in the step below, in a copy of the
       # tree, so the floor is read before all of it (scripts/check-disk-floor.sh
       # says why): a build that fails for want of space reads as an
@@ -371,7 +385,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/disk-headroom
       - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutants
@@ -383,10 +397,10 @@ jobs:
           path: plan
       # The version the plan job installs.
       - name: Install cargo-mutants
-        run: cargo install cargo-mutants@27.0.0 --locked
+        run: cargo install cargo-mutants@27.1.0 --locked
       # The version the baseline job installs.
       - name: Install cargo-nextest
-        run: cargo install cargo-nextest@0.9.151 --locked
+        run: cargo install cargo-nextest@0.9.152 --locked
       - name: Room for shard ${{ matrix.shard }}, run again
         env:
           SHARD: ${{ matrix.shard }}
@@ -456,7 +470,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/disk-headroom
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutants
@@ -468,10 +482,10 @@ jobs:
           path: plan
       # The version the plan job installs.
       - name: Install cargo-mutants
-        run: cargo install cargo-mutants@27.0.0 --locked
+        run: cargo install cargo-mutants@27.1.0 --locked
       # The version the baseline job installs.
       - name: Install cargo-nextest
-        run: cargo install cargo-nextest@0.9.151 --locked
+        run: cargo install cargo-nextest@0.9.152 --locked
       - name: Room for the live-store mutants
         run: ./scripts/check-disk-floor.sh "cargo-mutants live Valkey, before the mutants" 20
       - name: Run the live-store mutants
@@ -540,6 +554,9 @@ jobs:
           # The live-store job runs when its modules have mutants in scope
           # and is skipped when they have none. Any other end is a part of
           # the sweep that was not measured, or one with a survivor.
+          # LIVE comes from the step's env; ShellCheck takes it for a
+          # misspelling of the script's own live.
+          # shellcheck disable=SC2153
           live="$LIVE"
           if [ "$LIVE_TOTAL" = "0" ] && [ "$live" = "skipped" ]; then
             live=success
@@ -552,6 +569,7 @@ jobs:
             echo "No mutants in the diff outside the live-store modules; nothing more to measure."
             exit 0
           fi
+          # shellcheck disable=SC2153
           baseline="$BASELINE"
           if [ "$MODE" = "in-diff" ] && [ "$baseline" = "skipped" ]; then
             baseline=success

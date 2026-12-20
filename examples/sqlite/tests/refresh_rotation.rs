@@ -247,7 +247,6 @@ mod compromise_revokes_the_familys_devices {
                 user_id: &user,
                 tenant_id: &tenant,
                 device_info: None,
-                family_id: None,
                 device_id: Some(device),
             },
             &config,
@@ -258,12 +257,12 @@ mod compromise_revokes_the_familys_devices {
         .await
         .expect("issued");
         Refresh::any_tenant(&v1, |_| async { true })
-            .without_device_check()
+            .without_device_or_key_check()
             .run(store, &config, &SystemRng, now)
             .await
             .expect("first refresh rotates");
         let reuse = Refresh::any_tenant(&v1, |_| async { true })
-            .without_device_check()
+            .without_device_or_key_check()
             .run(store, &config, &SystemRng, now)
             .await;
         assert!(

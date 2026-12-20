@@ -1,4 +1,4 @@
-//! A session the validator middleware finds revoked is ended through the
+//! A session the live gate's validator finds revoked is ended through the
 //! ending protocol: claimed, recorded once, removed, and the 401 replaces
 //! the cookie.
 
@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 
 /// Under a layer built without a registry, with a validator that has one:
 /// the session's entry is removed, and its next request through
-/// `require_valid_session` is refused and ended with one record.
+/// `AuthGate::live` is refused and ended with one record.
 #[tokio::test]
 async fn the_validators_ending_is_recorded_under_a_layer_without_a_registry() {
     let w = World::with(Options {
@@ -27,7 +27,7 @@ async fn the_validators_ending_is_recorded_under_a_layer_without_a_registry() {
     assert_eq!(b.status, Some(StatusCode::UNAUTHORIZED));
     assert_eq!(w.ends.reasons(), vec!["session_not_registered"]);
     let (ended, row) = &w.ends.told()[0];
-    assert_eq!(ended.session_id, key);
+    assert_eq!(ended.session_key, key);
     assert!(
         row.as_ref().and_then(|row| row.ending).is_some(),
         "the row is claimed before the sink is told"

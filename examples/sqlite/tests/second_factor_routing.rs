@@ -38,7 +38,8 @@ async fn app_with_a_three_step_method() -> (axum::Router, String) {
         &pool,
         &axess_example_sqlite::web::app::factor_secret_cipher_on(std::sync::Arc::new(
             clock.clone(),
-        )),
+        ))
+        .expect("cipher"),
     )
     .await
     .expect("seed");
@@ -53,7 +54,9 @@ async fn app_with_a_three_step_method() -> (axum::Router, String) {
     (
         build_router_on(pool, std::sync::Arc::new(clock.clone()))
             .await
-            .0,
+            .expect("start")
+            .0
+            .into_test_router("127.0.0.1:50000".parse().unwrap()),
         secret,
     )
 }

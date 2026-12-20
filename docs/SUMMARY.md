@@ -6,6 +6,7 @@
 
 - [Architecture at a glance](intro/architecture.md)
 - [Getting started](intro/getting-started.md)
+- [The stack](intro/stack.md)
 
 # Part II: Authentication
 
@@ -14,7 +15,7 @@
 - [Scope hierarchy](authentication/scope.md)
 - [Refresh tokens and session continuity](authentication/refresh-tokens.md)
 - [Live provider reload](authentication/live-provider-reload.md)
-- [Impersonation standing, tenant egress and candidate expiry](authentication/account-and-egress-hardening.md)
+- [Impersonation standing, tenant egress and unverified signups](authentication/account-and-egress-hardening.md)
 
 # Part III: Authn protocols and verifiers
 
@@ -77,6 +78,7 @@
 - [Behind an mTLS terminator](production/mtls.md)
 - [Operations runbook](production/operations.md)
 - [Migration guide](production/migrating.md)
+  - [0.20.0 to 0.21.0](production/migrating/0.20.0-to-0.21.0.md)
   - [0.19.0 to 0.20.0](production/migrating/0.19.0-to-0.20.0.md)
   - [0.18.0 to 0.19.0](production/migrating/0.18.0-to-0.19.0.md)
   - [0.17.0 to 0.18.0](production/migrating/0.17.0-to-0.18.0.md)
@@ -102,9 +104,9 @@
 - [Contributing](project/contributing.md)
 - [Mutation testing](project/mutation-testing.md)
 - [Publishing runbook](project/publishing.md)
-- [Dependency plan](project/dependencies/README.md)
+- [Dependencies](project/dependencies/README.md)
   - [RSA signing paths](project/dependencies/rsa-signing-paths.md)
   - [One JOSE verification core](project/dependencies/jose-core.md)
-  - [One RustCrypto major](project/dependencies/rustcrypto-major.md)
+  - [The RustCrypto stack](project/dependencies/rustcrypto-major.md)
   - [Stored session formats](project/dependencies/stored-format.md)
-  - [Regex validators](project/dependencies/regex-validators.md)
+  - [Hand-written validators](project/dependencies/regex-validators.md)

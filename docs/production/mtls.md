@@ -1,211 +1,228 @@
 # Behind an mTLS terminator
 
-Mutual TLS authenticates the client to the server at the transport
-layer, before your handler sees the request. The client presents
-an X.509 certificate during the TLS handshake, the server validates
-the certificate against a trust anchor, and the resulting connection
-carries a known identity. For service-to-service traffic between
-parties that own both sides of the connection, mTLS is the strongest
-practical authentication: there is no credential to phish, no token
-to leak, no replay window after the handshake.
+Mutual TLS authenticates the client at the transport layer. The client
+presents an X.509 certificate in the TLS handshake, and the server
+validates it against a trust anchor. There is no credential to phish, no
+token to leak and no replay window after the handshake.
 
-A certificate identifies a machine. What you do with that depends on
-whether a machine is the whole answer.
+A certificate identifies a machine. Where the caller is a service, that
+is the whole answer: [Inbound: mTLS-SVID](../workload-identity/mtls-svid.md)
+covers it, with `MtlsResolver` turning a SPIFFE URI in the leaf into a
+`Principal::Workload`.
 
-Where the caller is a service, it is. *Inbound: mTLS-SVID* covers that
-case: `MtlsResolver` reads a SPIFFE URI from the validated leaf and
-produces a `Principal::Workload`, so the certificate is the subject.
-
-Where the caller is a person at a kiosk or an internal admin host, the
-certificate says which machine and nothing about who is using it. This
-chapter is that case: where the certificate reaches your process from,
-how to gate on it, and what it leaves for the factor flow behind the
-gate to establish.
+This chapter covers a person at a kiosk or an internal admin host. The
+certificate names the machine, not the user. It shows where the
+certificate reaches the process from, how to gate on it, and what the
+factor flow behind the gate must still establish.
 
 The feature flag is `mtls` (off by default), enabled with
 `features = ["mtls"]` on the `axess` facade.
 
 ## Where the certificate comes from
 
-Axess does not handle the TLS handshake. Axum sits behind a TLS
-terminator (rustls in process, or nginx, HAProxy, AWS NLB, or
-Cloudflare in front), and the certificate validation happens at the
-terminator. The validated certificate reaches your process with the
-request, and your own middleware reads it; on the path this chapter
-describes, axess extracts no identity from it.
+axess does not handle the TLS handshake. A TLS terminator validates the
+certificate: rustls in process, or nginx, HAProxy, AWS NLB or Cloudflare
+in front. The edge of the stack takes the validated chain from one of
+two sources:
 
-The extraction is a Tower middleware the adopter wires in. It reads
-the certificate from wherever the terminator put it:
-
-- For rustls in process, the application reads the chain the
-  handshake recorded (`ServerConnection::peer_certificates()` under
-  tokio-rustls, or an equivalent connector callback).
-- For nginx, the certificate is passed through as the
-  `X-SSL-Client-Cert` header (the exact header is the deployment's
-  choice).
-- For HAProxy, the convention is `X-Client-Cert` or similar.
-- For AWS NLB with TLS passthrough, rustls handles the validation;
-  for AWS ALB with mTLS, the certificate is in
-  `X-Amzn-Mtls-Clientcert`.
-
-The middleware checks that the certificate came from a trusted source:
-the certificate is present, the header arrived only from the trusted
-terminator, and clients cannot inject the header directly. It then wraps
-the certificate chain in a `PeerCertChain` and inserts it into the Axum
-request extensions:
+- **TLS in process**: `Edge::with_peer::<YourPeer>(proxies).peer_certificates()`.
+  Your connect-info type is filled from the acceptor, reading the chain
+  the handshake recorded (`ServerConnection::peer_certificates()` under
+  tokio-rustls), and implements `Peer`, `IpPeer` and `CertifiedPeer`.
+- **A terminator in front**: `Edge::new(proxies).supplied_certificates(f)`.
+  `f` receives the request's headers and its peer, and parses the header
+  the terminator writes: nginx's `X-SSL-Client-Cert` (the exact header is
+  the deployment's choice), HAProxy's `X-Client-Cert` or similar, an AWS
+  ALB's `X-Amzn-Mtls-Clientcert`. For AWS NLB with TLS passthrough,
+  rustls handles the validation in process.
 
 ```rust,ignore
-use axess::federation::mtls::PeerCertChain;
+use axess::client_address::TrustedProxies;
+use axess::federation::mtls::CertificateDer;
+use axess::{AuthStack, Edge};
+use axum::http::HeaderMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-async fn mtls_middleware(
-    mut req: Request,
-    next: Next,
-) -> Response {
-    // `new` takes the chain leaf first, as the client presented it.
-    // Cloning a `PeerCertChain` is cheap; it holds an `Arc<[..]>`.
-    if let Some(chain) = extract_cert_from_terminator(&req) {
-        req.extensions_mut().insert(PeerCertChain::new(chain));
+const TERMINATOR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+
+/// The chain the terminator passed, leaf first, read only from the
+/// terminator itself.
+fn from_terminator(headers: &HeaderMap, peer: &SocketAddr) -> Option<Vec<CertificateDer<'static>>> {
+    if peer.ip() != TERMINATOR {
+        return None;
     }
-    next.run(req).await
+    parse_terminator_header(headers.get("x-ssl-client-cert")?)
 }
+
+let proxies = TrustedProxies::new([TERMINATOR]);
+let edge = Edge::new(proxies).supplied_certificates(from_terminator);
+let stack = AuthStack::new(app_state, edge);
 ```
 
-The trusted-terminator check is the critical step. If the
-deployment accepts the certificate header from anywhere, an
-attacker who can reach your service directly (bypassing the
-terminator) can spoof any identity by setting the header
-themselves. The defence is to listen only on a socket the terminator owns, or to
-gate the extraction on a token the terminator injects alongside the
-certificate.
+**Security:** `f` must accept the header only from the terminator's
+peer. An `f` that reads it from any peer lets a caller who reaches the
+service directly present any certificate. The terminator must also
+overwrite any such header a client sends, as nginx's
+`proxy_set_header X-SSL-Client-Cert $ssl_client_escaped_cert;` does.
+
+### Which ways of serving reach `peer_certificates()`
+
+A `CertifiedPeer` can be filled only where the connect-info value is
+built from the TLS session:
+
+- `axum::serve` over a `Listener` of yours whose `Io` is the TLS stream,
+  with a connect-info type implementing axum's
+  `Connected<IncomingStream<'_, YourListener>>` that reads the session
+  through `IncomingStream::io()`, the TLS stream's server connection and
+  its `peer_certificates()`;
+- any accept loop that builds the connect-info value from the session
+  and calls the make service with it: `served.into_make_service()` needs
+  only that the type implements axum's `Connected` for what the loop
+  hands it.
+
+A server that hands the make service only an address, or a plain
+`TcpListener` behind a terminator, cannot fill one. Use
+`supplied_certificates(f)` there.
+
+### What `f` sees
+
+The edge does not call `f`. The first reader of a request's chain (a gate
+or handler taking `PeerCertificates` or `Option<PeerCertificates>`) calls
+it and keeps the chain for later readers of the same request. A request
+that reads no chain never pays for the parse. `f` sees the request head
+as that first reader does: after every layer between the edge and the
+reader.
+
+A layer that strips the terminator's header belongs inside the first
+reader on each route: on the routes, inside a gate that takes
+`PeerCertificates`. Placed in the edge slot, on `Served`, or around
+routes whose handlers are the first readers, it leaves every reader
+without a chain: `PeerCertificates` answers 401 and
+`Option<PeerCertificates>` reads `None`. The strip fails closed.
+
+### The client address behind the same terminator
+
+The terminator is also the proxy the edge's address walk trusts, so it
+must label the client. nginx sets `X-Forwarded-For` with:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+or overwrites `X-Real-IP`, which the edge reads only when built from
+`TrustedProxies::private_transport().proxy_overwrites_real_ip()` (or an
+address set with `proxy_overwrites_real_ip()`):
+
+```nginx
+proxy_set_header X-Real-IP $remote_addr;
+```
+
+On a Unix socket (`Edge::unix(..)`) a request that carries neither is
+refused with 400 before any handler runs. The first such refusal logs
+one error naming both lines.
 
 ## The trust anchor
 
-The TLS terminator validates the certificate against a trust anchor:
-a set of CA certificates it considers authoritative. A client certificate is accepted only if it chains
-back to one of those CAs.
+The terminator accepts a client certificate only if it chains to a CA
+in its trust anchor:
 
-For service-to-service mTLS within an organisation, the trust
-anchor is typically the organisation's own internal CA: it issues
-certificates to known clients, the terminator trusts it, and only
-certificates the organisation has signed are accepted.
-
-For broader deployments (a partner integration where the partner
-runs their own CA), the trust anchor is the partner's CA or a
-short list of CAs, and the validation accepts clients signed by
-any of them.
-
-For consumer-facing deployments where clients might use any
-certificate, mTLS is the wrong factor. Use OAuth or another flow
-where the client does not need to provision a certificate.
+- within one organisation, the organisation's internal CA;
+- for a partner integration, the partner's CA or a short list of CAs;
+- for consumer-facing deployments, mTLS is the wrong factor. Use OAuth
+  or another flow that needs no client certificate.
 
 ## The gate
 
-The certificate identifies the machine and the factor flow identifies
-the person. Run them as two separate things: a gate in front, an
-ordinary method behind.
+The certificate identifies the machine; the factor flow identifies the
+person. Run them separately: a gate in front, an ordinary login method
+behind.
 
-The gate is your middleware, not an axess type. It reads the
-`PeerCertChain` the extraction layer inserted, decides whether this
-certificate may reach the login routes at all, and rejects the request
-before any handler sees it:
+The gate is a function attached with `.gate(..)`. It takes
+`Option<PeerCertificates>`, which reads `None` when no chain was
+presented, and decides whether the certificate may reach the login
+routes. This one answers the same 403 with no certificate as with a
+refused one:
 
 ```rust,ignore
-use axess::federation::mtls::PeerCertChain;
+use axess::federation::mtls::PeerCertificates;
+use axess::gate_fn;
+use axess::prelude::*;
 
-async fn require_org_certificate(req: Request, next: Next) -> Response {
-    let Some(chain) = req.extensions().get::<PeerCertChain>() else {
+async fn require_org_certificate(
+    certificates: Option<PeerCertificates>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(certificates) = certificates else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let Some(leaf) = chain.leaf() else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
+    let chain = certificates.chain();
     // Your policy: which CA, which CN or SAN, which expiry window.
-    if !issued_by_org_ca(leaf) {
+    if !issued_by_org_ca(&chain[0]) {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await
 }
+
+let login_routes = login_routes.gate(gate_fn(require_org_certificate));
 ```
 
-Behind that gate, the user authenticates with whatever method the tenant
-configures: password plus TOTP, a passkey, an OAuth provider. Only a
-provisioned machine reaches the login page, and only the right person
-finishes, which is the pairing a high-assurance admin interface wants.
+A reader of the chain compiles only under an edge with a certificate
+source. On any other edge `PeerCertificates` is no extractor, so a gate
+that could never see a chain does not build.
 
-Two consequences follow from the split. The certificate is not part of
-the authentication, so no audit row mentions it: record the gate's
-decision yourself if you need evidence that a particular machine was
-used. And the session is not bound to the certificate, so one issued
-behind the gate lasts until it expires, whatever becomes of the
-certificate. Pair short session lifetimes with short-lived certificates
-where that matters.
+Behind the gate the user signs in with the tenant's method: password and
+TOTP, a passkey or an OAuth provider.
+
+The certificate is not part of the authentication:
+
+- no audit row mentions it. Record the gate's decision yourself if you
+  need evidence of the machine;
+- the session is not bound to it. A session issued behind the gate lasts
+  until it expires, whatever happens to the certificate. Pair short
+  session lifetimes with short-lived certificates where that matters.
 
 ## Threat model
 
-mTLS is robust against the standard authentication attacks:
-credential reuse, credential stuffing, password phishing, replay.
-The certificate is hard to steal without compromising the device
-that holds the private key, and a compromised private key is no
-easier to use than a compromised password (both require some
-attacker action and both can be revoked).
+mTLS resists credential reuse, credential stuffing, password phishing
+and replay. It is weak against three attacks:
 
-It is weak against three specific attacks.
-
-**Private-key theft from a compromised device.** An
-attacker with full filesystem access to a client can copy the
-private key, install it on their own machine, and use the
-certificate. The defence is to store the private key on hardware
-the operating system protects (a TPM, a hardware security module,
-a smartcard) rather than in a file. Hardware-backed keys cannot
-be exported and survive even a full filesystem compromise.
-
-**CA compromise.** An attacker who can issue
-certificates from a CA you trust can authenticate as
-anyone. The defence is operational: keep the issuing CA offline,
-use short-lived certificates so revocation is automatic, and
-monitor the CA's audit log. For service-to-service mTLS, a SPIFFE
-control plane handles this with rotating, short-lived certificates
-backed by an attested root.
-
-**Missing revocation.** When a certificate is revoked
-(employee leaves, machine is lost), you need to know.
-The TLS terminator checks revocation through OCSP (the Online
-Certificate Status Protocol, which asks the issuer about one
-certificate), a CRL (a certificate revocation list, which the issuer
-publishes in bulk), or a short-lived-certificate strategy that lets
-revocation happen by expiry. Without a check, a revoked certificate
-keeps working. The defence is to enable revocation checking at the
-terminator and monitor the revocation lifecycle.
+- **Private-key theft from a compromised device.** An attacker with
+  filesystem access copies the key. Keep it in hardware that does not
+  export it: a TPM, an HSM or a smartcard.
+- **CA compromise.** An attacker who can issue from a trusted CA can
+  authenticate as anyone. Keep the issuing CA offline, use short-lived
+  certificates and monitor the CA's audit log. For service-to-service
+  traffic, a SPIFFE control plane rotates short-lived certificates from
+  an attested root.
+- **Missing revocation.** Without a check, a revoked certificate keeps
+  working. Enable revocation checking at the terminator: OCSP (asks the
+  issuer about one certificate), a CRL (the issuer's published list), or
+  certificates short-lived enough to expire instead.
 
 ## Troubleshooting
 
-If the middleware never sees a certificate, the most likely cause
-is that the TLS terminator is not requiring client certificates.
-Some terminators require explicit configuration to request the
-client certificate at handshake time; others accept the handshake
-without a certificate and silently let the request through. Check
-the terminator's configuration.
+**Every reader answers 401, or the gate answers 403 to every
+request.** The terminator is probably not requiring client certificates;
+some accept a handshake without one and pass the request on. Behind a
+terminator, check also that `f` reads the header the terminator writes
+and the peer it writes from, and that no header-stripping layer runs
+before the first reader.
 
-If certificates are present but your gate's policy matches none of
-them, the certificate may carry its name in a SAN (a DNS name or a
-URI) rather than in the CN, or the reverse. Inspect the
-certificate (`openssl x509 -in cert.pem -text`) to see what fields
-are present, and match the gate's policy on the field the
-certificate carries.
+**Certificates arrive but the gate matches none.** The name may be in a
+SAN (DNS name or URI) rather than the CN, or the reverse. Inspect the
+certificate (`openssl x509 -in cert.pem -text`) and match on the field
+it carries.
 
-If the terminator accepts a certificate the application does not
-expect, its trust store may include a CA the deployment did not
-intend to trust. Check the
-terminator's CA-bundle configuration and remove anything that
-should not be there. Use a dedicated trust store for client
-certificates rather than reusing the server's general CA bundle.
+**The terminator accepts an unexpected certificate.** Its trust store
+holds a CA the deployment did not mean to trust. Use a dedicated trust
+store for client certificates, not the server's general CA bundle.
 
 ## Further reading
 
-*Workload identity overview* covers the workload-side use of mTLS,
-where the certificate identifies a service rather than a human.
-*Inbound: mTLS-SVID* covers the SPIFFE X.509-SVID profile that is
-the standard shape for service-to-service mTLS today. *Security
-posture* covers the production crypto requirements that apply to
-mTLS deployments, including FIPS-routing notes for regulated
-contexts.
+- [Workload identity](../workload-identity/README.md): mTLS where the
+  certificate identifies a service.
+- [Inbound: mTLS-SVID](../workload-identity/mtls-svid.md): the SPIFFE
+  X.509-SVID profile.
+- [Security posture](security-posture.md): production crypto
+  requirements, including FIPS notes.

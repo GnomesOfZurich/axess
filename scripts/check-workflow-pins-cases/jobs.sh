@@ -1,7 +1,7 @@
 # shellcheck shell=bash disable=SC2016,SC2154
 # Cases for scripts/check-workflow-pins.sh: no job that names a secret, may
 # ask for an OIDC token or holds a token that can write installs a tool, and
-# a workflow that publishes builds with an exact toolchain. Sourced by
+# a job that publishes builds with an exact toolchain. Sourced by
 # scripts/check-workflow-pins-tests.sh.
 
 SECRET_MESSAGE="a job that names a secret installs a tool on the same runner"
@@ -472,174 +472,253 @@ case_ "the OIDC permission in a YAML comment arms nothing" 0 "OK: every action" 
     steps:
       - run: cargo install cargo-audit@0.22.2 --locked"
 
-# In a workflow with a job that names a secret or may ask for an OIDC
-# token, every toolchain is an exact release.
+# In a job that names a secret or may ask for an OIDC token, and in every
+# job it needs, every toolchain is an exact release, or the output of a job
+# it needs that resolved one. A job beside it that it does not need builds
+# with any channel.
 TOOLCHAIN_MESSAGE="a toolchain that is not an exact version"
 toolchain_case() { # toolchain_case NAME EXPECTED_EXIT FRAGMENT TOOLCHAIN [PUBLISH_ENV]
   case_ "$1" "$2" "$3" t.yml "jobs:
-  package:
+  publish:
     steps:
       - uses: dtolnay/rust-toolchain@$SHA # master
         with:
           toolchain: $4
-      - run: cargo package --locked
-  publish:
-    steps:
       - env:
           TOKEN: \${{ ${5:-secrets.TOKEN} }}
         run: cargo publish --locked"
 }
-toolchain_case "a floating toolchain beside a publish is refused" 1 "line 6: $TOOLCHAIN_MESSAGE (stable)" stable
-toolchain_case "a two-part toolchain beside a publish is refused" 1 "line 6: $TOOLCHAIN_MESSAGE (1.98)" 1.98
-toolchain_case "an exact toolchain beside a publish passes" 0 "OK: every action" 1.98.0
-toolchain_case "a dated nightly beside a publish passes" 0 "OK: every action" nightly-2026-01-01
-toolchain_case "a floating toolchain in a workflow that holds no secret passes" 0 "OK: every action" stable github.ref
-case_ "a rust-toolchain step that names no toolchain beside a publish is refused" 1 "$TOOLCHAIN_MESSAGE (none named)" t.yml "jobs:
+toolchain_case "a floating toolchain in a publish is refused" 1 "line 6: $TOOLCHAIN_MESSAGE (stable) in job publish" stable
+toolchain_case "a two-part toolchain in a publish is refused" 1 "line 6: $TOOLCHAIN_MESSAGE (1.98)" 1.98
+toolchain_case "an exact toolchain in a publish passes" 0 "OK: every action" 1.98.0
+toolchain_case "a dated nightly in a publish passes" 0 "OK: every action" nightly-2026-01-01
+toolchain_case "a floating toolchain in a job that holds no secret passes" 0 "OK: every action" stable github.ref
+toolchain_case "a release from the event in a publish is refused" 1 "line 6: $TOOLCHAIN_MESSAGE (\${{ github.event.inputs.release }})" '${{ github.event.inputs.release }}'
+case_ "a floating toolchain in a job a publish needs is refused" 1 "line 6: $TOOLCHAIN_MESSAGE (stable) in job package, which job publish needs, a job that holds a secret or an OIDC permission" t.yml "jobs:
   package:
     steps:
       - uses: dtolnay/rust-toolchain@$SHA # master
+        with:
+          toolchain: stable
+      - run: cargo package --locked
+  publish:
+    needs: [package]
+    steps:
+      - env:
+          TOKEN: \${{ secrets.TOKEN }}
+        run: cargo publish --locked"
+case_ "a floating toolchain in a job beside a publish passes" 0 "OK: every action" t.yml "jobs:
+  package:
+    steps:
+      - uses: dtolnay/rust-toolchain@$SHA # master
+        with:
+          toolchain: stable
+      - run: cargo package --locked
   publish:
     steps:
       - env:
           TOKEN: \${{ secrets.TOKEN }}
+        run: cargo publish --locked"
+RESOLVE_JOB="  toolchain:
+    outputs:
+      release: \${{ steps.resolve.outputs.release }}
+    steps:
+      - id: resolve
+        run: |
+          release=\$(rustc --version | cut -d ' ' -f 2)
+          [[ \"\$release\" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          echo \"release=\$release\" >> \"\$GITHUB_OUTPUT\""
+case_ "the release a job it needs resolved passes in a publish" 0 "OK: every action" t.yml "jobs:
+$RESOLVE_JOB
+  publish:
+    needs: [toolchain]
+    env:
+      RUSTUP_TOOLCHAIN: \${{ needs.toolchain.outputs.release }}
+    steps:
+      - uses: dtolnay/rust-toolchain@$SHA # master
+        with:
+          toolchain: \${{ needs.toolchain.outputs.release }}
+      - env:
+          TOKEN: \${{ secrets.TOKEN }}
+        run: cargo publish --locked"
+case_ "a release a job it needs writes with no test is refused in a publish" 1 "line 13: a toolchain from job toolchain (\${{ needs.toolchain.outputs.release }}) in job publish, which holds a secret or an OIDC permission, that is not the output of a run step of job toolchain whose script tests it as a release" t.yml "jobs:
+  toolchain:
+    outputs:
+      release: \${{ steps.resolve.outputs.release }}
+    steps:
+      - id: resolve
+        run: echo \"release=stable\" >> \"\$GITHUB_OUTPUT\"
+  publish:
+    needs: [toolchain]
+    steps:
+      - uses: dtolnay/rust-toolchain@$SHA # master
+        with:
+          toolchain: \${{ needs.toolchain.outputs.release }}
+      - env:
+          TOKEN: \${{ secrets.TOKEN }}
         run: echo done"
-case_ "a floating toolchain selector beside a publish is refused" 1 "line 5: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
-  package:
+case_ "the output of a job a publish does not need is refused" 1 "line 12: $TOOLCHAIN_MESSAGE (\${{ needs.toolchain.outputs.release }})" t.yml "jobs:
+  toolchain:
+    outputs:
+      release: \${{ steps.resolve.outputs.release }}
+    steps:
+      - id: resolve
+        run: rustc --version
+  publish:
+    steps:
+      - uses: dtolnay/rust-toolchain@$SHA # master
+        with:
+          toolchain: \${{ needs.toolchain.outputs.release }}
+      - env:
+          TOKEN: \${{ secrets.TOKEN }}
+        run: cargo publish --locked"
+case_ "a rust-toolchain step that names no toolchain in a publish is refused" 1 "$TOOLCHAIN_MESSAGE (none named)" t.yml "jobs:
+  publish:
+    steps:
+      - uses: dtolnay/rust-toolchain@$SHA # master
+      - env:
+          TOKEN: \${{ secrets.TOKEN }}
+        run: echo done"
+case_ "a floating toolchain selector in a publish is refused" 1 "line 5: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
+  publish:
     steps:
       - run: |
           cargo +stable package --locked
-  publish:
-    steps:
       - env:
           TOKEN: \${{ secrets.TOKEN }}
         run: echo done"
 for command in 'rustup toolchain install stable' 'rustup install beta' 'rustup default stable' 'rustup override set nightly' 'rustup run stable cargo build'; do
-  case_ "the toolchain of $command beside a publish is refused" 1 "line 5: $TOOLCHAIN_MESSAGE" t.yml "jobs:
-  package:
+  case_ "the toolchain of $command in a publish is refused" 1 "line 5: $TOOLCHAIN_MESSAGE" t.yml "jobs:
+  publish:
     steps:
       - run: |
           $command
-  publish:
-    steps:
       - env:
           TOKEN: \${{ secrets.TOKEN }}
         run: echo done"
 done
-case_ "an exact toolchain rustup installs beside a publish passes" 0 "OK: every action" t.yml "jobs:
+case_ "a floating toolchain rustup installs beside a publish passes" 0 "OK: every action" t.yml "jobs:
   package:
     steps:
       - run: |
-          rustup toolchain install 1.98.0 --profile minimal
+          rustup toolchain install stable --profile minimal
   publish:
     steps:
       - env:
           TOKEN: \${{ secrets.TOKEN }}
         run: echo done"
 
-# The toolchains of what the workflow runs are its own: a repository script,
-# a local action, a RUSTUP_TOOLCHAIN in an env or a script, and the
-# repository's toolchain file, which rustup takes over its default toolchain.
+# The toolchains of what the job runs are its own: a repository script, a
+# local action, a RUSTUP_TOOLCHAIN in its env, the workflow's env or a
+# script, and the repository's toolchain file, which rustup takes over its
+# default toolchain and which a RUSTUP_TOOLCHAIN overrides.
 PUBLISH="  publish:
     steps:
       - env:
           TOKEN: \${{ secrets.TOKEN }}
         run: echo done"
-case_ "a floating toolchain a repository script selects beside a publish is refused" 1 "t.yml: scripts/tc.sh, line 2: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
-  package:
+PUBLISH_CARGO="  publish:
     steps:
-      - run: ./scripts/tc.sh
-$PUBLISH" scripts/tc.sh '#!/bin/sh
-rustup default stable'
+      - env:
+          TOKEN: \${{ secrets.TOKEN }}
+        run: cargo publish --locked"
+HOLDS="  publish:
+    env:
+      TOKEN: \${{ secrets.TOKEN }}"
+case_ "a floating toolchain a repository script selects in a publish is refused" 1 "t.yml: scripts/tc.sh, line 2: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
+$HOLDS
+    steps:
+      - run: ./scripts/tc.sh" scripts/tc.sh '#!/bin/sh
+cargo +stable build --locked'
 case_ "a script another workflow read first is held in this one too" 1 "u.yml: scripts/tc.sh, line 2: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
   package:
     steps:
       - run: ./scripts/tc.sh" u.yml "jobs:
-  package:
+$HOLDS
     steps:
-      - run: ./scripts/tc.sh
-$PUBLISH" scripts/tc.sh '#!/bin/sh
-cargo +stable build'
-case_ "a floating toolchain in a local action beside a publish is refused" 1 "t.yml: act/action.yml, line 6: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
-  package:
+      - run: ./scripts/tc.sh" scripts/tc.sh '#!/bin/sh
+cargo +stable build --locked'
+case_ "a floating toolchain in a local action in a publish is refused" 1 "t.yml: act/action.yml, line 6: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
+$HOLDS
     steps:
-      - uses: ./act
-$PUBLISH" act/action.yml "runs:
+      - uses: ./act" act/action.yml "runs:
   using: composite
   steps:
     - uses: dtolnay/rust-toolchain@$SHA # master
       with:
         toolchain: stable"
-case_ "a floating toolchain a local action's script selects beside a publish is refused" 1 "t.yml: act/action.yml, line 4: $TOOLCHAIN_MESSAGE (beta)" t.yml "jobs:
-  package:
+case_ "a floating toolchain a local action's script selects in a publish is refused" 1 "t.yml: act/action.yml, line 4: $TOOLCHAIN_MESSAGE (beta)" t.yml "jobs:
+$HOLDS
     steps:
-      - uses: ./act
-$PUBLISH" act/action.yml "runs:
+      - uses: ./act" act/action.yml "runs:
   using: composite
   steps:
-    - run: rustup default beta
+    - run: cargo +beta build --locked
       shell: bash"
-case_ "an exact toolchain in a local action beside a publish passes" 0 "OK: every action" t.yml "jobs:
-  package:
+case_ "an exact toolchain in a local action in a publish passes" 0 "OK: every action" t.yml "jobs:
+$HOLDS
     steps:
-      - uses: ./act
-$PUBLISH" act/action.yml "runs:
+      - uses: ./act" act/action.yml "runs:
   using: composite
   steps:
     - uses: dtolnay/rust-toolchain@$SHA # master
       with:
         toolchain: 1.98.0"
-case_ "a floating RUSTUP_TOOLCHAIN in a job's env beside a publish is refused" 1 "line 4: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
-  package:
-    env:
+case_ "a floating RUSTUP_TOOLCHAIN in a publish's env is refused" 1 "line 5: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
+$HOLDS
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - run: cargo package --locked
-$PUBLISH"
+      - run: cargo package --locked"
 case_ "a floating RUSTUP_TOOLCHAIN in the workflow's env beside a publish is refused" 1 "line 2: $TOOLCHAIN_MESSAGE (nightly)" t.yml "env:
   RUSTUP_TOOLCHAIN: nightly
 jobs:
 $PUBLISH"
-case_ "a floating RUSTUP_TOOLCHAIN a script exports beside a publish is refused" 1 "line 5: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
-  package:
+case_ "a floating RUSTUP_TOOLCHAIN a script exports in a publish is refused" 1 "line 7: $TOOLCHAIN_MESSAGE (stable)" t.yml "jobs:
+$HOLDS
     steps:
       - run: |
-          export RUSTUP_TOOLCHAIN=stable
-$PUBLISH"
-case_ "a RUSTUP_TOOLCHAIN from a variable beside a publish is refused" 1 "line 5: $TOOLCHAIN_MESSAGE (\"\$T\")" t.yml "jobs:
-  package:
+          export RUSTUP_TOOLCHAIN=stable"
+case_ "a RUSTUP_TOOLCHAIN from a variable in a publish is refused" 1 "line 7: $TOOLCHAIN_MESSAGE (\"\$T\")" t.yml "jobs:
+$HOLDS
     steps:
       - run: |
-          RUSTUP_TOOLCHAIN=\"\$T\" cargo build
-$PUBLISH"
-case_ "an exact RUSTUP_TOOLCHAIN beside a publish passes" 0 "OK: every action" t.yml "jobs:
-  package:
-    env:
+          RUSTUP_TOOLCHAIN=\"\$T\" cargo build --locked"
+case_ "an exact RUSTUP_TOOLCHAIN in a publish passes" 0 "OK: every action" t.yml "jobs:
+$HOLDS
       RUSTUP_TOOLCHAIN: 1.98.0
     steps:
-      - run: RUSTUP_TOOLCHAIN=1.98.0 cargo package --locked
-$PUBLISH"
-case_ "a floating channel in the toolchain file beside a publish is refused" 1 "rust-toolchain.toml names a toolchain that is not an exact version (stable)" t.yml "jobs:
-$PUBLISH" rust-toolchain.toml '[toolchain]
+      - run: RUSTUP_TOOLCHAIN=1.98.0 cargo package --locked"
+TOOLCHAIN_FILE_MESSAGE="a program of the toolchain (cargo) runs with the channel"
+case_ "a floating channel in the toolchain file under a publish's cargo is refused" 1 "line 6: $TOOLCHAIN_FILE_MESSAGE rust-toolchain.toml names (stable), which is not an exact release, in job publish" t.yml "jobs:
+$PUBLISH_CARGO" rust-toolchain.toml '[toolchain]
 channel = "stable"'
-case_ "a floating legacy toolchain file beside a publish is refused" 1 "rust-toolchain names a toolchain that is not an exact version (nightly)" t.yml "jobs:
-$PUBLISH" ./rust-toolchain 'nightly'
-case_ "an exact channel in the toolchain file beside a publish passes" 0 "OK: every action" t.yml "jobs:
-$PUBLISH" rust-toolchain.toml '[toolchain]
+case_ "a floating legacy toolchain file under a publish's cargo is refused" 1 "$TOOLCHAIN_FILE_MESSAGE rust-toolchain names (nightly)" t.yml "jobs:
+$PUBLISH_CARGO" ./rust-toolchain 'nightly'
+case_ "an exact channel in the toolchain file under a publish's cargo passes" 0 "OK: every action" t.yml "jobs:
+$PUBLISH_CARGO" rust-toolchain.toml '[toolchain]
 channel = "1.98.0"
 components = ["clippy"]'
+case_ "a floating channel in the toolchain file passes under a publish that names its release" 0 "OK: every action" t.yml "jobs:
+$HOLDS
+      RUSTUP_TOOLCHAIN: 1.98.0
+    steps:
+      - run: cargo publish --locked" rust-toolchain.toml '[toolchain]
+channel = "stable"'
+case_ "a floating channel in the toolchain file passes beside a publish that runs no program of the toolchain" 0 "OK: every action" t.yml "jobs:
+  package:
+    steps:
+      - run: cargo package --locked
+$PUBLISH" rust-toolchain.toml '[toolchain]
+channel = "stable"'
 case_ "a floating channel in the toolchain file with no secret passes" 0 "OK: every action" t.yml "jobs:
   a:
     steps:
       - run: cargo build" rust-toolchain.toml '[toolchain]
 channel = "stable"'
 
-# A workflow another one calls may be handed a secret as an input, so its
-# `inputs` count as a secret; a workflow a person starts takes them as typed.
-case_ "a secret handed to a called workflow as an input is seen" 1 "called.yml: $SECRET_MESSAGE: job build, cargo install at line 12" caller.yml "jobs:
-  call:
-    uses: ./called.yml
-    with:
-      tok: \${{ secrets.TOKEN }}" called.yml "on:
+# The inputs of a workflow name no secret, whoever starts it: the runner
+# refuses the secrets context in the with: of a call, and so does actionlint.
+case_ "the inputs of a workflow another calls name nothing" 0 "OK: every action" called.yml "on:
   workflow_call:
     inputs:
       tok:
@@ -651,6 +730,51 @@ jobs:
     steps:
       - run: |
           cargo install --locked cargo-audit@0.22.2"
+# So a call hands no secret on through with:, where the runner refuses the
+# secrets context but not github.token: the called workflow would read the
+# caller's token as an input that names nothing. secrets: hands it on.
+case_ "a call that hands the job's token on through with: is refused" 1 "caller.yml: line 5: job call hands the job's token or a secret to the workflow it calls as its input tok" caller.yml "jobs:
+  call:
+    uses: ./called.yml
+    with:
+      tok: \${{ github.token }}" called.yml "on:
+  workflow_call:
+    inputs:
+      tok:
+        type: string
+jobs:
+  build:
+    env:
+      TOK: \${{ inputs.tok }}
+    steps:
+      - run: |
+          cargo install --locked cargo-audit@0.22.2"
+case_ "a call that hands the whole github context on through with: is refused" 1 "caller.yml: line 5: job call hands the job's token or a secret to the workflow it calls as its input ctx" caller.yml "jobs:
+  call:
+    uses: ./called.yml
+    with:
+      ctx: \${{ toJSON(github) }}" called.yml "on:
+  workflow_call:
+    inputs:
+      ctx:
+        type: string
+jobs:
+  build:
+    steps:
+      - run: echo"
+case_ "a call that hands a property of github on through with: passes" 0 "OK: every action" caller.yml "jobs:
+  call:
+    uses: ./called.yml
+    with:
+      ref: \${{ github.ref }}" called.yml "on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+jobs:
+  build:
+    steps:
+      - run: echo"
 case_ "the inputs of a workflow a person starts name nothing" 0 "OK: every action" started.yml "on:
   workflow_dispatch:
     inputs:

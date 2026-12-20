@@ -59,6 +59,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::authn::factor::ZeroizedString;
+use axess_factors::egress::TrustAnchors;
 use axess_factors::http_body::log_safe;
 
 /// Time allowed for one token request from send to last response byte,
@@ -206,6 +207,7 @@ pub struct AzureFicClient {
     token_endpoint: Arc<Url>,
     client_id: String,
     http: reqwest::Client,
+    trust_anchors: TrustAnchors,
     timeout: Duration,
 }
 
@@ -217,28 +219,59 @@ impl AzureFicClient {
     /// for Azure clouds other than the public cloud (US Gov, China
     /// 21Vianet, Germany) or for testing.
     ///
+    /// The trust anchors are the operating system's store
+    /// ([`TrustAnchors::platform`](axess_factors::egress::TrustAnchors::platform));
+    /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names others.
+    ///
     /// # Errors
     ///
-    /// [`AzureFicError::ClientBuild`] when the default HTTP client cannot be built (the
-    /// TLS backend failed to initialise). No client with the protections
-    /// missing is built in its place.
+    /// [`AzureFicError::ClientBuild`] when the default HTTP client cannot be built: the
+    /// process installed no rustls crypto provider, or the operating system's
+    /// trust store holds no certificate (a Linux host or container with no CA
+    /// bundle; [`new_with_trust_anchors`](Self::new_with_trust_anchors) names
+    /// other anchors). No client with the protections missing is built in its
+    /// place.
     pub fn new(
         tenant: impl AsRef<str>,
         client_id: impl Into<String>,
     ) -> Result<Self, AzureFicError> {
-        let http = crate::outbound_http::hardened_client(|settings| settings)?;
+        Self::new_with_trust_anchors(tenant, client_id, TrustAnchors::platform())
+    }
+
+    /// As [`new`](Self::new), the HTTP client believing `trust_anchors` in
+    /// place of the operating system's store: the bundled web roots
+    /// (`bundled-roots` feature) on a host or in a container with no CA
+    /// bundle, or the deployment's own set. The anchors stay when
+    /// [`with_client_settings`](Self::with_client_settings) builds the client
+    /// again, unless its settings name others.
+    ///
+    /// # Errors
+    ///
+    /// [`AzureFicError::ClientBuild`] when the HTTP client cannot be built: the
+    /// process installed no rustls crypto provider, or `trust_anchors` are
+    /// the operating system's and its store holds no certificate.
+    pub fn new_with_trust_anchors(
+        tenant: impl AsRef<str>,
+        client_id: impl Into<String>,
+        trust_anchors: TrustAnchors,
+    ) -> Result<Self, AzureFicError> {
+        let http = crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?;
         Ok(Self {
             token_endpoint: Arc::new(token_endpoint_for_tenant(tenant.as_ref())),
             client_id: client_id.into(),
             http,
+            trust_anchors,
             timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
 
     /// Bound each token request to `timeout` (default 30 seconds). The
-    /// bound applies to the request whichever HTTP client is configured.
+    /// bound applies to the request whichever HTTP client is configured, and is itself at
+    /// most
+    /// [`MAX_CREDENTIAL_REQUEST_TIMEOUT`](axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT)
+    /// (two minutes): a longer one is held to it.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = timeout.min(axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT);
         self
     }
 
@@ -276,7 +309,7 @@ impl AzureFicClient {
             axess_factors::egress::ClientSettings,
         ) -> axess_factors::egress::ClientSettings,
     ) -> Result<Self, AzureFicError> {
-        self.http = crate::outbound_http::hardened_client(configure)?;
+        self.http = crate::outbound_http::hardened_client(&self.trust_anchors, configure)?;
         Ok(self)
     }
 

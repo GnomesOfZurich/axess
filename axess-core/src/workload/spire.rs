@@ -20,7 +20,9 @@
 //! - **Sources**, each a watcher task and a slot: [`X509Source`],
 //!   [`JwtSvidSource`], [`X509BundleSource`] and [`JwtBundleSource`]. A read
 //!   never waits for the agent, a failed refresh keeps serving what is
-//!   still valid, an expired SVID is never served, a bundle set the agent
+//!   still valid, an SVID is never served before its `notBefore` or after
+//!   its expiry, a bundle authority is trusted only within its own
+//!   validity, a bundle set the agent
 //!   has stopped confirming is served only up to a maximum age, and what
 //!   the agent withdraws is served no longer.
 //! - **The pieces that plug into the rest of the crate.** With
@@ -64,6 +66,14 @@
 //! loopback TCP port in the test process, from answers the test sets, so a
 //! test of an application's SPIRE wiring needs no SPIRE.
 
+// The client runs inside the workload and reads what a local process sent
+// it, so none of its code may panic: an `unwrap`, an `expect` or a `panic!`
+// outside the tests is refused when the code is linted.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 mod backoff;
 mod bundle;
 mod client;
@@ -101,7 +111,6 @@ pub use svid::{JwtSvid, SvidSelector, X509Context, X509Svid};
 #[cfg(feature = "outbound-mtls")]
 pub use tls::{
     ClockTimeProvider, SpiffeClientCertVerifier, SpiffeServerCertVerifier, SvidCertResolver,
-    installed_provider,
 };
 
 pub use crate::metrics::WorkloadCredentialKind;

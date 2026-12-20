@@ -18,6 +18,7 @@ const PROBE: &str = "a_screened_client_does_not_follow_a_proxy_from_the_environm
 /// What the child does: build a client under `policy` and ask for a host that
 /// resolves to loopback, over both schemes.
 fn probe(policy: EgressPolicy) {
+    install_provider();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -92,4 +93,10 @@ fn an_unscreened_client_still_follows_the_environment() {
         connections_seen_by_the_proxy("unscreened") > 0,
         "the probe did not reach the proxy even for an unscreened client"
     );
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

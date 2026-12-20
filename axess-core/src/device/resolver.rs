@@ -1,4 +1,4 @@
-//! [`DeviceResolver`]: the request-time bridge from raw HTTP requests to a
+//! [`DeviceResolver`]: the request-time bridge from an HTTP request to a
 //! [`DeviceId`].
 //!
 //! # What an implementation does
@@ -8,10 +8,11 @@
 //! [`LifecycleDeviceResolver`](crate::device::LifecycleDeviceResolver), finds
 //! a device by proof and never by its fingerprint, which a client can copy:
 //!
-//! 1. Read the tenant, the signed-in person (if any; see [`SessionUser`])
-//!    and the device the session was last bound to from the request
-//!    extensions, and the entries of the device cookie (if present): one
-//!    device id and token per device the browser profile holds.
+//! 1. Read the tenant, the signed-in person (if any; see
+//!    [`ResolveContext::session_user`]) and the device the session was last
+//!    bound to from the [`ResolveContext`] the session layer hands it, and
+//!    the entries of the device cookie (if present): one device id and
+//!    token per device the browser profile holds.
 //! 2. Compute the keyed [`FingerprintHash`](super::types::FingerprintHash)
 //!    of the request (`User-Agent`, the first `Accept-Language` entry and the
 //!    truncated client address, under the tenant's pepper). It is stored on
@@ -45,18 +46,19 @@
 //! The steps are
 //! [`DeviceLifecycleService::resolve_or_keep`](crate::device::DeviceLifecycleService::resolve_or_keep).
 //! A resolver of your own decides the same things for itself: which store
-//! and which per-tenant pepper it holds, how it reads the tenant from the
-//! request (an extension an upstream middleware set, the routing, TLS SNI),
-//! and what it accepts as proof. Nothing emits `DeviceFingerprintMismatch`
+//! and which per-tenant pepper it holds, how it finds the tenant (the
+//! session's, or one it looks up from the request's host or path), and what
+//! it accepts as proof. Nothing emits `DeviceFingerprintMismatch`
 //! for you: the stock resolver compares no fingerprint, so the event is
 //! there for a resolver that does.
 //!
 //! # Layer integration
 //!
-//! [`SessionLayer::with_device_resolver`](crate::session::SessionLayer::with_device_resolver)
+//! [`Sessions::with_device_resolver`](crate::session::Sessions::with_device_resolver)
 //! wires a `DeviceResolver` into the session middleware. On every request
-//! the layer calls [`DeviceResolver::resolve`] before the inner handler
-//! runs and stamps the result onto
+//! the layer builds the request's [`ResolveContext`], calls
+//! [`DeviceResolver::resolve`] with it before the inner handler runs and
+//! stamps the result onto
 //! [`SessionData::device_id`](crate::session::SessionData::device_id),
 //! marking the session modified iff the value changed (so the new id is
 //! persisted on response).
@@ -67,51 +69,13 @@
 //!
 //! [`DeviceStore`]: super::store::DeviceStore
 
-use crate::authn::ids::{DeviceId, TenantId, UserId};
-use axum::http::request::Parts;
+use crate::authn::ids::DeviceId;
 use std::future::Future;
 use std::pin::Pin;
 
-/// The person at the browser of a signed-in session, placed in the request
-/// extensions by the session layer before a [`DeviceResolver`] runs: the
-/// user the session signed in, and for a session an administrator is
-/// impersonating the user in, the administrator
-/// ([`AuthSession::impersonator`](crate::session::extractor::AuthSession::impersonator)).
-/// A session in a step-up is still the signed-in session it began from and
-/// carries the same person while the step is open.
-///
-/// The browser of an impersonated session is the administrator's, so the
-/// device of its requests is the administrator's own and never one of the
-/// user's. Absent for a guest and for a session part-way through a login,
-/// so a resolver that reads it never attributes a device to a user who has
-/// not proved who they are.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionUser(pub UserId);
+mod context;
 
-/// The tenant the session signed in to, placed in the request extensions by
-/// the session layer before a [`DeviceResolver`] runs, for a signed-in
-/// session (in a step-up too).
-///
-/// It is the tenant the login service stored when it authenticated the session, so an
-/// adopter whose tenant is a property of the signed-in user needs no
-/// `TenantId` request extension for device tracking: the default `tenant_fn`
-/// of [`LifecycleDeviceResolver`](crate::device::LifecycleDeviceResolver)
-/// falls back to it. A `TenantId` extension, when the adopter sets one, is
-/// read first. Absent for a guest and for a session part-way through a login,
-/// like [`SessionUser`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionTenant(pub TenantId);
-
-/// The device the session was last bound to, placed in the request
-/// extensions by the session layer for a signed-in session (in a step-up
-/// too) that has one.
-///
-/// A request that presents no device token (a cross-site navigation does not
-/// send the `SameSite=Strict` device cookie) keeps this device instead of
-/// being given a new one, as a device the request did not prove
-/// ([`BoundDevice::Unproven`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionDevice(pub DeviceId);
+pub use context::ResolveContext;
 
 /// Resolve (or create) the [`DeviceId`] associated with an inbound HTTP
 /// request.
@@ -135,31 +99,31 @@ pub struct SessionDevice(pub DeviceId);
 ///
 /// # Tenant context
 ///
-/// Implementations that need tenant scoping should read the [`TenantId`]
-/// from `request.extensions()` populated by an upstream tenant-resolver
-/// middleware. The trait does not pass tenant explicitly because the
-/// session layer that drives the resolver is itself tenant-agnostic.
+/// The [`ResolveContext`] carries the tenant a signed-in session signed in
+/// to ([`ResolveContext::session_tenant`]). An implementation that scopes a
+/// guest's device by the request's host or path finds that tenant itself,
+/// from the context's URI and headers; the context holds no extension map,
+/// so nothing an outer layer left in the request reaches it.
 ///
 /// [`DeviceStore`]: super::store::DeviceStore
-/// [`TenantId`]: crate::authn::ids::TenantId
 pub trait DeviceResolver: Send + Sync + 'static {
     /// Storage / configuration error type; typically the
     /// [`DeviceStore::Error`](super::store::DeviceStore::Error) of the
     /// underlying store.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Resolve the device for `parts`. Always best-effort: returning
-    /// `Ok(None)` is the documented "no device" outcome; the layer never
-    /// fails the request on `Err(_)`, it keeps a signed-in session's device.
+    /// Resolve the device of the request `cx` describes. Always
+    /// best-effort: `Ok(None)` means no device, and on `Err(_)` the layer
+    /// keeps a signed-in session's device and never fails the request.
     ///
-    /// Takes [`axum::http::request::Parts`] rather than the full
-    /// `Request<Body>` because `axum::body::Body` is `!Sync`; borrowing
-    /// the request across an `await` boundary is forbidden in a `Send`
-    /// future. The session layer splits the request before calling and
-    /// reassembles it after.
+    /// The session layer builds `cx` for the request, from its head and the
+    /// session it loaded; nothing else builds one outside a test, so a
+    /// handler cannot resolve a request's device itself. It reads the device
+    /// the layer resolved from the session
+    /// ([`ReadOnlySession::device_id`](crate::session::extractor::ReadOnlySession::device_id)).
     fn resolve(
         &self,
-        parts: &Parts,
+        cx: &ResolveContext<'_>,
     ) -> impl Future<Output = Result<Option<BoundDevice>, Self::Error>> + Send;
 }
 
@@ -222,11 +186,11 @@ pub struct NoopDeviceResolver;
 impl DeviceResolver for NoopDeviceResolver {
     type Error = std::convert::Infallible;
 
-    async fn resolve(&self, parts: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
+    async fn resolve(&self, cx: &ResolveContext<'_>) -> Result<Option<BoundDevice>, Self::Error> {
         tracing::trace!(
             target: "axess::device",
-            method = %parts.method,
-            route = %crate::logged_route::logged_route(&parts.extensions),
+            method = %cx.method(),
+            route = %cx.route,
             "NoopDeviceResolver: device tracking disabled, returning None",
         );
         Ok(None)
@@ -241,7 +205,7 @@ impl DeviceResolver for NoopDeviceResolver {
 /// `Error` type, neither of which is dyn-compatible today. The session
 /// layer needs to hold an arbitrary resolver behind `Arc<dyn ...>` so the
 /// layer's type signature does not pick up an extra generic parameter that
-/// would ripple through every `SessionLayer::new` call site.
+/// would ripple through every `Sessions::new` call site.
 ///
 /// This trait closes the gap: a blanket impl for every `R: DeviceResolver`
 /// boxes the future and erases the error to a `tracing::warn!` log and
@@ -250,7 +214,7 @@ impl DeviceResolver for NoopDeviceResolver {
 pub(crate) trait ErasedDeviceResolver: Send + Sync + 'static {
     fn resolve_erased<'a>(
         &'a self,
-        parts: &'a Parts,
+        cx: &'a ResolveContext<'a>,
     ) -> Pin<Box<dyn Future<Output = DeviceResolution> + Send + 'a>>;
 }
 
@@ -269,10 +233,10 @@ pub(crate) enum DeviceResolution {
 impl<R: DeviceResolver> ErasedDeviceResolver for R {
     fn resolve_erased<'a>(
         &'a self,
-        parts: &'a Parts,
+        cx: &'a ResolveContext<'a>,
     ) -> Pin<Box<dyn Future<Output = DeviceResolution> + Send + 'a>> {
         Box::pin(async move {
-            match self.resolve(parts).await {
+            match self.resolve(cx).await {
                 Ok(id) => DeviceResolution::Resolved(id),
                 Err(e) => {
                     tracing::warn!(
@@ -291,6 +255,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use axum::http::request::Parts;
 
     fn empty_parts() -> Parts {
         let req: Request<Body> = Request::builder().uri("/").body(Body::empty()).unwrap();
@@ -307,7 +272,8 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let parts = req.into_parts().0;
-        assert_eq!(NoopDeviceResolver.resolve(&parts).await.unwrap(), None);
+        let cx = ResolveContext::for_test(&parts);
+        assert_eq!(NoopDeviceResolver.resolve(&cx).await.unwrap(), None);
         let text = printed.text();
         assert!(!text.contains("marker-7c1e"), "{text}");
         assert!(text.contains("route=-"), "{text}");
@@ -317,7 +283,10 @@ mod tests {
     async fn noop_resolver_always_returns_none() {
         let resolver = NoopDeviceResolver;
         let parts = empty_parts();
-        let resolved = resolver.resolve(&parts).await.unwrap();
+        let resolved = resolver
+            .resolve(&ResolveContext::for_test(&parts))
+            .await
+            .unwrap();
         assert_eq!(resolved, None);
     }
 
@@ -334,14 +303,19 @@ mod tests {
 
         impl DeviceResolver for BoomResolver {
             type Error = BoomError;
-            async fn resolve(&self, _: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
+            async fn resolve(
+                &self,
+                _: &ResolveContext<'_>,
+            ) -> Result<Option<BoundDevice>, Self::Error> {
                 Err(BoomError)
             }
         }
 
         let resolver = BoomResolver;
         let parts = empty_parts();
-        let outcome = resolver.resolve_erased(&parts).await;
+        let outcome = resolver
+            .resolve_erased(&ResolveContext::for_test(&parts))
+            .await;
         assert_eq!(outcome, DeviceResolution::Failed);
     }
 
@@ -351,7 +325,10 @@ mod tests {
 
         impl DeviceResolver for StaticResolver {
             type Error = std::convert::Infallible;
-            async fn resolve(&self, _: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
+            async fn resolve(
+                &self,
+                _: &ResolveContext<'_>,
+            ) -> Result<Option<BoundDevice>, Self::Error> {
                 Ok(Some(self.0.into()))
             }
         }
@@ -359,7 +336,9 @@ mod tests {
         let id = axess_identity::testing::device("dev-static");
         let resolver = StaticResolver(id);
         let parts = empty_parts();
-        let outcome = resolver.resolve_erased(&parts).await;
+        let outcome = resolver
+            .resolve_erased(&ResolveContext::for_test(&parts))
+            .await;
         assert_eq!(outcome, DeviceResolution::Resolved(Some(id.into())));
     }
 }

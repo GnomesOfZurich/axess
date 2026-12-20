@@ -1,4 +1,4 @@
-//! Phase 5a: tests for the stored-delegation flow.
+//! Tests for the stored-delegation flow.
 //!
 //! `wiremock` stands up the IdP's authorization + token endpoints.
 //! `MemoryDelegatedCredentialStore` exercises the persistence
@@ -95,6 +95,7 @@ fn begin_grant_respects_scope_override() {
 
 #[tokio::test]
 async fn complete_grant_exchanges_code_for_credential() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -134,6 +135,7 @@ async fn complete_grant_exchanges_code_for_credential() {
 
 #[tokio::test]
 async fn complete_grant_rejects_state_mismatch() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     // No mock mounted; `complete_grant` must reject before any HTTP
     // call lands.
@@ -162,6 +164,7 @@ async fn complete_grant_rejects_state_mismatch() {
 
 #[tokio::test]
 async fn complete_grant_surfaces_token_endpoint_error() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -418,6 +421,7 @@ async fn session_surfaces_refresh_rejected_on_invalid_grant() {
 
 #[tokio::test]
 async fn complete_grant_form_encodes_basic_credentials() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -454,6 +458,7 @@ async fn complete_grant_form_encodes_basic_credentials() {
 
 #[tokio::test]
 async fn complete_grant_refuses_out_of_range_expires_in() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     for body in [
         r#"{"access_token":"t","expires_in":10000000000000000}"#,
         r#"{"access_token":"t","expires_in":18446744073709551615}"#,

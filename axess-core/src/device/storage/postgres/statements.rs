@@ -1,15 +1,25 @@
 //! The PostgreSQL statements the multi-statement device operations
 //! ([`ops`](crate::device::storage::sql_common::ops)) are built from.
+//!
+//! A statement run on the pool runs at the server's default isolation and,
+//! when the server refuses it as a serialization failure (SQLSTATE 40001),
+//! a write again in a transaction begun at READ COMMITTED and a read again
+//! as it is: each write names its row by key and states its condition in
+//! the statement, written for READ COMMITTED, where a write that waited on a
+//! concurrent commit is checked again against the committed row.
 
 use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Transaction};
 
+use crate::device::storage::sql_common::create_lock::create_lock_key;
 use crate::device::storage::sql_common::ops::{DeviceSql, SweepStage};
 use crate::device::storage::sql_common::{
     BindingsSwap, DeviceRow, DeviceWrite, FAMILY_INSERT_CHUNK, GuardedTrustWrite, Reseal,
-    SqlDeviceStoreError, SweepCutoffs, bind_device_write, create_lock_name, push_family_rows,
-    select_devices,
+    SqlDeviceStoreError, SweepCutoffs, bind_device_write, push_family_rows, select_devices,
 };
 use crate::device::types::Device;
+use crate::session::storage::sql_helpers::serialization::{
+    POSTGRES_ATTEMPTS, READ_COMMITTED, execute_postgres, retry_serialization_failures,
+};
 
 /// The PostgreSQL dialect of the device store.
 pub(super) struct PostgresSql;
@@ -17,16 +27,43 @@ pub(super) struct PostgresSql;
 impl DeviceSql for PostgresSql {
     type Db = Postgres;
 
+    /// A server defaulting to REPEATABLE READ or SERIALIZABLE, and
+    /// CockroachDB with READ COMMITTED switched off, refuse a transaction a
+    /// concurrent commit got in the way of; it then runs again.
+    const SERIALIZATION_ATTEMPTS: u32 = POSTGRES_ATTEMPTS;
+
+    async fn begin_write(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        // READ COMMITTED whatever the server, role or database defaults to,
+        // the level the transactions' statements are written for: the first
+        // one locks the device's row and decides against the row as
+        // committed, and the family index rows the rest rewrite are only
+        // written by a holder of that lock. At REPEATABLE READ or
+        // SERIALIZABLE a write that waited on the row is refused instead.
+        pool.begin_with(READ_COMMITTED).await
+    }
+
     async fn begin_create<'c>(
         conn: &'c mut PgConnection,
         device: &Device,
     ) -> Result<Transaction<'c, Postgres>, SqlDeviceStoreError> {
         // A transaction-scoped advisory lock on the create key serialises
         // the read and the insert against every other create of that key;
-        // it is released with the transaction on every path.
-        let mut tx = conn.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-            .bind(create_lock_name(device))
+        // it is released with the transaction on every path, after the
+        // commit is visible. The transaction runs at READ COMMITTED whatever
+        // the server, role or database defaults to: there each statement
+        // reads what committed before it began, so the read after the lock
+        // sees the row of a create that held the lock before. At REPEATABLE
+        // READ or SERIALIZABLE the snapshot would be taken by the lock
+        // statement itself, before it waited, and a creator that waited
+        // would insert a second device or fail. CockroachDB runs the
+        // transaction at SERIALIZABLE on a cluster that has READ COMMITTED
+        // switched off, where serializability rules out a second device and
+        // a creator it refuses as a serialization failure runs again. The
+        // key is a digest computed here, since CockroachDB has no
+        // `hashtext`.
+        let mut tx = conn.begin_with(READ_COMMITTED).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(create_lock_key(device))
             .execute(&mut *tx)
             .await?;
         Ok(tx)
@@ -131,11 +168,15 @@ impl DeviceSql for PostgresSql {
         tenant: &str,
         device_id: &str,
     ) -> Result<Option<(String, String)>, sqlx::Error> {
-        sqlx::query_as("SELECT trust_level, bindings FROM devices WHERE tenant_id = $1 AND id = $2")
+        retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+            sqlx::query_as(
+                "SELECT trust_level, bindings FROM devices WHERE tenant_id = $1 AND id = $2",
+            )
             .bind(tenant)
             .bind(device_id)
             .fetch_optional(pool)
-            .await
+        })
+        .await
     }
 
     async fn swap_bindings(
@@ -162,11 +203,13 @@ impl DeviceSql for PostgresSql {
         tenant: &str,
         device_id: &str,
     ) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar("SELECT trust_level FROM devices WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant)
-            .bind(device_id)
-            .fetch_optional(pool)
-            .await
+        retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+            sqlx::query_scalar("SELECT trust_level FROM devices WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant)
+                .bind(device_id)
+                .fetch_optional(pool)
+        })
+        .await
     }
 
     async fn touch(
@@ -175,16 +218,19 @@ impl DeviceSql for PostgresSql {
         device_id: &str,
         ts: i64,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE devices SET last_seen_at = CASE \
-                 WHEN trust_level <> 'Revoked' AND last_seen_at < $3 THEN $3 \
-                 ELSE last_seen_at END \
-             WHERE tenant_id = $1 AND id = $2",
-        )
-        .bind(tenant)
-        .bind(device_id)
-        .bind(ts)
-        .execute(pool)
+        // Forward only, against the row as committed: a later sighting or
+        // a revocation that landed meanwhile is kept.
+        execute_postgres(pool, || {
+            sqlx::query(
+                "UPDATE devices SET last_seen_at = CASE \
+                     WHEN trust_level <> 'Revoked' AND last_seen_at < $3 THEN $3 \
+                     ELSE last_seen_at END \
+                 WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant)
+            .bind(device_id)
+            .bind(ts)
+        })
         .await?;
         Ok(())
     }
@@ -195,20 +241,24 @@ impl DeviceSql for PostgresSql {
         device_id: &str,
         w: &GuardedTrustWrite,
     ) -> Result<u64, sqlx::Error> {
-        Ok(sqlx::query(
-            "UPDATE devices SET trust_level = $4, \
-                    revoked_at = CASE WHEN $3::text = $4::text THEN revoked_at ELSE $5::bigint END, \
-                    demoted_at = CASE WHEN $6::bigint = 1 THEN demoted_at ELSE $7::bigint END \
-             WHERE tenant_id = $1 AND id = $2 AND trust_level = $3",
-        )
-        .bind(tenant)
-        .bind(device_id)
-        .bind(w.expected)
-        .bind(w.new)
-        .bind(w.revoked_at)
-        .bind(w.keep_demoted)
-        .bind(w.demoted_at)
-        .execute(pool)
+        // On the condition that the row holds the level read: at READ
+        // COMMITTED a change that landed meanwhile makes it match no row,
+        // and the caller reads the level again.
+        Ok(execute_postgres(pool, || {
+            sqlx::query(
+                "UPDATE devices SET trust_level = $4, \
+                        revoked_at = CASE WHEN $3::text = $4::text THEN revoked_at ELSE $5::bigint END, \
+                        demoted_at = CASE WHEN $6::bigint = 1 THEN demoted_at ELSE $7::bigint END \
+                 WHERE tenant_id = $1 AND id = $2 AND trust_level = $3",
+            )
+            .bind(tenant)
+            .bind(device_id)
+            .bind(w.expected)
+            .bind(w.new)
+            .bind(w.revoked_at)
+            .bind(w.keep_demoted)
+            .bind(w.demoted_at)
+        })
         .await?
         .rows_affected())
     }
@@ -219,15 +269,19 @@ impl DeviceSql for PostgresSql {
         device_id: &str,
         user: &str,
     ) -> Result<u64, sqlx::Error> {
-        Ok(sqlx::query(
-            "UPDATE devices SET user_id = $3 \
-             WHERE tenant_id = $1 AND id = $2 AND user_id IS NULL \
-               AND trust_level <> 'Revoked'",
-        )
-        .bind(tenant)
-        .bind(device_id)
-        .bind(user)
-        .execute(pool)
+        // An unowned row that is not revoked, checked against the row as
+        // committed: a claim or revocation that landed meanwhile makes it
+        // match no row, and the caller reads the owner.
+        Ok(execute_postgres(pool, || {
+            sqlx::query(
+                "UPDATE devices SET user_id = $3 \
+                 WHERE tenant_id = $1 AND id = $2 AND user_id IS NULL \
+                   AND trust_level <> 'Revoked'",
+            )
+            .bind(tenant)
+            .bind(device_id)
+            .bind(user)
+        })
         .await?
         .rows_affected())
     }
@@ -237,22 +291,28 @@ impl DeviceSql for PostgresSql {
         tenant: &str,
         device_id: &str,
     ) -> Result<Option<Option<String>>, sqlx::Error> {
-        sqlx::query_scalar("SELECT user_id FROM devices WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant)
-            .bind(device_id)
-            .fetch_optional(pool)
-            .await
+        retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+            sqlx::query_scalar("SELECT user_id FROM devices WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant)
+                .bind(device_id)
+                .fetch_optional(pool)
+        })
+        .await
     }
 
     async fn reseal(pool: &PgPool, r: &Reseal) -> Result<u64, sqlx::Error> {
-        Ok(sqlx::query(
-            "UPDATE devices SET bindings = $3 WHERE tenant_id = $1 AND id = $2 AND bindings = $4",
-        )
-        .bind(&r.tenant)
-        .bind(&r.id)
-        .bind(&r.blob)
-        .bind(&r.stored)
-        .execute(pool)
+        // On the condition that the row holds the bytes read: a bindings
+        // write that landed meanwhile makes it match no row.
+        Ok(execute_postgres(pool, || {
+            sqlx::query(
+                "UPDATE devices SET bindings = $3 \
+                 WHERE tenant_id = $1 AND id = $2 AND bindings = $4",
+            )
+            .bind(&r.tenant)
+            .bind(&r.id)
+            .bind(&r.blob)
+            .bind(&r.stored)
+        })
         .await?
         .rows_affected())
     }
@@ -269,6 +329,8 @@ impl DeviceSql for PostgresSql {
         // re-checked against the outer conditions only, so a revocation that
         // lands meanwhile must fail them rather than be overwritten. The
         // condition of a stage is written once and placed in both positions.
+        // A batch the server refuses as a serialization failure runs again by
+        // itself: the batches before it have committed.
         macro_rules! stage_sql {
             ($set:literal, $cond:literal, $limit:literal) => {
                 concat!(
@@ -283,42 +345,44 @@ impl DeviceSql for PostgresSql {
                 )
             };
         }
-        let query = match stage {
-            SweepStage::StampRevoked => sqlx::query(stage_sql!(
-                "UPDATE devices SET revoked_at = $2",
-                "tenant_id = $1 AND trust_level = 'Revoked' AND revoked_at IS NULL",
-                "$3"
-            ))
-            .bind(tenant)
-            .bind(cutoffs.now)
-            .bind(batch),
-            SweepStage::DemoteTrusted => sqlx::query(stage_sql!(
-                "UPDATE devices SET trust_level = 'Seen', demoted_at = $3",
-                "tenant_id = $1 AND trust_level = 'Trusted' AND last_seen_at < $2",
-                "$4"
-            ))
-            .bind(tenant)
-            .bind(cutoffs.trusted)
-            .bind(cutoffs.now)
-            .bind(batch),
-            SweepStage::RevokeSeen => sqlx::query(stage_sql!(
-                "UPDATE devices SET trust_level = 'Revoked', revoked_at = $3, demoted_at = NULL",
-                "tenant_id = $1 AND trust_level = 'Seen' AND last_seen_at < $2 AND (demoted_at IS NULL OR demoted_at < $2)",
-                "$4"
-            ))
-            .bind(tenant)
-            .bind(cutoffs.seen)
-            .bind(cutoffs.now)
-            .bind(batch),
-            SweepStage::Purge => sqlx::query(stage_sql!(
-                "DELETE FROM devices",
-                "tenant_id = $1 AND trust_level = 'Revoked' AND revoked_at IS NOT NULL AND revoked_at < $2",
-                "$3"
-            ))
-            .bind(tenant)
-            .bind(cutoffs.grace)
-            .bind(batch),
+        let query = || {
+            match stage {
+                SweepStage::StampRevoked => sqlx::query(stage_sql!(
+                    "UPDATE devices SET revoked_at = $2",
+                    "tenant_id = $1 AND trust_level = 'Revoked' AND revoked_at IS NULL",
+                    "$3"
+                ))
+                .bind(tenant)
+                .bind(cutoffs.now)
+                .bind(batch),
+                SweepStage::DemoteTrusted => sqlx::query(stage_sql!(
+                    "UPDATE devices SET trust_level = 'Seen', demoted_at = $3",
+                    "tenant_id = $1 AND trust_level = 'Trusted' AND last_seen_at < $2",
+                    "$4"
+                ))
+                .bind(tenant)
+                .bind(cutoffs.trusted)
+                .bind(cutoffs.now)
+                .bind(batch),
+                SweepStage::RevokeSeen => sqlx::query(stage_sql!(
+                    "UPDATE devices SET trust_level = 'Revoked', revoked_at = $3, demoted_at = NULL",
+                    "tenant_id = $1 AND trust_level = 'Seen' AND last_seen_at < $2 AND (demoted_at IS NULL OR demoted_at < $2)",
+                    "$4"
+                ))
+                .bind(tenant)
+                .bind(cutoffs.seen)
+                .bind(cutoffs.now)
+                .bind(batch),
+                SweepStage::Purge => sqlx::query(stage_sql!(
+                    "DELETE FROM devices",
+                    "tenant_id = $1 AND trust_level = 'Revoked' AND revoked_at IS NOT NULL AND revoked_at < $2",
+                    "$3"
+                ))
+                .bind(tenant)
+                .bind(cutoffs.grace)
+                .bind(batch),
+            }
         };
-        Ok(query.execute(pool).await?.rows_affected())
+        Ok(execute_postgres(pool, query).await?.rows_affected())
     }
 }

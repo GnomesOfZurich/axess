@@ -21,7 +21,7 @@ pub struct IdpSessionEnded {
     /// The session that was ended, by the key the sid store held for it: the
     /// key its login registered. A rotation since may have moved the session
     /// to another key; the registry followed the move to end it.
-    pub session_id: SessionKey,
+    pub session_key: SessionKey,
 }
 
 /// Where the handler reports the sessions it ends.

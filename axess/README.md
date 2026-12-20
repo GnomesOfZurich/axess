@@ -9,30 +9,43 @@
 
 Public API facade for the [Axess](https://github.com/GnomesOfZurich/axess) authentication and authorization library for [Axum](https://github.com/tokio-rs/axum).
 
-This is the crate most applications should depend on. It re-exports the curated public surface from `axess-core`, `axess-factors`, `axess-identity`, and `axess-macros` through a single import path and decides the canonical module layout (`axess::backends::{sqlite, postgres, mysql, valkey, memory}`, `axess::session::*`, `axess::csrf`, `axess::federation::*`, etc.).
+Depend on this crate. It re-exports the public API of `axess-core`, `axess-factors` and `axess-identity` under one module layout (`axess::backends::{sqlite, postgres, mysql, valkey, memory}`, `axess::session`, `axess::csrf`, `axess::federation` and the rest).
 
 ## What you get
 
 - Multi-factor authentication (password, TOTP, HOTP, email OTP, FIDO2, OAuth/OIDC, LDAP bind)
 - Cedar Policy authorization (RBAC, ABAC, ReBAC)
 - Session management with HMAC-signed cookies and optional AES-256-GCM encryption at rest
-- Session binding, concurrent-session limits, forced logout via registry
-- Workload identity (SPIFFE, K8s SA, GitHub Actions OIDC); unified `Principal` with humans
-- Token-bucket rate limiting per IP / user / tenant / header
-- Metrics hooks (one trait per concern, wired with `MetricSinks`) and health checks (`HealthCheck`, `CompositeHealthCheck`)
-- Deterministic simulation testing throughout (injectable RNG, clock, mock stores)
+- Session binding, concurrent-session limits, forced logout through the session registry
+- Workload identity (SPIFFE, Kubernetes service accounts, GitHub Actions OIDC), with humans and workloads under one `Principal`
+- Sliding-window rate limiting per client address, peer, user, tenant, header, login identifier and workload
+- Metrics (one trait per concern, wired with `MetricSinks`) and health checks (`HealthCheck`, `CompositeHealthCheck`)
+- Deterministic simulation testing: injected clock and RNG, in-memory stores
 
 ## Quick start
 
 ```toml
 [dependencies]
-axess = { version = "0.20.0", features = ["sqlite", "authz"] }
+axess = { version = "0.21.0", features = ["sqlite", "authz", "testing"] }
+axum = "0.8"
+sqlx = { version = "0.9", features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1", features = ["full"] }
 ```
 
+The `testing` feature brings `InMemoryBackend`, identity and factor stores
+in memory, for prototyping. A production build supplies its own
+`IdentityStore` and `FactorStore` and leaves `testing` off.
+
 ```rust,no_run
-use axess::{AuthnService, InMemoryBackend, MemorySessionRegistry, SessionLayer};
+use axess::authn::AuthnService;
 use axess::backends::sqlite::SessionStore as SqliteSessionStore;
+use axess::client_address::TrustedProxies;
+use axess::csrf::CsrfConfig;
 use axess::session::SessionCrypto;
+use axess::{
+    AuthStack, Edge, Guarded, InMemoryBackend, MemorySessionRegistry, SessionPrincipals, SigningKey,
+    Stacked,
+};
 use axum::{Router, routing::get};
 use sqlx::SqlitePool;
 use std::{sync::Arc, time::Duration};
@@ -48,57 +61,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     session_store.init_schema().await?;
 
     let backend = InMemoryBackend::new()
+        .with_default_tenant("default", "Default tenant")
         .with_user_password("alice", "default", "Sample2+");
-    // One registry for the service (it records every login) and the session
-    // layer (it ends a revoked session on every route). Use the Valkey
+    // The service records every login in its registry. Use the Valkey
     // registry for more than one instance.
-    let registry = MemorySessionRegistry::new();
     let service = Arc::new(
         AuthnService::builder_from_backend(backend)
-            .with_registry(registry.clone())
+            .with_registry(MemorySessionRegistry::new())
             .build(),
     );
 
-    let signing_key: [u8; 32] = [/* load from your secret store */ 0; 32];
-    // The service's sink records each session the layer ends by itself
-    // (an age cap, a registry entry gone) as an audit row.
-    let session_layer = SessionLayer::new(
-        session_store,
-        signing_key,
-        registry.handle(),
-        service.session_end_audit(),
-    )
-    .with_ttl(Duration::from_secs(86400));
+    // 32 random bytes from your secret store; a wrong length or a constant
+    // key is refused.
+    let signing_key = SigningKey::try_from(std::fs::read("/run/secrets/axess-signing-key")?.as_slice())?;
+    let csrf_key: [u8; 32] = std::fs::read("/run/secrets/axess-csrf-key")?
+        .try_into()
+        .map_err(|_| "CSRF key must be exactly 32 bytes")?;
+    // Built from the service: the sessions end a session its registry
+    // revoked, on every route, and record each session they end by
+    // themselves (an age cap, a registry entry gone) as an audit row.
+    let sessions = service
+        .sessions(session_store, signing_key)?
+        .with_ttl(Duration::from_secs(86400));
 
-    let app = Router::new()
-        .route("/", get(|| async { "hello" }))
-        .layer(session_layer);
+    // The stack: the edge resolves each request's client address, and the
+    // guarded routes stand inside CSRF and the sessions.
+    let stack = AuthStack::new((), Edge::new(TrustedProxies::loopback_only()));
+    let routes: Router<Stacked<Guarded>> = Router::new().route("/", get(|| async { "hello" }));
+    let app = stack
+        .guarded(routes)
+        .csrf(CsrfConfig::new(csrf_key))
+        .sessions(sessions, SessionPrincipals::session())?;
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, stack.edge(app).serve().into_make_service()).await?;
     Ok(())
 }
 ```
 
-See [`examples/sqlite`](https://github.com/GnomesOfZurich/axess/tree/main/examples/sqlite) for a complete working application (login, signup, TOTP enrollment, route guards, rate limiting, health probes). For OAuth/OIDC, FAPI, FIDO2, and Cedar examples, see the sibling directories under [`examples/`](https://github.com/GnomesOfZurich/axess/tree/main/examples).
+[`examples/sqlite`](https://github.com/GnomesOfZurich/axess/tree/main/examples/sqlite) is a complete application: login, signup, TOTP enrollment, route guards, rate limiting, health probes. [`examples/`](https://github.com/GnomesOfZurich/axess/tree/main/examples) has OAuth/OIDC, FAPI, FIDO2 and Cedar examples.
 
 ## Feature flags
 
-Default features `["authz", "device"]` cover the most common build. Storage backends, federated authn protocols, and workload-identity resolvers are opt-in. See the [workspace README](https://github.com/GnomesOfZurich/axess#feature-flags) for the full table.
+The default features are `["authz", "device"]`. Storage backends, federation protocols and workload-identity resolvers are opt-in. The [workspace README](https://github.com/GnomesOfZurich/axess#feature-flags) lists every feature.
 
 ## Related crates
 
 | Crate | Purpose |
 |---|---|
-| [axess-core](https://crates.io/crates/axess-core) | Orchestrator: session/authn/authz flow, device identity, workload hub, delegated/OBO, storage, middleware |
+| [axess-core](https://crates.io/crates/axess-core) | Orchestrator: session/authn/authz flow, the gates (`AuthGate`, `require_authz!`, `route_gate!`), device identity, workload hub, delegated/OBO, storage, middleware |
 | [axess-factors](https://crates.io/crates/axess-factors) | Verifier and protocol primitives: password/TOTP/HOTP, FIDO2, LDAP, OAuth/OIDC/JWT, mTLS, bearer |
 | [axess-identity](https://crates.io/crates/axess-identity) | Typed identifiers and the `Principal { Human, Workload }` model |
-| [axess-macros](https://crates.io/crates/axess-macros) | `require_authn!`, `require_partial_authn!`, `require_authz!` |
 | [axess-clock](https://crates.io/crates/axess-clock) | `Clock` / `MockClock`, the time seam for deterministic simulation testing |
 | [axess-rng](https://crates.io/crates/axess-rng) | `SecureRng` / `MockRng`, the entropy seam for deterministic simulation testing |
 | [axess-cache](https://crates.io/crates/axess-cache) | TTL + LRU cache with single-flight, DST-friendly |
-| [axess-events](https://crates.io/crates/axess-events) | rkyv-serialisable audit-event payloads |
-| [axess-strings](https://crates.io/crates/axess-strings) | `Arc<str>` interning |
+| [axess-events](https://crates.io/crates/axess-events) | A typed event envelope (`Event<P>`) and sink, serde and rkyv, for an application's own events |
+| [axess-strings](https://crates.io/crates/axess-strings) | `ShortString`, an immutable identifier: inline, `&'static str`, or shared |
+| [axess-testing](https://crates.io/crates/axess-testing) | Test fixtures, as a dev-dependency only: tracing capture, an OIDC provider over wiremock, edge-case durations and others |
 
 ## Licence
 
@@ -107,4 +126,4 @@ and [Apache-2.0](https://github.com/GnomesOfZurich/axess/blob/main/LICENSE-APACH
 
 ## Security
 
-See [SECURITY.md](https://github.com/GnomesOfZurich/axess/blob/main/SECURITY.md) for the production integration checklist and the private vulnerability-reporting channel.
+[SECURITY.md](https://github.com/GnomesOfZurich/axess/blob/main/SECURITY.md) has the production integration checklist and the private channel for reporting a vulnerability.

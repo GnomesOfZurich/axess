@@ -43,7 +43,7 @@ fn unbound_blob(bindings: &[DeviceBinding]) -> String {
 /// A bindings blob in the 0.11.0 format.
 fn v1_blob(tenant: &str, device: &str, bindings: &[DeviceBinding]) -> String {
     let body = SessionCrypto::new(KEY)
-        .encrypt_with_aad(
+        .seal_as_earlier_release(
             &BoundFormat::DEVICE_BINDINGS_V1.aad(&device_row_id_v1(tenant, device)),
             &rmp_serde::to_vec_named(bindings).unwrap(),
         )
@@ -71,7 +71,7 @@ async fn overwrite_blob(store: &MysqlDeviceStore, device: &DeviceId, blob: &str)
 }
 
 fn is_current_format(stored: &str) -> bool {
-    BASE64.decode(stored).unwrap().starts_with(b"AXD\x82")
+    BASE64.decode(stored).unwrap().starts_with(b"AXD\xc2")
 }
 
 fn unbound(_: &str, _: &str, b: &[DeviceBinding]) -> String {
@@ -225,13 +225,13 @@ async fn a_reseal_never_overwrites_a_save_that_landed_meanwhile() {
 async fn a_failed_reseal_still_returns_the_device() {
     let (store, t, _, d, bindings) = seeded(v1_blob).await;
     let seeded_blob = stored_blob(&store, &d).await;
-    // Refuses any blob in the current format: `AXD\x82` is `QVhEg` in base64,
+    // Refuses any blob in the current format: `AXD\xc2` is `QVhEw` in base64,
     // where the previous format's `AXD\x01` is `QVhEA`. MySQL checks the
     // existing rows when the constraint is added, so the pattern must let the
     // seeded blob through. The cast makes the match case-sensitive.
     sqlx::query(
         "ALTER TABLE devices ADD CONSTRAINT refuse_current \
-         CHECK (CAST(bindings AS BINARY) NOT LIKE 'QVhEg%')",
+         CHECK (CAST(bindings AS BINARY) NOT LIKE 'QVhEw%')",
     )
     .execute(&store.pool)
     .await

@@ -9,11 +9,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use axess_clock::testing::MockClock;
-use axess_core::authn::AuditContext;
 use axess_core::authn::event::AuthEventType;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::ids::UserId;
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
+use axess_core::authn::{AuditContext, RequestAudit};
 use axess_core::federation::backchannel_logout::{
     BackChannelLogoutHandler, IdpSessionEnded, LogoutAudit, LogoutParams,
 };
@@ -23,11 +23,12 @@ use axess_core::federation::sid_store::SidStore;
 use axess_core::metrics::MetricSinks;
 use axess_core::session::SessionKey;
 use axess_core::session::extractor::AuthSession;
-use axess_core::session::layer::SessionLayer;
+use axess_core::session::layer::Sessions;
 use axess_core::session::store::{
     MemorySessionStore, SessionRegistry, SessionRegistryAdapter, SessionRegistryHandle,
     SessionStore,
 };
+use axess_core::stack::{SessionOnly, Stacked};
 use axess_core::testing::RecordingMetrics;
 use axess_core::testing::fixtures as common;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
@@ -71,7 +72,7 @@ impl Reported {
             .lock()
             .unwrap()
             .iter()
-            .map(|e| e.session_id)
+            .map(|e| e.session_key)
             .collect()
     }
 }
@@ -142,7 +143,8 @@ where
         seen: reported.clone(),
     });
     let end_audit = service.session_end_audit();
-    let authn = Arc::new(service.with_audit_context(AuditContext::default()));
+    let authn =
+        Arc::new(service.with_audit_context(RequestAudit::for_test(AuditContext::default())));
     let service = Arc::new(service);
     let handle: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(registry));
     let providers: Vec<Arc<dyn OAuthProvider>> = vec![provider.clone()];
@@ -162,25 +164,18 @@ where
         HashSet::from([ISSUER.to_owned()]),
     )
     .with_sid_store(sid.clone());
-    let layer = SessionLayer::new(
+    let layer = Sessions::new(
         store.clone(),
-        axess_core::testing::test_key(44),
+        axess_core::testing::test_signing_key(44),
         handle.clone(),
         end_audit,
     )
     .with_clock(clock.clone())
     .with_metrics(MetricSinks::all(metrics.clone()))
     .with_secure(false);
-    let app = routes(&service)
-        .merge(
-            Router::new()
-                .route(
-                    "/frontchannel",
-                    get(BoundFrontChannelLogoutHandler::handle_frontchannel_logout),
-                )
-                .with_state(frontchannel),
-        )
-        .layer(layer);
+    let app =
+        routes(&service).merge(Router::new().route("/frontchannel", frontchannel.method_router()));
+    let app = axess_core::testing::fixtures::serve_session_only(app, layer);
     World {
         app,
         authn,
@@ -238,10 +233,10 @@ async fn stash_claim_lock(session: &AuthSession, claims: &OAuthClaims) {
         .await;
 }
 
-fn routes(service: &Arc<Service>) -> Router {
+fn routes(service: &Arc<Service>) -> Router<Stacked<SessionOnly>> {
     let oauth = {
         let service = service.clone();
-        move |audit: AuditContext,
+        move |audit: RequestAudit,
               session: AuthSession,
               axum::extract::Path(sid): axum::extract::Path<String>| {
             let authn = service.with_audit_context(audit);
@@ -262,7 +257,7 @@ fn routes(service: &Arc<Service>) -> Router {
     };
     let step_up = {
         let service = service.clone();
-        move |audit: AuditContext, session: AuthSession| {
+        move |audit: RequestAudit, session: AuthSession| {
             let authn = service.with_audit_context(audit);
             async move {
                 if let Err(e) = authn
@@ -281,7 +276,7 @@ fn routes(service: &Arc<Service>) -> Router {
     };
     let rotate = {
         let service = service.clone();
-        move |audit: AuditContext, session: AuthSession| {
+        move |audit: RequestAudit, session: AuthSession| {
             let authn = service.with_audit_context(audit);
             async move {
                 match authn.rotate_session(&session).await {
@@ -402,7 +397,7 @@ impl World {
             .events()
             .iter()
             .filter(|e| e.event_type == AuthEventType::SessionInvalidated)
-            .map(|e| e.session_id)
+            .map(|e| e.session_key)
             .collect()
     }
 

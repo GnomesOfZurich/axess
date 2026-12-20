@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Settings::from_env()?;
     let (app, sessions) = build_router(&settings).await?;
 
-    tokio::spawn(async move {
+    let purge = tokio::spawn(async move {
         let mut tick = tokio::time::interval(PURGE_EVERY);
         loop {
             tick.tick().await;
@@ -33,11 +33,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings.origin(),
         settings.rp_id()
     );
-    // `with_connect_info` is what puts the peer address where the
-    // client-IP layer can read it.
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    // The served stack's make service hands the edge the peer address of
+    // every connection. Served beside the purge loop: a loop that ends (a
+    // panic) stops the process, with the reason.
+    axess_example_dev_env::serve_beside(
+        axum::serve(listener, app.into_make_service()),
+        "session purge",
+        purge,
     )
     .await?;
     Ok(())

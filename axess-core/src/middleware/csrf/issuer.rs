@@ -3,94 +3,157 @@
 use super::token::mint_token;
 use crate::session::id::SessionKey;
 use crate::session::layer::SessionHandle;
+use crate::stack::{InCsrf, StackState};
 use axess_rng::SecureRng;
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use std::cell::Cell;
+use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 
-/// The CSRF token for the current request.
+/// The CSRF token for the current request, bound to the session's key as
+/// the request arrived: an extractor of the guarded routes, which CSRF is
+/// outside.
 ///
-/// Available as a request extension after [`CsrfLayer`](super::CsrfLayer) runs. Inject it
-/// into HTML forms as a hidden field or expose it to your SPA via a
-/// dedicated endpoint. The token is HMAC-bound to the session and
-/// rotated automatically when no cookie was present.
+/// Inject it into an HTML form as a hidden field, or hand it to a
+/// single-page app from an endpoint of its own. Taking it is what tells the
+/// stack the session is needed: a request that arrived without a session
+/// cookie then stores a session and sets the cookies; one whose handlers
+/// take no token does not. A handler that rotates the session (a login) and
+/// then renders a form takes [`CsrfTokenIssuer`] instead, which mints for the
+/// rotated key.
 ///
-/// Using the token is what tells the layer the session is needed: reading
-/// it with [`as_str`](Self::as_str) or extracting it (which clones it) counts.
-/// A request that arrived without a session cookie then stores a session and
-/// sets the cookies; one whose handlers never touch the token does not.
-pub struct CsrfToken {
+/// It is not `Sync`, so it is read only as an extractor, never from the
+/// request's extensions, and its accessors are owned.
+pub struct CsrfFormToken {
     value: String,
-    /// Set when the token is read; shared with the layer. `None` for a token
-    /// built by hand.
-    read: Option<Arc<AtomicBool>>,
+    not_sync: PhantomData<Cell<()>>,
 }
 
-impl CsrfToken {
-    /// Wrap a token value that no layer is watching.
-    pub fn new(value: impl Into<String>) -> Self {
-        Self {
-            value: value.into(),
-            read: None,
-        }
-    }
-
-    pub(super) fn tracked(value: String, read: Arc<AtomicBool>) -> Self {
+impl CsrfFormToken {
+    fn of(value: String) -> Self {
         Self {
             value,
-            read: Some(read),
+            not_sync: PhantomData,
         }
     }
 
-    fn note_read(&self) {
-        if let Some(read) = &self.read {
-            read.store(true, Ordering::Relaxed);
-        }
+    /// The token, for templating into a form or a header.
+    pub fn into_string(self) -> String {
+        self.value
     }
 
-    /// Borrow the token as a `&str` for templating into forms or headers.
-    pub fn as_str(&self) -> &str {
-        self.note_read();
-        &self.value
+    /// A token of `value`, for a test that calls a handler directly
+    /// (feature `testing`).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_test(value: impl Into<String>) -> Self {
+        Self::of(value.into())
     }
 }
 
-impl std::fmt::Debug for CsrfToken {
+impl std::fmt::Debug for CsrfFormToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CsrfToken")
+        f.debug_struct("CsrfFormToken")
             .field("value", &"***")
             .finish_non_exhaustive()
     }
 }
 
-impl Clone for CsrfToken {
-    /// Cloning counts as reading: the `Extension` extractor hands a handler
-    /// a clone, so extracting the token is how a handler asks for it.
-    fn clone(&self) -> Self {
-        self.note_read();
-        Self {
-            value: self.value.clone(),
-            read: self.read.clone(),
-        }
-    }
-}
-
-impl std::fmt::Display for CsrfToken {
+impl std::fmt::Display for CsrfFormToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.value)
     }
 }
 
-/// Hands a handler the CSRF token that is valid for the session's key *as it is
-/// now*, including after the handler has rotated the session.
+/// Mints the CSRF token that is valid for the session's key *as it is
+/// now*, including after the handler has rotated the session: an extractor
+/// of the guarded routes.
 ///
-/// Injected as a request extension by [`CsrfLayer`](super::CsrfLayer) next to [`CsrfToken`].
 /// Call [`token`](Self::token) after rotating the session and embed the
-/// result: it is the token the layer sets as the response cookie, so a
+/// result: it is the token the stack sets as the response cookie, so a
 /// client that submits it passes the double-submit check on its next
-/// request. Cheap to clone.
+/// request. Before any rotation it answers the token [`CsrfFormToken`]
+/// does.
+///
+/// It is not `Sync`, so it is read only as an extractor; a handler holds it
+/// by value across `.await`, since `token` borrows it only for the call.
+pub struct CsrfTokenIssuer {
+    issuer: Issuer,
+    not_sync: PhantomData<Cell<()>>,
+}
+
+impl std::fmt::Debug for CsrfTokenIssuer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CsrfTokenIssuer").finish_non_exhaustive()
+    }
+}
+
+impl CsrfTokenIssuer {
+    /// The token bound to the session's current key.
+    ///
+    /// Equal to [`CsrfFormToken`] until the session's key changes; after a
+    /// rotation, a token bound to the new key (minted once, then returned
+    /// unchanged on every later call and used for the response cookie).
+    /// The future owns what it reads, so it borrows the issuer only for the
+    /// call.
+    pub fn token(&self) -> impl Future<Output = CsrfFormToken> + Send + 'static {
+        let issuer = self.issuer.clone();
+        async move { CsrfFormToken::of(issuer.current_token().await) }
+    }
+}
+
+/// Why a CSRF extractor found nothing to read: the request did not pass
+/// through the CSRF step of the stack its state names, which a stack never
+/// builds. Answered with a 500 and logged.
+#[derive(Debug, Clone, Copy)]
+pub struct CsrfMissing;
+
+impl axum::response::IntoResponse for CsrfMissing {
+    fn into_response(self) -> axum::response::Response {
+        tracing::error!(
+            "a CSRF extractor found no token from the CSRF step; the request did not pass \
+             through the stack's CSRF"
+        );
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
+}
+
+impl<S> FromRequestParts<S> for CsrfFormToken
+where
+    S: StackState<Level: InCsrf>,
+{
+    type Rejection = CsrfMissing;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let issuer = parts.extensions.get::<Issuer>().ok_or(CsrfMissing)?;
+        Ok(CsrfFormToken::of(issuer.entry_token()))
+    }
+}
+
+impl<S> FromRequestParts<S> for CsrfTokenIssuer
+where
+    S: StackState<Level: InCsrf>,
+{
+    type Rejection = CsrfMissing;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let issuer = parts.extensions.get::<Issuer>().ok_or(CsrfMissing)?.clone();
+        issuer.note_read();
+        Ok(CsrfTokenIssuer {
+            issuer,
+            not_sync: PhantomData,
+        })
+    }
+}
+
+/// What the CSRF step leaves on the request for its extractors: the token
+/// for the session's key at entry, and what mints one for a rotated key.
+/// Crate-private, so no code outside axess reads it from the extensions.
 #[derive(Clone)]
-pub struct CsrfIssuer {
+pub(crate) struct Issuer {
     state: Arc<IssuerState>,
 }
 
@@ -98,47 +161,64 @@ struct IssuerState {
     signing_key: Arc<Zeroizing<[u8; 32]>>,
     rng: Arc<dyn SecureRng>,
     handle: Option<SessionHandle>,
-    /// Session id observed at request entry and the token handed out for it.
+    /// Session key observed at request entry and the token handed out for it.
     entry: Option<(SessionKey, String)>,
+    /// The token for the entry key when there is no session to bind one to.
+    unbound: String,
     /// Token minted for a session key the handler rotated to.
     rotated: std::sync::Mutex<Option<(SessionKey, String)>>,
-    /// Set once the handler reads the token, from the extension or here.
-    read: Arc<AtomicBool>,
+    /// Set once a handler takes a token or the issuer.
+    read: AtomicBool,
 }
 
-impl CsrfIssuer {
+impl Issuer {
     pub(super) fn new(
         signing_key: Arc<Zeroizing<[u8; 32]>>,
         rng: Arc<dyn SecureRng>,
         handle: Option<SessionHandle>,
-        entry: Option<(SessionKey, String)>,
-        read: Arc<AtomicBool>,
+        entry: Option<SessionKey>,
+        entry_token: String,
     ) -> Self {
         Self {
             state: Arc::new(IssuerState {
                 signing_key,
                 rng,
                 handle,
-                entry,
+                entry: entry.map(|key| (key, entry_token.clone())),
+                unbound: entry_token,
                 rotated: std::sync::Mutex::new(None),
-                read,
+                read: AtomicBool::new(false),
             }),
         }
     }
 
-    /// The token bound to the session's current key.
-    ///
-    /// Equal to the [`CsrfToken`] extension until the session's key changes;
-    /// after a rotation, a token bound to the new key (minted once, then
-    /// returned unchanged on every later call and used for the response
-    /// cookie). Empty when the request carries no session handle.
-    pub async fn token(&self) -> CsrfToken {
+    fn note_read(&self) {
         self.state.read.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a handler took a token or the issuer.
+    pub(super) fn was_read(&self) -> bool {
+        self.state.read.load(Ordering::Relaxed)
+    }
+
+    /// The token for the session's key at entry, noted as read.
+    pub(super) fn entry_token(&self) -> String {
+        self.note_read();
+        match &self.state.entry {
+            Some((_, token)) => token.clone(),
+            None => self.state.unbound.clone(),
+        }
+    }
+
+    /// The token for the session's key now, noted as read; empty when the
+    /// request carries no session.
+    pub(super) async fn current_token(&self) -> String {
+        self.note_read();
         let Some(handle) = &self.state.handle else {
-            return CsrfToken::new(String::new());
+            return String::new();
         };
         let current = *handle.0.read().await.session.key();
-        CsrfToken::tracked(self.token_for(current), self.state.read.clone())
+        self.token_for(current)
     }
 
     pub(super) fn token_for(&self, current: SessionKey) -> String {
@@ -173,7 +253,7 @@ mod tests {
 
     #[test]
     fn debug_output_does_not_carry_the_token() {
-        let token = CsrfToken::new("tok-1234567890");
+        let token = CsrfFormToken::of("tok-1234567890".to_owned());
         assert!(!format!("{token:?}").contains("tok-1234567890"));
         assert!(!format!("{token:#?}").contains("tok-1234567890"));
     }

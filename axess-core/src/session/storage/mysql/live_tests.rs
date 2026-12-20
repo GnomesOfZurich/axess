@@ -686,3 +686,10 @@ async fn two_keys_that_differ_in_one_digit_are_two_rows() {
         .unwrap();
     assert_eq!(widths, [64, 64, 64]);
 }
+
+/// The health check answers `Healthy` from a server that is up.
+#[tokio::test]
+#[ignore = "requires a running MySQL (MYSQL_URL)"]
+async fn a_live_server_is_healthy() {
+    assert_eq!(store().await.check().await, HealthStatus::Healthy);
+}

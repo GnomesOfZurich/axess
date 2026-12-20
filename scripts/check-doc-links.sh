@@ -48,7 +48,7 @@ LIB="$AXESS_DIR/scripts/lib"
 
 # Isolate the rustdoc artifacts from `cargo test`/`clippy` so this can run
 # beside them without fighting for the target-dir lock. An ambient
-# CARGO_TARGET_DIR is respected (agents point it at a scratch volume), and
+# CARGO_TARGET_DIR is respected (a build may point it at a scratch volume), and
 # the subdirectory is added under whichever base applies.
 TARGET_BASE="${CARGO_TARGET_DIR:-$AXESS_DIR/target}"
 export CARGO_TARGET_DIR="$TARGET_BASE/rustdoc"

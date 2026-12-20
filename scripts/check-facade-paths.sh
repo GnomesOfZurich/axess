@@ -3,7 +3,7 @@
 #
 # `check-doc-identifiers.sh` checks that a name exists somewhere in the
 # workspace. It says nothing about the path the docs tell an adopter to
-# write, so `use axess::factors::mtls::PeerCertChain;` passes: the type is
+# write, so `use axess::factors::mtls::MtlsResolver;` passes: the type is
 # real, and `axess::factors` is not a module at all. The import does not
 # compile, and nothing compiles it, because the block is ```rust,ignore.
 #
@@ -14,7 +14,7 @@
 #     `axess::federation::`; there is no `axess::factors`.
 #   - `axess::middleware::ratelimit::*` in CONTRIBUTING.md, in the rule
 #     stating that re-export through the facade preserves the import path.
-#     The facade flattens instead: the layer is `axess::RateLimitLayer`.
+#     The facade flattens instead: the limiter is `axess::RateLimiter`.
 #   - `axess::middleware::*` in `axess/README.md`, which is the crates.io
 #     front page, describing the canonical module layout.
 #   - `use axess::store::Store;` in the backends chapter, two lines under
@@ -27,14 +27,31 @@
 # associated items or macro paths that this cannot see. A gate with false
 # positives teaches people to ignore it.
 #
+# A log target is a string the code chooses, written as a path, and is no
+# module: `axess::factors::ldap` names the target a warning is logged under,
+# and a page that tells an operator to filter on it is right. A path that
+# equals a target a member's source declares (`target: "axess::..."` or a
+# `TARGET` constant) passes, wherever it is written; any other passes or
+# fails as above.
+#
+# A migration page (docs/production/migrating/) describes the facade of the
+# release it migrates from, so a module a later release removed is still
+# named there, and so is a type it removed: a segment that is itself in the
+# removed-names set of scripts/lib/removed_in_0_21.py, or whose `<seg>::`
+# is, passes on those pages, and on no other.
+#
 # Usage: ./scripts/check-facade-paths.sh
 set -euo pipefail
 
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-python3 - <<'PY'
+python3 -I -B - <<'PY'
 import pathlib, re, subprocess, sys
 
+sys.path.insert(0, "scripts/lib")
+from removed_in_0_21 import NAMES as REMOVED_IN_0_21
+
+MIGRATING = "docs/production/migrating/"
 lib = pathlib.Path("axess/src/lib.rs").read_text()
 
 # What `axess::<seg>::` may legitimately name.
@@ -45,6 +62,18 @@ for group in re.findall(r'pub use [\w:]*::\{([^}]*)\}', lib, re.S):
         if n:
             surface.add(n)
 surface |= set(re.findall(r'pub use [\w:]*::(\w+);', lib))
+
+# Log targets the members' sources declare, from tracked files and untracked
+# ones git does not ignore.
+sources = subprocess.run(
+    ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--deduplicate", "*.rs"],
+    capture_output=True, text=True, check=True,
+).stdout.split()
+targets = set()
+for f in sources:
+    for line in pathlib.Path(f).read_text().split("\n"):
+        if re.search(r'\btarget\b|\bTARGET\b', line):
+            targets |= set(re.findall(r'"(axess(?:::\w+)+)"', line))
 
 # Tracked files and untracked ones git does not ignore, so a file not yet
 # added is checked as well.
@@ -59,9 +88,18 @@ for f in tracked:
         # `axess::` exactly: `axess_core::`, `axess_factors::` are other crates.
         # A segment followed by `::"` is a Cedar entity UID in the `axess`
         # namespace (`axess::Human::"<id>"`), never a Rust path.
-        for seg in re.findall(r'(?<![\w_])axess::(\w+)::(?!")', line):
-            if seg not in surface:
-                bad.setdefault(f"axess::{seg}", []).append(f"{f}:{i}")
+        for m in re.finditer(r'(?<![\w_])axess::(\w+)::(?!")', line):
+            seg = m.group(1)
+            if seg in surface:
+                continue
+            full = re.match(r'axess(?:::\w+)+', line[m.start():]).group(0)
+            if full in targets:
+                continue
+            if f.startswith(MIGRATING) and (
+                seg in REMOVED_IN_0_21 or f"{seg}::" in REMOVED_IN_0_21
+            ):
+                continue
+            bad.setdefault(f"axess::{seg}", []).append(f"{f}:{i}")
 
 if bad:
     print(f"ERROR: {len(bad)} path(s) the docs write do not exist on the facade:\n")
@@ -75,5 +113,5 @@ if bad:
     print("defining crate (`axess_core::…`) where the facade does not re-export it.")
     sys.exit(1)
 
-print(f"check-facade-paths: {len(surface)} facade names, all documented imports resolve.")
+print(f"check-facade-paths: {len(surface)} facade names and {len(targets)} log targets, all documented imports resolve.")
 PY

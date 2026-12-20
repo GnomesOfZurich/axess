@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::testing::MockClock;
+use axess_factors::jwt::policy::JwsPolicy;
 use axess_factors::jwt::verifier::JwtVerifier;
 use serde::Deserialize;
 
@@ -166,9 +167,9 @@ fn jwks_json_serializes_to_well_formed_jwks() {
     assert_eq!(keys.len(), 1);
     let key = &keys[0];
     assert_eq!(key["kty"], "EC");
-    assert_eq!(key["alg"], "ES256");
+    assert_eq!(key["alg"], "ES384");
     assert_eq!(key["use"], "sig");
-    assert_eq!(key["crv"], "P-256");
+    assert_eq!(key["crv"], "P-384");
     assert!(key.get("x").is_some());
     assert!(key.get("y").is_some());
     assert!(key.get("d").is_none(), "private scalar must not leak");
@@ -253,7 +254,7 @@ fn clone_shares_keypair() {
 #[test]
 fn algorithm_accessor_returns_configured_alg() {
     let idp = LocalIdpFixture::new("https://test.idp.local");
-    assert_eq!(idp.algorithm(), Algorithm::ES256);
+    assert_eq!(idp.algorithm(), Algorithm::ES384);
 
     let idp384 = LocalIdpFixture::with_algorithm("https://test.idp.local", Algorithm::RS384);
     assert_eq!(idp384.algorithm(), Algorithm::RS384);
@@ -289,9 +290,9 @@ async fn jti_claim_propagates_to_verified_claims() {
 // ── verifier_algorithms() accessor ──────────────────────────────────
 
 #[test]
-fn verifier_algorithms_default_es256_only() {
+fn verifier_algorithms_default_es384_only() {
     let idp = LocalIdpFixture::new("https://idp");
-    assert_eq!(idp.verifier_algorithms(), vec![Algorithm::ES256]);
+    assert_eq!(idp.verifier_algorithms(), vec![Algorithm::ES384]);
 }
 
 #[cfg(feature = "local-idp-rsa")]
@@ -337,7 +338,7 @@ fn verifier_algorithms_extra_public_jwk_without_alg_skipped() {
     jwk_no_alg.common.key_algorithm = None;
     let idp = LocalIdpFixture::new("https://idp").with_extra_public_jwk(jwk_no_alg);
     let algs = idp.verifier_algorithms();
-    assert_eq!(algs, vec![Algorithm::ES256], "alg-less extra JWK skipped");
+    assert_eq!(algs, vec![Algorithm::ES384], "alg-less extra JWK skipped");
 }
 
 #[cfg(feature = "local-idp-rsa")]
@@ -355,7 +356,7 @@ fn verifier_algorithms_dedupes_when_historical_matches_current() {
 }
 
 #[tokio::test]
-async fn verifier_algorithms_drives_with_algorithms_for_es256() {
+async fn verifier_algorithms_make_the_policy_that_verifies_es256() {
     let clock = MockClock::at_reference();
     let idp =
         LocalIdpFixture::with_signing_key("https://idp", LocalIdpSigningKey::generate_es256())
@@ -372,7 +373,7 @@ async fn verifier_algorithms_drives_with_algorithms_for_es256() {
         .with_clock(Arc::new(clock.clone()))
         .with_audience("https://api")
         .allow_any_issuer()
-        .with_algorithms(idp.verifier_algorithms());
+        .with_policy(JwsPolicy::new(idp.verifier_algorithms()).expect("asymmetric"));
     verifier
         .verify::<CustomClaims>(&token)
         .await

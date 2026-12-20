@@ -13,12 +13,13 @@ use std::sync::Arc;
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::ids::{DeviceId, TenantId, UserId};
 use axess_core::authn::service::AuthnService;
 use axess_core::authn::types::LockoutPolicy;
 use axess_core::session::refresh::RefreshTokenConfig;
-use axess_core::session::{extractor::AuthSession, layer::SessionLayer, store::MemorySessionStore};
+use axess_core::session::{extractor::AuthSession, layer::Sessions, store::MemorySessionStore};
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_core::testing::{AuthSessionTestExt, MemoryRefreshTokenStore, MockRng, test_session};
 use axess_core::{
@@ -118,13 +119,15 @@ impl World {
     /// before the lock does.
     async fn lock_the_targets_account(&self) {
         for n in 1..=3 {
-            let from_elsewhere = self.service.with_audit_context(AuditContext {
-                ip_address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                    203, 0, 113, n,
-                ))),
-                ip_source: axess_core::client_ip::Source::Peer,
-                ..AuditContext::default()
-            });
+            let from_elsewhere =
+                self.service
+                    .with_audit_context(RequestAudit::for_test(AuditContext {
+                        ip_address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                            203, 0, 113, n,
+                        ))),
+                        ip_source: axess_core::authn::event::IpSource::Peer,
+                        ..AuditContext::default()
+                    }));
             let stranger = test_session();
             from_elsewhere
                 .begin_login("alice", "default", &stranger)
@@ -178,6 +181,7 @@ fn world() -> World {
         DefaultFingerprintExtractor::new(Arc::new(|_: &TenantId| [9u8; 32])),
         lifecycle.clone(),
         clock.clone(),
+        axess_core::TenantSource::Session,
     )
     .with_tenant_fn(|_| Some(tenant()))
     .with_rng(MockRng::new(78));
@@ -187,154 +191,155 @@ fn world() -> World {
         let (service, admin, target) = (service.clone(), admin.clone(), target.clone());
         move |session: AuthSession| async move {
             let begun = service
-                .with_audit_context(AuditContext::default())
+                .with_audit_context(RequestAudit::for_test(AuditContext::default()))
                 .begin_impersonation(&admin, &target, &session)
                 .await;
             format!("{begun:?}")
         }
     };
-    let app = Router::new()
-        .route(
-            "/sign-in/{user}",
-            get({
-                let clock = clock.clone();
-                move |session: AuthSession, Path(user): Path<String>| async move {
-                    session
-                        .set_authenticated(uid(&user), tenant(), clock.now())
-                        .await;
-                    "in"
-                }
-            }),
-        )
-        .route("/impersonate", get(impersonate.clone()))
-        .route(
-            "/sign-in-and-impersonate",
-            get({
-                let clock = clock.clone();
-                move |session: AuthSession| async move {
-                    session
-                        .set_authenticated(uid(ADMIN), tenant(), clock.now())
-                        .await;
-                    impersonate(session).await
-                }
-            }),
-        )
-        .route(
-            "/end",
-            get({
-                let service = service.clone();
-                move |session: AuthSession| async move {
-                    let ended = service
-                        .with_audit_context(AuditContext::default())
-                        .end_impersonation(&session)
-                        .await;
-                    format!("{ended:?}")
-                }
-            }),
-        )
-        .route(
-            "/step-up/{password}",
-            get({
-                let (service, lifecycle, clock) =
-                    (service.clone(), lifecycle.clone(), clock.clone());
-                move |session: AuthSession, Path(password): Path<String>| async move {
-                    let service = service.with_audit_context(AuditContext::default());
-                    if let Err(refused) = service
-                        .begin_step_up(&session, vec![FactorKind::Password])
-                        .await
-                    {
-                        return format!("not begun: {refused:?}");
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route(
+                "/sign-in/{user}",
+                get({
+                    let clock = clock.clone();
+                    move |session: AuthSession, Path(user): Path<String>| async move {
+                        session
+                            .set_authenticated(uid(&user), tenant(), clock.now())
+                            .await;
+                        "in"
                     }
-                    let credential = FactorCredential::Password(ZeroizedString::new(&password));
-                    let outcome = service.verify_factor(&credential, &session).await;
-                    let said = format!("{outcome:?}");
-                    let device = session.user_device().await;
-                    if let (Ok(outcome), Some(device)) = (outcome, device) {
-                        lifecycle
-                            .promote_if_authenticated(&outcome, &device, clock.now())
-                            .await
-                            .unwrap();
-                    }
-                    said
-                }
-            }),
-        )
-        .route(
-            "/password/{password}",
-            get({
-                let service = service.clone();
-                move |session: AuthSession, Path(password): Path<String>| async move {
-                    let outcome = service
-                        .with_audit_context(AuditContext::default())
-                        .login_with_password("alice", "default", &password, &session)
-                        .await;
-                    format!("{outcome:?}")
-                }
-            }),
-        )
-        .route(
-            "/issue-token",
-            get({
-                let service = service.clone();
-                move |session: AuthSession| async move {
-                    let device = session.device_id().await;
-                    let config = RefreshTokenConfig::default();
-                    let issued = service
-                        .with_audit_context(AuditContext::default())
-                        .issue_refresh_token(&session, &tokens, &config, None, device)
-                        .await;
-                    match issued {
-                        Ok((_, token)) => match token.device_id {
-                            Some(device) => device.to_string(),
-                            None => "no device".to_string(),
-                        },
-                        Err(refused) => format!("refused: {refused:?}"),
-                    }
-                }
-            }),
-        )
-        .route(
-            "/device",
-            get(|session: AuthSession| async move {
-                match session.device_id().await {
-                    Some(id) => id.to_string(),
-                    None => "none".to_string(),
-                }
-            }),
-        )
-        .route(
-            "/user-device",
-            get(|session: AuthSession| async move {
-                match session.user_device().await {
-                    Some(device) => format!("{} on {}", device.user(), device.device().id()),
-                    None => "none".to_string(),
-                }
-            }),
-        )
-        .route(
-            "/who",
-            get(|session: AuthSession| async move {
-                let name = |id: Option<UserId>| match id {
-                    Some(id) => id.to_string(),
-                    None => "nobody".to_string(),
-                };
-                format!(
-                    "{} as {}",
-                    name(session.impersonator().await),
-                    name(session.user_id().await)
-                )
-            }),
-        )
-        .layer(
-            SessionLayer::without_registry_insecure(
-                MemorySessionStore::new().with_clock(Arc::new(clock.clone())),
-                axess_core::testing::test_key(42),
-                std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+                }),
             )
-            .with_clock(clock.clone())
-            .with_rng(MockRng::new(79))
-            .with_device_resolver(resolver),
-        );
+            .route("/impersonate", get(impersonate.clone()))
+            .route(
+                "/sign-in-and-impersonate",
+                get({
+                    let clock = clock.clone();
+                    move |session: AuthSession| async move {
+                        session
+                            .set_authenticated(uid(ADMIN), tenant(), clock.now())
+                            .await;
+                        impersonate(session).await
+                    }
+                }),
+            )
+            .route(
+                "/end",
+                get({
+                    let service = service.clone();
+                    move |session: AuthSession| async move {
+                        let ended = service
+                            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
+                            .end_impersonation(&session)
+                            .await;
+                        format!("{ended:?}")
+                    }
+                }),
+            )
+            .route(
+                "/step-up/{password}",
+                get({
+                    let (service, lifecycle, clock) =
+                        (service.clone(), lifecycle.clone(), clock.clone());
+                    move |session: AuthSession, Path(password): Path<String>| async move {
+                        let service = service
+                            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+                        if let Err(refused) = service
+                            .begin_step_up(&session, vec![FactorKind::Password])
+                            .await
+                        {
+                            return format!("not begun: {refused:?}");
+                        }
+                        let credential = FactorCredential::Password(ZeroizedString::new(&password));
+                        let outcome = service.verify_factor(&credential, &session).await;
+                        let said = format!("{outcome:?}");
+                        let device = session.user_device().await;
+                        if let (Ok(outcome), Some(device)) = (outcome, device) {
+                            lifecycle
+                                .promote_if_authenticated(&outcome, &device, clock.now())
+                                .await
+                                .unwrap();
+                        }
+                        said
+                    }
+                }),
+            )
+            .route(
+                "/password/{password}",
+                get({
+                    let service = service.clone();
+                    move |session: AuthSession, Path(password): Path<String>| async move {
+                        let outcome = service
+                            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
+                            .login_with_password("alice", "default", &password, &session)
+                            .await;
+                        format!("{outcome:?}")
+                    }
+                }),
+            )
+            .route(
+                "/issue-token",
+                get({
+                    let service = service.clone();
+                    move |session: AuthSession| async move {
+                        let device = session.device_id().await;
+                        let config = RefreshTokenConfig::default();
+                        let issued = service
+                            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
+                            .issue_refresh_token(&session, &tokens, &config, None, device)
+                            .await;
+                        match issued {
+                            Ok((_, token)) => match token.device_id {
+                                Some(device) => device.to_string(),
+                                None => "no device".to_string(),
+                            },
+                            Err(refused) => format!("refused: {refused:?}"),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/device",
+                get(|session: AuthSession| async move {
+                    match session.device_id().await {
+                        Some(id) => id.to_string(),
+                        None => "none".to_string(),
+                    }
+                }),
+            )
+            .route(
+                "/user-device",
+                get(|session: AuthSession| async move {
+                    match session.user_device().await {
+                        Some(device) => format!("{} on {}", device.user(), device.device().id()),
+                        None => "none".to_string(),
+                    }
+                }),
+            )
+            .route(
+                "/who",
+                get(|session: AuthSession| async move {
+                    let name = |id: Option<UserId>| match id {
+                        Some(id) => id.to_string(),
+                        None => "nobody".to_string(),
+                    };
+                    format!(
+                        "{} as {}",
+                        name(session.impersonator().await),
+                        name(session.user_id().await)
+                    )
+                }),
+            ),
+        Sessions::without_registry_insecure(
+            MemorySessionStore::new().with_clock(Arc::new(clock.clone())),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
+        )
+        .with_clock(clock.clone())
+        .with_rng(MockRng::new(79))
+        .with_device_resolver(resolver),
+    );
     World {
         app,
         clock,

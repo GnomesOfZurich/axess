@@ -1,4 +1,5 @@
 use super::*;
+use std::num::NonZeroU32;
 
 #[tokio::test]
 async fn mock_accepts_correct_password() {
@@ -385,4 +386,372 @@ fn ldap_dn_escape_keeps_interior_spaces_and_non_ascii() {
 fn group_filter_does_not_rewrite_user_placeholder_inside_dn() {
     let filter = expand_group_filter("(member={dn})", "uid={user}x,ou=p", "alice");
     assert_eq!(filter, "(member=uid={user}x,ou=p)");
+}
+
+// ── The group search's limits and the connection's driver ─────────────────
+
+/// The group search the tests below configure: groups listing the bound
+/// DN in `member`, named by `cn`.
+fn group_search() -> LdapGroupSearch {
+    LdapGroupSearch::new("ou=groups,dc=example", "(member={dn})", "cn")
+}
+
+/// Reads one whole LDAPMessage: the outer element's tag and length, then
+/// as many bytes as the length says. `None` when the peer closes first.
+async fn read_message(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut head = [0u8; 2];
+    socket.read_exact(&mut head).await.ok()?;
+    let mut message = head.to_vec();
+    let mut length = usize::from(head[1]);
+    if head[1] & 0x80 != 0 {
+        let mut long = vec![0u8; usize::from(head[1] & 0x7f)];
+        socket.read_exact(&mut long).await.ok()?;
+        length = long.iter().fold(0, |n, b| (n << 8) | usize::from(*b));
+        message.extend_from_slice(&long);
+    }
+    let mut body = vec![0u8; length];
+    socket.read_exact(&mut body).await.ok()?;
+    message.extend(body);
+    Some(message)
+}
+
+/// The elements a BER content holds, in order, as (tag, content) pairs.
+fn ber_elements(mut content: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut out = Vec::new();
+    while content.len() >= 2 {
+        let (length, header) = if content[1] & 0x80 == 0 {
+            (usize::from(content[1]), 2)
+        } else {
+            let width = usize::from(content[1] & 0x7f);
+            let length = content[2..2 + width]
+                .iter()
+                .fold(0, |n, b| (n << 8) | usize::from(*b));
+            (length, 2 + width)
+        };
+        out.push((content[0], &content[header..header + length]));
+        content = &content[header + length..];
+    }
+    out
+}
+
+/// A BER INTEGER's value: big-endian two's complement.
+fn ber_integer(content: &[u8]) -> i64 {
+    let sign = if content.first().is_some_and(|b| b & 0x80 != 0) {
+        -1
+    } else {
+        0
+    };
+    content.iter().fold(sign, |n, b| (n << 8) | i64::from(*b))
+}
+
+/// The sizeLimit and timeLimit a SearchRequest carries (RFC 4511 4.5.1):
+/// the fourth and fifth elements of the `[APPLICATION 3]` operation.
+fn search_limits(message: &[u8]) -> Option<(i64, i64)> {
+    let (_, outer) = *ber_elements(message).first()?;
+    let (_, request) = ber_elements(outer)
+        .into_iter()
+        .find(|(tag, _)| *tag == 0x63)?;
+    let fields = ber_elements(request);
+    Some((ber_integer(fields.get(3)?.1), ber_integer(fields.get(4)?.1)))
+}
+
+/// A SearchResultEntry naming one group: its DN, and `cn` holding `name`.
+fn search_entry(message_id: u8, name: &str) -> Vec<u8> {
+    let dn = format!("cn={name},ou=groups,dc=example");
+    let values = ber(0x31, &ber(0x04, name.as_bytes()));
+    let attribute = ber(0x30, &[ber(0x04, b"cn"), values].concat());
+    let entry = [ber(0x04, dn.as_bytes()), ber(0x30, &attribute)].concat();
+    let message = [vec![0x02, 0x01, message_id], ber(0x64, &entry)].concat();
+    ber(0x30, &message)
+}
+
+/// The SearchResultDone that ends a search with `rc` and the diagnostic
+/// message `text`.
+fn search_done(message_id: u8, rc: u8, text: &[u8]) -> Vec<u8> {
+    let result = [vec![0x0a, 0x01, rc], ber(0x04, b""), ber(0x04, text)].concat();
+    let message = [vec![0x02, 0x01, message_id], ber(0x65, &result)].concat();
+    ber(0x30, &message)
+}
+
+/// A directory that accepts one bind and answers the group search with an
+/// entry for each of `groups` and then `rc`. Returns the URL to reach it
+/// on, and the task, which ends with the limits the search asked for once
+/// the client has gone.
+async fn directory_with_groups(
+    groups: Vec<&'static str>,
+    rc: u8,
+) -> (String, tokio::task::JoinHandle<Option<(i64, i64)>>) {
+    directory_with_groups_and_text(groups, rc, b"").await
+}
+
+/// As [`directory_with_groups`], the search's result carrying the
+/// diagnostic message `text`.
+async fn directory_with_groups_and_text(
+    groups: Vec<&'static str>,
+    rc: u8,
+    text: &'static [u8],
+) -> (String, tokio::task::JoinHandle<Option<(i64, i64)>>) {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ldap://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.ok()?;
+        let bind = read_message(&mut socket).await?;
+        let id = ber_message_id(&bind).unwrap_or(1);
+        socket.write_all(&bind_response(id, 0)).await.ok()?;
+        let search = read_message(&mut socket).await?;
+        let id = ber_message_id(&search).unwrap_or(2);
+        let mut answer: Vec<u8> = groups.iter().flat_map(|g| search_entry(id, g)).collect();
+        answer.extend(search_done(id, rc, text));
+        socket.write_all(&answer).await.ok()?;
+        // The unbind, or the close of a client that gave up.
+        let _ = read_message(&mut socket).await;
+        search_limits(&search)
+    });
+    (url, task)
+}
+
+/// The directory is asked to stop at the size limit, 1000 unless set, and
+/// at a time limit of the connection timeout in whole seconds, rounded up:
+/// a search with neither asks for every entry the directory holds and for
+/// as long as it takes.
+#[tokio::test]
+async fn the_group_search_asks_the_directory_for_a_size_and_a_time_limit() {
+    let (url, directory) = directory_with_groups(vec!["engineers", "admins"], 0).await;
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_millis(2500))
+        .with_group_search(group_search());
+
+    let bound = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await
+        .expect("the bind and the search pass");
+    assert_eq!(bound.groups, ["engineers", "admins"]);
+    let limits = directory.await.expect("the directory ran");
+    assert_eq!(limits, Some((1000, 3)), "(size limit, time limit)");
+}
+
+/// A directory that stops at the size limit answers `sizeLimitExceeded`
+/// with the entries it sent. The groups may feed a deny decision, so a
+/// partial list refuses the login, and the log names the limit sent.
+#[tokio::test]
+async fn a_group_search_cut_at_the_size_limit_refuses_the_login_and_logs_the_limit() {
+    let (url, directory) = directory_with_groups(vec!["engineers", "admins"], 4).await;
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(5))
+        .with_group_search(group_search());
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+
+    let outcome = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await;
+    assert!(matches!(outcome, Err(LdapError::Search(_))), "{outcome:?}");
+    assert!(
+        capture.contains_at_level(tracing::Level::WARN, "size_limit=1000"),
+        "{:?}",
+        capture.events()
+    );
+    drop(capture);
+    drop(directory);
+}
+
+/// A connection whose driver fails (here on bytes that are no LDAP
+/// message) logs why at warn, so the next operation's generic failure is
+/// not all an operator sees.
+#[tokio::test]
+async fn a_driver_that_fails_logs_its_error() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ldap://{}", listener.local_addr().unwrap());
+    let directory = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.ok()?;
+        let bind = read_message(&mut socket).await?;
+        let id = ber_message_id(&bind).unwrap_or(1);
+        // The bind's answer, then an OCTET STRING where a message belongs.
+        let answer = [bind_response(id, 0), vec![0x04, 0x01, 0x41]].concat();
+        socket.write_all(&answer).await.ok()?;
+        read_message(&mut socket).await
+    });
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(5))
+        .with_group_search(group_search());
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+
+    let outcome = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    let logged = capture.events().into_iter().any(|e| {
+        e.level == tracing::Level::WARN
+            && e.target == "axess::factors::ldap"
+            && e.message.contains("decoding error")
+    });
+    assert!(logged, "{:?}", capture.events());
+    drop(capture);
+    drop(directory);
+}
+
+/// A size limit set on the search is the one the directory is asked for.
+#[tokio::test]
+async fn the_group_search_asks_for_the_size_limit_it_was_given() {
+    let (url, directory) = directory_with_groups(vec!["engineers"], 0).await;
+    let search = group_search().with_size_limit(NonZeroU32::new(5).unwrap());
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_millis(300))
+        .with_group_search(search);
+
+    let bound = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await
+        .expect("the bind and the search pass");
+    assert_eq!(bound.groups, ["engineers"]);
+    let limits = directory.await.expect("the directory ran");
+    assert_eq!(limits, Some((5, 1)), "(size limit, time limit)");
+}
+
+/// A directory that ignores the size limit it was sent is still held to
+/// it: the entry past the limit refuses the login, and no more are read.
+#[tokio::test]
+async fn entries_past_the_size_limit_refuse_the_login_whatever_the_directory_does() {
+    let (url, directory) = directory_with_groups(vec!["one", "two", "three"], 0).await;
+    let search = group_search().with_size_limit(NonZeroU32::new(2).unwrap());
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(5))
+        .with_group_search(search);
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+
+    let outcome = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await;
+    assert!(matches!(outcome, Err(LdapError::Search(_))), "{outcome:?}");
+    assert!(
+        capture.contains_at_level(tracing::Level::WARN, "size_limit=2"),
+        "{:?}",
+        capture.events()
+    );
+    drop(capture);
+    drop(directory);
+}
+
+/// A directory that stops the search at its time limit answers
+/// `timeLimitExceeded` with what it found so far, which refuses the login
+/// as a cut at the size limit does.
+#[tokio::test]
+async fn a_group_search_stopped_at_the_time_limit_refuses_the_login_and_logs_the_limit() {
+    let (url, directory) = directory_with_groups(vec!["engineers"], 3).await;
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(4))
+        .with_group_search(group_search());
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+
+    let outcome = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await;
+    assert!(matches!(outcome, Err(LdapError::Search(_))), "{outcome:?}");
+    assert!(
+        capture.contains_at_level(tracing::Level::WARN, "time_limit_seconds=4"),
+        "{:?}",
+        capture.events()
+    );
+    drop(capture);
+    drop(directory);
+}
+
+/// A directory answers `sizeLimitExceeded` at a limit of its own when that
+/// is lower than the one it was sent, and the client cannot tell which was
+/// met: the refusal carries the directory's text and does not say that the
+/// limit sent was the one met.
+#[tokio::test]
+async fn a_size_limit_answer_keeps_the_directorys_text_and_does_not_blame_the_limit_sent() {
+    let (url, directory) =
+        directory_with_groups_and_text(vec!["engineers"], 4, b"administrative limit exceeded")
+            .await;
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(5))
+        .with_group_search(group_search());
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+
+    let outcome = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await;
+    let Err(LdapError::Search(message)) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        message.contains("administrative limit exceeded"),
+        "{message}"
+    );
+    assert!(message.contains("or a lower one of its own"), "{message}");
+    let warned = capture.events().into_iter().any(|e| {
+        e.level == tracing::Level::WARN
+            && e.message.contains("size_limit=1000")
+            && e.message.contains("administrative limit exceeded")
+            && e.message.contains("or a lower one of its own")
+    });
+    assert!(warned, "{:?}", capture.events());
+    drop(capture);
+    drop(directory);
+}
+
+/// A `timeLimitExceeded` answer comes from a time limit of the directory's
+/// own, the client's step timeout ending before the one it sent: the
+/// refusal carries the directory's text and does not say that the limit
+/// sent was the one met.
+#[tokio::test]
+async fn a_time_limit_answer_keeps_the_directorys_text_and_does_not_blame_the_limit_sent() {
+    let (url, directory) =
+        directory_with_groups_and_text(vec!["engineers"], 3, b"time limit exceeded").await;
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(4))
+        .with_group_search(group_search());
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+
+    let outcome = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await;
+    let Err(LdapError::Search(message)) = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(message.contains("time limit exceeded"), "{message}");
+    assert!(message.contains("or a shorter one of its own"), "{message}");
+    let warned = capture.events().into_iter().any(|e| {
+        e.level == tracing::Level::WARN
+            && e.message.contains("time_limit_seconds=4")
+            && e.message.contains("time limit exceeded")
+            && e.message.contains("or a shorter one of its own")
+    });
+    assert!(warned, "{:?}", capture.events());
+    drop(capture);
+    drop(directory);
+}
+
+/// The directory's time limit is the connection timeout in whole seconds,
+/// rounded up, never zero (which would ask for no limit) and never past
+/// the protocol's largest.
+#[test]
+fn the_server_time_limit_rounds_the_timeout_up_to_a_whole_second() {
+    for (timeout, seconds) in [
+        (Duration::ZERO, 1),
+        (Duration::from_millis(1), 1),
+        (Duration::from_secs(1), 1),
+        (Duration::from_millis(2500), 3),
+        (Duration::from_secs(5), 5),
+        (Duration::from_secs(u64::from(u32::MAX)), 2_147_483_647),
+        (Duration::MAX, 2_147_483_647),
+    ] {
+        assert_eq!(
+            group_search::server_time_limit(timeout),
+            seconds,
+            "{timeout:?}"
+        );
+    }
+}
+
+/// `new` sets the default size limit, which the struct names.
+#[test]
+fn a_new_group_search_has_the_default_size_limit() {
+    let search = LdapGroupSearch::new("ou=groups,dc=example", "(member={dn})", "cn");
+    assert_eq!(search.size_limit, LdapGroupSearch::DEFAULT_SIZE_LIMIT);
+    assert_eq!(LdapGroupSearch::DEFAULT_SIZE_LIMIT.get(), 1000);
 }

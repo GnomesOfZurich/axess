@@ -90,7 +90,7 @@
 //! # Usage
 //!
 //! ```rust,ignore
-//! use axess::{SessionLayer, ValkeySessionStore, ValkeySessionRegistry};
+//! use axess::{Sessions, ValkeySessionStore, ValkeySessionRegistry};
 //! use fred::prelude::*;
 //!
 //! // Valkey uses the redis:// URI scheme (full wire-protocol compatibility).
@@ -111,7 +111,7 @@
 //! // The registry checks, on the connected client, that the server runs its
 //! // scripts, and refuses to start otherwise.
 //! let registry = ValkeySessionRegistry::new(client).await?;
-//! let session_layer = SessionLayer::new(
+//! let session_layer = Sessions::new(
 //!     store,
 //!     signing_key,
 //!     std::sync::Arc::new(SessionRegistryAdapter(registry)),

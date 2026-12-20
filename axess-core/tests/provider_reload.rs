@@ -16,6 +16,7 @@ use axess_clock::testing::MockClock;
 use axess_core::authn::service::OAuthCallbackRoute;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::FederatedProvider;
 use axess_core::authn::ids::TenantId;
 use axess_core::authn::service::{
@@ -70,6 +71,7 @@ async fn candidate(
     server_uri: &str,
     client_id: &str,
 ) -> Result<axess_factors::oauth::OAuthProviderConfig, OAuthError> {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     OAuthProviderConfig::discover_screened(
         name,
         server_uri,
@@ -108,7 +110,7 @@ fn recorder() -> Arc<RecordingMetrics> {
 /// The authorization URL the next login of `name` starts with.
 async fn authorize_url(service: &Service, name: &str) -> Result<url::Url, OAuthError> {
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .begin_oauth_login(name, &OAuthLoginOptions::default(), &test_session())
         .await
         .map(|(url, _)| url)
@@ -150,7 +152,7 @@ async fn a_reload_with_an_unreachable_discovery_document_is_refused_and_logins_k
     );
 
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "sso",
@@ -187,7 +189,7 @@ async fn a_refused_reloads_provider_name_is_logged_escaped() {
     let capture = axess_testing::mock_tracing::TracingCapture::install();
 
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             forged,
@@ -221,7 +223,7 @@ async fn a_candidate_named_otherwise_is_refused() {
     );
 
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "sso",
@@ -255,7 +257,7 @@ async fn a_candidate_that_does_not_finish_in_time_is_refused() {
         .build();
 
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "sso",
@@ -300,7 +302,7 @@ async fn a_valid_reload_changes_the_next_authorize_url() {
     );
 
     let change = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "sso",
@@ -318,7 +320,7 @@ async fn a_valid_reload_changes_the_next_authorize_url() {
     assert_eq!(metrics.count("provider_reloaded:oauth"), 1);
 
     let added = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "extra",
@@ -343,7 +345,7 @@ async fn a_removed_provider_refuses_by_name() {
     );
 
     let removed = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .remove_oauth_provider_as(&provider_admin(), "sso")
         .await
         .unwrap();
@@ -357,7 +359,7 @@ async fn a_removed_provider_refuses_by_name() {
     assert_eq!(metrics.count("provider_removed:oauth"), 1);
 
     let again = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .remove_oauth_provider_as(&provider_admin(), "sso")
         .await
         .map_err(reload_refusal)
@@ -386,7 +388,7 @@ async fn tenant_url(
     name: &str,
 ) -> Result<url::Url, OAuthError> {
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .begin_oauth_login_with_tenant_provider(
             name,
             &OAuthLoginOptions::default(),
@@ -406,7 +408,7 @@ async fn a_tenants_reload_leaves_another_tenants_provider_untouched() {
     let (acme, globex) = (tid("acme"), tid("globex"));
 
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_tenant_oauth_provider_as(
             &provider_admin(),
             &acme,
@@ -417,7 +419,7 @@ async fn a_tenants_reload_leaves_another_tenants_provider_untouched() {
         .await
         .unwrap();
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_tenant_oauth_provider_as(
             &provider_admin(),
             &globex,
@@ -430,7 +432,7 @@ async fn a_tenants_reload_leaves_another_tenants_provider_untouched() {
     let globex_before = live.get(&globex, "sso").expect("globex has one");
 
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_tenant_oauth_provider_as(
             &provider_admin(),
             &acme,
@@ -451,7 +453,7 @@ async fn a_tenants_reload_leaves_another_tenants_provider_untouched() {
     );
 
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .remove_tenant_oauth_provider_as(&provider_admin(), &acme, "sso")
         .await
         .unwrap();
@@ -478,7 +480,7 @@ async fn a_tenant_provider_change_by_an_administrator_writes_one_audit_row_namin
         .with_clock(clock.clone())
         .with_live_tenant_oauth_providers(live.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let (acme, admin) = (tid("acme"), uid("admin-1"));
 
     let added = request
@@ -535,7 +537,7 @@ async fn a_refused_provider_change_writes_a_failure_row() {
         .with_clock(clock.clone())
         .with_live_tenant_oauth_providers(live.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let refused = request
         .remove_tenant_oauth_provider_as(&uid("admin-1"), &tid("acme"), "sso")
@@ -579,7 +581,7 @@ async fn a_provider_change_whose_audit_row_cannot_be_written_is_undone() {
         .with_clock(clock.clone())
         .with_live_tenant_oauth_providers(live.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let (acme, admin) = (tid("acme"), uid("admin-1"));
     request
         .reload_tenant_oauth_provider_as(
@@ -631,7 +633,7 @@ async fn a_tenant_reload_without_a_live_registry_is_refused_by_name() {
     let idp = idp().await;
     let service = service_with(&clock, &recorder(), vec![]);
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_tenant_oauth_provider_as(
             &provider_admin(),
             &tid("acme"),
@@ -683,7 +685,7 @@ async fn begin_and_read(
     session: &axess_core::session::extractor::AuthSession,
 ) -> (String, String) {
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .begin_oauth_login("sso", &OAuthLoginOptions::default(), session)
         .await
         .expect("begin");
@@ -718,7 +720,7 @@ async fn a_login_in_flight_across_a_swap_to_the_same_issuer_finishes() {
 
     // The client credential rotated while the user was at the IdP.
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "sso",
@@ -730,7 +732,7 @@ async fn a_login_in_flight_across_a_swap_to_the_same_issuer_finishes() {
     mount_token_endpoint(&idp, "client-v2", &nonce).await;
 
     let claims = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .finish_oauth_login(
             OAuthCallbackRoute::global("sso"),
             "code",
@@ -756,7 +758,7 @@ async fn a_login_in_flight_across_a_swap_to_another_issuer_is_refused() {
     let (state, nonce) = begin_and_read(&service, &session).await;
 
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "sso",
@@ -768,7 +770,7 @@ async fn a_login_in_flight_across_a_swap_to_another_issuer_is_refused() {
     mount_token_endpoint(&new, "c", &nonce).await;
 
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .finish_oauth_login(
             OAuthCallbackRoute::global("sso"),
             "code",
@@ -912,7 +914,7 @@ async fn the_coordinator_delivers_a_change_to_a_second_service() {
     // The adopter updates the source, then reloads one instance.
     source.set_oauth("sso", &second.uri(), "r1");
     let change = a
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "sso",
@@ -1050,7 +1052,7 @@ async fn a_fido2_reload_refuses_a_candidate_that_does_not_build_and_accepts_one_
         .build();
 
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_fido2_as(&provider_admin(), async {
             Err::<MockFido2Provider, _>("relying party id is not a domain")
         })
@@ -1065,7 +1067,7 @@ async fn a_fido2_reload_refuses_a_candidate_that_does_not_build_and_accepts_one_
     assert_eq!(metrics.count("provider_reload_refused:fido2"), 1);
 
     let ok = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_fido2_as(&provider_admin(), async {
             Ok::<_, String>(MockFido2Provider::new())
         })
@@ -1094,7 +1096,7 @@ async fn an_ldap_reload_refuses_an_unreachable_directory_and_accepts_a_reachable
     let unreachable = LdapProviderConfig::new("ldap://127.0.0.1:1", "{user}@corp")
         .with_timeout(Duration::from_secs(2));
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_ldap_as(&provider_admin(), async { Ok::<_, String>(unreachable) })
         .await
         .map_err(reload_refusal)
@@ -1107,7 +1109,7 @@ async fn an_ldap_reload_refuses_an_unreachable_directory_and_accepts_a_reachable
     assert_eq!(metrics.count("provider_reload_refused:ldap"), 1);
 
     let ok = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_ldap_as(&provider_admin(), async {
             Ok::<_, String>(MockLdapProvider::new("{user}@new"))
         })

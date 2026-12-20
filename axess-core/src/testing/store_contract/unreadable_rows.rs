@@ -70,7 +70,7 @@ struct Identity<'a> {
     event_time: i64,
     user_id: Option<&'a UserId>,
     tenant_id: Option<&'a TenantId>,
-    session_id: Option<SessionKey>,
+    session_key: Option<SessionKey>,
 }
 
 fn identity_of(event: &AuthEvent) -> Identity<'_> {
@@ -80,7 +80,7 @@ fn identity_of(event: &AuthEvent) -> Identity<'_> {
         event_time: event.event_time,
         user_id: event.user_id.as_ref(),
         tenant_id: event.tenant_id.as_ref(),
-        session_id: event.session_id,
+        session_key: event.session_key,
     }
 }
 

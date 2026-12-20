@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 use super::fixture::*;
 use axess_core::Clock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorConfig, FactorKind, Fido2Config, Fido2Credential};
 use axess_core::authn::store::FactorStore;
 use axess_core::authn::types::AuthnScope;
@@ -73,27 +74,30 @@ async fn a_session_of_the_same_id_in_another_tenant_is_refused() {
     assert!(matches!(err, AuthnError::NoFlow), "got {err:?}");
 }
 
+/// A pending signup has created no account: the user it names is stored
+/// only once the address is verified, and a taken identifier leaves the
+/// session pending under a user id that is never stored. Enrolling a passkey
+/// waits for the signup to complete, or the answer would differ between a
+/// free identifier and a taken one.
 #[tokio::test]
-async fn a_signup_session_can_enrol_its_first_passkey_but_only_its_own() {
+async fn a_signup_session_cannot_enrol_a_passkey() {
     use axess_core::authn::error::AuthnError;
     let f = fixture();
     let alice = test_user("u1", "alice");
     let session = common::signup_session_for(&alice).await;
-    f.service
-        .begin_fido2_registration(&alice, &session)
-        .await
-        .unwrap();
-    f.service
-        .finish_fido2_registration(&alice, &dummy_response(), "first", &session)
-        .await
-        .unwrap();
-    let bob = test_user("u3", "bob");
     let err = f
         .service
-        .begin_fido2_registration(&bob, &session)
+        .begin_fido2_registration(&alice, &session)
         .await
         .unwrap_err();
-    assert!(matches!(err, AuthnError::NoFlow), "got {err:?}");
+    assert!(matches!(err, AuthnError::NoFlow), "begin: {err:?}");
+    let err = f
+        .service
+        .finish_fido2_registration(&alice, &dummy_response(), "first", &session)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AuthnError::NoFlow), "finish: {err:?}");
+    assert_eq!(stored_count(&f).await, 1, "nothing was added");
 }
 
 #[tokio::test]
@@ -331,7 +335,7 @@ async fn the_registration_and_deletion_rows_carry_the_session() {
             .filter(|e| e.event_type == kind && e.event_status == AuthEventStatus::Success)
             .collect();
         assert_eq!(rows.len(), 1, "{kind:?}");
-        assert_eq!(rows[0].session_id, Some(sid), "{kind:?}: {rows:?}");
+        assert_eq!(rows[0].session_key, Some(sid), "{kind:?}: {rows:?}");
     }
 }
 
@@ -373,7 +377,7 @@ async fn an_inactive_account_refused_at_finish_is_recorded_as_a_setup() {
         .collect();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].event_type, AuthEventType::FactorSetup);
-    assert_eq!(rows[0].session_id, Some(session.session_key().await));
+    assert_eq!(rows[0].session_key, Some(session.session_key().await));
 }
 
 #[tokio::test]
@@ -413,7 +417,7 @@ async fn a_rejected_registration_row_names_its_session() {
         .with_clock(f.clock.clone())
         .with_fido2(DefaultFido2Provider::new(webauthn))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = session_for(&alice).await;
     service
         .begin_fido2_registration(&alice, &session)
@@ -435,7 +439,7 @@ async fn a_rejected_registration_row_names_its_session() {
         })
         .collect();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].session_id, Some(session.session_key().await));
+    assert_eq!(rows[0].session_key, Some(session.session_key().await));
 }
 
 #[tokio::test]

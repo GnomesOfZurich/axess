@@ -1,10 +1,12 @@
-//! Where the server may connect to on behalf of a URL it was handed.
+//! Where the server may connect to on behalf of a URL it was handed: the
+//! screen every outbound client of this crate builds its HTTP client through
+//! (`egress` feature, on with `oidc`, `social` and `outbound-oauth`).
 //!
 //! A deployment that lets a tenant name its own identity provider hands the
 //! server a URL to fetch, and the document behind it names more URLs to fetch
 //! (keys, token and user-info endpoints). Without a screen the server is a
 //! request proxy into the loopback interface and the private network. An
-//! [`EgressPolicy`](crate::egress::EgressPolicy) is that screen: the scheme and the host of every URL are
+//! [`EgressPolicy`] is that screen: the scheme and the host of every URL are
 //! checked when the URL arrives, and the addresses a name resolves to are
 //! checked again when the connection is made, so a name that points at a
 //! reserved address is refused, and so is a name that changes its answer
@@ -12,19 +14,58 @@
 //!
 //! Three policies, each named:
 //!
-//! - [`EgressPolicy::screened`](crate::egress::EgressPolicy::screened) (the default): HTTPS only, and no connection
+//! - [`EgressPolicy::screened`] (the default): HTTPS only, and no connection
 //!   to a loopback, private, link-local, unique-local, shared-address,
 //!   metadata, unspecified or multicast address.
-//! - [`EgressPolicy::screened_allowing_loopback_http`](crate::egress::EgressPolicy::screened_allowing_loopback_http): the same, except that
+//! - [`EgressPolicy::screened_allowing_loopback_http`]: the same, except that
 //!   loopback hosts may be reached over plain HTTP. For tests and local
 //!   development against a mock identity provider.
-//! - [`EgressPolicy::unscreened`](crate::egress::EgressPolicy::unscreened): only the transport rule of HTTPS, or
+//! - [`EgressPolicy::unscreened`]: only the transport rule of HTTPS, or
 //!   loopback HTTP; any address is reachable. For a deployment that federates
 //!   with an identity provider on its own network and trusts everyone who can
 //!   write a provider record.
+//!
+//! Every client the policy builds runs on the rustls crypto provider the
+//! process installed, and none is built while no provider is installed
+//! ([`ClientBuildError::NoCryptoProvider`]): the HTTP client would
+//! otherwise fall back to a provider of its own choosing, or panic. An
+//! application installs one at start, before it builds any client; with
+//! axess-core that is `axess_core::tls::install_default_provider`.
+//!
+//! Every client verifies a server's certificate against the policy's
+//! [`TrustAnchors`]: the operating system's trust store by default, the
+//! bundled web roots (`bundled-roots` feature), or a set of the
+//! deployment's own. The policy makes the rustls configuration from the
+//! installed provider and those anchors and hands it to the HTTP client
+//! whole, so neither the provider nor the anchors are the HTTP client's
+//! choice.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+#[cfg(feature = "oidc")]
+mod oauth2_client;
+mod trust;
+
+#[cfg(feature = "oidc")]
+pub use oauth2_client::{EgressRequestError, MAX_CLIENT_ANSWER_BYTES};
+pub use trust::{TrustAnchors, TrustAnchorsError};
+
+/// The longest a request of a client that carries credentials (a client
+/// secret, an assertion, a subject or refresh token) may take, from the
+/// start of the connection to the last byte of the answer: two minutes. A
+/// longer timeout asked for in the settings is held to it, as is a
+/// per-request timeout of the library's credential-bearing clients. See
+/// [`EgressPolicy::build_credential_client`].
+pub const MAX_CREDENTIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The longest a credential-bearing client may take to connect (name
+/// lookup, TCP and the TLS handshake): thirty seconds. See
+/// [`EgressPolicy::build_credential_client`].
+pub const MAX_CREDENTIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The address ranges a screened policy refuses to connect to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,11 +223,12 @@ enum Mode {
     Unscreened,
 }
 
-/// What URLs the server may fetch, and which addresses it may connect to.
-/// See the [module documentation](self).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What URLs the server may fetch, which addresses it may connect to, and
+/// whom the clients it builds believe. See the [module documentation](self).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressPolicy {
     mode: Mode,
+    trust: TrustAnchors,
 }
 
 impl Default for EgressPolicy {
@@ -202,6 +244,7 @@ impl EgressPolicy {
     pub const fn screened() -> Self {
         Self {
             mode: Mode::Screened,
+            trust: TrustAnchors::platform(),
         }
     }
 
@@ -213,6 +256,7 @@ impl EgressPolicy {
     pub const fn screened_allowing_loopback_http() -> Self {
         Self {
             mode: Mode::ScreenedLoopbackHttp,
+            trust: TrustAnchors::platform(),
         }
     }
 
@@ -224,16 +268,36 @@ impl EgressPolicy {
     pub const fn unscreened() -> Self {
         Self {
             mode: Mode::Unscreened,
+            trust: TrustAnchors::platform(),
         }
+    }
+
+    /// The same policy, its clients believing `trust_anchors` in place of
+    /// the ones it had: every client it builds, discovery's and the key-set
+    /// fetch's included, unless a client's own settings name others
+    /// ([`ClientSettings::trust_anchors`]). Each of the three constructors
+    /// starts from [`TrustAnchors::platform`].
+    #[must_use]
+    pub fn with_trust_anchors(self, trust_anchors: TrustAnchors) -> Self {
+        Self {
+            trust: trust_anchors,
+            ..self
+        }
+    }
+
+    /// The trust anchors of the clients the policy builds.
+    #[must_use]
+    pub const fn trust_anchors(&self) -> &TrustAnchors {
+        &self.trust
     }
 
     /// Whether addresses are screened.
     #[must_use]
-    pub const fn is_screened(self) -> bool {
+    pub const fn is_screened(&self) -> bool {
         !matches!(self.mode, Mode::Unscreened)
     }
 
-    const fn loopback_http(self) -> bool {
+    const fn loopback_http(&self) -> bool {
         matches!(self.mode, Mode::ScreenedLoopbackHttp)
     }
 
@@ -250,7 +314,7 @@ impl EgressPolicy {
     /// # Errors
     ///
     /// The refusal, naming `what` and the reason.
-    pub fn check_url(self, url: &str, what: &str) -> Result<(), EgressRefusal> {
+    pub fn check_url(&self, url: &str, what: &str) -> Result<(), EgressRefusal> {
         if !self.is_screened() {
             return if crate::endpoint::is_https_or_loopback(url) {
                 Ok(())
@@ -296,9 +360,9 @@ impl EgressPolicy {
         }
     }
 
-    /// An HTTP client that carries this policy, as a [`ScreenedClient`]:
-    /// the only way to make one, so a function that takes a
-    /// `ScreenedClient` knows the client follows no redirect and, under a
+    /// An HTTP client that carries this policy, as an [`EgressClient`]:
+    /// the only way to make one, so a function that takes an
+    /// `EgressClient` knows the client follows no redirect and, under a
     /// screened policy, connects to no reserved address and follows no
     /// proxy from the environment. No builder is handed out: a builder
     /// would take a redirect policy, a proxy or a pinned address after the
@@ -324,33 +388,102 @@ impl EgressPolicy {
     /// plain client does, or reaches the identity provider directly.
     ///
     /// `configure` adds the caller's settings to the client as
-    /// [`ClientSettings`]: timeouts, a `User-Agent`, a trusted root
-    /// certificate and a client certificate, the settings that cannot undo
-    /// the policy, and no others. The policy's own settings are applied
-    /// after them.
+    /// [`ClientSettings`]: timeouts, a `User-Agent`, trust anchors, a
+    /// trusted root certificate and a client certificate, the settings that
+    /// cannot undo the policy, and no others. The policy's own settings are
+    /// applied after them. The timeouts are taken as given; a client that
+    /// carries credentials is built with
+    /// [`build_credential_client`](Self::build_credential_client), which
+    /// bounds them.
+    ///
+    /// The client runs on the rustls crypto provider the process installed,
+    /// and none is built while the process has none: see the
+    /// [module documentation](self). It believes the settings' trust
+    /// anchors when they name any, and the policy's otherwise
+    /// ([`trust_anchors`](Self::trust_anchors)), with the settings' root
+    /// certificates beside them.
     ///
     /// # Errors
     ///
-    /// The builder's error: the TLS backend cannot be initialised, or a
-    /// setting does not build (a `User-Agent` that is not a header value).
+    /// [`ClientBuildError::NoCryptoProvider`] when the process installed no
+    /// rustls crypto provider; [`ClientBuildError::Tls`] when the TLS
+    /// configuration cannot be made: a root certificate that does not
+    /// parse, a client certificate whose key does not match it, or a
+    /// platform store that cannot be read or holds no certificate;
+    /// [`ClientBuildError::Build`] when the builder refuses a setting (a
+    /// `User-Agent` that is not a header value).
     pub fn build_client(
-        self,
+        &self,
         configure: impl FnOnce(ClientSettings) -> ClientSettings,
-    ) -> Result<ScreenedClient, reqwest::Error> {
-        let settings = configure(ClientSettings {
-            builder: reqwest::ClientBuilder::new(),
-        });
-        let inner = self.screen(settings.builder).build()?;
-        Ok(ScreenedClient {
+    ) -> Result<EgressClient, ClientBuildError> {
+        self.build(configure(ClientSettings::new()))
+    }
+
+    /// [`build_client`](Self::build_client), for a client that carries
+    /// credentials: a client secret or assertion, a subject token, a
+    /// refresh token, an authorization code. Its timeouts are held to
+    /// [`MAX_CREDENTIAL_REQUEST_TIMEOUT`] (two minutes) and
+    /// [`MAX_CREDENTIAL_CONNECT_TIMEOUT`] (thirty seconds): a longer one in
+    /// `configure`'s settings is held to the maximum, and one the settings
+    /// leave unset is the maximum. A token endpoint that stalls holds a
+    /// request, and the credentials in it, for no longer.
+    ///
+    /// # Errors
+    ///
+    /// As [`build_client`](Self::build_client).
+    pub fn build_credential_client(
+        &self,
+        configure: impl FnOnce(ClientSettings) -> ClientSettings,
+    ) -> Result<EgressClient, ClientBuildError> {
+        let settings = configure(ClientSettings::new());
+        let request = settings
+            .timeout
+            .map_or(MAX_CREDENTIAL_REQUEST_TIMEOUT, |t| {
+                t.min(MAX_CREDENTIAL_REQUEST_TIMEOUT)
+            });
+        let connect = settings
+            .connect_timeout
+            .map_or(MAX_CREDENTIAL_CONNECT_TIMEOUT, |t| {
+                t.min(MAX_CREDENTIAL_CONNECT_TIMEOUT)
+            });
+        self.build(settings.timeout(request).connect_timeout(connect))
+    }
+
+    /// Build `settings` under the policy, on the process's crypto provider
+    /// and a TLS configuration made here, which the HTTP client takes whole.
+    fn build(&self, settings: ClientSettings) -> Result<EgressClient, ClientBuildError> {
+        let Some(provider) = rustls::crypto::CryptoProvider::get_default() else {
+            return Err(ClientBuildError::NoCryptoProvider);
+        };
+        let tls = settings
+            .trust_anchors
+            .as_ref()
+            .unwrap_or(&self.trust)
+            .client_config(Arc::clone(provider), settings.roots, settings.identity)
+            .map_err(ClientBuildError::Tls)?;
+        let mut builder = settings.builder.tls_backend_preconfigured(tls);
+        if let Some(timeout) = settings.timeout {
+            builder = builder.timeout(timeout);
+        }
+        if let Some(timeout) = settings.connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
+        let inner = self
+            .screen(builder)
+            .build()
+            .map_err(ClientBuildError::Build)?;
+        Ok(EgressClient {
             inner,
-            policy: self,
+            policy: self.clone(),
+            request_timeout: settings.timeout,
+            connect_timeout: settings.connect_timeout,
         })
     }
 
     /// The policy's settings on a builder, applied last so they win: no
     /// redirect, and under a screened policy no environment proxy and the
     /// address screen in the resolver.
-    fn screen(self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    fn screen(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         let builder = builder.redirect(reqwest::redirect::Policy::none());
         if self.is_screened() {
             builder.no_proxy().dns_resolver(Arc::new(ScreenedResolver {
@@ -369,8 +502,8 @@ impl EgressPolicy {
 /// host name (`resolve`), would route that name past the address screen:
 /// the resolver the policy installs is asked only about names the caller
 /// did not pin. So the caller does not get the builder. It gets this value,
-/// which offers timeouts, a `User-Agent`, a trusted root certificate and a
-/// client certificate, and nothing else:
+/// which offers timeouts, a `User-Agent`, trust anchors, a trusted root
+/// certificate and a client certificate, and nothing else:
 ///
 /// ```compile_fail,E0599
 /// use axess_factors::egress::EgressPolicy;
@@ -385,26 +518,55 @@ impl EgressPolicy {
 /// client does. A client that needs more than these is not a screened
 /// client, and the policy builds none: it is a `reqwest` client of the
 /// application's own, which no fetch of this library takes.
+///
+/// The timeouts are recorded, not handed to the builder, so the builder
+/// that builds a client carrying credentials can hold them to its maxima
+/// ([`EgressPolicy::build_credential_client`]), and the client reports the
+/// ones it was built with ([`EgressClient::request_timeout`],
+/// [`EgressClient::connect_timeout`]).
+///
+/// The TLS settings (trust anchors, root certificates, a client
+/// certificate) are recorded too, and made into the client's rustls
+/// configuration when it is built, on the process's crypto provider.
 #[derive(Debug)]
 #[must_use = "the settings reach the client only when returned to build_client"]
 pub struct ClientSettings {
     builder: reqwest::ClientBuilder,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    trust_anchors: Option<TrustAnchors>,
+    roots: Vec<CertificateDer<'static>>,
+    identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 }
 
 impl ClientSettings {
-    /// A timeout for each request as a whole, from the start of the
-    /// connection to the last byte of the body.
-    pub fn timeout(self, timeout: std::time::Duration) -> Self {
+    fn new() -> Self {
         Self {
-            builder: self.builder.timeout(timeout),
+            builder: reqwest::ClientBuilder::new(),
+            timeout: None,
+            connect_timeout: None,
+            trust_anchors: None,
+            roots: Vec::new(),
+            identity: None,
+        }
+    }
+
+    /// A timeout for each request as a whole, from the start of the
+    /// connection to the last byte of the body. A later call replaces an
+    /// earlier one.
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Self {
+            timeout: Some(timeout),
+            ..self
         }
     }
 
     /// A timeout for the connection alone: name lookup, TCP and the TLS
-    /// handshake.
-    pub fn connect_timeout(self, timeout: std::time::Duration) -> Self {
+    /// handshake. A later call replaces an earlier one.
+    pub fn connect_timeout(self, timeout: Duration) -> Self {
         Self {
-            builder: self.builder.connect_timeout(timeout),
+            connect_timeout: Some(timeout),
+            ..self
         }
     }
 
@@ -414,25 +576,45 @@ impl ClientSettings {
     pub fn user_agent(self, user_agent: &str) -> Self {
         Self {
             builder: self.builder.user_agent(user_agent.to_owned()),
+            ..self
         }
     }
 
-    /// Trust `certificate` as a root, beside the bundled web roots: for an
-    /// identity provider on the deployment's own network whose certificate
-    /// chains to a private certificate authority. It widens whom the client
-    /// believes, never where it connects: the address screen and the
-    /// redirect rule are the policy's and stay.
-    pub fn root_certificate(self, certificate: reqwest::Certificate) -> Self {
+    /// The trust anchors this client believes, in place of the policy's
+    /// ([`EgressPolicy::with_trust_anchors`]). A later call replaces an
+    /// earlier one. Root certificates named with
+    /// [`root_certificate`](Self::root_certificate) stay beside them.
+    pub fn trust_anchors(self, trust_anchors: TrustAnchors) -> Self {
         Self {
-            builder: self.builder.add_root_certificate(certificate),
+            trust_anchors: Some(trust_anchors),
+            ..self
         }
     }
 
-    /// The client certificate and key presented on every TLS handshake
-    /// (mutual TLS, RFC 8705), through the rustls backend.
-    pub fn client_certificate(self, identity: reqwest::Identity) -> Self {
+    /// Trust `certificate` (DER) as a root, beside the client's trust
+    /// anchors: for an identity provider on the deployment's own network
+    /// whose certificate chains to a private certificate authority. It
+    /// widens whom the client believes, never where it connects: the
+    /// address screen and the redirect rule are the policy's and stay. A
+    /// certificate that does not parse is refused when the client is built
+    /// ([`ClientBuildError::Tls`]).
+    pub fn root_certificate(mut self, certificate: CertificateDer<'static>) -> Self {
+        self.roots.push(certificate);
+        self
+    }
+
+    /// The client certificate chain (leaf first) and its key, presented on
+    /// every TLS handshake (mutual TLS, RFC 8705). A later call replaces an
+    /// earlier one. A key that does not match the leaf is refused when the
+    /// client is built ([`ClientBuildError::Tls`]).
+    pub fn client_certificate(
+        self,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Self {
         Self {
-            builder: self.builder.use_rustls_tls().identity(identity),
+            identity: Some((chain, key)),
+            ..self
         }
     }
 }
@@ -441,23 +623,72 @@ impl ClientSettings {
 /// policy it was built under.
 ///
 /// A fetch that takes one, such as
-/// [`DiscoveryDocument::fetch`](crate::oidc::DiscoveryDocument::fetch)
-/// or [`JwksCache::fetch`](crate::oidc::JwksCache::fetch),
+#[cfg_attr(
+    feature = "oidc",
+    doc = " [`DiscoveryDocument::fetch`](crate::oidc::DiscoveryDocument::fetch) or
+ [`JwksCache::fetch`](crate::oidc::JwksCache::fetch)"
+)]
+#[cfg_attr(
+    not(feature = "oidc"),
+    doc = " `DiscoveryDocument::fetch` or `JwksCache::fetch`"
+)]
+/// (`oidc` feature),
 /// screens its URLs under [`policy`](Self::policy) and connects through a
 /// client whose redirect, proxy and resolver settings that policy chose, so
 /// the two cannot disagree and a caller cannot hand it a client that
 /// follows a redirect or a DNS answer into a reserved range.
+///
+/// The name says where it may connect, not that its addresses are screened:
+/// it carries whichever policy built it,
+/// [`unscreened`](EgressPolicy::unscreened) included.
 #[derive(Debug, Clone)]
-pub struct ScreenedClient {
+pub struct EgressClient {
     inner: reqwest::Client,
     policy: EgressPolicy,
+    request_timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
 }
 
-impl ScreenedClient {
+/// [`EgressClient`] under the name it had before.
+#[deprecated(note = "renamed to `EgressClient`")]
+pub type ScreenedClient = EgressClient;
+
+impl EgressClient {
     /// The policy the client was built under.
     #[must_use]
-    pub const fn policy(&self) -> EgressPolicy {
-        self.policy
+    pub const fn policy(&self) -> &EgressPolicy {
+        &self.policy
+    }
+
+    /// The timeout for each request the client was built with: the one the
+    /// settings named, held to [`MAX_CREDENTIAL_REQUEST_TIMEOUT`] for a
+    /// client that carries credentials. `None` when it has none.
+    #[must_use]
+    pub const fn request_timeout(&self) -> Option<Duration> {
+        self.request_timeout
+    }
+
+    /// The connect timeout the client was built with, held to
+    /// [`MAX_CREDENTIAL_CONNECT_TIMEOUT`] for a client that carries
+    /// credentials. `None` when it has none.
+    #[must_use]
+    pub const fn connect_timeout(&self) -> Option<Duration> {
+        self.connect_timeout
+    }
+
+    /// The bound for one request that carries credentials on this client:
+    /// its request timeout held to [`MAX_CREDENTIAL_REQUEST_TIMEOUT`], or
+    /// that maximum when it has none. A function that takes its client from
+    /// the caller sets it on each such request, so a client built with
+    /// [`build_client`](EgressPolicy::build_client) and a longer timeout
+    /// holds the credentials no longer than one built with
+    /// [`build_credential_client`](EgressPolicy::build_credential_client).
+    #[must_use]
+    pub fn credential_request_timeout(&self) -> Duration {
+        self.request_timeout
+            .map_or(MAX_CREDENTIAL_REQUEST_TIMEOUT, |timeout| {
+                timeout.min(MAX_CREDENTIAL_REQUEST_TIMEOUT)
+            })
     }
 
     /// The client itself, for a request whose URL
@@ -472,6 +703,32 @@ impl ScreenedClient {
     pub fn into_inner(self) -> reqwest::Client {
         self.inner
     }
+}
+
+/// An HTTP client could not be built, so nothing is sent: no client with
+/// the policy's protections missing, and none on a crypto provider the
+/// process did not choose, is built in its place.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientBuildError {
+    /// The process installed no rustls crypto provider. Every client runs
+    /// on the installed one; install one at start, before building any
+    /// client (with axess-core, `axess_core::tls::install_default_provider`
+    /// installs aws-lc-rs).
+    #[error(
+        "HTTP client could not be built: no rustls crypto provider is installed for the \
+         process; install one at start"
+    )]
+    NoCryptoProvider,
+    /// The TLS configuration could not be made: a root certificate that
+    /// does not parse, a client certificate whose key does not match it, or
+    /// a platform trust store that cannot be read or holds no certificate.
+    /// rustls's error is the source.
+    #[error("HTTP client could not be built: TLS configuration refused: {0}")]
+    Tls(#[source] rustls::Error),
+    /// The builder refused: a setting does not build (a `User-Agent` that
+    /// is not a header value). The builder's error is the source.
+    #[error("HTTP client could not be built: {0}")]
+    Build(#[source] reqwest::Error),
 }
 
 /// A URL the policy refused. It names the setting and the reason, never the

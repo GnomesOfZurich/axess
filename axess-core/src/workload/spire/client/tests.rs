@@ -267,6 +267,87 @@ async fn an_svid_for_another_trust_domain_is_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_x509_svid_that_is_not_valid_yet_is_refused() {
+    let world = World::new();
+    let agent = world.agent();
+    let ca = TestCa::new("example.org authority");
+    // Valid from the second of January; the clock reads the first.
+    let early = ca.svid(ID, Day(2), Day(3));
+    agent.set_x509_svids(&[served(&early, &ca.bundle_der())], &[]);
+    let client = world.client("example.org");
+
+    let refused = within(client.fetch_x509_svid()).await;
+    assert_eq!(
+        refused.err(),
+        Some(SpireError::Refused(
+            "the SVID is not valid until 2026-01-02T00:00:00+00:00".to_owned()
+        ))
+    );
+    assert_eq!(
+        within(client.fetch_x509_context()).await.err(),
+        within(client.fetch_x509_svid()).await.err()
+    );
+
+    // A minute before its start the clocks are taken to agree.
+    world.clock.advance_secs(24 * 3600 - 61);
+    assert!(within(client.fetch_x509_svid()).await.is_err());
+    world.clock.advance_secs(1);
+    let svid = within(client.fetch_x509_svid())
+        .await
+        .expect("within the allowance");
+    assert_eq!(svid.leaf().as_ref(), early.cert_der.as_slice());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_hint_is_refused_before_the_agent_is_asked() {
+    let world = World::new();
+    let agent = world.agent();
+    let ca = TestCa::new("example.org authority");
+    // The agent's SVID has no hint: an empty hint would match it.
+    let minted = ca.svid(ID, Day(1), Day(2));
+    agent.set_x509_svids(&[served(&minted, &ca.bundle_der())], &[]);
+    agent.set_jwt_svids(&[jwt(ID, &jwt_svid(ID, &["api"], REFERENCE, REFERENCE + 300))]);
+    let client = world
+        .builder("example.org")
+        .with_svid_selector(SvidSelector::Hint(String::new()))
+        .build();
+    let refused = |outcome: Option<SpireError>| {
+        assert!(
+            matches!(&outcome, Some(SpireError::Request(text)) if text.contains("hint")),
+            "{outcome:?}"
+        );
+    };
+
+    refused(within(client.fetch_x509_svid()).await.err());
+    refused(within(client.fetch_jwt_svid(["api"])).await.err());
+    refused(client.watch_x509().err());
+    refused(client.watch_jwt_svid(["api"]).err());
+    assert_eq!(agent.calls(WorkloadApiMethod::FetchX509Svid), 0);
+    assert_eq!(agent.calls(WorkloadApiMethod::FetchJwtSvid), 0);
+}
+
+#[test]
+fn a_withdrawal_grace_longer_than_an_hour_is_read_as_an_hour() {
+    let builder = || {
+        SpireClient::builder(
+            Endpoint::unix("/nonexistent/agent.sock").expect("an absolute path"),
+            trust_domain("example.org"),
+        )
+    };
+    let grace = |set: Duration| {
+        builder()
+            .with_withdrawal_grace(set)
+            .build()
+            .inner
+            .withdrawal_grace
+    };
+    assert_eq!(grace(Duration::from_secs(600)), Duration::from_secs(600));
+    assert_eq!(grace(Duration::from_secs(3600)), Duration::from_secs(3600));
+    assert_eq!(grace(Duration::from_secs(3601)), Duration::from_secs(3600));
+    assert_eq!(grace(Duration::MAX), Duration::from_secs(3600));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_agent_with_no_identity_for_the_workload_says_so() {
     let world = World::new();
     let agent = world.agent();
@@ -546,6 +627,54 @@ async fn the_agent_validates_a_jwt_svid() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_validation_answer_about_another_subject_or_audience_is_refused() {
+    let world = World::new();
+    let agent = world.agent();
+    let client = world.client("example.org");
+    let answer = |spiffe_id: &str, claims: serde_json::Value| {
+        agent.accept_validations(spiffe_id, claims.as_object().expect("an object"));
+    };
+    let refusal = |outcome: Result<ValidatedJwtSvid, SpireError>| match outcome {
+        Err(SpireError::Refused(text)) => text,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // The claims name another workload than the SPIFFE ID the agent states.
+    answer(
+        ID,
+        json!({ "sub": OTHER_ID, "aud": ["api"], "exp": REFERENCE + 300 }),
+    );
+    let text = refusal(within(client.validate_jwt_svid("api", "h.p.s")).await);
+    assert!(text.contains("names another subject"), "{text}");
+    // Or none.
+    answer(ID, json!({ "aud": ["api"], "exp": REFERENCE + 300 }));
+    let text = refusal(within(client.validate_jwt_svid("api", "h.p.s")).await);
+    assert!(text.contains("names another subject"), "{text}");
+
+    // The audience is another service's, or missing.
+    answer(
+        ID,
+        json!({ "sub": ID, "aud": ["reports"], "exp": REFERENCE + 300 }),
+    );
+    let text = refusal(within(client.validate_jwt_svid("api", "h.p.s")).await);
+    assert!(text.contains("not for the audience"), "{text}");
+    answer(ID, json!({ "sub": ID, "exp": REFERENCE + 300 }));
+    let text = refusal(within(client.validate_jwt_svid("api", "h.p.s")).await);
+    assert!(text.contains("has no audience"), "{text}");
+
+    // A single audience written as a string is read as one.
+    answer(
+        ID,
+        json!({ "sub": ID, "aud": "api", "exp": REFERENCE + 300 }),
+    );
+    assert!(
+        within(client.validate_jwt_svid("api", "h.p.s"))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_response_that_does_not_decode_is_refused_with_bounded_escaped_text() {
     let world = World::new();
     let agent = world.agent();
@@ -640,17 +769,38 @@ async fn a_broken_frame_is_refused() {
 async fn a_message_over_the_configured_limit_is_refused() {
     let world = World::new();
     let agent = world.agent();
-    let ca = TestCa::new("example.org authority");
-    agent.set_x509_bundles(&[("example.org", ca.bundle_der().as_slice())]);
+    // Sixteen authorities: more than the smallest limit, 4 KiB.
+    let authorities: Vec<u8> = (0..16)
+        .flat_map(|index| TestCa::new(&format!("example.org authority {index}")).bundle_der())
+        .collect();
+    assert!(authorities.len() > 4096);
+    agent.set_x509_bundles(&[("example.org", authorities.as_slice())]);
     let client = world
         .builder("example.org")
         .with_max_message_bytes(64)
         .build();
     let outcome = within(client.fetch_x509_bundles()).await;
     assert!(
-        matches!(&outcome, Err(SpireError::Malformed(text)) if text.contains("over the limit of 64")),
+        matches!(&outcome, Err(SpireError::Malformed(text)) if text.contains("over the limit of 4096")),
         "{outcome:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_limit_of_zero_is_read_as_four_kibibytes() {
+    let world = World::new();
+    let agent = world.agent();
+    let ca = TestCa::new("example.org authority");
+    let minted = ca.svid(ID, Day(1), Day(2));
+    agent.set_x509_svids(&[served(&minted, &ca.bundle_der())], &[]);
+    let client = world
+        .builder("example.org")
+        .with_max_message_bytes(0)
+        .build();
+    let svid = within(client.fetch_x509_svid())
+        .await
+        .expect("an SVID fits in 4 KiB");
+    assert_eq!(svid.spiffe_id().as_str(), ID);
 }
 
 #[test]

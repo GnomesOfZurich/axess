@@ -286,12 +286,10 @@ case_ "a checkout named in capitals that drops its credentials passes" 0 "OK: ev
       - uses: Actions/Checkout@$SHA # v7.0.1
         with:
           persist-credentials: false"
-case_ "a toolchain action named in capitals beside a publish names its toolchain" 1 "line 4: a toolchain that is not an exact version (none named)" k.yml "jobs:
-  package:
-    steps:
-      - uses: DTolnay/Rust-Toolchain@$SHA # master
+case_ "a toolchain action named in capitals in a publish names its toolchain" 1 "line 4: a toolchain that is not an exact version (none named)" k.yml "jobs:
   publish:
     steps:
+      - uses: DTolnay/Rust-Toolchain@$SHA # master
       - env:
           TOKEN: \${{ secrets.TOKEN }}
         run: cargo publish --locked"
@@ -406,7 +404,7 @@ case_ "a subcommand a repository script runs and the job does not install is ref
     steps:
       - run: scripts/sweep.sh" scripts/sweep.sh 'cargo mutants --shard "$1"'
 block_case "an external cargo subcommand the job installs passes" 0 "OK: every action" 'cargo install --locked cargo-audit@0.22.2 cargo-deny@0.20.2' 'cargo audit --deny warnings' 'cargo deny check'
-block_case "an external cargo subcommand installed after it is tried passes" 0 "OK: every action" 'cargo semver-checks --version || cargo install cargo-semver-checks@0.51.0 --locked' 'cargo semver-checks check-release'
+block_case "an external cargo subcommand installed after it is tried passes" 0 "OK: every action" 'cargo semver-checks --version || cargo install cargo-semver-checks@0.52.0 --locked' 'cargo semver-checks check-release'
 case_ "a subcommand a repository script runs and a step of the job installs passes" 0 "OK: every action" m.yml "jobs:
   a:
     steps:

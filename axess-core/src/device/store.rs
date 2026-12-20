@@ -244,7 +244,8 @@ pub trait DeviceStore: Send + Sync + Clone + 'static {
     /// [`DeviceTrustLevel::Revoked`] also stamps `revoked_at = now`, except
     /// on a row that is already revoked, which keeps its original
     /// `revoked_at` so repeating a revocation does not restart the purge
-    /// grace clock.
+    /// grace clock. A missing device is an error, as it is for
+    /// [`record_sighting`](Self::record_sighting), and no row is written.
     fn set_trust_level(
         &self,
         tenant_id: &TenantId,
@@ -348,7 +349,8 @@ pub trait DeviceStore: Send + Sync + Clone + 'static {
         now: Timestamp,
     ) -> impl Future<Output = Result<OwnerClaim, Self::Error>> + Send;
 
-    /// Hard-delete the row. Idempotent. Used by the retention sweep once a
+    /// Hard-delete the row. Idempotent: deleting a device that does not
+    /// exist, or no longer does, succeeds. Used by the retention sweep once a
     /// `Revoked` device has aged out of the configured grace window, and
     /// by Art 17 erasure cascades.
     fn delete(

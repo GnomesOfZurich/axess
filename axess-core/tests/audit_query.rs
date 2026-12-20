@@ -69,7 +69,7 @@ fn make_event(
     AuthEvent {
         user_id: user.map(axess_core::authn::ids::testing::user),
         tenant_id: tenant.map(axess_core::authn::ids::testing::tenant),
-        session_id: None,
+        session_key: None,
         event_type: ty,
         event_status: status,
         event_time: common::start().unix_micros(),

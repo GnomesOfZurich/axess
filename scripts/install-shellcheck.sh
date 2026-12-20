@@ -22,12 +22,12 @@
 
 set -euo pipefail
 
-SHELLCHECK_VERSION=0.11.0
+SHELLCHECK_VERSION=0.12.0
 
-# SHA-256 of shellcheck-v<SHELLCHECK_VERSION>.linux.x86_64.tar.xz (2,559,196
-# bytes, published 2025-08-04): the digest the release records for the
+# SHA-256 of shellcheck-v<SHELLCHECK_VERSION>.linux.x86_64.tar.xz (1,446,328
+# bytes, published 2026-12-03): the digest the release records for the
 # asset and the SHA-256 of a separate download of the file agreed.
-SHELLCHECK_SHA256=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+SHELLCHECK_SHA256=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
 
 BIN_DIR="${1:-$HOME/.cargo/bin}"
 mkdir -p "$BIN_DIR"

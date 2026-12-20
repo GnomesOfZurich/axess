@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::delegated::error::DelegatedError;
 use axess_factors::ZeroizedString;
-use axess_factors::egress::{ClientSettings, ScreenedClient};
+use axess_factors::egress::{ClientSettings, EgressClient};
 
 use crate::delegated::body::{read_error_body, read_success_body};
 
@@ -113,7 +113,8 @@ impl GrantRegistration {
 /// that followed a 307 or 308 would repeat them to wherever the answer
 /// points. A 10-second connect timeout and a 30-second request timeout are
 /// set first and `configure`'s settings after them (a `User-Agent`, a
-/// trusted root certificate, a client certificate, other timeouts); a
+/// trusted root certificate, a client certificate, other timeouts, held to
+/// two minutes for a request and thirty seconds to connect); a
 /// [`ClientSettings`] offers nothing that restores redirects. Build one at
 /// startup and share it: it holds a connection pool.
 ///
@@ -123,8 +124,11 @@ impl GrantRegistration {
 /// settings.
 pub fn grant_client(
     configure: impl FnOnce(ClientSettings) -> ClientSettings,
-) -> Result<ScreenedClient, DelegatedError> {
-    Ok(crate::outbound_http::hardened_screened_client(configure)?)
+) -> Result<EgressClient, DelegatedError> {
+    Ok(crate::outbound_http::hardened_egress_client(
+        &axess_factors::egress::TrustAnchors::platform(),
+        configure,
+    )?)
 }
 
 /// Begin an authorization-code grant against `provider`. Returns
@@ -219,8 +223,11 @@ fn random_token(rng: &dyn SecureRng) -> Zeroizing<String> {
 /// ([`GrantContext::registration`]): any other, one of the same name
 /// included, is refused with [`DelegatedError::RegistrationMismatch`]
 /// before anything is sent. `http` is a client the library built
-/// ([`grant_client`], or any [`ScreenedClient`]), never one of the caller's
-/// own, so no redirect carries the code and the client credentials on.
+/// ([`grant_client`], or any [`EgressClient`]), never one of the caller's
+/// own, so no redirect carries the code and the client credentials on. The
+/// exchange is bounded by
+/// [`EgressClient::credential_request_timeout`]: at most two minutes, on
+/// any such client.
 ///
 /// Token expiry is measured from `clock`, so a simulated clock gives a
 /// deterministic `expires_at`; use [`complete_grant_at`] to supply the
@@ -230,7 +237,7 @@ pub async fn complete_grant(
     context: &GrantContext,
     code: &str,
     state_from_callback: &str,
-    http: &ScreenedClient,
+    http: &EgressClient,
     clock: &dyn Clock,
 ) -> Result<StoredDelegation, DelegatedError> {
     complete_grant_at(
@@ -251,7 +258,7 @@ pub async fn complete_grant_at(
     context: &GrantContext,
     code: &str,
     state_from_callback: &str,
-    http: &ScreenedClient,
+    http: &EgressClient,
     now: Timestamp,
 ) -> Result<StoredDelegation, DelegatedError> {
     // The state is compared in constant time: it is the secret that
@@ -295,7 +302,13 @@ pub async fn complete_grant_at(
         ("client_id", &provider.client_id),
     ];
 
-    let response = post_token_endpoint(http.inner(), provider, &form).await?;
+    let response = post_token_endpoint(
+        http.inner(),
+        Some(http.credential_request_timeout()),
+        provider,
+        &form,
+    )
+    .await?;
     let grant = parse_token_response(provider, response, now, TokenRequest::CodeExchange).await?;
     // RFC 6749 §5.1: an omitted `scope` means the granted scope is the one
     // requested.
@@ -325,7 +338,7 @@ pub(super) async fn refresh_token_grant(
         ("refresh_token", refresh_token),
         ("client_id", &provider.client_id),
     ];
-    let response = post_token_endpoint(http, provider, &form).await?;
+    let response = post_token_endpoint(http, None, provider, &form).await?;
     parse_token_response(provider, response, clock.now(), TokenRequest::Refresh).await
 }
 
@@ -351,8 +364,13 @@ pub(super) struct TokenGrant {
 /// POST to the IdP's token endpoint with HTTP Basic auth carrying the
 /// provider's `(client_id, client_secret)`. Form body is shared
 /// across `authorization_code` and `refresh_token` grants.
+///
+/// `timeout` bounds this request when the client was handed in by the
+/// caller; `None` keeps the bound of a client the library built, already
+/// held to the maxima.
 async fn post_token_endpoint(
     http: &reqwest::Client,
+    timeout: Option<std::time::Duration>,
     provider: &DelegatedProvider,
     form: &[(&str, &str)],
 ) -> Result<reqwest::Response, DelegatedError> {
@@ -363,8 +381,13 @@ async fn post_token_endpoint(
     crate::outbound_http::require_https_or_loopback(&provider.token_endpoint)
         .map_err(|reason| DelegatedError::Transport(reason.to_string()))?;
 
+    let request = http.post(provider.token_endpoint.clone());
+    let request = match timeout {
+        Some(timeout) => request.timeout(timeout),
+        None => request,
+    };
     // `without_url`: reqwest's message names the URL it was sent to.
-    http.post(provider.token_endpoint.clone())
+    request
         .header(AUTHORIZATION, header)
         .form(form)
         .send()

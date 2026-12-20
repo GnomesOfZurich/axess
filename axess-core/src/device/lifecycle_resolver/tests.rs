@@ -10,7 +10,8 @@ use axess_clock::Timestamp;
 use axess_clock::testing::MockClock;
 use axum::body::Body;
 use axum::http::Request;
-use std::net::{Ipv4Addr, SocketAddr};
+use axum::http::request::Parts;
+use std::net::Ipv4Addr;
 
 fn fixed_pepper() -> super::super::fingerprint::TenantPepperResolver {
     Arc::new(|t: &TenantId| {
@@ -27,18 +28,49 @@ fn make_resolver()
     let extractor = DefaultFingerprintExtractor::new(fixed_pepper());
     // An authenticated user on every request unless a test says otherwise:
     // devices are created for users.
-    LifecycleDeviceResolver::new(extractor, lifecycle, clock)
+    LifecycleDeviceResolver::new(extractor, lifecycle, clock, TenantSource::Session)
         .with_user_fn(|_| Some(crate::authn::ids::testing::user("u1")))
 }
 
-/// Stash the client IP under a private wrapper type in extensions
-/// so a per-test `client_ip_fn` can pull it back out. Mirrors what
-/// real apps do with `ConnectInfo<SocketAddr>` (which axess-core
-/// can't depend on directly; see module docs).
-#[derive(Clone)]
-struct TestClientIp(SocketAddr);
+/// A request's head and what the session layer hands the resolver beside
+/// it: the person at the session's browser, the session's tenant, the device
+/// the session was bound to and the address the edge resolved. Its cookie
+/// slot outlives the context, so a test reads the cookie the resolver left
+/// after the call.
+struct Req {
+    head: Parts,
+    user: Option<UserId>,
+    tenant: Option<TenantId>,
+    device: Option<DeviceId>,
+    address: Option<IpAddr>,
+    slot: DeviceCookieSlot,
+}
 
-fn req_with(ua: Option<&str>, tenant: Option<TenantId>, ip: Option<IpAddr>) -> Parts {
+impl Req {
+    /// The context the resolver reads for this request.
+    fn cx(&self) -> ResolveContext<'_> {
+        let mut cx = ResolveContext::for_test(&self.head);
+        cx.cookie = self.slot.clone();
+        if let Some(user) = self.user {
+            cx = cx.with_session_user(user);
+        }
+        if let Some(tenant) = self.tenant {
+            cx = cx.with_session_tenant(tenant);
+        }
+        if let Some(device) = self.device {
+            cx = cx.with_session_device(device);
+        }
+        if let Some(address) = self.address {
+            cx = cx.with_address(address);
+        }
+        cx
+    }
+}
+
+/// A request with `ua` as its `User-Agent`, `tenant` as its session's
+/// tenant, and `forwarded`, when given, in an `X-Forwarded-For` header: an
+/// address the client wrote and the edge did not resolve.
+fn req_with(ua: Option<&str>, tenant: Option<TenantId>, forwarded: Option<IpAddr>) -> Req {
     let mut req: Request<Body> = Request::new(Body::empty());
     if let Some(v) = ua {
         req.headers_mut().insert(
@@ -46,19 +78,29 @@ fn req_with(ua: Option<&str>, tenant: Option<TenantId>, ip: Option<IpAddr>) -> P
             axum::http::HeaderValue::from_str(v).unwrap(),
         );
     }
-    if let Some(t) = tenant {
-        req.extensions_mut().insert(t);
+    if let Some(ip) = forwarded {
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_str(&ip.to_string()).unwrap(),
+        );
     }
-    if let Some(ip) = ip {
-        req.extensions_mut()
-            .insert(TestClientIp(SocketAddr::new(ip, 8080)));
+    Req {
+        head: req.into_parts().0,
+        user: None,
+        tenant,
+        device: None,
+        address: None,
+        slot: DeviceCookieSlot::default(),
     }
-    req.extensions_mut().insert(DeviceCookieSlot::default());
-    req.into_parts().0
 }
 
-fn ip_from_test_extension(parts: &Parts) -> Option<IpAddr> {
-    parts.extensions.get::<TestClientIp>().map(|c| c.0.ip())
+/// A client-IP hook of a deployment that trusts the `X-Forwarded-For` its
+/// own proxy writes.
+fn ip_from_forwarded_header(cx: &ResolveContext<'_>) -> Option<IpAddr> {
+    cx.headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
 }
 
 /// Pin: no tenant in the request creates no device, as devices are
@@ -69,11 +111,11 @@ fn ip_from_test_extension(parts: &Parts) -> Option<IpAddr> {
 async fn a_missing_tenant_creates_no_device() {
     let parts = req_with(Some("Mozilla/5.0"), None, None);
     assert!(matches!(
-        make_resolver().resolve(&parts).await,
+        make_resolver().resolve(&parts.cx()).await,
         Err(LifecycleResolveError::TenantMissing)
     ));
     let for_a_guest = make_resolver().with_user_fn(|_| None);
-    assert_eq!(for_a_guest.resolve(&parts).await.unwrap(), None);
+    assert_eq!(for_a_guest.resolve(&parts.cx()).await.unwrap(), None);
 }
 
 /// Pin: a request the extractor cannot fingerprint (no User-Agent) is found
@@ -87,7 +129,7 @@ async fn a_missing_user_agent_creates_no_device() {
     let tenant = crate::authn::ids::testing::tenant("t1");
     let parts = req_with(None, Some(tenant), None);
     assert!(!resolver.reported_missing_fingerprint());
-    assert_eq!(resolver.resolve(&parts).await.unwrap(), None);
+    assert_eq!(resolver.resolve(&parts.cx()).await.unwrap(), None);
     assert!(
         issued_cookie(&parts).is_none(),
         "no cookie without a fingerprint"
@@ -104,7 +146,7 @@ async fn a_missing_user_agent_creates_no_device() {
     // A device a request with a User-Agent created, and its cookie.
     let with_agent = req_with(Some("Mozilla/5.0"), Some(tenant), None);
     let id = resolver
-        .resolve(&with_agent)
+        .resolve(&with_agent.cx())
         .await
         .unwrap()
         .expect("created")
@@ -114,18 +156,19 @@ async fn a_missing_user_agent_creates_no_device() {
     // Without a User-Agent the cookie's token proves the device.
     let mut presenting = req_with(None, Some(tenant), None);
     presenting
+        .head
         .headers
         .insert(axum::http::header::COOKIE, cookie_header(&cookie));
-    let found = resolver.resolve(&presenting).await.unwrap();
+    let found = resolver.resolve(&presenting.cx()).await.unwrap();
     assert!(
         matches!(found, Some(BoundDevice::Proven(proof)) if proof.id() == id),
         "the token proves the device: {found:?}"
     );
     // Without a token the session's device is kept, unproven.
     let mut kept = req_with(None, Some(tenant), None);
-    kept.extensions.insert(crate::device::SessionDevice(id));
+    kept.device = Some(id);
     assert_eq!(
-        resolver.resolve(&kept).await.unwrap(),
+        resolver.resolve(&kept.cx()).await.unwrap(),
         Some(BoundDevice::Unproven(id))
     );
     assert_eq!(resolver.lifecycle.store().len(), 1, "no device is created");
@@ -133,9 +176,12 @@ async fn a_missing_user_agent_creates_no_device() {
     // A guest's request without a User-Agent has no device, its token
     // notwithstanding, and is not reported.
     let guest_on_the_store = resolver.clone().with_user_fn(|_| None);
-    assert_eq!(guest_on_the_store.resolve(&presenting).await.unwrap(), None);
+    assert_eq!(
+        guest_on_the_store.resolve(&presenting.cx()).await.unwrap(),
+        None
+    );
     let for_a_guest = make_resolver().with_user_fn(|_| None);
-    assert_eq!(for_a_guest.resolve(&parts).await.unwrap(), None);
+    assert_eq!(for_a_guest.resolve(&parts.cx()).await.unwrap(), None);
     assert!(!for_a_guest.reported_missing_fingerprint());
 }
 
@@ -150,7 +196,7 @@ async fn happy_path_creates_then_a_cookie_finds() {
 
     let parts1 = req_with(Some("Mozilla/5.0"), Some(tenant), ip);
     let id1 = resolver
-        .resolve(&parts1)
+        .resolve(&parts1.cx())
         .await
         .unwrap()
         .expect("created")
@@ -159,10 +205,11 @@ async fn happy_path_creates_then_a_cookie_finds() {
 
     let mut parts2 = req_with(Some("Mozilla/5.0"), Some(tenant), ip);
     parts2
+        .head
         .headers
         .insert(axum::http::header::COOKIE, cookie_header(&cookie));
     let id2 = resolver
-        .resolve(&parts2)
+        .resolve(&parts2.cx())
         .await
         .unwrap()
         .expect("found")
@@ -173,7 +220,7 @@ async fn happy_path_creates_then_a_cookie_finds() {
     // Same headers, no cookie: not the same device.
     let parts3 = req_with(Some("Mozilla/5.0"), Some(tenant), ip);
     let id3 = resolver
-        .resolve(&parts3)
+        .resolve(&parts3.cx())
         .await
         .unwrap()
         .expect("created")
@@ -191,13 +238,9 @@ async fn happy_path_creates_then_a_cookie_finds() {
     assert_eq!(device.trust_level, DeviceTrustLevel::Unknown);
 }
 
-/// The `Set-Cookie` value left in the request's slot, if any.
-fn issued_cookie(parts: &Parts) -> Option<String> {
-    parts
-        .extensions
-        .get::<DeviceCookieSlot>()
-        .and_then(DeviceCookieSlot::take)
-        .map(|v| v.to_str().unwrap().to_string())
+/// The `Set-Cookie` value the resolver left for the request, if any.
+fn issued_cookie(req: &Req) -> Option<String> {
+    req.slot.take().map(|v| v.to_str().unwrap().to_string())
 }
 
 /// The `Cookie` header a browser would send back for a `Set-Cookie` value.
@@ -215,7 +258,7 @@ async fn new_id_fn_override_is_honoured() {
     let tenant = crate::authn::ids::testing::tenant("t1");
     let parts = req_with(Some("Mozilla/5.0"), Some(tenant), None);
     let id = resolver
-        .resolve(&parts)
+        .resolve(&parts.cx())
         .await
         .unwrap()
         .expect("created")
@@ -223,14 +266,13 @@ async fn new_id_fn_override_is_honoured() {
     assert_eq!(id, crate::authn::ids::testing::device("dev-fixed"));
 }
 
-/// Pin: `tenant_fn` override. Read tenant from a custom location
-/// (here: a header) instead of extensions. Confirms the hook
+/// Pin: `with_tenant_fn`. Read the tenant of a request with no session
+/// tenant from a custom location (here: a header). Confirms the hook
 /// actually changes the lookup path.
 #[tokio::test]
 async fn tenant_fn_override_is_honoured() {
-    let resolver = make_resolver().with_tenant_fn(|parts: &Parts| {
-        parts
-            .headers
+    let resolver = make_resolver().with_tenant_fn(|cx: &ResolveContext<'_>| {
+        cx.headers()
             .get("x-tenant")
             .and_then(|v| v.to_str().ok())
             .map(crate::authn::ids::testing::tenant)
@@ -246,7 +288,7 @@ async fn tenant_fn_override_is_honoured() {
     );
     let parts = req.into_parts().0;
     let id = resolver
-        .resolve(&parts)
+        .resolve(&ResolveContext::for_test(&parts))
         .await
         .unwrap()
         .expect("created from header tenant")
@@ -269,14 +311,14 @@ async fn tenant_fn_override_is_honoured() {
 /// carries the resolved UserId.
 #[tokio::test]
 async fn user_fn_override_populates_device_user_id() {
-    let resolver = make_resolver().with_user_fn(|parts: &Parts| {
-        parts.uri.host();
+    let resolver = make_resolver().with_user_fn(|cx: &ResolveContext<'_>| {
+        cx.uri().host();
         Some(crate::authn::ids::testing::user("u-from-extension"))
     });
     let tenant = crate::authn::ids::testing::tenant("t1");
     let parts = req_with(Some("Mozilla/5.0"), Some(tenant), None);
     let id = resolver
-        .resolve(&parts)
+        .resolve(&parts.cx())
         .await
         .unwrap()
         .expect("created")
@@ -295,12 +337,12 @@ async fn user_fn_override_populates_device_user_id() {
     );
 }
 
-/// Pin: a custom `client_ip_fn` (the recommended pattern when not
-/// using `ConnectInfo`) feeds the fingerprint. Two requests with
-/// the same UA but different /24s are stored with different fingerprints.
+/// Pin: a custom `client_ip_fn` (a deployment that reads the address its
+/// own proxy writes) feeds the fingerprint. Two requests with the same UA
+/// but different /24s are stored with different fingerprints.
 #[tokio::test]
 async fn custom_client_ip_fn_distinguishes_subnets() {
-    let resolver = make_resolver().with_client_ip_fn(ip_from_test_extension);
+    let resolver = make_resolver().with_client_ip_fn(ip_from_forwarded_header);
     let tenant = crate::authn::ids::testing::tenant("t1");
     let p1 = req_with(
         Some("Mozilla/5.0"),
@@ -324,8 +366,8 @@ async fn custom_client_ip_fn_distinguishes_subnets() {
                 .fingerprint_hash
         }
     };
-    let id_a = resolver.resolve(&p1).await.unwrap().expect("a").id();
-    let id_b = resolver.resolve(&p2).await.unwrap().expect("b").id();
+    let id_a = resolver.resolve(&p1.cx()).await.unwrap().expect("a").id();
+    let id_b = resolver.resolve(&p2.cx()).await.unwrap().expect("b").id();
     assert_ne!(
         fingerprint_of(id_a).await,
         fingerprint_of(id_b).await,
@@ -333,11 +375,12 @@ async fn custom_client_ip_fn_distinguishes_subnets() {
     );
 }
 
-/// Pin: default `client_ip_fn` returns None: IP doesn't influence
-/// fingerprint without an explicit override. Two requests on the
-/// same UA are stored with the same fingerprint regardless of IP.
+/// Pin: the default `client_ip_fn` reads only the address the edge
+/// resolved, so an address the request names in a header does not
+/// influence the fingerprint without an explicit override. Two requests on
+/// the same UA are stored with the same fingerprint regardless of it.
 #[tokio::test]
-async fn default_client_ip_fn_returns_none_so_ip_does_not_change_fingerprint() {
+async fn the_default_hook_ignores_an_address_the_edge_did_not_resolve() {
     let resolver = make_resolver();
     let tenant = crate::authn::ids::testing::tenant("t1");
     let p1 = req_with(
@@ -350,8 +393,8 @@ async fn default_client_ip_fn_returns_none_so_ip_does_not_change_fingerprint() {
         Some(tenant),
         Some(IpAddr::V4(Ipv4Addr::new(10, 0, 99, 1))),
     );
-    let id_a = resolver.resolve(&p1).await.unwrap().expect("a").id();
-    let id_b = resolver.resolve(&p2).await.unwrap().expect("b").id();
+    let id_a = resolver.resolve(&p1.cx()).await.unwrap().expect("a").id();
+    let id_b = resolver.resolve(&p2.cx()).await.unwrap().expect("b").id();
     let store = resolver.lifecycle.store();
     let fp_a = store
         .load(&tenant, &id_a)
@@ -367,7 +410,7 @@ async fn default_client_ip_fn_returns_none_so_ip_does_not_change_fingerprint() {
         .fingerprint_hash;
     assert_eq!(
         fp_a, fp_b,
-        "default extractor ignores IP unless client_ip_fn is overridden"
+        "the default hook reads no address but the edge's"
     );
 }
 
@@ -380,13 +423,13 @@ async fn create_uses_injected_clock_for_timestamps() {
     let frozen = Timestamp::from_utc(2026, 6, 1, 12, 0, 0).unwrap();
     let clock = MockClock::at(frozen);
     let extractor = DefaultFingerprintExtractor::new(fixed_pepper());
-    let resolver = LifecycleDeviceResolver::new(extractor, lifecycle, clock)
+    let resolver = LifecycleDeviceResolver::new(extractor, lifecycle, clock, TenantSource::Session)
         .with_user_fn(|_| Some(crate::authn::ids::testing::user("u1")));
 
     let tenant = crate::authn::ids::testing::tenant("t1");
     let parts = req_with(Some("Mozilla/5.0"), Some(tenant), None);
     let id = resolver
-        .resolve(&parts)
+        .resolve(&parts.cx())
         .await
         .unwrap()
         .expect("created")
@@ -412,13 +455,13 @@ async fn default_device_ids_are_the_injected_rngs_draws() {
     let tenant = crate::authn::ids::testing::tenant("t1");
 
     let first = resolver
-        .resolve(&req_with(Some("Browser/1"), Some(tenant), None))
+        .resolve(&req_with(Some("Browser/1"), Some(tenant), None).cx())
         .await
         .unwrap()
         .expect("created")
         .id();
     let second = resolver
-        .resolve(&req_with(Some("Browser/2"), Some(tenant), None))
+        .resolve(&req_with(Some("Browser/2"), Some(tenant), None).cx())
         .await
         .unwrap()
         .expect("created")
@@ -435,41 +478,46 @@ async fn default_device_ids_are_the_injected_rngs_draws() {
     assert_ne!(first, second);
 }
 
-/// With no `client_ip` layer the default hook leaves the address out of the
-/// fingerprint, and says so once, not on every request.
+/// The default hook reads the address the edge resolved, so two requests
+/// on one User-Agent from different networks are fingerprinted apart.
 #[tokio::test]
-async fn the_default_hook_warns_once_when_no_client_ip_layer_is_installed() {
+async fn the_default_hook_reads_the_address_the_edge_resolved() {
     let resolver = make_resolver();
-    let t = crate::authn::ids::testing::tenant("tenant-1");
-    assert!(!resolver.warned_about_missing_ip_layer());
-
-    let parts = req_with(Some("UA"), Some(t), None);
-    resolver.resolve(&parts).await.unwrap();
-    assert!(
-        resolver.warned_about_missing_ip_layer(),
-        "the first request without the layer is noted"
+    let tenant = crate::authn::ids::testing::tenant("t1");
+    let served_from = |ip: [u8; 4]| {
+        let mut parts = req_with(Some("Mozilla/5.0"), Some(tenant), None);
+        parts.address = Some(IpAddr::V4(Ipv4Addr::from(ip)));
+        parts
+    };
+    let id_a = resolver
+        .resolve(&served_from([198, 51, 100, 7]).cx())
+        .await
+        .unwrap()
+        .expect("a")
+        .id();
+    let id_b = resolver
+        .resolve(&served_from([203, 0, 113, 9]).cx())
+        .await
+        .unwrap()
+        .expect("b")
+        .id();
+    let store = resolver.lifecycle.store();
+    let fp_a = store
+        .load(&tenant, &id_a)
+        .await
+        .unwrap()
+        .unwrap()
+        .fingerprint_hash;
+    let fp_b = store
+        .load(&tenant, &id_b)
+        .await
+        .unwrap()
+        .unwrap()
+        .fingerprint_hash;
+    assert_ne!(
+        fp_a, fp_b,
+        "the address the edge resolved is part of the default fingerprint"
     );
-    // A clone shares the flag, so a resolver cloned per worker says it once.
-    assert!(resolver.clone().warned_about_missing_ip_layer());
-}
-
-/// A request that carries the layer's result never triggers the warning,
-/// whether or not the layer could resolve an address.
-#[tokio::test]
-async fn the_default_hook_stays_quiet_when_the_client_ip_layer_ran() {
-    let resolver = make_resolver();
-    let t = crate::authn::ids::testing::tenant("tenant-1");
-    let mut req: Request<Body> = Request::new(Body::empty());
-    req.headers_mut().insert(
-        axum::http::header::USER_AGENT,
-        axum::http::HeaderValue::from_static("UA"),
-    );
-    req.extensions_mut().insert(t);
-    req.extensions_mut()
-        .insert(crate::client_ip::ClientIp::default());
-    let parts = req.into_parts().0;
-    resolver.resolve(&parts).await.unwrap();
-    assert!(!resolver.warned_about_missing_ip_layer());
 }
 
 mod proof_tests;

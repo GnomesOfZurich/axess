@@ -13,6 +13,7 @@ use std::sync::Arc;
 use super::claims::{OAuthClaims, RefreshOutcome, UserInfoClaims};
 use super::client_credentials::ClientCredentialsToken;
 use super::device_flow::{DeviceAuthResponse, DeviceTokenOutcome};
+use super::dpop_algorithm::DpopAlgorithm;
 use super::dpop_key::DpopKey;
 use super::error::OAuthError;
 use super::fapi::{DpopProof, DpopSigner, FapiConfig, JarmResponse, ParResponse};
@@ -77,9 +78,10 @@ pub mod keys {
     /// revocation or a logout URL reaches the provider the login ran against.
     pub const LOGIN_TENANT: &str = "axess.oauth.login_tenant";
 
-    /// Claim-binding token stashed by `finish_oauth_login` and
-    /// consumed atomically by `complete_oauth_login`. Encodes the
-    /// SHA-256 of `(provider || subject || session_id)` as URL-safe
+    /// Claim-binding token stashed by `finish_oauth_login`, once the
+    /// login attempt's audit row is written, and consumed atomically by
+    /// `complete_oauth_login`. Encodes the SHA-256 of the provider, the
+    /// subject and the session's key, each behind its length, as URL-safe
     /// base64. The presence of this entry, and its match against the
     /// claims supplied to `complete_oauth_login`, proves that the
     /// caller actually completed `finish_oauth_login` rather than
@@ -95,14 +97,29 @@ pub mod keys {
     /// token request. Cleared with the rest of the ceremony state.
     pub const DPOP_KEY: &str = "axess.oauth.dpop_key";
 
-    /// In-flight PAR `request_uri` + its computed expiry,
-    /// stored as a JSON object `{"expires_at": "RFC3339"}`. Set by
-    /// `begin_oauth_login` when the FAPI / PAR path is taken, cleared
-    /// alongside the rest of the OAuth ceremony state. Used to refuse a
-    /// second `begin_oauth_login` against the same session while the
-    /// previous PAR `request_uri` is still valid; the AS is supposed
-    /// to enforce single-use, but defense-in-depth costs nothing here.
+    /// The single-use window of the PAR `request_uri` a FAPI begin pushed,
+    /// stored as a JSON object `{"expires_at": "RFC3339", "state": "..."}`:
+    /// the provider's ceremony timeout, at most 600 s, and the `state` of the
+    /// ceremony the request was pushed for. A FAPI begin checks it and
+    /// reserves it in one write before its push, and releases the
+    /// reservation when the begin goes no further; while it is live a
+    /// further FAPI begin on the session is refused, and a begin of any
+    /// provider keeps it. The callback that ends the ceremony it names clears
+    /// it with the rest of the ceremony state; the callback of another
+    /// ceremony keeps it while it is live. It holds within the session one
+    /// request carries: two requests that carry the same cookie at once each
+    /// hold their own copy, and the IdP enforces the single use of each
+    /// `request_uri` across requests.
     pub const PAR_INFLIGHT: &str = "axess.oauth.par_inflight";
+
+    /// The kind of the provider the callback resolved, in the serde form of
+    /// the kind (`FederatedProvider`): recorded by `finish_oauth_login`
+    /// from the read that found the provider, so the rows of the ceremony
+    /// that follow, the login's row and the session's assurance name it and
+    /// a change of the provider's configuration after that read cannot have
+    /// them name another. Kept with `CEREMONY_TENANT` until
+    /// `complete_oauth_login` removes it.
+    pub const CEREMONY_KIND: &str = "axess.oauth.ceremony_kind";
 }
 
 /// What `build_auth_url` and `build_auth_url_par` return: the URL to send the
@@ -528,8 +545,10 @@ pub trait OAuthProvider: Send + Sync + 'static {
     /// The proof is signed with `key`. RFC 9449 requires every proof
     /// presented with a bound token to use the key the token is bound to
     /// (`cnf.jkt`), so the key is the caller's: make one per session with
-    /// [`DpopKey::generate`] and keep it for the token's life. Include the
-    /// returned JWT in the `DPoP` header of the HTTP request.
+    /// [`DpopKey::generate_for`] and the provider's
+    /// [`dpop_algorithm`](Self::dpop_algorithm), and keep it for the token's
+    /// life. Include the returned JWT in the `DPoP` header of the HTTP
+    /// request.
     ///
     /// `jti_bytes` are the 16 random bytes behind the proof's `jti`
     /// (rendered as a version-4 UUID), and `iat` is the Unix second the
@@ -538,6 +557,12 @@ pub trait OAuthProvider: Send + Sync + 'static {
     /// `iat` from its [`Clock`](axess_clock::Clock); an implementation
     /// reads neither a random source nor a clock of its own, so the same
     /// arguments give the same proof.
+    ///
+    /// # Errors
+    ///
+    /// The built provider refuses a key its profile does not permit with
+    /// [`OAuthError::DpopKeyAlgorithm`]: under the FAPI profile with DPoP,
+    /// a key not on P-256.
     fn generate_dpop_proof(
         &self,
         key: &DpopKey,
@@ -578,6 +603,16 @@ pub trait OAuthProvider: Send + Sync + 'static {
     /// was called, and on under the FAPI profile with
     /// [`SenderConstraint::binds_dpop`](crate::oauth::SenderConstraint::binds_dpop).
     fn binds_to_dpop(&self) -> bool;
+
+    /// The algorithm this provider's DPoP proofs are signed with, and so the
+    /// curve of the key a login makes for it (`begin_oauth_login`) and of
+    /// the one `ScopedOAuth::new_dpop_key` draws: `ES256` unless the
+    /// implementation says otherwise. A proof itself is always signed with
+    /// the algorithm of the key it is given, so this is read only where a
+    /// key is made.
+    fn dpop_algorithm(&self) -> DpopAlgorithm {
+        DpopAlgorithm::Es256
+    }
 
     /// Exchange client credentials for an access token (OAuth 2.0 Client
     /// Credentials grant, RFC 6749 section 4.4).

@@ -1,0 +1,93 @@
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+ --> tests/ui/certificate_chain_is_not_a_map_value.rs:9:40
+  |
+9 |     let _ = request.extensions().get::<PeerCertificates>();
+  |                                  ---   ^^^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+  |                                  |
+  |                                  required by a bound introduced by this call
+  |
+  = help: within `PeerCertificates`, the trait `Sync` is not implemented for `Cell<()>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+ --> $RUST/core/src/marker.rs
+  |
+  | pub struct PhantomData<T: PointeeSized>;
+  |            ^^^^^^^^^^^
+note: required because it appears within the type `PeerCertificates`
+ --> $WORKSPACE/axess-core/src/stack/certificates.rs
+  |
+  | pub struct PeerCertificates {
+  |            ^^^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::get`
+ --> $CARGO/http-$VERSION/src/extensions.rs
+  |
+  | impl Extensions {
+...
+  |     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+  |                          ^^^^ required by this bound in `Extensions::get`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/certificate_chain_is_not_a_map_value.rs:10:37
+   |
+10 |     request.extensions_mut().insert(certificates);
+   |                              ------ ^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+   = help: within `PeerCertificates`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `PeerCertificates`
+  --> $WORKSPACE/axess-core/src/stack/certificates.rs
+   |
+   | pub struct PeerCertificates {
+   |            ^^^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                                     ^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: the trait bound `fn(Extension<PeerCertificates>) -> impl Future<Output = ()> {taken}: Handler<_, _>` is not satisfied
+  --> tests/ui/certificate_chain_is_not_a_map_value.rs:18:65
+   |
+18 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(taken);
+   |                                              ------------------ ^^^^^ the trait `Handler<_, _>` is not implemented for fn item `fn(Extension<PeerCertificates>) -> impl Future<Output = ()> {taken}`
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<Extension<PeerCertificates>>) -> impl Future<Output = ()> {optional}: Handler<_, _>` is not satisfied
+  --> tests/ui/certificate_chain_is_not_a_map_value.rs:19:65
+   |
+19 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(optional);
+   |                                              ------------------ ^^^^^^^^ the trait `Handler<_, _>` is not implemented for fn item `fn(Option<Extension<PeerCertificates>>) -> impl Future<Output = ()> {optional}`
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)

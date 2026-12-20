@@ -2,7 +2,7 @@
 //
 // The server sends each WebAuthn challenge as JSON, with every binary field
 // in URL-safe base64, and expects the authenticator's answer in the same
-// form. The four functions below are that translation. Everything else is
+// form. The six functions below are that translation. Everything else is
 // one `fetch` per ceremony step.
 'use strict';
 

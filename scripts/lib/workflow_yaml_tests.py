@@ -33,6 +33,14 @@ def dump(node):
 
 
 READS = [
+  ('literal keep holds the line breaks of the empty lines after it', 'a: |+\n  x\n\n\nb: c\n',
+   ('m', 1, False, [(('s', 'a', 1, 'plain'), ('s', 'x\n\n\n', 2, 'literal')), (('s', 'b', 5, 'plain'), ('s', 'c', 5, 'plain'))])),
+  ('folded keep at the end of the file', 'a: >+\n  x\n  y\n\n',
+   ('m', 1, False, [(('s', 'a', 1, 'plain'), ('s', 'x y\n\n', 2, 'folded', ('breaks', [(0, 2), (2, 3)])))])),
+  ('literal clip at the end of a file with no final line break', 'a: |\n  x',
+   ('m', 1, False, [(('s', 'a', 1, 'plain'), ('s', 'x', 2, 'literal'))])),
+  ('empty literal keep', 'a: |+\n\nb: c\n',
+   ('m', 1, False, [(('s', 'a', 1, 'plain'), ('s', '\n', 1, 'literal')), (('s', 'b', 3, 'plain'), ('s', 'c', 3, 'plain'))])),
   ('flow key with an empty value', 'a: {b:}\n',
    ('m', 1, False, [(('s', 'a', 1, 'plain'), ('m', 1, True, [(('s', 'b', 1, 'plain'), ('s', '', 1, 'null'))]))])),
   ('quoted comment without space', 'a: "x" #v1\n',
@@ -167,6 +175,12 @@ READS = [
    ('s', 'just text', 1, 'plain')),
   ('mapping after compact sequence', 'a:\n- b\nc: d\n',
    ('m', 1, False, [(('s', 'a', 1, 'plain'), ('q', 2, False, [('s', 'b', 2, 'plain')])), (('s', 'c', 3, 'plain'), ('s', 'd', 3, 'plain'))])),
+  ('double quoted escaped tab before a line break', 'a: "x\\t\n  y"\n',
+   ('m', 1, False, [(('s', 'a', 1, 'plain'), ('s', 'x\t y', 1, 'double', ('breaks', [(0, 1), (3, 2)])))])),
+  ('double quoted escaped space before a line break', 'a: "x\\ \n  y"\n',
+   ('m', 1, False, [(('s', 'a', 1, 'plain'), ('s', 'x  y', 1, 'double', ('breaks', [(0, 1), (3, 2)])))])),
+  ('double quoted escaped line break before an empty line', 'a: "x\\\n\n  y"\n',
+   ('m', 1, False, [(('s', 'a', 1, 'plain'), ('s', 'x\ny', 1, 'double', ('breaks', [(0, 1), (2, 3)])))])),
   ('line_at', 'a: >\n  one\n  two\n',
    ('m', 1, False, [(('s', 'a', 1, 'plain'), ('s', 'one two\n', 2, 'folded', ('breaks', [(0, 2), (4, 3)])))])),
 ]
@@ -243,6 +257,22 @@ REFUSALS = [
   ('flow scalar continued', 'a: [b\n  c]\n', 1, 'a value in brackets continued on the next line'),
   ('text after flow', 'a: [b] c\n', 1, 'text after a value in brackets: c'),
   ('quoted key over lines', '"a\nb": c\n', 2, 'text after a quoted value: : c'),
+  ('document marker inside a double-quoted value', 'a: "x\n---\n  y"\n', 2, 'a document marker inside a quoted value'),
+  ('document end marker inside a single-quoted value', "a: 'x\n... y'\n", 2, 'a document marker inside a quoted value'),
+  ('anchor named twice', 'a: &x b\nc: &x d\n', 2, 'the anchor &x twice'),
+  ('alias inside a node whose anchor was named before', 'a: &x foo\nb: &x\n  c: *x\n', 2, 'the anchor &x twice'),
+  ('anchor named twice in brackets', 'a: [&x b, &x c]\n', 1, 'the anchor &x twice'),
+  ('value in brackets that starts with a hash', 'a: [b,#c]\n', 1, 'a value in brackets that starts with the indicator #'),
+  ('value in brackets that starts with a dash and a space', 'a: [- b]\n', 1, 'a value in brackets that starts with the indicator -'),
+  ('value in brackets that is a dash', 'a: [-]\n', 1, 'a value in brackets that starts with the indicator -'),
+  ('value in brackets that starts with a question mark', 'a: [?b]\n', 1, 'a value in brackets that starts with the indicator ?'),
+  ('value in brackets that starts with a colon', 'a: {b: :c}\n', 1, 'a value in brackets that starts with the indicator :'),
+  ('value in brackets that starts with a bar', 'a: [|b]\n', 1, 'a value in brackets that starts with the indicator |'),
+  ('value in brackets that starts with a percent sign', 'a: [%b]\n', 1, 'a value in brackets that starts with the indicator %'),
+  ('value that starts with a comma', 'a: ,b\n', 1, 'a value that starts with the indicator ,'),
+  ('value that starts with a closing bracket', 'a: ]b\n', 1, 'a value that starts with the indicator ]'),
+  ('value that starts with a closing brace', 'a: }b\n', 1, 'a value that starts with the indicator }'),
+  ('key that starts with a comma', ',a: b\n', 1, 'a value that starts with the indicator ,'),
 ]
 
 

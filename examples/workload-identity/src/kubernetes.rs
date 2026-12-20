@@ -14,15 +14,21 @@
 //!     k8s_sa_mapper_pinned, K8sCustomClaims, SaUidPins,
 //! };
 //! use axess_factors::federation::workload::WorkloadResolver;
+//! use axess::profile::SecurityProfile;
 //! use axess_factors::jwt::verifier::JwtVerifier;
 //! use axess_identity::{Issuer, TrustDomain};
 //! use std::sync::Arc;
 //!
 //! // Startup wiring:
+//! // Under the strict profile's clock-skew tolerance. Not
+//! // `access_token_verifier`: these tokens are not access tokens and carry
+//! // no `at+jwt` type.
 //! let verifier = Arc::new(
-//!     JwtVerifier::new(cluster_jwks_handle)
-//!         .with_issuer("https://kubernetes.default.svc.cluster.local")
-//!         .with_audience("axess-platform"),
+//!     SecurityProfile::Strict.values().jwt_leeway_only(
+//!         JwtVerifier::new(cluster_jwks_handle)
+//!             .with_issuer("https://kubernetes.default.svc.cluster.local")
+//!             .with_audience("axess-platform"),
+//!     ),
 //! );
 //! let trust_domain = TrustDomain::new("cluster.local").unwrap();
 //! // The service accounts you trust, each with the UID the cluster gave it

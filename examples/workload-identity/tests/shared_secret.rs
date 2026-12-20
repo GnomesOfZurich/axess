@@ -1,7 +1,9 @@
 //! The shared-secret recipe end to end: the caller signs, the route
 //! verifies, and what a captured request can no longer do.
 
+use axess::client_address::TrustedProxies;
 use axess::service_secret::{ServiceSecret, ServiceSecrets};
+use axess::{AuthStack, Edge};
 use axess_clock::testing::MockClock;
 use axess_example_workload_identity::shared_secret::{
     BOUNCE_PATH, BounceReport, bounce_routes_on, signed_bounce,
@@ -20,11 +22,20 @@ fn now() -> i64 {
 }
 
 /// The bounce routes for `secrets`, judging signatures on a mock clock set
-/// to the reference instant.
+/// to the reference instant, served through the stack.
 fn bounce_routes(
     secrets: ServiceSecrets,
 ) -> Result<axum::Router, axess::service_secret::ServiceSecretError> {
-    bounce_routes_on(secrets, std::sync::Arc::new(MockClock::at_reference()))
+    let stack = AuthStack::new((), Edge::new(TrustedProxies::default()));
+    let routes = bounce_routes_on(
+        &stack,
+        secrets,
+        std::sync::Arc::new(MockClock::at_reference()),
+    )?;
+    Ok(stack
+        .edge(routes)
+        .serve()
+        .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000))))
 }
 
 fn report() -> BounceReport {

@@ -34,15 +34,8 @@ allow	docs/project/publishing.md	Repository owner `GnomesOfZurich`
 allow	.github/workflows/release.yml	agent="GnomesOfZurich/axess release\.yml
 allow	scripts/release-publish-tests.sh	AGENT='GnomesOfZurich/axess release\.yml
 
-# The crates' authors, in the manifests and the book's configuration.
-allow	Cargo.toml	^authors = \["Gnomes"\]$
+# The book's author, in its configuration.
 allow	docs/book.toml	^authors = \["Gnomes"\]$
-allow	examples/authz/Cargo.toml	^authors = \["Gnomes"\]$
-allow	examples/fapi/Cargo.toml	^authors = \["Gnomes"\]$
-allow	examples/fido2/Cargo.toml	^authors = \["Gnomes"\]$
-allow	examples/oauth/Cargo.toml	^authors = \["Gnomes"\]$
-allow	examples/sqlite/Cargo.toml	^authors = \["Gnomes"\]$
-allow	examples/workload-identity/Cargo.toml	^authors = \["Gnomes"\]$
 
 # The copyright holder of each licence file, at the root and in each crate.
 allow	LICENSE-MIT	^Copyright \(c\) 2025 Gnomes$

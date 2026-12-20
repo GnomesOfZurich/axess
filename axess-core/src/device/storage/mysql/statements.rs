@@ -7,11 +7,12 @@
 
 use sqlx::{Connection as _, MySql, MySqlConnection, MySqlPool, Transaction};
 
+use crate::device::storage::sql_common::create_lock::create_lock_name;
 use crate::device::storage::sql_common::ops::{DeviceSql, SweepStage};
 use crate::device::storage::sql_common::{
     BindingsSwap, DeviceRow, DeviceWrite, FAMILY_INSERT_CHUNK, GuardedTrustWrite, Reseal,
-    SqlDeviceStoreError, SweepCutoffs, bind_device_write, create_lock_name, index_follows_write,
-    push_family_rows, select_devices,
+    SqlDeviceStoreError, SweepCutoffs, bind_device_write, index_follows_write, push_family_rows,
+    select_devices,
 };
 use crate::device::types::Device;
 
@@ -24,6 +25,17 @@ pub(super) struct MysqlSql;
 
 impl DeviceSql for MysqlSql {
     type Db = MySql;
+
+    /// One run: InnoDB's `UPDATE`, `DELETE` and `INSERT ... ON DUPLICATE KEY
+    /// UPDATE` lock each row they change and read its latest committed
+    /// version at every isolation level, so a write that waited on a
+    /// concurrent commit checks its condition against the committed row
+    /// instead of being refused.
+    const SERIALIZATION_ATTEMPTS: u32 = 1;
+
+    async fn begin_write(pool: &MySqlPool) -> Result<Transaction<'static, MySql>, sqlx::Error> {
+        pool.begin().await
+    }
 
     async fn begin_create<'c>(
         conn: &'c mut MySqlConnection,

@@ -433,6 +433,9 @@ pub async fn assert_key_addressing_contract<S: SessionStore>(store: &S) {
 ///   the claim is what lets exactly one of several requests end a session,
 ///   so a store that drops it lets two of them end it, each with an audit
 ///   row;
+/// - a claim taken over and marked recorded keeps its first stamp and its
+///   mark: the mark is what keeps a request that finishes the ending from
+///   writing a second audit row, and the stamp is what the sink is told;
 /// - a session in a step-up keeps its flow
 ///   ([`AuthFlow::StepUp`](crate::session::data::AuthFlow::StepUp)) and
 ///   the login time the flow carries: without it the pending state is a
@@ -470,9 +473,10 @@ pub async fn assert_stored_state_contract<S: SessionStore>(store: &S) {
         stepping_up.begin_step_up(vec![FactorStep::Required(FactorKind::Totp)]),
         "a signed-in state opens a step-up"
     );
-    let claim = EndingClaim {
-        since: at(1_800_000_900),
-        reason: SessionEndReason::AgeCap,
+    let claim = EndingClaim::new(at(1_800_000_900), SessionEndReason::AgeCap);
+    let recorded = EndingClaim {
+        recorded: true,
+        ..claim.taken_over_at(at(1_800_000_960))
     };
     let rows = [
         (
@@ -480,6 +484,14 @@ pub async fn assert_stored_state_contract<S: SessionStore>(store: &S) {
             SessionData {
                 auth_state: signed_in.clone(),
                 ending: Some(claim),
+                ..SessionData::default()
+            },
+        ),
+        (
+            "a recorded ending claim taken over",
+            SessionData {
+                auth_state: signed_in.clone(),
+                ending: Some(recorded),
                 ..SessionData::default()
             },
         ),

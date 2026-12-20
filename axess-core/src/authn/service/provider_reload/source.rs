@@ -369,8 +369,10 @@ where
         factor: crate::authn::factor::FactorKind,
         previous: super::install::Previous,
     ) -> bool {
+        // The change has no request behind it, so its row attributes no
+        // client.
         let recorded = self
-            .with_audit_context(crate::authn::event::AuditContext::default())
+            .without_client()
             .record_provider_change(None, key, removal, factor, Ok(()))
             .await;
         match recorded {

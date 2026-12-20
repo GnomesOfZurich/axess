@@ -11,6 +11,7 @@ use std::sync::Arc;
 use axess_clock::Timestamp;
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::ids::UserId;
 use axess_core::authn::ids::{DeviceId, TenantId};
@@ -27,7 +28,8 @@ use axess_core::session::store::SessionStore;
 use axess_core::session::{
     ConditionalUpdate, CycleOutcome, SessionData, SessionEndAudit, SessionKey,
 };
-use axess_core::session::{extractor::AuthSession, layer::SessionLayer, store::MemorySessionStore};
+use axess_core::session::{extractor::AuthSession, layer::Sessions, store::MemorySessionStore};
+use axess_core::stack::{SessionOnly, Stacked};
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_core::testing::{
     AuthSessionTestExt, MemoryRefreshTokenStore, MockRng, RecordingMetrics, test_session,
@@ -117,12 +119,14 @@ struct SeenJtis(Arc<std::sync::Mutex<std::collections::HashMap<String, std::time
 impl JtiReplayStore for SeenJtis {
     async fn check_and_record(
         &self,
+        sender: &str,
         jti: &str,
         ttl: std::time::Duration,
     ) -> Result<(), JtiReplayError> {
-        match self.0.lock().unwrap().insert(jti.to_owned(), ttl) {
+        let record = format!("{sender}{jti}");
+        match self.0.lock().unwrap().insert(record.clone(), ttl) {
             None => Ok(()),
-            Some(_) => Err(JtiReplayError::already_used(jti)),
+            Some(_) => Err(JtiReplayError::already_used(&record)),
         }
     }
 }
@@ -153,6 +157,18 @@ fn world_on_hosts() -> World {
     world.keys = DeviceKeyService::new(world.devices.clone(), world.config.clone())
         .expect("two listed origins")
         .with_rng(MockRng::new(80));
+    let resolver = resolver(&world.clock, &world.devices);
+    world.app = app(&world.clock, &world.sessions, world.keys.clone(), resolver);
+    world
+}
+
+/// A world whose key service holds the one origin `origin`, as written.
+fn world_at(origin: &str) -> World {
+    let mut world = world_with(KeyBindingPolicy::Prefer, false);
+    world.config = DeviceKeyConfig::new(origin);
+    world.keys = DeviceKeyService::new(world.devices.clone(), world.config.clone())
+        .expect("one origin")
+        .with_rng(MockRng::new(81));
     let resolver = resolver(&world.clock, &world.devices);
     world.app = app(&world.clock, &world.sessions, world.keys.clone(), resolver);
     world
@@ -201,6 +217,7 @@ fn session_tenant_resolver(clock: &MockClock, devices: &MemoryDeviceStore) -> Te
         DefaultFingerprintExtractor::new(Arc::new(|_: &TenantId| [9u8; 32])),
         DeviceLifecycleService::new(devices.clone()),
         clock.clone(),
+        axess_core::TenantSource::Session,
     )
     .with_rng(MockRng::new(78))
 }
@@ -212,8 +229,9 @@ fn resolver(clock: &MockClock, devices: &MemoryDeviceStore) -> TestResolver {
         DefaultFingerprintExtractor::new(Arc::new(|_: &TenantId| [9u8; 32])),
         DeviceLifecycleService::new(devices.clone()),
         clock.clone(),
+        axess_core::TenantSource::Session,
     )
-    .with_tenant_fn(|parts| Some(tenant_at(&parts.headers)))
+    .with_tenant_fn(|cx| Some(tenant_at(cx.headers())))
     .with_rng(MockRng::new(78))
 }
 
@@ -221,7 +239,7 @@ fn resolver(clock: &MockClock, devices: &MemoryDeviceStore) -> TestResolver {
 /// parts: more routes, the session layer's signing keys, and the sink the
 /// layer tells of the sessions it ends.
 struct Wiring {
-    extra: Router,
+    extra: Router<Stacked<SessionOnly>>,
     signing_key: u8,
     previous_signing_key: Option<u8>,
     audit: Arc<dyn SessionEndAudit>,
@@ -233,7 +251,7 @@ impl Default for Wiring {
             extra: Router::new(),
             signing_key: 42,
             previous_signing_key: None,
-            audit: Arc::new(axess_core::session::UnrecordedSessionEnds),
+            audit: axess_core::session::UnrecordedSessionEnds::insecure(),
         }
     }
 }
@@ -259,124 +277,130 @@ fn app_with<D: DeviceStore, S: SessionStore>(
     resolver: TestResolver,
 ) -> Router {
     let sign_in_clock = clock.clone();
-    let mut layer = SessionLayer::without_registry_insecure(
+    let mut layer = Sessions::without_registry_insecure(
         sessions.clone(),
-        axess_core::testing::test_key(wiring.signing_key),
+        axess_core::testing::test_signing_key(wiring.signing_key),
         wiring.audit,
     )
     .with_clock(clock.clone())
     .with_rng(MockRng::new(79))
-    .with_device_resolver(resolver)
-    .with_device_keys(keys.clone());
+    .with_device_resolver(resolver);
     if let Some(previous) = wiring.previous_signing_key {
-        layer = layer.with_previous_signing_key(axess_core::testing::test_key(previous));
+        layer = layer
+            .with_previous_signing_key(
+                axess_core::session::SigningKey::try_from(axess_core::testing::test_key(previous))
+                    .unwrap(),
+            )
+            .expect("a previous key other than the current");
     }
-    Router::new()
-        .route(
-            "/sign-in",
-            get(
-                move |headers: axum::http::HeaderMap, session: AuthSession| {
-                    let now = sign_in_clock.now();
-                    let tenant = tenant_at(&headers);
-                    async move {
-                        session.set_authenticated(uid("u1"), tenant, now).await;
-                        "in"
+    axess_core::testing::fixtures::serve_session_only_with_keys(
+        Router::new()
+            .route(
+                "/sign-in",
+                get(
+                    move |headers: axum::http::HeaderMap, session: AuthSession| {
+                        let now = sign_in_clock.now();
+                        let tenant = tenant_at(&headers);
+                        async move {
+                            session.set_authenticated(uid("u1"), tenant, now).await;
+                            "in"
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/sign-in-as-other",
+                get({
+                    let clock = clock.clone();
+                    move |session: AuthSession| {
+                        let now = clock.now();
+                        async move {
+                            session.set_authenticated(uid("u2"), tenant(), now).await;
+                            "in"
+                        }
                     }
-                },
-            ),
-        )
-        .route(
-            "/sign-in-as-other",
-            get({
-                let clock = clock.clone();
-                move |session: AuthSession| {
-                    let now = clock.now();
-                    async move {
-                        session.set_authenticated(uid("u2"), tenant(), now).await;
-                        "in"
+                }),
+            )
+            .route(
+                "/sign-in-as-other-asking",
+                get({
+                    let clock = clock.clone();
+                    move |session: AuthSession| {
+                        let now = clock.now();
+                        async move {
+                            let before = session.key_bound().await;
+                            session
+                                .begin_authenticating(
+                                    uid("u2"),
+                                    tenant(),
+                                    Arc::from("password"),
+                                    vec![FactorKind::Password],
+                                )
+                                .await;
+                            let begun = session.key_bound().await;
+                            session.advance_factor(&FactorKind::Password, now).await;
+                            let done = session.key_bound().await;
+                            format!("{before} {begun} {done}")
+                        }
                     }
-                }
-            }),
-        )
-        .route(
-            "/sign-in-as-other-asking",
-            get({
-                let clock = clock.clone();
-                move |session: AuthSession| {
-                    let now = clock.now();
-                    async move {
-                        let before = session.key_bound().await;
-                        session
-                            .begin_authenticating(
-                                uid("u2"),
-                                tenant(),
-                                Arc::from("password"),
-                                vec![FactorKind::Password],
-                            )
-                            .await;
-                        let begun = session.key_bound().await;
-                        session.advance_factor(&FactorKind::Password, now).await;
-                        let done = session.key_bound().await;
-                        format!("{before} {begun} {done}")
+                }),
+            )
+            .route(
+                "/log-in-again-asking",
+                get(|session: AuthSession| async move {
+                    let before = session.key_bound().await;
+                    session
+                        .begin_authenticating(
+                            uid("u1"),
+                            tenant(),
+                            Arc::from("password"),
+                            vec![FactorKind::Password],
+                        )
+                        .await;
+                    let begun = session.key_bound().await;
+                    format!("{before} {begun}")
+                }),
+            )
+            .route(
+                "/complete-login",
+                get({
+                    let clock = clock.clone();
+                    move |session: AuthSession| {
+                        let now = clock.now();
+                        async move {
+                            session.advance_factor(&FactorKind::Password, now).await;
+                            "done"
+                        }
                     }
-                }
-            }),
-        )
-        .route(
-            "/log-in-again-asking",
-            get(|session: AuthSession| async move {
-                let before = session.key_bound().await;
-                session
-                    .begin_authenticating(
-                        uid("u1"),
-                        tenant(),
-                        Arc::from("password"),
-                        vec![FactorKind::Password],
-                    )
-                    .await;
-                let begun = session.key_bound().await;
-                format!("{before} {begun}")
-            }),
-        )
-        .route(
-            "/complete-login",
-            get({
-                let clock = clock.clone();
-                move |session: AuthSession| {
-                    let now = clock.now();
-                    async move {
-                        session.advance_factor(&FactorKind::Password, now).await;
-                        "done"
+                }),
+            )
+            .route(
+                "/sign-out",
+                get(|session: AuthSession| async move {
+                    session.clear().await;
+                    "out"
+                }),
+            )
+            .route("/whoami", get(whoami))
+            .route("/proven", get(proven))
+            .route("/bound", get(bound))
+            .route(
+                "/key-bound",
+                get(|session: AuthSession| async move { session.key_bound().await.to_string() }),
+            )
+            .route(
+                "/bound-device",
+                get(|session: AuthSession| async move {
+                    match session.data().await.key_binding {
+                        Some(binding) => binding.device_id.to_string(),
+                        None => "none".to_string(),
                     }
-                }
-            }),
-        )
-        .route(
-            "/sign-out",
-            get(|session: AuthSession| async move {
-                session.clear().await;
-                "out"
-            }),
-        )
-        .route("/whoami", get(whoami))
-        .route("/proven", get(proven))
-        .route("/bound", get(bound))
-        .route(
-            "/key-bound",
-            get(|session: AuthSession| async move { session.key_bound().await.to_string() }),
-        )
-        .route(
-            "/bound-device",
-            get(|session: AuthSession| async move {
-                match session.data().await.key_binding {
-                    Some(binding) => binding.device_id.to_string(),
-                    None => "none".to_string(),
-                }
-            }),
-        )
-        .merge(wiring.extra)
-        .merge(keys.router())
-        .layer(layer)
+                }),
+            )
+            .merge(wiring.extra),
+        keys,
+        layer,
+    )
 }
 
 /// What a client holds: its cookies, the challenge it was last handed, and
@@ -1018,38 +1042,38 @@ async fn off_serves_a_bound_session_and_proves_a_keyed_device_by_its_token() {
     }
 }
 
-/// With a CSRF layer between the session layer and the routes, a `POST` to
-/// one of the two key paths passes without a token, because the session
-/// layer marked it, and nothing else does: another route, a path that only
-/// begins like a key path, and the same request under a layer that marks
-/// nothing are refused before they reach a handler.
+/// With CSRF between the session layer and the routes, a `POST` to one of
+/// the two key paths passes without a token, because the session layer
+/// marked it, and nothing else does: another route, a path that only begins
+/// like a key path, and the same request to an assembly that mounts no keys
+/// are refused before they reach a handler.
 #[tokio::test]
 async fn the_csrf_exemption_covers_the_two_key_paths_and_nothing_else() {
-    use axess_core::middleware::csrf::{CsrfConfig, CsrfLayer};
+    use axess_core::middleware::csrf::CsrfConfig;
     let world = world(KeyBindingPolicy::Prefer);
     let client = world.bound_client(&key(), KeyProofShape::Browser).await;
     let identifier = client.identifier.clone().unwrap();
-    let routes = || {
-        Router::new()
-            .route("/act", axum::routing::post(|| async { "done" }))
-            .merge(world.keys.router())
-            .layer(CsrfLayer::new(CsrfConfig::new([7; 32])))
-    };
+    let routes = || Router::new().route("/act", axum::routing::post(|| async { "done" }));
     let session_layer = || {
-        SessionLayer::without_registry_insecure(
+        Sessions::without_registry_insecure(
             world.sessions.clone(),
-            axess_core::testing::test_key(42),
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(world.clock.clone())
         .with_rng(MockRng::new(83))
     };
-    let guarded = routes().layer(
-        session_layer()
-            .with_device_resolver(resolver(&world.clock, &world.devices))
-            .with_device_keys(world.keys.clone()),
+    let guarded = axess_core::testing::fixtures::serve_guarded_with_keys(
+        routes(),
+        CsrfConfig::new([7; 32]),
+        world.keys.clone(),
+        session_layer().with_device_resolver(resolver(&world.clock, &world.devices)),
     );
-    let unmarked = routes().layer(session_layer());
+    let unmarked = axess_core::testing::fixtures::serve_guarded(
+        routes(),
+        CsrfConfig::new([7; 32]),
+        session_layer(),
+    );
     let post = |app: &Router, path: &str| {
         let request = Request::post(path)
             .header(header::USER_AGENT, UA)
@@ -1591,11 +1615,12 @@ async fn the_registration_offer_is_delivered_once() {
 async fn a_layer_without_the_key_service_does_not_serve_a_bound_session() {
     let world = world(KeyBindingPolicy::Prefer);
     let mut client = world.bound_client(&key(), KeyProofShape::Browser).await;
-    let bare = Router::new().route("/whoami", get(whoami)).layer(
-        SessionLayer::without_registry_insecure(
+    let bare = axess_core::testing::fixtures::serve_session_only(
+        Router::new().route("/whoami", get(whoami)),
+        Sessions::without_registry_insecure(
             world.sessions.clone(),
-            axess_core::testing::test_key(42),
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(world.clock.clone())
         .with_rng(MockRng::new(81)),
@@ -1611,6 +1636,101 @@ async fn a_layer_without_the_key_service_does_not_serve_a_bound_session() {
         .unwrap();
     assert_eq!(&body[..], b"guest");
     assert_eq!(world.get(&mut client, "/whoami", None).await, "user");
+}
+
+/// Two session assemblies of one router over one session store: the one
+/// that mounts the key routes, and one beside it that holds its sessions to
+/// the same key service without mounting them again. The one beside serves
+/// a bound session to a request that proves its key and to no other, and
+/// lets no request to a key path through its CSRF step, since it answers
+/// neither path; the assembly that mounts them answers both.
+#[tokio::test]
+async fn an_assembly_beside_the_key_routes_holds_its_sessions_to_the_keys() {
+    use axess_core::middleware::csrf::CsrfConfig;
+    use axess_core::principal::SessionPrincipals;
+    use axess_core::stack::AuthStack;
+    let world = world(KeyBindingPolicy::Prefer);
+    let client = world.bound_client(&key(), KeyProofShape::Browser).await;
+    let identifier = client.identifier.clone().unwrap();
+    let sessions = || {
+        Sessions::without_registry_insecure(
+            world.sessions.clone(),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
+        )
+        .with_clock(world.clock.clone())
+        .with_rng(MockRng::new(84))
+        .with_device_resolver(resolver(&world.clock, &world.devices))
+    };
+    let stack = AuthStack::new((), axess_core::testing::test_edge());
+    let beside = stack
+        .guarded(Router::new().route("/beside", get(whoami)))
+        .device_keys_without_routes(world.keys.clone())
+        .csrf(CsrfConfig::new([7; 32]))
+        .sessions(sessions(), SessionPrincipals::session())
+        .expect("the settings stand");
+    let mounting = stack
+        .session_without_csrf(Router::new())
+        .device_keys_without_rate_limit(world.keys.clone())
+        .sessions(sessions(), SessionPrincipals::session())
+        .expect("the settings stand");
+    let serve = |routes| {
+        stack
+            .edge(routes)
+            .serve()
+            .into_test_router(axess_core::testing::fixtures::TEST_PEER)
+    };
+    let alone = serve(beside.clone());
+    let app = serve(mounting.merge(beside));
+
+    let whoami_at_beside = |only: Option<&[&str]>| {
+        let request = Request::get("/beside")
+            .header(header::USER_AGENT, UA)
+            .header(header::COOKIE, client.cookie_header(only))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 64)
+                .await
+                .unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+    };
+    assert_eq!(whoami_at_beside(None).await, "user");
+    assert_eq!(
+        whoami_at_beside(Some(&[SESSION, DEVICE][..])).await,
+        "guest",
+        "without its proof, a bound session is not served beside the key routes either"
+    );
+
+    let refresh = |app: &Router| {
+        let request = Request::post(world.config.refresh_path())
+            .header(header::USER_AGENT, UA)
+            .header(header::COOKIE, client.cookie_header(None))
+            .header(draft::SESSION_ID_HEADER, identifier.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            (
+                response.status(),
+                response.headers().contains_key(draft::CHALLENGE_HEADER),
+            )
+        }
+    };
+    assert_eq!(
+        refresh(&app).await,
+        (StatusCode::from_u16(draft::CHALLENGE_STATUS).unwrap(), true),
+        "the assembly that mounts the key routes answers the refresh"
+    );
+    assert_eq!(
+        refresh(&alone).await,
+        (StatusCode::FORBIDDEN, false),
+        "the one beside marks no request to a key path, so CSRF refuses it"
+    );
 }
 
 /// `Require`: a session that is not bound is served for the registration
@@ -1851,7 +1971,6 @@ async fn issue_token(
         user_id: &user,
         tenant_id: &tenant,
         device_info: None,
-        family_id: None,
         device_id: Some(device),
     };
     issue_refresh_token(request, config, tokens, rng, now)
@@ -2309,7 +2428,7 @@ struct LoginWorld {
     identity: MockIdentityStore,
     service: Authn,
     /// The routes of the application besides the world's own.
-    extra: Router,
+    extra: Router<Stacked<SessionOnly>>,
     /// The sink the session layer tells of the sessions it ends.
     audit: Arc<dyn SessionEndAudit>,
     /// Whether the device resolver reads the tenant from the request's host
@@ -2378,7 +2497,7 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
             get(
                 move |session: AuthSession, Path(password): Path<String>| async move {
                     let outcome = entry
-                        .with_audit_context(AuditContext::default())
+                        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
                         .login_with_password("alice", "default", &password, &session)
                         .await;
                     format!("{outcome:?}")
@@ -2389,7 +2508,8 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
             "/step-up/{password}",
             get(
                 move |session: AuthSession, Path(password): Path<String>| async move {
-                    let service = step_up.with_audit_context(AuditContext::default());
+                    let service =
+                        step_up.with_audit_context(RequestAudit::for_test(AuditContext::default()));
                     if let Err(refused) = service
                         .begin_step_up(&session, vec![FactorKind::Password])
                         .await
@@ -2405,7 +2525,7 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
             "/begin-step-up",
             get(move |session: AuthSession| async move {
                 match opening
-                    .with_audit_context(AuditContext::default())
+                    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
                     .begin_step_up(&session, vec![FactorKind::Password])
                     .await
                 {
@@ -2419,7 +2539,8 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
             get(
                 move |session: AuthSession, Path(password): Path<String>| async move {
                     let credential = FactorCredential::Password(ZeroizedString::new(&password));
-                    let service = verifying.with_audit_context(AuditContext::default());
+                    let service = verifying
+                        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
                     format!("{:?}", service.verify_factor(&credential, &session).await)
                 },
             ),
@@ -2440,7 +2561,7 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
             "/impersonate",
             get(move |session: AuthSession| async move {
                 let begun = admin
-                    .with_audit_context(AuditContext::default())
+                    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
                     .begin_impersonation(
                         &test_user("u1", "alice"),
                         &test_user("u2", "bob"),
@@ -2456,7 +2577,7 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
                 let service = service.clone();
                 move |session: AuthSession| async move {
                     let begun = service
-                        .with_audit_context(AuditContext::default())
+                        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
                         .begin_impersonation_across_tenants(
                             &uid("u1"),
                             &test_user_in_tenant("u3", "carol", "t2"),
@@ -2473,7 +2594,7 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
                 let service = service.clone();
                 move |session: AuthSession| async move {
                     let ended = service
-                        .with_audit_context(AuditContext::default())
+                        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
                         .end_impersonation(&session)
                         .await;
                     format!("{ended:?}")
@@ -2489,7 +2610,7 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
                         .set_authenticated(uid("u1"), tenant(), clock.now())
                         .await;
                     let begun = admin
-                        .with_audit_context(AuditContext::default())
+                        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
                         .begin_impersonation(
                             &test_user("u1", "alice"),
                             &test_user("u2", "bob"),
@@ -2517,7 +2638,7 @@ fn login_world_with(setup: LoginSetup) -> LoginWorld {
     let audit = if setup.recorded {
         service.session_end_audit()
     } else {
-        Arc::new(axess_core::session::UnrecordedSessionEnds)
+        axess_core::session::UnrecordedSessionEnds::insecure()
     };
     let mut login = LoginWorld {
         world,
@@ -2583,13 +2704,15 @@ impl LoginWorld {
     /// address so the throttle refuses none before the lock does.
     async fn lock_the_account(&self) {
         for n in 1..=3 {
-            let from_elsewhere = self.service.with_audit_context(AuditContext {
-                ip_address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                    203, 0, 113, n,
-                ))),
-                ip_source: axess_core::client_ip::Source::Peer,
-                ..AuditContext::default()
-            });
+            let from_elsewhere =
+                self.service
+                    .with_audit_context(RequestAudit::for_test(AuditContext {
+                        ip_address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                            203, 0, 113, n,
+                        ))),
+                        ip_source: axess_core::authn::event::IpSource::Peer,
+                        ..AuditContext::default()
+                    }));
             let stranger = test_session();
             from_elsewhere
                 .begin_login("alice", "default", &stranger)
@@ -2811,7 +2934,6 @@ async fn a_family_revoked_for_a_missing_key_reaches_the_device() {
         user_id: &user,
         tenant_id: &tenant,
         device_info: None,
-        family_id: None,
         device_id: Some(device),
     };
     let (token, record) = issue_refresh_token(request, &config, &tokens, &rng, now)
@@ -3988,7 +4110,7 @@ impl axess_core::DeviceEventSink for BoundRows {
             if event.event_type != axess_core::authn::event::AuthEventType::SessionKeyBound {
                 return;
             }
-            let stored = match event.session_id {
+            let stored = match event.session_key {
                 Some(key) => self
                     .sessions
                     .load(&key)
@@ -3997,7 +4119,7 @@ impl axess_core::DeviceEventSink for BoundRows {
                     .is_some_and(|row| row.key_binding.is_some()),
                 None => false,
             };
-            self.seen.lock().unwrap().push((event.session_id, stored));
+            self.seen.lock().unwrap().push((event.session_key, stored));
         })
     }
 }
@@ -4069,4 +4191,47 @@ async fn a_binding_whose_write_fails_has_no_row() {
     let seen = rows.seen();
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(seen[0].1);
+}
+
+/// An app registers with a proof that names the registration URL as the app
+/// writes it: the configured origin with its default port or without, its
+/// host in the case the configuration wrote, or a Unicode name in its IDNA
+/// form. The Unicode spelling itself is another URL than the one served.
+#[tokio::test]
+async fn an_app_registers_at_any_spelling_of_the_configured_origin() {
+    let cases = [
+        ("https://acme.example:443", "https://acme.example:443", true),
+        ("https://acme.example:443", "https://acme.example", true),
+        ("https://ACME.example", "https://ACME.example", true),
+        (
+            "https://b\u{fc}cher.example",
+            "https://xn--bcher-kva.example",
+            true,
+        ),
+        (
+            "https://b\u{fc}cher.example",
+            "https://b\u{fc}cher.example",
+            false,
+        ),
+    ];
+    for (origin, written, holds) in cases {
+        let world = world_at(origin);
+        let mut client = world.signed_in().await;
+        let offer = client.offer.clone().expect("an offer");
+        let url = format!("{written}{}", world.config.registration_path());
+        let jws = World::sign(&key(), KeyProofShape::App, &url, &offer, true);
+        let status = world
+            .post(
+                &mut client,
+                world.config.registration_path(),
+                &[(World::proof_header(KeyProofShape::App), jws.as_str())],
+            )
+            .await
+            .status();
+        assert_eq!(
+            status == StatusCode::OK,
+            holds,
+            "{origin} as {written}: {status}"
+        );
+    }
 }

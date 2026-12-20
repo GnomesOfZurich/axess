@@ -9,8 +9,8 @@
 /// client's settings alone. The message names the status, never the URL the
 /// answer came from.
 pub(super) fn require_answered_in_place(
-    response: &openidconnect::reqwest::Response,
-    requested: &openidconnect::reqwest::Url,
+    response: &reqwest::Response,
+    requested: &reqwest::Url,
 ) -> Result<(), String> {
     let status = response.status();
     if status.is_redirection() {
@@ -27,7 +27,7 @@ pub(super) fn require_answered_in_place(
 /// Read `response` into memory, failing with `too_large` as soon as the body
 /// passes `max` bytes, and with `read_error(e)` when the transfer fails.
 pub(super) async fn read_capped<E>(
-    response: &mut openidconnect::reqwest::Response,
+    response: &mut reqwest::Response,
     max: usize,
     too_large: impl Fn() -> E,
     read_error: impl Fn(String) -> E,

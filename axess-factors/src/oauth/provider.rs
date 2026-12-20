@@ -96,7 +96,7 @@ pub struct OAuthProviderConfig {
     /// HTTP client for token exchange, built by [`egress`](Self::egress):
     /// it follows no redirect and, under a screened policy, connects to no
     /// reserved address and follows no proxy from the environment.
-    pub(crate) http_client: openidconnect::reqwest::Client,
+    pub(crate) http_client: reqwest::Client,
     /// The egress policy discovery ran under. Every client the provider
     /// builds later (the mTLS client of the FAPI profile) is built by it,
     /// and every URL that reaches the provider after discovery (the
@@ -129,23 +129,35 @@ pub struct OAuthProviderConfig {
     /// [`OAuthProviderBuilder::with_fapi`]: the sender constraint on the
     /// token requests and the ID-token limits.
     pub(crate) fapi: Option<FapiConfig>,
-    /// Whether tokens are bound to a DPoP key (RFC 9449): every token
-    /// request and userinfo call carries a proof, and a call without the key
-    /// is refused. Resolved by [`OAuthProviderBuilder::build`] from
+    /// The algorithm of the DPoP proofs (RFC 9449) when tokens are bound to
+    /// a DPoP key, `None` when they are not: with a key, every token request
+    /// and userinfo call carries a proof, and a call without the key is
+    /// refused. Resolved by [`OAuthProviderBuilder::build`] from
     /// [`dpop_advertised`](Self::dpop_advertised),
     /// [`with_dpop`](OAuthProviderBuilder::with_dpop),
     /// [`without_dpop`](OAuthProviderBuilder::without_dpop) and the FAPI
     /// profile.
-    pub(crate) dpop: bool,
-    /// Whether the discovery document advertises DPoP with the algorithm
-    /// the proofs are signed with (`ES256` in
-    /// `dpop_signing_alg_values_supported`).
-    pub(crate) dpop_advertised: bool,
-    /// The ID-token signature algorithms the provider accepts: the pin of
-    /// [`with_id_token_signing_algs`](OAuthProviderBuilder::with_id_token_signing_algs),
-    /// the FAPI profile's list, or the algorithms both name. `None` leaves
-    /// the IdP's advertised list in force.
-    pub(crate) id_token_algs: Option<fapi_profile::IdTokenAlgs>,
+    pub(crate) dpop: Option<DpopAlgorithm>,
+    /// The algorithms the proofs can be signed with that the discovery
+    /// document lists in `dpop_signing_alg_values_supported` (`ES384`,
+    /// `ES256`), or `None` when it lists neither.
+    pub(crate) dpop_advertised: Option<DpopAlgorithms>,
+    /// The JWS policy the issuer's tokens verify under: the pin of
+    /// [`with_id_token_policy`](OAuthProviderBuilder::with_id_token_policy),
+    /// the FAPI profile's `jws_policy`, the algorithms both hold, or
+    /// [`JwsPolicy::default()`](crate::jwt::policy::JwsPolicy::default) with
+    /// neither. Logout tokens and JARM responses verify under it, and its RSA
+    /// floor decides which keys of the set the ID-token verifier is given.
+    /// Resolved by [`OAuthProviderBuilder::build`].
+    pub(crate) jws_policy: crate::jwt::policy::JwsPolicy,
+    /// What an ID token verifies under: the algorithms of
+    /// [`jws_policy`](Self::jws_policy) that the IdP advertises for ID
+    /// tokens, never the advertised list alone, then with
+    /// [`with_client_secret_id_tokens`](OAuthProviderBuilder::with_client_secret_id_tokens)
+    /// the `HS*` ones it advertises. Resolved by
+    /// [`OAuthProviderBuilder::build`], which refuses an empty list; empty
+    /// before it, so an unbuilt configuration verifies no ID token.
+    pub(crate) id_token_algs: Vec<openidconnect::core::CoreJwsSigningAlgorithm>,
     /// Source of wall-clock time for `exp`/`iat`/`nbf` checks. Defaults
     /// to [`SystemClock`](axess_clock::SystemClock); swap in a
     /// `MockClock` for DST.
@@ -184,17 +196,6 @@ impl OAuthProviderConfig {
         .set_redirect_uri(self.redirect_url.clone())
     }
 
-    /// The provider's clock as the closure openidconnect's ID-token
-    /// verifier reads, so `exp` and `iat` checks follow the injected
-    /// clock instead of the wall clock. The verifier takes the time as a
-    /// chrono value, so the reading is converted here.
-    pub(crate) fn time_fn(
-        &self,
-    ) -> impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static {
-        let clock = self.clock.clone();
-        move || chrono_time(clock.now())
-    }
-
     /// Extract [`OAuthClaims`] from an openidconnect token response.
     ///
     /// Visible to sibling `provider::` submodules (device_flow, fapi_flow) so
@@ -224,14 +225,38 @@ impl OAuthProviderConfig {
     }
 
     /// [`extract_claims_from_response`](Self::extract_claims_from_response)
-    /// against the verifier of `client`.
+    /// against the verifier of `client`: the ID token's nonce must be
+    /// `nonce`.
     fn claims_from_response_with(
         &self,
         client: &OidcClient,
         token_response: &openidconnect::core::CoreTokenResponse,
         nonce: &str,
     ) -> Result<OAuthClaims, OAuthError> {
-        use openidconnect::{Nonce, TokenResponse};
+        self.verified_id_token_claims(
+            client,
+            token_response,
+            &openidconnect::Nonce::new(nonce.to_string()),
+        )
+    }
+
+    /// Verify the ID token of a token response against `client`'s verifier
+    /// and return its claims, with the tokens of the response.
+    ///
+    /// A login and a refresh both verify their ID token here, so the two are
+    /// held to the same checks: the signature, `iss` (also compared with the
+    /// issuer discovery resolved), `aud`, `azp`, `exp`, the nonce as
+    /// `nonce_verifier` judges it, `at_hash` when the token carries one, and
+    /// under the FAPI profile its lifetime cap and `nbf`. Only the nonce rule
+    /// differs between them: a login's ID token must carry the ceremony's
+    /// nonce, and a refreshed one may leave it out (OIDC Core 12.2).
+    fn verified_id_token_claims(
+        &self,
+        client: &OidcClient,
+        token_response: &openidconnect::core::CoreTokenResponse,
+        nonce_verifier: impl openidconnect::NonceVerifier,
+    ) -> Result<OAuthClaims, OAuthError> {
+        use openidconnect::TokenResponse;
 
         let id_token = token_response
             .id_token()
@@ -244,21 +269,46 @@ impl OAuthProviderConfig {
         // only produces a string by accident of the serialize impl and
         // would silently break if the impl ever switches to a structured
         // representation. `ToString::to_string` is infallible.
-        let raw_id_token: Option<String> = Some(id_token.to_string());
+        let raw_id_token = id_token.to_string();
 
         let id_token_verifier = self.id_token_verifier(client);
         let claims = id_token
-            .claims(&id_token_verifier, &Nonce::new(nonce.to_string()))
+            .claims(&id_token_verifier, nonce_verifier)
             .map_err(fresh_keys::claims_error)?;
 
-        // The signature, `iss`, `aud`, `exp` and nonce checks above have run
+        // Bind `iss` to the issuer discovery resolved, beside the verifier's
+        // own check: a response from a token endpoint that someone else
+        // answers must not switch issuers, even with a key the key set
+        // trusts.
+        let configured_iss = self.metadata.issuer().as_str();
+        let claim_iss = claims.issuer().as_str();
+        if claim_iss != configured_iss {
+            return Err(OAuthError::IdTokenValidation(format!(
+                "ID token iss `{}` does not match the configured provider issuer \
+                 `{configured_iss}`",
+                crate::remote_text::error_text(&claim_iss),
+            )));
+        }
+
+        // `azp`, the party the token was issued to, must be this client when
+        // present (OIDC Core section 3.1.3.7), even when `aud` names only
+        // this client. openidconnect leaves `azp` unchecked; its verifier
+        // refuses an `aud` that names any audience but this client.
+        if let Some(azp) = claims.authorized_party()
+            && azp.as_str() != self.client_id.as_str()
+        {
+            return Err(OAuthError::IdTokenValidation(format!(
+                "ID token azp `{}` is not this client",
+                crate::remote_text::error_text(&azp.as_str()),
+            )));
+        }
+
+        // The signature, `iss`, `aud`, `azp`, `exp` and nonce checks above have run
         // over exactly these bytes. `IdTokenClaims<EmptyAdditionalClaims>`
         // discards every claim outside the standard set (`nbf`, `groups`,
         // `roles`, `sid`, ...), so read those from the verified payload.
-        let verified_payload = raw_id_token
-            .as_deref()
-            .and_then(|jwt| crate::oidc::logout_token::decode_id_token_payload(jwt).ok())
-            .ok_or_else(|| {
+        let verified_payload = crate::oidc::logout_token::decode_id_token_payload(&raw_id_token)
+            .map_err(|_| {
                 OAuthError::IdTokenValidation("ID token payload is not readable".to_string())
             })?;
 
@@ -286,23 +336,27 @@ impl OAuthProviderConfig {
         // `exp` (rejects expired tokens) but neither caps `exp - iat` nor
         // reads `nbf`.
         self.enforce_fapi_id_token(
-            (claims.expiration() - claims.issue_time()).num_seconds(),
+            super::chrono_bridge::id_token_lifetime(claims),
             &verified_payload,
         )?;
 
-        Ok(self.oauth_claims(claims, verified_payload, token_response, raw_id_token))
+        self.oauth_claims(claims, verified_payload, token_response, raw_id_token)
     }
 
     /// The [`OAuthClaims`] of a verified ID token: the standard claims, the
     /// claims the typed view drops (read from the verified payload) and the
     /// tokens of the response.
+    ///
+    /// Claims that do not serialise to a JSON object are refused rather than
+    /// read as none: the login or refresh would otherwise go on with empty
+    /// groups and roles and no error.
     fn oauth_claims(
         &self,
         claims: &openidconnect::core::CoreIdTokenClaims,
         verified_payload: serde_json::Value,
         token_response: &openidconnect::core::CoreTokenResponse,
-        raw_id_token: Option<String>,
-    ) -> OAuthClaims {
+        raw_id_token: String,
+    ) -> Result<OAuthClaims, OAuthError> {
         use openidconnect::OAuth2TokenResponse;
 
         let subject = claims.subject().to_string();
@@ -315,18 +369,19 @@ impl OAuthProviderConfig {
                 .map(|n| n.as_str().to_string())
         };
 
-        let mut additional_claims =
-            serde_json::to_value(claims).unwrap_or(serde_json::Value::Object(Default::default()));
+        let Ok(serde_json::Value::Object(mut typed)) = serde_json::to_value(claims) else {
+            return Err(OAuthError::IdTokenValidation(
+                "ID token claims do not serialise to a JSON object".to_string(),
+            ));
+        };
         // Overlay the claims the typed view drops, keeping the typed
         // values wherever both carry a key.
-        if let (Some(target), Some(extra)) = (
-            additional_claims.as_object_mut(),
-            verified_payload.as_object(),
-        ) {
+        if let Some(extra) = verified_payload.as_object() {
             for (k, v) in extra {
-                target.entry(k.clone()).or_insert_with(|| v.clone());
+                typed.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
+        let additional_claims = serde_json::Value::Object(typed);
 
         let groups = extract_string_array(&additional_claims, "groups");
         let roles = extract_string_array(&additional_claims, "roles");
@@ -350,7 +405,7 @@ impl OAuthProviderConfig {
             .and_then(|v| v.as_str())
             .map(str::to_string);
 
-        OAuthClaims {
+        Ok(OAuthClaims {
             provider: self.name.clone(),
             subject,
             email,
@@ -362,10 +417,10 @@ impl OAuthProviderConfig {
             refresh_token,
             oidc_sid,
             nonce,
-            id_token_hint: raw_id_token.map(ZeroizedString::new),
+            id_token_hint: Some(ZeroizedString::new(raw_id_token)),
             additional_claims,
             dpop_key: None,
-        }
+        })
     }
 }
 
@@ -382,15 +437,20 @@ fn enforce_at_hash(
     let alg = id_token
         .signing_alg()
         .map_err(|e| OAuthError::IdTokenValidation(crate::remote_text::error_text(&e)))?;
-    let signing_key = id_token
-        .signing_key(id_token_verifier)
-        .map_err(|e| OAuthError::IdTokenValidation(format!("signing key: {e}")))?;
-    let expected = openidconnect::AccessTokenHash::from_token(
-        &openidconnect::AccessToken::new(access_token.to_string()),
-        alg,
-        signing_key,
-    )
-    .map_err(|e| OAuthError::IdTokenValidation(format!("at_hash compute: {e}")))?;
+    let expected = match client_secret_at_hash(access_token, alg) {
+        Some(expected) => expected,
+        None => {
+            let signing_key = id_token
+                .signing_key(id_token_verifier)
+                .map_err(|e| OAuthError::IdTokenValidation(format!("signing key: {e}")))?;
+            openidconnect::AccessTokenHash::from_token(
+                &openidconnect::AccessToken::new(access_token.to_string()),
+                alg,
+                signing_key,
+            )
+            .map_err(|e| OAuthError::IdTokenValidation(format!("at_hash compute: {e}")))?
+        }
+    };
     use subtle::ConstantTimeEq as _;
     if !bool::from(
         expected
@@ -407,13 +467,33 @@ fn enforce_at_hash(
     Ok(())
 }
 
-/// A reading as the chrono value openidconnect takes. A `Timestamp` and a
-/// chrono `DateTime<Utc>` have the same range, so every reading converts.
-/// Were one not to, chrono's latest value stands in, at which every token
-/// has expired.
-fn chrono_time(at: Timestamp) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(at.unix_seconds(), at.subsec_nanos())
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+/// The `at_hash` of `access_token` when `alg` is `HS256`, `HS384` or
+/// `HS512`, which the verifier keys by the client secret; `None` for any
+/// other algorithm.
+///
+/// The hash depends on the algorithm alone: the left half of the access
+/// token's SHA-256, SHA-384 or SHA-512 digest, base64url without padding
+/// (OIDC Core section 3.1.3.6). openidconnect computes it from the signing
+/// key, which it looks up only in the IdP's key set; that set publishes no
+/// client secret, so the lookup would refuse an ID token whose signature has
+/// already verified.
+fn client_secret_at_hash(
+    access_token: &str,
+    alg: &openidconnect::core::CoreJwsSigningAlgorithm,
+) -> Option<openidconnect::AccessTokenHash> {
+    use base64::Engine as _;
+    use openidconnect::core::CoreJwsSigningAlgorithm as O;
+    use sha2::Digest as _;
+    let digest = match alg {
+        O::HmacSha256 => sha2::Sha256::digest(access_token.as_bytes()).to_vec(),
+        O::HmacSha384 => sha2::Sha384::digest(access_token.as_bytes()).to_vec(),
+        O::HmacSha512 => sha2::Sha512::digest(access_token.as_bytes()).to_vec(),
+        _ => return None,
+    };
+    let left_half = digest.get(..digest.len() / 2)?;
+    Some(openidconnect::AccessTokenHash::new(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(left_half),
+    ))
 }
 
 /// The FAPI limits on a verified ID token: its lifetime (`exp - iat`, in
@@ -487,27 +567,6 @@ mod fapi_id_token_tests {
         // A second count no reading holds is refused, not clamped.
         let beyond = serde_json::json!({ "nbf": i64::MAX });
         assert!(fapi_id_token_violation(&fapi, now(), 120, &beyond).is_err());
-    }
-
-    #[test]
-    fn a_reading_is_the_same_instant_as_the_chrono_value_the_verifier_takes() {
-        let at = Timestamp::new(1_700_000_000, 250_000_000).unwrap();
-        let converted = chrono_time(at);
-        assert_eq!(converted.timestamp(), 1_700_000_000);
-        assert_eq!(converted.timestamp_subsec_nanos(), 250_000_000);
-        // The two ranges have the same ends, so the fallback is never taken.
-        assert_eq!(
-            chrono_time(Timestamp::MAX),
-            chrono::DateTime::<chrono::Utc>::MAX_UTC
-        );
-        assert_eq!(
-            chrono_time(Timestamp::MIN),
-            chrono::DateTime::<chrono::Utc>::MIN_UTC
-        );
-        assert_eq!(
-            chrono_time(Timestamp::UNIX_EPOCH),
-            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH
-        );
     }
 
     #[test]

@@ -1,0 +1,19 @@
+error[E0599]: no method named `router` found for struct `DeviceKeyService<S>` in the current scope
+  --> tests/ui/key_routes_mounted_by_hand.rs:26:71
+   |
+26 |     let routes: Router<Stacked<Guarded>> = Router::new().merge(keys().router());
+   |                                                                       ^^^^^^ method not found in `DeviceKeyService<MemoryDeviceStore>`
+
+error[E0599]: no method named `with_device_keys` found for struct `Sessions<S, D>` in the current scope
+  --> tests/ui/key_routes_mounted_by_hand.rs:30:14
+   |
+28 |         sessions()
+29 |             .with_device_resolver(NoopDeviceResolver)
+30 |             .with_device_keys(keys()),
+   |              ^^^^^^^^^^^^^^^^
+   |
+help: there is a method `with_device_resolver` with a similar name
+   |
+30 -             .with_device_keys(keys()),
+30 +             .with_device_resolver(keys()),
+   |

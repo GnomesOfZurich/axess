@@ -11,13 +11,14 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
 use axess_core::blocking::KdfExecutor;
 use axess_core::session::{
     extractor::AuthSession,
-    layer::SessionLayer,
+    layer::Sessions,
     store::{MemorySessionRegistry, MemorySessionStore, SessionRegistryHandle},
 };
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
@@ -61,14 +62,14 @@ fn app(clock: &MockClock, max_age: Option<Duration>) -> (Router, Arc<dyn Session
             .with_kdf_executor(Arc::new(KdfExecutor::inline()))
             .with_registry(registry.clone())
             .build()
-            .with_audit_context(AuditContext::default()),
+            .with_audit_context(RequestAudit::for_test(AuditContext::default())),
     );
     let handle = registry.handle();
-    let mut layer = SessionLayer::new(
+    let mut layer = Sessions::new(
         MemorySessionStore::new().with_clock(Arc::new(clock.clone())),
-        KEY,
+        axess_core::session::SigningKey::try_from(KEY).unwrap(),
         handle.clone(),
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_secure(false);
@@ -79,96 +80,98 @@ fn app(clock: &MockClock, max_age: Option<Duration>) -> (Router, Arc<dyn Session
     let (login, begin, finish) = (svc.clone(), svc.clone(), svc.clone());
     let recent_clock = clock.clone();
     let (finish_revoked, revoker) = (svc, handle.clone());
-    let router = Router::new()
-        .route(
-            "/login",
-            get(move |s: AuthSession| {
-                let svc = login.clone();
-                async move {
-                    svc.begin_login("alice", "default", &s).await.unwrap();
-                    format!("{:?}", svc.verify_factor(&password(), &s).await.unwrap())
-                }
-            }),
-        )
-        .route(
-            "/step-up/begin",
-            get(move |s: AuthSession| {
-                let svc = begin.clone();
-                async move {
-                    match svc.begin_step_up(&s, vec![FactorKind::Password]).await {
-                        Ok(_) => "open".to_owned(),
-                        Err(e) => format!("refused: {e}"),
+    let router = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route(
+                "/login",
+                get(move |s: AuthSession| {
+                    let svc = login.clone();
+                    async move {
+                        svc.begin_login("alice", "default", &s).await.unwrap();
+                        format!("{:?}", svc.verify_factor(&password(), &s).await.unwrap())
                     }
-                }
-            }),
-        )
-        .route(
-            "/step-up/finish",
-            get(move |s: AuthSession| {
-                let svc = finish.clone();
-                async move { finish_step_up(&svc, &s).await }
-            }),
-        )
-        .route(
-            "/step-up/finish-while-revoked",
-            get(move |s: AuthSession| {
-                let (svc, revoker) = (finish_revoked.clone(), revoker.clone());
-                async move {
-                    // The revocation lands after this request loaded the
-                    // session and before the step-up is verified.
-                    revoker.invalidate_user(&uid("u1")).await.unwrap();
-                    finish_step_up(&svc, &s).await
-                }
-            }),
-        )
-        .route(
-            "/rotate",
-            get(|s: AuthSession| async move {
-                s.regenerate().await;
-                "rotated"
-            }),
-        )
-        .route(
-            "/times",
-            get(|s: AuthSession| async move {
-                match s.snapshot().await {
-                    Some(snap) => format!(
-                        "{} {}",
-                        snap.signed_in_at.to_rfc3339_numeric_offset(),
-                        snap.authn_time.to_rfc3339_numeric_offset()
-                    ),
-                    None => "not signed in".to_owned(),
-                }
-            }),
-        )
-        .route(
-            "/recent",
-            get(move |s: AuthSession| {
-                let clock = recent_clock.clone();
-                async move {
-                    if s.authenticated_within(Duration::from_secs(300), clock.now())
-                        .await
-                    {
-                        "recent"
+                }),
+            )
+            .route(
+                "/step-up/begin",
+                get(move |s: AuthSession| {
+                    let svc = begin.clone();
+                    async move {
+                        match svc.begin_step_up(&s, vec![FactorKind::Password]).await {
+                            Ok(_) => "open".to_owned(),
+                            Err(e) => format!("refused: {e}"),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/step-up/finish",
+                get(move |s: AuthSession| {
+                    let svc = finish.clone();
+                    async move { finish_step_up(&svc, &s).await }
+                }),
+            )
+            .route(
+                "/step-up/finish-while-revoked",
+                get(move |s: AuthSession| {
+                    let (svc, revoker) = (finish_revoked.clone(), revoker.clone());
+                    async move {
+                        // The revocation lands after this request loaded the
+                        // session and before the step-up is verified.
+                        revoker.invalidate_user(&uid("u1")).await.unwrap();
+                        finish_step_up(&svc, &s).await
+                    }
+                }),
+            )
+            .route(
+                "/rotate",
+                get(|s: AuthSession| async move {
+                    s.regenerate().await;
+                    "rotated"
+                }),
+            )
+            .route(
+                "/times",
+                get(|s: AuthSession| async move {
+                    match s.snapshot().await {
+                        Some(snap) => format!(
+                            "{} {}",
+                            snap.signed_in_at.to_rfc3339_numeric_offset(),
+                            snap.authn_time.to_rfc3339_numeric_offset()
+                        ),
+                        None => "not signed in".to_owned(),
+                    }
+                }),
+            )
+            .route(
+                "/recent",
+                get(move |s: AuthSession| {
+                    let clock = recent_clock.clone();
+                    async move {
+                        if s.authenticated_within(Duration::from_secs(300), clock.now())
+                            .await
+                        {
+                            "recent"
+                        } else {
+                            "stale"
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/whoami",
+                get(|s: AuthSession| async move {
+                    if s.is_authenticated().await {
+                        "user"
+                    } else if s.step_up_pending().await {
+                        "step-up"
                     } else {
-                        "stale"
+                        "guest"
                     }
-                }
-            }),
-        )
-        .route(
-            "/whoami",
-            get(|s: AuthSession| async move {
-                if s.is_authenticated().await {
-                    "user"
-                } else if s.step_up_pending().await {
-                    "step-up"
-                } else {
-                    "guest"
-                }
-            }),
-        )
-        .layer(layer);
+                }),
+            ),
+        layer,
+    );
     (router, handle)
 }
 

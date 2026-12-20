@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::ids::TenantId;
 use axess_core::authn::service::AuthnService;
@@ -20,7 +21,7 @@ use axess_core::session::refresh::{
     IssueRequest, Refresh, RefreshTokenConfig, issue_refresh_token,
 };
 use axess_core::session::store::SessionStore;
-use axess_core::session::{extractor::AuthSession, layer::SessionLayer, store::MemorySessionStore};
+use axess_core::session::{extractor::AuthSession, layer::Sessions, store::MemorySessionStore};
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_core::testing::{AuthSessionTestExt, MemoryRefreshTokenStore, MockRng, test_session};
 use axess_core::{
@@ -94,68 +95,70 @@ fn world() -> World {
         DefaultFingerprintExtractor::new(Arc::new(|_: &TenantId| [9u8; 32])),
         DeviceLifecycleService::new(devices.clone()),
         clock.clone(),
+        axess_core::TenantSource::Session,
     )
     .with_tenant_fn(|_| Some(tenant()));
 
     let (sign_in_clock, entry, step_up) = (clock.clone(), service.clone(), service.clone());
-    let app = Router::new()
-        .route(
-            "/sign-in",
-            get(move |session: AuthSession| {
-                let now = sign_in_clock.now();
-                async move {
-                    session.set_authenticated(uid("u1"), tenant(), now).await;
-                    "in"
-                }
-            }),
-        )
-        .route("/device", get(device))
-        .route("/proven", get(proven))
-        .route(
-            "/sid",
-            get(|session: AuthSession| async move { session.session_key().await.to_string() }),
-        )
-        // A password entry in one request, on whatever session the request
-        // carries.
-        .route(
-            "/password/{password}",
-            get(
-                move |session: AuthSession, Path(password): Path<String>| async move {
-                    let outcome = entry
-                        .with_audit_context(AuditContext::default())
-                        .login_with_password("alice", "default", &password, &session)
-                        .await;
-                    format!("{outcome:?}")
-                },
-            ),
-        )
-        // A step-up begun and answered in one request.
-        .route(
-            "/step-up/{password}",
-            get(
-                move |session: AuthSession, Path(password): Path<String>| async move {
-                    let service = step_up.with_audit_context(AuditContext::default());
-                    if let Err(refused) = service
-                        .begin_step_up(&session, vec![FactorKind::Password])
-                        .await
-                    {
-                        return format!("not begun: {refused:?}");
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route(
+                "/sign-in",
+                get(move |session: AuthSession| {
+                    let now = sign_in_clock.now();
+                    async move {
+                        session.set_authenticated(uid("u1"), tenant(), now).await;
+                        "in"
                     }
-                    let credential = FactorCredential::Password(ZeroizedString::new(&password));
-                    format!("{:?}", service.verify_factor(&credential, &session).await)
-                },
-            ),
-        )
-        .layer(
-            SessionLayer::without_registry_insecure(
-                sessions.clone(),
-                axess_core::testing::test_key(42),
-                std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+                }),
             )
-            .with_clock(clock.clone())
-            .with_secure(false)
-            .with_device_resolver(resolver),
-        );
+            .route("/device", get(device))
+            .route("/proven", get(proven))
+            .route(
+                "/sid",
+                get(|session: AuthSession| async move { session.session_key().await.to_string() }),
+            )
+            // A password entry in one request, on whatever session the request
+            // carries.
+            .route(
+                "/password/{password}",
+                get(
+                    move |session: AuthSession, Path(password): Path<String>| async move {
+                        let outcome = entry
+                            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
+                            .login_with_password("alice", "default", &password, &session)
+                            .await;
+                        format!("{outcome:?}")
+                    },
+                ),
+            )
+            // A step-up begun and answered in one request.
+            .route(
+                "/step-up/{password}",
+                get(
+                    move |session: AuthSession, Path(password): Path<String>| async move {
+                        let service = step_up
+                            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+                        if let Err(refused) = service
+                            .begin_step_up(&session, vec![FactorKind::Password])
+                            .await
+                        {
+                            return format!("not begun: {refused:?}");
+                        }
+                        let credential = FactorCredential::Password(ZeroizedString::new(&password));
+                        format!("{:?}", service.verify_factor(&credential, &session).await)
+                    },
+                ),
+            ),
+        Sessions::without_registry_insecure(
+            sessions.clone(),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
+        )
+        .with_clock(clock.clone())
+        .with_secure(false)
+        .with_device_resolver(resolver),
+    );
     World {
         app,
         clock,
@@ -242,13 +245,15 @@ impl World {
     /// address so the throttle refuses none before the lock does.
     async fn lock_the_account(&self) {
         for n in 1..=3 {
-            let from_elsewhere = self.service.with_audit_context(AuditContext {
-                ip_address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                    203, 0, 113, n,
-                ))),
-                ip_source: axess_core::client_ip::Source::Peer,
-                ..AuditContext::default()
-            });
+            let from_elsewhere =
+                self.service
+                    .with_audit_context(RequestAudit::for_test(AuditContext {
+                        ip_address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                            203, 0, 113, n,
+                        ))),
+                        ip_source: axess_core::authn::event::IpSource::Peer,
+                        ..AuditContext::default()
+                    }));
             let stranger = test_session();
             from_elsewhere
                 .begin_login("alice", "default", &stranger)
@@ -351,7 +356,6 @@ async fn a_session_issued_from_a_refresh_token_is_unproven_until_the_device_toke
             user_id: &uid("u1"),
             tenant_id: &tenant(),
             device_info: None,
-            family_id: None,
             device_id: Some(browser.device_id.parse().unwrap()),
         },
         &config,
@@ -362,7 +366,7 @@ async fn a_session_issued_from_a_refresh_token_is_unproven_until_the_device_toke
     .await
     .unwrap();
     let (refreshed, _) = Refresh::new(&plaintext, &tenant(), |_| async { true })
-        .without_device_check()
+        .without_device_or_key_check()
         .run(&tokens, &config, &rng, w.clock.now())
         .await
         .expect("the token redeems");

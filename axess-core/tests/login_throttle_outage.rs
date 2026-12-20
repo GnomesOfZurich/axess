@@ -4,6 +4,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, ZeroizedString};
 use axess_core::authn::service::{AuthnService, FactorOutcome, LoginOutcome, RequestAuthnService};
 use axess_core::authn::types::{CounterUnavailable, LockoutPolicy};
@@ -29,7 +30,7 @@ fn rig(policy: LockoutPolicy) -> (Svc, MockIdentityStore) {
         .with_clock(clock)
         .with_kdf_executor(std::sync::Arc::new(KdfExecutor::inline()))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (svc, identity)
 }
 

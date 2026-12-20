@@ -10,6 +10,7 @@ use hotp_code::generate_hotp_code;
 
 use axess_core::Clock as _;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::AuthFailureReason;
 use axess_core::authn::{
     factor::{FactorConfig, FactorCredential, FactorKind, HotpConfig, ZeroizedString},
@@ -46,7 +47,7 @@ async fn auth_completing_concurrently_with_suspend_returns_locked() {
         .with_registry(registry.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
@@ -145,7 +146,7 @@ async fn a_suspension_landing_at_the_register_shows_the_end_of_a_lockout_only() 
             ))
             .allow_plaintext_factor_secrets()
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
         let session = test_session();
         svc.begin_login("alice", "default", &session).await.unwrap();
@@ -206,7 +207,7 @@ async fn hotp_locks_after_max_attempts_and_keeps_the_token_in_sync() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     /// A whole attempt: begin, password, then `code` at the HOTP step.
     async fn try_code(
@@ -310,7 +311,7 @@ async fn wrong_password_during_counter_outage_never_returns_err() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     service
@@ -364,7 +365,7 @@ async fn wrong_password_during_counter_outage_allows_when_configured() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     service
@@ -409,7 +410,7 @@ async fn audit_outage_fails_closed_identically_for_known_and_unknown_users() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     identity.arm_record_event_failure();
 
@@ -450,7 +451,7 @@ async fn unknown_identifier_attempts_reach_the_audit_trail() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let outcome = service
         .begin_login("nobody", "default", &test_session())

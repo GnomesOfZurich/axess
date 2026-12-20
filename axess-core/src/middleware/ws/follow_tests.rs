@@ -110,9 +110,14 @@ impl Pushing {
 impl SessionRegistry for Pushing {
     type Error = Unreachable;
 
-    async fn register(&self, user: &UserId, key: &SessionKey) -> Result<(), Unreachable> {
+    async fn register(
+        &self,
+        user: &UserId,
+        key: &SessionKey,
+        admission: crate::Admission,
+    ) -> Result<crate::RegisterOutcome, Unreachable> {
         self.inner
-            .register(user, key)
+            .register(user, key, admission)
             .await
             .map_err(|_| Unreachable)
     }
@@ -160,7 +165,7 @@ impl SessionRegistry for Pushing {
             .invalidate_other_sessions(user, keep)
             .await
             .map_err(|_| Unreachable)?;
-        if let CutOff::KeptOne(ended) | CutOff::KeptNone(ended) = &cut {
+        if let CutOff::KeptOne { ended, .. } | CutOff::KeptNone { ended, .. } = &cut {
             for key in ended {
                 self.tell(Told::Ended(*key));
             }
@@ -232,7 +237,10 @@ impl SessionRegistry for Pushing {
 async fn the_poll_follows_a_rotation_and_closes_when_the_rotated_session_ends() {
     let registry = MemorySessionRegistry::new();
     let (user, opened, rotated) = ids();
-    registry.register(&user, &opened).await.expect("register");
+    registry
+        .register(&user, &opened, crate::Admission::immediate())
+        .await
+        .expect("register");
     let socket = open(&registry, user, opened, options(true));
 
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -262,7 +270,10 @@ async fn the_poll_follows_a_rotation_and_closes_when_the_rotated_session_ends() 
 async fn the_push_follows_a_rotation_and_closes_the_socket_when_the_rotated_session_ends() {
     let registry = Pushing::new();
     let (user, opened, rotated) = ids();
-    registry.register(&user, &opened).await.expect("register");
+    registry
+        .register(&user, &opened, crate::Admission::immediate())
+        .await
+        .expect("register");
     let socket = open(&registry, user, opened, options(true));
 
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -294,7 +305,10 @@ async fn the_push_follows_a_rotation_and_closes_the_socket_when_the_rotated_sess
 async fn a_push_for_the_key_a_session_moved_away_from_follows_the_session() {
     let registry = Pushing::new();
     let (user, opened, rotated) = ids();
-    registry.register(&user, &opened).await.expect("register");
+    registry
+        .register(&user, &opened, crate::Admission::immediate())
+        .await
+        .expect("register");
     let socket = open(&registry, user, opened, options(true));
 
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -325,7 +339,10 @@ async fn a_push_for_the_key_a_session_moved_away_from_follows_the_session() {
 async fn an_ending_of_a_rotated_session_before_the_next_poll_closes_the_socket_at_that_poll() {
     let registry = Pushing::new();
     let (user, opened, rotated) = ids();
-    registry.register(&user, &opened).await.expect("register");
+    registry
+        .register(&user, &opened, crate::Admission::immediate())
+        .await
+        .expect("register");
     let socket = open(&registry, user, opened, options(true));
 
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -346,7 +363,10 @@ async fn the_push_closes_a_socket_whose_session_ends_without_a_move() {
     for by_user in [false, true] {
         let registry = Pushing::new();
         let (user, opened, _) = ids();
-        registry.register(&user, &opened).await.expect("register");
+        registry
+            .register(&user, &opened, crate::Admission::immediate())
+            .await
+            .expect("register");
         let socket = open(&registry, user, opened, options(true));
 
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -374,7 +394,10 @@ async fn the_push_closes_a_socket_whose_session_ends_without_a_move() {
 async fn a_push_for_a_key_the_registry_still_holds_closes_the_socket() {
     let registry = Pushing::new();
     let (user, opened, _) = ids();
-    registry.register(&user, &opened).await.expect("register");
+    registry
+        .register(&user, &opened, crate::Admission::immediate())
+        .await
+        .expect("register");
     let socket = open(&registry, user, opened, options(true));
 
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -393,7 +416,10 @@ async fn a_push_the_registry_cannot_then_place_closes_the_socket() {
     for fail_closed in [true, false] {
         let registry = Pushing::new();
         let (user, opened, rotated) = ids();
-        registry.register(&user, &opened).await.expect("register");
+        registry
+            .register(&user, &opened, crate::Admission::immediate())
+            .await
+            .expect("register");
         let socket = open(&registry, user, opened, options(fail_closed));
 
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -454,7 +480,10 @@ async fn a_rotation_the_registry_cannot_place_follows_the_fail_closed_option() {
             }
         });
         let (user, opened, rotated) = ids();
-        registry.register(&user, &opened).await.expect("register");
+        registry
+            .register(&user, &opened, crate::Admission::immediate())
+            .await
+            .expect("register");
         let socket = open(&registry, user, opened, options(fail_closed));
 
         tokio::time::sleep(Duration::from_secs(1)).await;

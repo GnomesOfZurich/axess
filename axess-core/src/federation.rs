@@ -1,24 +1,31 @@
-//! Orchestrator-side external-IdP integration code.
+//! External identity providers: the code that ties the protocol primitives
+//! of [`axess_factors`] to the authentication service.
 //!
-//! Per-protocol algorithms and data shapes (OAuth ceremony, JWT
-//! verifier, mTLS resolver, FIDO2 provider, LDAP bind, PKCE predicate,
-//! federation adapters) live in [`axess_factors`]. This module owns
-//! the pieces that compose those primitives on the **orchestrator**
-//! side:
+//! - OAuth provider registry
+#![cfg_attr(feature = "oauth", doc = "([`oauth::OAuthProviderRegistry`]):")]
+#![cfg_attr(not(feature = "oauth"), doc = "(`oauth::OAuthProviderRegistry`):")]
+//!   the OAuth providers configured on one `AuthnService`.
+//! - Per-tenant OAuth providers
+#![cfg_attr(feature = "oauth", doc = "([`oauth_tenant`]):")]
+#![cfg_attr(not(feature = "oauth"), doc = "(`oauth_tenant`):")]
+//!   a tenant's own IdP, looked up by `(tenant, name)` at request time.
+//! - LDAP health check
+#![cfg_attr(feature = "ldap", doc = "([`ldap`]):")]
+#![cfg_attr(not(feature = "ldap"), doc = "(`ldap`):")]
+//!   `HealthCheck` for `LdapProviderConfig`.
+//! - Back-channel and front-channel logout
+#![cfg_attr(
+    feature = "oauth",
+    doc = "([`backchannel_logout`], [`frontchannel_logout`]):"
+)]
+#![cfg_attr(
+    not(feature = "oauth"),
+    doc = "(`backchannel_logout`, `frontchannel_logout`):"
+)]
+//!   logouts the IdP starts.
 //!
-//! - **OAuth provider registry** ([`oauth::OAuthProviderRegistry`]):
-//!   the per-`AuthnService` map of configured OAuth providers.
-//! - **Per-tenant OAuth providers** ([`oauth_tenant`]):
-//!   bring-your-own IdP resolved by `(tenant, name)` from a store at
-//!   request time.
-//! - **LDAP health check** ([`ldap`]): `HealthCheck` impl for
-//!   `LdapProviderConfig` (the trait lives in axess-core).
-//! - **Back-channel logout** ([`backchannel_logout`]) and
-//!   **front-channel logout** ([`frontchannel_logout`]): IdP-initiated
-//!   logout flows.
-//!
-//! Each submodule is feature-gated; pure factor primitives are reached
-//! via `axess_factors::*` directly.
+//! Each submodule has its own feature. The protocol primitives themselves
+//! (OAuth ceremony, JWT verifier, LDAP bind, PKCE) are in [`axess_factors`].
 
 #[cfg(feature = "oauth")]
 pub mod backchannel_logout;

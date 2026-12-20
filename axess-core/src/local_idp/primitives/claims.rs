@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 // ── MintClaims ───────────────────────────────────────────────────────────────
 
 /// Builder for the claim set passed to
-/// [`LocalIdpFixture::mint`](crate::testing::local_idp::LocalIdpFixture::mint).
+#[cfg_attr(
+    feature = "testing",
+    doc = "[`LocalIdpFixture::mint`](crate::testing::local_idp::LocalIdpFixture::mint)."
+)]
+#[cfg_attr(not(feature = "testing"), doc = "`LocalIdpFixture::mint`.")]
 ///
-/// The fixture sets `iss` automatically from its configured issuer.
-/// All other claims (sub, aud, exp, nbf, iat, jti, custom) are
-/// supplied by the caller via this builder.
+/// The issuer sets `iss`; this builder supplies every other claim (`sub`,
+/// `aud`, `exp`, `nbf`, `iat`, `jti` and custom claims).
 #[derive(Debug, Clone)]
 pub struct MintClaims {
     /// `sub`: required.

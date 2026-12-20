@@ -1,35 +1,16 @@
-//! Reproducible numeric RNG for Monte Carlo, statistical sampling, and DST.
+//! Seeded numeric generator for sampling and simulation (`numeric`
+//! feature).
 //!
-//! Enabled by the `numeric` feature. Downstream consumers of `axess-rng`
-//! who only need the cryptographic surface ([`crate::SecureRng`]) don't
-//! pay for this code path.
-//!
-//! The trait [`NumericRng`] is number-oriented (`u64`, `f64`) and stateful
-//! (`&mut self`), unlike [`crate::SecureRng`], which is byte-oriented and
-//! uses interior mutability. The two serve different roles:
-//!
-//! - [`crate::SecureRng`]: cryptographic (key generation, invite tokens,
-//!   session-id fill). Must be OS-quality entropy in production.
-//! - [`NumericRng`]: reproducible statistical sampling (Monte Carlo pricing,
-//!   quasi-random sequences, DST scenario replay). Must be deterministic
-//!   given a seed.
-//!
-//! For a standard-normal variate, see the `NumericRngExt` extension trait
-//! in `nomos-numerics`. The framework-canonical inverse-CDF Gaussian
-//! transform is owned there, not here.
+//! [`NumericRng`] draws `u64` and uniform `f64` values and is
+//! reproducible from a seed. It is not cryptographic: keys and tokens
+//! come from [`crate::SecureRng`].
 
-/// Trait for reproducible numeric random-number generation.
+/// Reproducible generator of `u64` and uniform `f64` draws; each draw
+/// takes `&mut self` and advances the state.
 ///
-/// Unlike [`crate::SecureRng`], `NumericRng` is:
-///
-/// - Deterministic given a seed (reproducibility for MC pricing, DST tests).
-/// - Number-oriented (`u64`, `f64`) rather than byte-oriented.
-/// - Stateful. Every method takes `&mut self` since sequential draws
-///   advance internal state.
-///
-/// Production implementation: [`Xoshiro256pp`].
-///
-/// DST testing: `MockNumericRng` in [`crate::testing`].
+/// Implemented by [`Xoshiro256pp`], and for tests by `MockNumericRng` in
+#[cfg_attr(feature = "testing", doc = " [`crate::testing`].")]
+#[cfg_attr(not(feature = "testing"), doc = " `crate::testing`.")]
 pub trait NumericRng {
     /// Generate the next `u64` sample.
     fn next_u64(&mut self) -> u64;
@@ -51,8 +32,7 @@ pub trait NumericRng {
 
 /// xoshiro256++ 256-bit PRNG.
 ///
-/// Reproducible: constructing two `Xoshiro256pp` with the same seed yields
-/// identical `next_u64`/`next_uniform` sequences forever.
+/// Two generators built from the same seed yield the same sequence.
 #[derive(Debug, Clone)]
 pub struct Xoshiro256pp {
     s: [u64; 4],

@@ -3,7 +3,6 @@ name = "axess-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/axess-core"
@@ -37,6 +36,7 @@ features = [
     "service-secret",
     "trace-context",
     "ws",
+    "bearer",
     "fapi",
     "fido2",
     "jwt",
@@ -49,7 +49,7 @@ features = [
     "social",
     "outbound-mtls",
     "outbound-oauth",
-    "client-assertion-rsa",
+    "bundled-roots",
     "delegated",
     "delegated-exchange",
     "delegated-stored",
@@ -74,6 +74,12 @@ features = [
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
+# `cargo bench` would also run the library's own test harness, which
+# refuses criterion's options (`--output-format bencher`); the benchmarks
+# are the [[bench]] targets below.
+[lib]
+bench = false
+
 [lints]
 workspace = true
 
@@ -90,12 +96,15 @@ axess-rng = { workspace = true }
 # External
 aes-gcm = { workspace = true }
 # The swap slots read on the request path without a lock: the policy of
-# `authz`, the providers of `oauth`, `fido2` and `ldap` (already in the tree
+# `authz`, the providers of `oauth`, `fido2` and `ldap`, and the rate
+# limiter's record of the routes it has logged for (already in the tree
 # through `fred` with `valkey`).
-arc-swap = { version = "1.9.3", optional = true }
-axum = { workspace = true, default-features = false, features = ["original-uri", "matched-path", "form", "json", "query", "tokio"] }
+arc-swap = { version = "1.9.3" }
+# `http1` beside `tokio` makes axum's `serve` module, whose `IncomingStream`
+# is what `UnixPeer` is connected from (`axum::serve` over a Unix listener).
+axum = { workspace = true, default-features = false, features = ["original-uri", "matched-path", "form", "json", "query", "tokio", "http1"] }
 base64 = { workspace = true }
-cedar-policy = { version = "4.14.1", optional = true }
+cedar-policy = { version = "4.15.0", optional = true }
 # Only what the Valkey code calls: the standard command families (`i-std`),
 # `EVAL` (`i-scripts`) and the pub/sub client of the policy reload
 # (`subscriber-client`). No transactions, replica routing or cluster commands.
@@ -109,48 +118,54 @@ fred = { version = "10.1.0", default-features = false, features = ["i-std", "i-s
 # crates built on them) is new to the lockfile with everything under it, for
 # five small messages; this adds no crate to the lockfile.
 h2 = { version = "0.4.20", optional = true }
+# The login limit holds the login body to its bound with `Limited`, the type
+# axum-core's own length check reads (already in every build through
+# axum-core).
+http-body-util = "0.1.5"
 hmac = { workspace = true }
 # No backend here either: see axess-factors' note. The adopter picks with
 # `jwt-aws-lc` or `jwt-rust-crypto`, which this crate passes through.
-# Held at 11: jsonwebtoken 12 requires rsa ^0.10, which openidconnect and
-# crypto-glue keep out of the lock (see rsa).
-jsonwebtoken = { version = "11.1.0", default-features = false, optional = true }
-ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"], optional = true }
+jsonwebtoken = { version = "12.0.0", default-features = false, optional = true }
+# `authz` reads where a Cedar parse error stands in the policy text through
+# the `Diagnostic` trait Cedar's errors implement (already in the tree
+# through `cedar-policy`).
+miette = { version = "7.6.0", default-features = false, optional = true }
 # `timing-resistant-secret-traits` makes secret-bearing types refuse
 # `PartialEq` / `Hash` derives: the property an auth library wants from
 # its OIDC client.
-openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "rustls-tls", "timing-resistant-secret-traits"], optional = true }
-# The local IdP's EC keys: generation, PKCS#8 and SEC1 parsing, point
-# encoding. On the 0.14 line, with openidconnect and webauthn-rs (through
-# crypto-glue), so it adds no package to the workspace's Cargo.lock.
-# jsonwebtoken's `rust_crypto` backend still pins 0.13 and with it
-# crypto-bigint 0.5 (RUSTSEC-2026-0387, accepted in deny.toml). So a
-# `local-idp` build on `jwt-rust-crypto` compiles both curve lines (0.14
-# here, 0.13 under jsonwebtoken), whatever else is on; a build on
-# `jwt-aws-lc` alone carries 0.14 only.
+# No HTTP client feature: its requests are sent through axess's own client
+# (`axess_factors::egress::EgressClient`), and its `reqwest` feature would
+# bring reqwest 0.12 back.
+openidconnect = { version = "4.1.0", default-features = false, features = ["timing-resistant-secret-traits"], optional = true }
+# The local IdP's EC keys, P-256 and P-384: generation, PKCS#8 and SEC1
+# parsing, point encoding. On the 0.14 line, with openidconnect,
+# jsonwebtoken's `rust_crypto` backend and webauthn-rs (through crypto-glue),
+# so neither adds a package to the workspace's Cargo.lock.
 p256 = { version = "0.14.0", features = ["ecdsa"], optional = true }
+p384 = { version = "0.14.0", features = ["ecdsa"], optional = true }
 quick-xml = { workspace = true, optional = true }
 unicode-normalization = { version = "0.1.26", default-features = false, features = ["std"] }
-regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl"] }
-# 0.12 to match openidconnect's transitive pin; avoids a duplicate-major.
-# Held at 0.12 until oauth2 and openidconnect require reqwest 0.13: a
-# ScreenedClient is handed to openidconnect as its own reqwest client.
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json"], optional = true }
+# No provider and no trust anchors of reqwest's choosing: the clients are
+# built by the egress policy, on the provider the process installed
+# (`tls::install_default_provider`), see axess-factors' note. `form` for the
+# token requests; `json` for the GCP credentials request (`gcp-wif`).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "form"], optional = true }
 rkyv = { workspace = true, optional = true }
 rmp-serde = { version = "1.3.1", optional = true }
 # Behind `local-idp-rsa` alone: RSA key generation and PKCS#1 / PKCS#8
 # parsing for `LocalIdpSigningKey`, none of them a private-key operation.
-# The signatures are made by jsonwebtoken's backend, and under
-# `jwt-rust-crypto` alone that backend is this crate's 0.9 line, the code
-# RUSTSEC-2023-0071 covers (accepted in deny.toml, which has the account).
-# Held at 0.9 until openidconnect accepts rsa 0.10 and crypto-glue (through
-# webauthn-rs) moves from its rsa 0.10 release candidate to rsa 0.10.0.
-rsa = { version = "0.9.10", features = ["pkcs5"], optional = true }
-# Adopter installs the CryptoProvider at process startup (aws-lc-rs / ring):
-# this crate stays cipher-agnostic.
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
+# The signatures are made by jsonwebtoken's backend, which under
+# `jwt-rust-crypto` alone signs with this crate. 0.10.0 is the release that
+# fixes RUSTSEC-2023-0071, and the one jsonwebtoken's `rust_crypto` backend
+# and crypto-glue require.
+rsa = { version = "0.10.0", features = ["pkcs5"], optional = true }
+# The mTLS and SPIRE configurations take their provider as an argument;
+# `aws_lc_rs` is the one `tls::default_provider` returns and
+# `tls::install_default_provider` installs for the HTTP and LDAP clients,
+# so every feature that builds such a client names it.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs"], optional = true }
 rustls-pki-types = { version = "1.15.1", optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 # No default features: `any`, `migrate` and `json` are unused here, and the
@@ -158,16 +173,17 @@ sha2 = { workspace = true }
 # database at build time). `derive` is the one macro surface used
 # (`FromRow`). The backend and TLS choice stay with the features below and
 # the adopter.
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "derive"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "derive"], optional = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 # Listed per use: `sync` (channels, `Semaphore`), `time` (timeouts, intervals),
-# `rt` (`spawn`, `spawn_blocking`, `Handle::try_current`) and `macros`
-# (`select!`, `join!`). No `full` and no `rt-multi-thread`: a library does not
+# `rt` (`spawn`, `spawn_blocking`, `Handle::try_current`), `macros`
+# (`select!`, `join!`) and `net` (`UnixListener`, which `UnixPeer` is
+# connected from). No `full` and no `rt-multi-thread`: a library does not
 # choose the runtime flavour, the application does.
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
-cookie = { version = "0.18.2", features = ["percent-encode"] }
+cookie = { version = "0.18.3", features = ["percent-encode"] }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
@@ -175,7 +191,7 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 # ceremony's registration/authentication state between the two requests;
 # keep that state SERVER-SIDE only (never in a cookie or any field the
 # client can read or return), because it is the ceremony's trust anchor.
-webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"], optional = true }
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "conditional-ui"], optional = true }
 x509-parser = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
@@ -192,30 +208,41 @@ axess-rng = { workspace = true, features = ["testing", "allow-testing-in-release
 axess-testing = { workspace = true }
 base32 = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
-http-body-util = "0.1.5"
 proptest = { workspace = true }
+# The login limit's tests put an outer body limit, a body timeout and body
+# maps around a login route, as a deployment's own layers do. Already in the
+# lockfile through reqwest.
+tower-http = { version = "0.6.11", default-features = false, features = ["limit", "timeout", "map-request-body"] }
 # rcgen mints X509-SVID certs with SPIFFE URIs in SAN for mTLS resolver tests.
 rcgen = "0.14.10"
-# Match the production `outbound-oauth` reqwest pin: rustls only, so
-# `native-tls` and `openssl-sys` stay out of the lockfile. `json` is the live
-# Keycloak test's response decoding.
-# Held at 0.12 until oauth2 and openidconnect require reqwest 0.13: a
-# ScreenedClient is handed to openidconnect as its own reqwest client.
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "cookies", "json"] }
+# Match the production reqwest line: rustls only, so `native-tls` and
+# `openssl-sys` stay out of the lockfile. `json` is the live Keycloak test's
+# response decoding, `form` its token requests, `query` its admin lookups,
+# `cookies` its browser.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "cookies", "form", "json", "query"] }
 # rmp-serde is normally feature-gated (sqlite/postgres/valkey); pull into
 # dev-deps so the wire-format proptest suite runs independently of storage.
 rmp-serde = "1.3.1"
 # The WebSocket tests serve over a real socket, which needs axum's HTTP/1
-# server; the library itself stays transport-agnostic.
-axum = { workspace = true, features = ["http1", "ws"] }
-# Held at 0.9 until openidconnect accepts rsa 0.10 and crypto-glue (through
-# webauthn-rs) moves from its rsa 0.10 release candidate to rsa 0.10.0.
-rsa = { version = "0.9.10", features = ["pkcs5"] }
+# server; the library itself stays transport-agnostic. `multipart` is for
+# the login limit's tests of a multipart login extractor (multer, and the
+# encoding_rs it reads charsets with, in test builds only).
+axum = { workspace = true, features = ["http1", "ws", "multipart"] }
+# The system generator the rsa fixture keys are made from (`SysRng`, the
+# `rand_core` 0.10 source `rsa` takes). Already in the graph under rsa.
+getrandom = { workspace = true, features = ["sys_rng"] }
+rsa = { version = "0.10.0", features = ["pkcs5"] }
+# The oracle the hand-written format helpers of `validation` are held to:
+# the patterns they were written as (`validation/validation_tests.rs`), with
+# `unicode-case` for the email pattern's `(?i)` and `unicode-gencat` for the
+# name pattern's `\p{L}`, `\p{M}` and `\p{N}`. A dev-dependency only: the
+# library carries no regular expression engine.
+regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-case", "unicode-gencat", "unicode-perl"] }
 serial_test = "4.0.1"
 sha1 = { workspace = true }
 # `tls-rustls-aws-lc-rs`: MySQL 8 signs in with `caching_sha2_password`, which
 # needs TLS (or an RSA exchange); the live MySQL tests connect over TLS.
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "derive", "sqlite", "postgres", "tls-rustls-aws-lc-rs"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "derive", "sqlite", "postgres", "tls-rustls-aws-lc-rs"] }
 subtle = { workspace = true }
 # Test directories that are removed on drop, also when an assertion fails.
 tempfile = "3.27.0"
@@ -237,12 +264,35 @@ required-features = ["memory", "sqlite"]
 [[bench]]
 name = "ratelimit"
 harness = false
+required-features = ["testing", "allow-testing-in-release"]
+
+# The `require_authz!` gate per request. It signs a session in through the
+# in-memory store and the test doubles, and builds with the release profile,
+# so it takes the named opt-out of the testing feature's release guard.
+[[bench]]
+name = "authz_gate"
+harness = false
+required-features = ["authz", "testing", "allow-testing-in-release"]
+
+[[test]]
+name = "policy_text_depth"
+required-features = ["authz"]
+
+[[test]]
+name = "schema_depth"
+required-features = ["authz"]
+
+# The property test that any path value reads back as its resource's id,
+# driven through `require_authz!` and the test doubles.
+[[test]]
+name = "resource_id_round_trip"
+required-features = ["authz", "testing"]
 
 [features]
 default = ["authz", "device", "default-error-response", "serde"]
 
 # Core capabilities
-authz = ["dep:cedar-policy", "dep:arc-swap", "dep:axess-cache"]
+authz = ["dep:cedar-policy", "dep:axess-cache", "dep:miette"]
 device = ["dep:axess-cache"]
 # Device keys: sessions and devices held to a key the client cannot export
 # (`axess_core::device_key`). The proof verifier sits on `jwt`, so a build
@@ -282,7 +332,7 @@ ws = ["axum/ws"]
 # An alias for `oauth`, which carries the FAPI 2.0 client profile and both
 # halves of DPoP.
 fapi = ["oauth", "axess-factors/fapi"]
-fido2 = ["dep:webauthn-rs", "dep:arc-swap", "axess-factors/fido2"]
+fido2 = ["dep:webauthn-rs", "axess-factors/fido2"]
 # Generic JWT primitives + `WorkloadResolver` for non-SPIFFE
 # workload-identity flows. Adopters reach for this when wiring
 # GitHub Actions OIDC, Kubernetes SA, GitLab CI, Okta, Azure AD,
@@ -297,20 +347,24 @@ jwt = ["axess-factors/jwt", "dep:jsonwebtoken"]
 jwt-aws-lc = ["jwt", "axess-factors/jwt-aws-lc", "jsonwebtoken?/aws_lc_rs"]
 jwt-rust-crypto = ["jwt", "axess-factors/jwt-rust-crypto", "jsonwebtoken?/rust_crypto"]
 jwt-svid = ["jwt", "axess-factors/jwt-svid"]
-ldap = ["dep:ldap3", "dep:arc-swap", "axess-factors/ldap"]
+# The bearer level: `stack.bearer_tokens(..)` with axess-factors' bearer-token
+# check, the `BearerWorkload` extractor and `RateLimiter::by_bearer_workload`.
+bearer = ["jwt", "axess-factors/bearer"]
+ldap = ["axess-factors/ldap", "dep:rustls"]
 mtls = ["dep:x509-parser", "dep:rustls-pki-types", "axess-factors/mtls"]
-oauth = ["dep:openidconnect", "dep:jsonwebtoken", "dep:arc-swap", "axess-factors/oauth"]
+oauth = ["dep:openidconnect", "dep:jsonwebtoken", "dep:rustls", "axess-factors/oauth"]
 # Plain-OAuth-2.0 user login. OFF BY DEFAULT: see
 # `axess_factors::social` module docs for the security model and when
 # to reach for this vs OIDC.
-social = ["axess-factors/social"]
+social = ["axess-factors/social", "dep:rustls"]
 
 # Outbound authn (axess as client)
 outbound-mtls = ["dep:rustls", "dep:rustls-pki-types"]
-outbound-oauth = ["axess-factors/outbound-oauth"]
-# RSA client keys for `private_key_jwt` on `jwt-rust-crypto`, a choice that
-# signs in rsa 0.9 (RUSTSEC-2023-0071); see the feature in axess-factors.
-client-assertion-rsa = ["axess-factors/client-assertion-rsa"]
+outbound-oauth = ["axess-factors/outbound-oauth", "dep:rustls"]
+# The bundled web roots as a choice of trust anchors for the HTTP clients
+# (`axess_factors::egress::TrustAnchors::bundled`), beside the operating
+# system's store, the default.
+bundled-roots = ["axess-factors/bundled-roots"]
 
 # On-behalf-of access (axess acting as the user at a downstream service).
 # Source lives in `src/delegated/`. `oauth` / `outbound-oauth` carry
@@ -322,10 +376,10 @@ delegated-stored = ["oauth", "outbound-oauth", "dep:reqwest"]
 delegated-stored-encrypted = ["delegated-stored"]
 
 # Cloud STS: federated workload-identity → cloud temporary credentials
-aws-sts = ["axess-factors/http-body", "axess-factors/egress", "dep:reqwest", "dep:quick-xml"]
-azure-fic = ["axess-factors/http-body", "axess-factors/egress", "dep:reqwest"]
+aws-sts = ["axess-factors/http-body", "axess-factors/egress", "dep:reqwest", "dep:rustls", "dep:quick-xml"]
+azure-fic = ["axess-factors/http-body", "axess-factors/egress", "dep:reqwest", "dep:rustls"]
 cloud-sts = ["aws-sts", "gcp-wif", "azure-fic"]
-gcp-wif = ["axess-factors/http-body", "axess-factors/egress", "dep:reqwest"]
+gcp-wif = ["axess-factors/http-body", "axess-factors/egress", "dep:reqwest", "reqwest/json", "dep:rustls"]
 
 # In-process IdP: mints workload JWTs for tests + on-host issuance
 # Primitive types (`LocalIdpSigningKey`, `MintClaims`, `IssuanceListener`)
@@ -333,16 +387,15 @@ gcp-wif = ["axess-factors/http-body", "axess-factors/egress", "dep:reqwest"]
 # the production `crate::local_idp::LocalIdp` and the test fixture
 # `crate::testing::local_idp::LocalIdpFixture`. `local-idp` therefore no
 # longer transitively pulls `testing` (the mock-store fixtures stay opt-in).
-# Its keys are EC P-256 (ES256), and it compiles no `rsa` crate.
-local-idp = ["axess-factors/jwt", "dep:jsonwebtoken", "dep:p256"]
+# Its keys are EC P-256 (ES256) and P-384 (ES384), and it compiles no `rsa`
+# crate.
+local-idp = ["axess-factors/jwt", "dep:jsonwebtoken", "dep:p256", "dep:p384"]
 # RSA keys for the local IdP (RS256, RS384, RS512): the `generate_rsa*` and
 # `from_rsa_*` constructors of `LocalIdpSigningKey`, and `new_rsa` and the
-# RSA algorithms of `with_algorithm` on the fixture. It compiles `rsa` 0.9,
-# which carries RUSTSEC-2023-0071 (the Marvin attack: RSA private-key
-# operations that leak timing; fixed in rsa 0.10.0, which jsonwebtoken does
-# not accept yet). Under `jwt-rust-crypto` alone every RSA signature the IdP
-# makes runs in that crate; under `jwt-aws-lc` it runs in aws-lc-rs. Take it
-# only for a verifier that cannot accept ES256.
+# RSA algorithms of `with_algorithm` on the fixture. It compiles `rsa`.
+# Under `jwt-rust-crypto` alone every RSA signature the IdP makes runs in
+# that crate, 0.10.0; under `jwt-aws-lc` it runs in aws-lc-rs. Take it for a
+# verifier that accepts neither ES256 nor ES384.
 local-idp-rsa = ["local-idp", "dep:rsa"]
 
 # SPIFFE Workload API client: fetches and rotates X.509 and JWT SVIDs and

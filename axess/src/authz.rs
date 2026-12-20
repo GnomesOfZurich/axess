@@ -1,14 +1,11 @@
-//! Cedar Policy authorization: public API surface.
+//! Cedar authorization: the axess-core authorization layer, and
+//! [`require()`] for evaluating a request against entities you build.
 //!
-//! This module re-exports the authorization layer from `axess-core` and provides
-//! a convenience [`require()`] function for direct Cedar policy evaluation with
-//! manually-built entity sets.
+//! # Two ways to authorize
 //!
-//! # Two usage patterns
+//! ## `AuthzStore` and `AuthzSession` (recommended)
 //!
-//! ## Pattern 1: `AuthzStore` + `AuthzSession` (recommended)
-//!
-//! Best when entity construction is consistent across actions; implement
+//! When every action builds its entities the same way: implement
 //! [`AuthzEntityProvider`] once, then call `require(action, resource_id)`.
 //!
 //! ```rust,ignore
@@ -17,10 +14,9 @@
 //! session.require("ViewLedger", &ledger_id).await?;
 //! ```
 //!
-//! ## Pattern 2: `require()` with manual entities
+//! ## `require()` with your own entities
 //!
-//! Best when different actions need different entity graphs (e.g. ledger vs
-//! document vs platform checks each build different Cedar entity sets).
+//! When actions need different entity sets.
 //!
 //! ```no_run
 //! // no_run: it needs a compiled policy store and an entity set.
@@ -59,19 +55,22 @@ pub use axess_core::authz::{
     // Traits
     AuthzEntityProvider,
     AuthzError,
-    // What a `require_authz!` gate decides with, built in one call
-    AuthzInstallation,
+    // What a `require_authz!` gate decides with, held by value, and the
+    // resource template it decides on
+    AuthzGates,
     AuthzRefusal,
     // Concrete types
     AuthzSession,
     AuthzStore,
     BuildRequestContext,
+    ContextRequest,
     FactorEvidence,
     NoContext,
     PolicyEvaluator,
     PolicyStore,
     RequestContextProvider,
     RequestEntityProvider,
+    ResourceTemplate,
     STEP_UP_ANNOTATION,
     StandardRequestContext,
     make_action_uid,
@@ -81,10 +80,10 @@ pub use axess_core::authz::{
     reload,
 };
 
-// The trusted-proxy primitives are `axess::client_ip`, outside the `authz`
-// feature, so the one correct way to work out a caller's address needs no
-// Cedar; that module carries the layer that runs the walk once per request.
-pub use crate::client_ip;
+// The trusted-proxy primitives are `axess::client_address`, outside the
+// `authz` feature, so the one correct way to work out a caller's address
+// needs no Cedar; the edge runs the walk once per request.
+pub use crate::client_address;
 
 use cedar_policy::{Context, Entities, EntityUid};
 

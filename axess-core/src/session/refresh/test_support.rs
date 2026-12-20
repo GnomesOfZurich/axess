@@ -40,17 +40,17 @@ pub(super) fn fixture_tenant() -> TenantId {
 }
 
 /// A refresh store that forwards every call to an in-memory store and
-/// counts the compromise hook's calls. [`without_device_index`]
-/// (Self::without_device_index) makes it a store that cannot revoke by
-/// device, as one written before that method existed.
-#[cfg(feature = "device")]
+/// counts the compromise hook's calls. `without_device_index` (with the
+/// `device` feature) makes it a store that cannot revoke by device, as one
+/// written before that method existed. `rotate_before_next_revoke` lets a
+/// refresh land between a logout's load of its token and its revocation.
 pub(super) struct SpyRefreshStore {
     inner: crate::testing::MemoryRefreshTokenStore,
     compromises: std::sync::atomic::AtomicUsize,
     device_index: bool,
+    rotate_before_revoke: std::sync::Mutex<Option<RefreshToken>>,
 }
 
-#[cfg(feature = "device")]
 impl SpyRefreshStore {
     /// A spy over [`store`].
     pub(super) fn new() -> Self {
@@ -58,10 +58,19 @@ impl SpyRefreshStore {
             inner: store(),
             compromises: std::sync::atomic::AtomicUsize::new(0),
             device_index: true,
+            rotate_before_revoke: std::sync::Mutex::new(None),
         }
     }
 
+    /// Have the next `revoke_token` first rotate the token it names to
+    /// `child`, as a refresh does that lands after a logout loaded the token
+    /// and before the logout revokes it.
+    pub(super) fn rotate_before_next_revoke(&self, child: RefreshToken) {
+        *self.rotate_before_revoke.lock().expect("the spy's lock") = Some(child);
+    }
+
     /// Answer `revoke_device_tokens` as the trait's provided body does.
+    #[cfg(feature = "device")]
     pub(super) fn without_device_index(mut self) -> Self {
         self.device_index = false;
         self
@@ -73,7 +82,6 @@ impl SpyRefreshStore {
     }
 }
 
-#[cfg(feature = "device")]
 impl RefreshTokenStore for SpyRefreshStore {
     type Error = std::convert::Infallible;
 
@@ -86,6 +94,15 @@ impl RefreshTokenStore for SpyRefreshStore {
     }
 
     async fn revoke_token(&self, id: &RefreshTokenId) -> Result<(), Self::Error> {
+        let child = self
+            .rotate_before_revoke
+            .lock()
+            .expect("the spy's lock")
+            .take();
+        if let Some(child) = child {
+            let rotated = self.inner.rotate_token(id, &child).await?;
+            assert_eq!(rotated, RotationOutcome::Rotated, "the racing refresh");
+        }
         self.inner.revoke_token(id).await
     }
 

@@ -8,6 +8,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::StatusDetail;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::event::AuthEventType;
@@ -95,7 +96,7 @@ async fn an_admin_kick_the_registry_could_not_carry_out_is_an_error_and_not_audi
         .with_clock(clock.clone())
         .with_registry(flaky.registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     flaky.failing.store(true, Ordering::SeqCst);
 
     let err = svc
@@ -126,7 +127,7 @@ async fn a_suspension_reports_a_registry_that_could_not_end_the_sessions() {
         .with_clock(clock.clone())
         .with_registry(flaky.registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     flaky.failing.store(true, Ordering::SeqCst);
 
     let result = svc
@@ -162,14 +163,19 @@ async fn kicking_a_user_deletes_the_stored_rows_when_the_store_is_wired() {
         if wired {
             builder = builder.with_session_store(store.clone());
         }
-        let svc = builder.build().with_audit_context(AuditContext::default());
+        let svc = builder
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
         let sid = SessionKey::of(&SessionId::new(&axess_rng::SystemRng));
         store
             .save(&sid, &SessionData::default(), Duration::from_secs(60))
             .await
             .unwrap();
-        registry.register(&uid("u1"), &sid).await.unwrap();
+        registry
+            .register(&uid("u1"), &sid, axess_core::Admission::immediate())
+            .await
+            .unwrap();
 
         svc.invalidate_user_sessions(&uid("u1"), Actor::System)
             .await
@@ -191,7 +197,7 @@ async fn a_login_clears_what_the_visitor_planted_and_keeps_registered_keys() {
         .with_clock(clock.clone())
         .with_preserved_custom_keys(["locale"])
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session.set_custom("cart", serde_json::json!([1, 2])).await;
     session.set_custom("locale", serde_json::json!("sv")).await;

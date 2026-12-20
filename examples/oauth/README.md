@@ -9,25 +9,65 @@ Signing in through someone else's identity provider, two ways:
 
 ## OpenID Connect
 
-The OAuth 2.0 Authorization Code + PKCE flow against an OIDC provider (Google, Entra, Keycloak, or similar), carried through to a session: the application redirects the user to the provider, handles the callback, verifies the ID token, finds or creates the local user the identity belongs to, and makes the session `Authenticated`. `/profile` then reads that session.
+The Authorization Code flow with PKCE against an OIDC provider, through to a
+session: redirect to the provider, handle the callback, verify the ID token,
+find or create the local user, and make the session `Authenticated`.
+`/profile` reads that session.
 
-The example uses `MockIdentityStore` and `MockFactorStore` because the focus is on the federation, not local credential storage. A real application combines this with a database-backed store like the SQLite example; the federated-identity table in `src/identities.rs` is one unique key, and its SQL is in the module docs.
+The stores are `MockIdentityStore` and `MockFactorStore`; the example is
+about federation, not credential storage. A real application uses a
+database store, as the SQLite example does. The federated-identity table in
+`src/identities.rs` is one unique key, with its SQL in the module docs.
 
-### What it demonstrates
+### What it shows
 
-- OIDC discovery (fetching `.well-known/openid-configuration` and JWKS), in one place: `ProviderSettings` in `src/app.rs`
-- Authorization URL generation with PKCE and state (CSRF) protection, begun for a tenant (`begin_oauth_login_in_tenant`)
-- Token exchange, ID token verification and the RFC 9207 mix-up checks, the callback's provider and its `iss` (`finish_oauth_login`)
-- A federated-identity table: `(issuer, subject)` to local user id. The e-mail address is never the link, so the same address from a second issuer is a second user
-- Just-in-time provisioning under a tenant policy (`Provisioning::JustInTime` creates the user on first login; `LinkedOnly` refuses an identity nobody linked, and `Provisioner::invite` links one beforehand)
-- The claim lock: `complete_oauth_login` refuses claims that did not come out of this session's `finish_oauth_login`
-- `POST /auth/logout` and `POST /auth/refresh` refuse a request whose `Origin` (or `Sec-Fetch-Site`) is not the application's own, so they stay safe if the cookie is ever sent cross-site
-- Logout from both ends: `POST /auth/logout` (local, then the provider's end-session endpoint with the ID token as hint) and `POST /auth/backchannel-logout` (the provider ends a session)
-- A `/profile` that reads the axess session and the user store, not the claims
-- Refresh on demand: `POST /auth/refresh` exchanges the stored refresh token (`refresh_oauth_token` with the stored DPoP key), keeps the rotated one and asks userinfo about the same subject
-- DPoP-bound tokens wherever the IdP advertises DPoP: the login's key (`OAuthClaims::dpop_key`) is kept beside the refresh token and signs the refresh and userinfo calls
-- `private_key_jwt` instead of a secret: set `OAUTH_PRIVATE_KEY_FILE` to a PEM key (`OAUTH_PRIVATE_KEY_ALG`, default `ES256`; an RSA key needs the `client-assertion-rsa` feature of `axess` on this example's `jwt-rust-crypto` backend, since that signature runs in rsa 0.9 (RUSTSEC-2023-0071); `OAUTH_PRIVATE_KEY_KID` optional)
-- `OAUTH_ID_TOKEN_ALGS` names the signature algorithms ID tokens may use (comma separated); unset, it is `RS256`, so a provider that advertises other algorithms is not trusted to choose
+- OIDC discovery (`.well-known/openid-configuration` and JWKS), in one
+  place: `ProviderSettings` in `src/app.rs`.
+- The authorization URL with PKCE and state, begun for a tenant
+  (`begin_oauth_login_in_tenant`).
+- Token exchange, ID-token verification and the RFC 9207 mix-up checks on the
+  callback's provider and its `iss` (`finish_oauth_login`).
+- A federated-identity table from `(issuer, subject)` to local user id. The
+  e-mail address is never the link, so the same address from a second issuer
+  is a second user.
+- Provisioning under a tenant policy: `Provisioning::JustInTime` creates the
+  user on first login; `LinkedOnly` refuses an unlinked identity, and
+  `Provisioner::invite` links one beforehand.
+- The claim lock: `complete_oauth_login` refuses claims that did not come from
+  this session's `finish_oauth_login`.
+- `POST /auth/logout` and `POST /auth/refresh` refuse a request whose `Origin`
+  (or `Sec-Fetch-Site`) is not the application's own.
+- Logout from both ends: `POST /auth/logout` (local, then the provider's
+  end-session endpoint with the ID token as hint) and
+  `POST /auth/backchannel-logout` (the provider ends a session).
+- A `/profile` that reads the axess session and the user store, not the
+  claims.
+- The stack: pages, login, callback and the two forms sit inside the sessions
+  without a CSRF step (`session_without_csrf`), since the forms are held to
+  the application's origin. The back-channel logout, posted by the provider
+  without the user's cookie, sits outside the sessions.
+- Refresh on demand: `POST /auth/refresh` exchanges the session's refresh
+  token (`refresh_oauth_token`, with the DPoP key kept beside it), keeps the
+  rotated one and asks userinfo about the same subject.
+- The refresh token lives in its own store keyed by the session
+  (`src/refresh_tokens.rs`). The exchange and the write-back run in a task the
+  handler awaits, so a browser that gives up loses no token. The token sent is
+  put back only when the library refused before sending it, never after the
+  IdP may have spent it.
+- A refresh token lasts no longer than its session. A sweep beside the server
+  (`RefreshTokenSweep`, every minute) drops the entry of each ended session
+  (idle timeout, cap, back-channel or forced logout) and revokes its token at
+  the IdP.
+- DPoP-bound tokens wherever the IdP advertises DPoP: the login's key
+  (`OAuthClaims::dpop_key`) is kept beside the refresh token and signs the
+  refresh and userinfo calls.
+- `private_key_jwt` instead of a secret: set `OAUTH_PRIVATE_KEY_FILE` to a PEM
+  key (`OAUTH_PRIVATE_KEY_ALG`, default `ES256`, or an RSA algorithm such as
+  `RS256` or `PS256`; `OAUTH_PRIVATE_KEY_KID` optional).
+- `OAUTH_ID_TOKEN_ALGS` names the ID-token signature algorithms (comma
+  separated). Unset, it is `RS256`, so the provider's advertised list does
+  not choose. A name that is not an asymmetric signature algorithm the
+  provider verifies stops the start.
 
 ### Endpoints
 
@@ -53,17 +93,17 @@ OAUTH_CLIENT_SECRET=your-secret \
 cargo run -p axess-example-oauth
 ```
 
-The server starts on [http://127.0.0.1:3000](http://127.0.0.1:3000). `OAUTH_PROVISIONING` decides what an identity nobody linked gets: `linked-only` (the default) refuses it, so only users linked beforehand (`Provisioner::invite`) sign in; `just-in-time` creates the local user on first login. Any other value stops the server at start. To try the example against your own Google account, run it with `OAUTH_PROVISIONING=just-in-time`.
+The server listens on [http://127.0.0.1:3000](http://127.0.0.1:3000). `OAUTH_PROVISIONING` decides what an unlinked identity gets: `linked-only` (the default) refuses it, so only users linked beforehand (`Provisioner::invite`) sign in; `just-in-time` creates the user on first login. Any other value stops the start. To sign in with a personal Google account, set `OAUTH_PROVISIONING=just-in-time`.
 
-**Warning:** `just-in-time` against a public IdP means anyone who can sign in there can sign up here. With Google's default issuer that is any Google account. Use it only for an internal IdP (a Keycloak realm, an Entra tenant) whose users you already trust, or put your own policy in `TenantPolicy` first (an allowed e-mail domain, a group, an invitation).
+**Warning:** `just-in-time` against a public IdP lets anyone who can sign in there sign up here; with Google's issuer, any Google account. Use it only with an internal IdP (a Keycloak realm, an Entra tenant) whose users are already trusted, or add a policy to `TenantPolicy` first (an allowed e-mail domain, a group, an invitation).
 
 ### Running with other providers
 
-Any OIDC-compliant provider works. Set `OAUTH_ISSUER`, `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` and `OAUTH_PROVIDER_NAME` (the name in the routes; the redirect URI to register is `http://localhost:3000/auth/callback/<name>`). The example calls `OAuthProviderConfig::discover()`, which fetches the discovery document and JWKS, and builds the provider with `build()`.
+Any OIDC provider works. Set `OAUTH_ISSUER`, `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` and `OAUTH_PROVIDER_NAME` (the name in the routes; register the redirect URI `http://localhost:3000/auth/callback/<name>`). The example calls `OAuthProviderConfig::discover()`, which fetches the discovery document and JWKS, and builds the provider with `build()`.
 
 ### Testing without an IdP
 
-`cargo test -p axess-example-oauth` drives the application as a browser does, against an in-process OIDC provider (wiremock, RSA-signed tokens): the first login creates the user, the second finds it, the same address from a second issuer creates a second user, a tenant that creates no one refuses an unlinked identity, and both logouts end the session.
+`cargo test -p axess-example-oauth` drives the application as a browser does, against an in-process OIDC provider (wiremock, RSA-signed tokens). It checks that the first login creates the user and the second finds it, that the same address from a second issuer is a second user, that a linked-only tenant refuses an unlinked identity, and that both logouts end the session.
 
 ### Project structure
 
@@ -71,60 +111,57 @@ Any OIDC-compliant provider works. Set `OAUTH_ISSUER`, `OAUTH_CLIENT_ID`, `OAUTH
 src/
   main.rs          Reads the environment, serves app::build
   lib.rs           Module map
-  app.rs           ProviderSettings, build(), the router and its handlers
+  app.rs           ProviderSettings, build() (the stack and its routes), the handlers
   identities.rs    The (issuer, subject) to user table
   provisioning.rs  Claims to a local user: find, or create under the tenant policy
 tests/
   federated_login.rs  The browser-driven tests
 ```
 
-### What this example does not cover
+### Not covered
 
-- Token revocation at logout: supported via `revoke_oauth_token()`
-- A database: the stores are in memory, so users and links are gone on restart
-- FAPI 2.0 (PAR, DPoP under the profile, form_post): see the [`fapi/`](../fapi/) example
+- Revoking the refresh token at logout: `revoke_oauth_token()` does it, as
+  the [`fapi/`](../fapi/) example shows.
+- A database: the stores are in memory, so users and links are lost on
+  restart.
+- FAPI 2.0 (PAR, DPoP under the profile, form_post): see [`fapi/`](../fapi/).
 
-### License
+### Security profile and session limits
 
-MIT OR Apache-2.0
-
-## Session limits
-
-The library's defaults are a session that lives 24 hours idle and 7 days in
-all. This example sets its own, 15 minutes idle (`STRICT_IDLE_TTL`) and 10
-hours in all (`STRICT_MAX_SESSION_AGE`), the values the security review
-recommends for a bank: a session left open on a shared machine, or a stolen
-cookie, is useful for far less time. The two constants are the whole change;
-raise them for a product that wants longer sessions, and copy them if yours
-should be strict. The library defaults are unchanged.
+The example runs under `SecurityProfile::Strict` (`axess::profile`). The
+service is built through `ProfileValues::authn_service_builder`, so its
+Argon2id cost, password-reset lifetimes and recency checks are the profile's,
+and it refuses to build with a looser setting. The store serves
+`ProfileValues::lockout_policy`. Sessions take
+`ProfileValues::session_config_builder`: 15 minutes idle and 8 hours from the
+login, against the library defaults of 24 hours and 7 days.
+`docs/production/strict-profile.md` lists every value.
 
 ## Social login without OIDC: `--bin social`
 
-Demonstrates [`axess::social::SocialProvider`]; the **plain-OAuth-2.0**
-user-login flow for IdPs that do not support OIDC. This sample wires
-GitHub user login end-to-end.
+The plain OAuth 2.0 login flow for IdPs without OIDC, through
+`axess::social::SocialProvider`, wired for GitHub.
 
-### When to use this vs OIDC
+### When to use it
 
-Read [`axess::social` module docs](../../axess/src/lib.rs) for the
-security delta. Short version: claims come from a TLS-trusted userinfo
-endpoint, not from a signed assertion; your only defense is TLS to the
-IdP and your trust in that IdP. **Prefer OIDC whenever the provider
-supports it.** Use `SocialProvider` only when you must (GitHub user
-login, Twitter/X, Discord, Reddit, Spotify, Strava, …).
+Claims come from a userinfo endpoint trusted through TLS, not from a signed
+assertion, so the only defence is TLS to the IdP and trust in the IdP.
+**Prefer OIDC whenever the provider supports it.** Use `SocialProvider` only
+for providers without it (GitHub user login, Twitter/X, Discord, Reddit,
+Spotify, Strava, …). The
+[`axess_factors::social`](https://docs.rs/axess-factors/latest/axess_factors/social/)
+module docs set out the security model.
 
-### What this example shows
+### What it shows
 
-- One generic `SocialProvider` configured with GitHub's
-  authorization / token / userinfo URLs.
-- PKCE enabled by default (RFC 7636).
-- CSRF state minted via `SocialProvider::mint_csrf_state` (32 bytes
-  base64url, routed through the same `Arc<dyn SecureRng>` as the PKCE
-  verifier; DST-friendly).
-- Adopter-supplied claim mapper translates GitHub's userinfo response
-  into normalised `SocialClaims`.
-- Pre-auth state held in short-lived cookies (a real app would use
-  axess's `SessionLayer` pre-auth session).
+- One `SocialProvider` configured with GitHub's authorization, token and
+  userinfo URLs.
+- PKCE on by default (RFC 7636).
+- `SocialProvider::build_auth_url` mints the CSRF state and the PKCE
+  verifier, 32 random bytes each, from the provider's RNG.
+- An application claim mapper turns GitHub's userinfo into `SocialClaims`.
+- Pre-auth state in short-lived cookies; a real application keeps it in
+  axess's pre-auth session in `Sessions`.
 
 ### Running
 
@@ -145,14 +182,13 @@ login, Twitter/X, Discord, Reddit, Spotify, Strava, …).
 
 | Route | Purpose |
 |---|---|
-| `GET /` | Home; explains the security model and links to login |
-| `GET /auth/login/github` | Mints CSRF state + PKCE verifier, redirects to GitHub |
-| `GET /auth/callback/github` | Verifies state, exchanges code, fetches userinfo, shows claims |
+| `GET /` | Home: the security model and a login link |
+| `GET /auth/login/github` | Mints the state and PKCE verifier, redirects to GitHub |
+| `GET /auth/callback/github` | Checks the state, exchanges the code, fetches userinfo, shows the claims |
 
 ### Adapting to other providers
 
-Swap the URLs and the claim mapper. The skeleton is the same for any
-plain-OAuth-2.0 IdP:
+Swap the URLs and the claim mapper:
 
 | Provider | authorization_endpoint | token_endpoint | userinfo_endpoint | claim shape |
 |---|---|---|---|---|
@@ -162,17 +198,16 @@ plain-OAuth-2.0 IdP:
 | Spotify | `https://accounts.spotify.com/authorize` | `https://accounts.spotify.com/api/token` | `https://api.spotify.com/v1/me` | `id`, `display_name` (`email` is unverified, so not mapped) |
 | Reddit | `https://www.reddit.com/api/v1/authorize` | `https://www.reddit.com/api/v1/access_token` | `https://oauth.reddit.com/api/v1/me` | `id`, `name` (username) |
 
-Each provider has its own scope vocabulary and quirks (some require
-specific `User-Agent` headers, some return userinfo as a nested
-object, …). Adopters maintain their own provider table for the IdPs
-they support.
+Each provider has its own scopes and quirks: some require a `User-Agent`
+header, some nest the userinfo object. The application keeps its own table
+of the providers it supports.
 
 ### See also
 
-- The default binary of this crate, described above; the same kind of demo
-  for OIDC-compliant providers (Google, Auth0, Keycloak, etc.) via
+- The default binary above, for OIDC providers through
   `OAuthProviderConfig::discover()`. Prefer it whenever the IdP supports it.
-- [`examples/fapi/`](../fapi/); FAPI 2.0 security profile (PAR + DPoP + JAR)
-  for high-assurance use cases.
-- [`axess::social`](https://docs.rs/axess/latest/axess/social/); module docs
-  with the full security model and rationale.
+- [`examples/fapi/`](../fapi/): the FAPI 2.0 profile (PAR, DPoP, form_post).
+
+## License
+
+MIT OR Apache-2.0

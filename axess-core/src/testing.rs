@@ -1,31 +1,22 @@
-//! Deterministic-simulation-testing (DST) fixtures: mocks, fakes, and
-//! record builders that adopter test suites can use against `axess-core`'s
-//! production traits.
+//! Test doubles for `axess-core`'s traits: mock stores, deterministic clocks
+//! and random sources, fakes, in-process fixtures and record builders.
 //!
-//! The whole module is gated behind `#[cfg(any(test, feature = "testing"))]`
-//! so production builds cannot import test doubles. Adopters writing
-//! integration tests against `AuthnService`, `AuthzStore`, `SessionLayer`
-//! etc. need to enable the feature on their dev-dependency line:
+//! The module exists only under `cfg(test)` or the `testing` feature, so a
+//! production build cannot import it. Enable the feature on the
+//! dev-dependency:
 //!
 //! ```toml
 //! [dev-dependencies]
-//! axess = { version = "0.20.0", features = ["testing"] }
+//! axess = { version = "0.21.0", features = ["testing"] }
 //! ```
 //!
-//! Individual mocks inside this module may carry *additional* gates tied
-//! to the production feature they mock (`authz`, `local-idp`); those are
-//! gated on the prod feature, not on a separate `testing` flag.
+//! A double for a feature-gated surface also needs that feature (`authz`,
+//! `local-idp`).
 //!
-//! ## What lives here
+//! ## Contents
 //!
-//! Two categories of test double share this module. *Mocks* are
-//! trait-shaped substitutes that simulate a single surface (a store, a
-//! random source, a clock). *Fixtures* are working in-process
-//! implementations that test code can drive directly without standing
-//! up external infrastructure. The categories are listed separately
-//! because they behave differently: a mock answers what the test tells
-//! it to answer; a fixture runs the same code path the production
-//! variant would, just against in-memory state.
+//! A *mock* answers what the test tells it to. A *fixture* runs the
+//! production code path against in-process state.
 //!
 //! ### Mocks
 //!
@@ -56,26 +47,33 @@
 //!
 //! ### Fixtures
 //!
-//! - `local_idp` (feature `local-idp`): in-process IdP fixture for
-//!   workload-identity tests. Shares signing primitives with the
-//!   production [`LocalIdp`](crate::local_idp::LocalIdp); the primitives
-//!   live in [`crate::local_idp::primitives`] (out of this `testing`
-//!   tree) so production code does not have to import from here.
+//! - `local_idp` (feature `local-idp`): an in-process identity provider for
+//!   workload-identity tests. It shares its signing primitives with the
+//!   production
+#![cfg_attr(
+    feature = "local-idp",
+    doc = "[`LocalIdp`](crate::local_idp::LocalIdp);"
+)]
+#![cfg_attr(not(feature = "local-idp"), doc = "`LocalIdp`;")]
+//! the primitives
+//!   live in
+#![cfg_attr(feature = "local-idp", doc = "[`crate::local_idp::primitives`]")]
+#![cfg_attr(not(feature = "local-idp"), doc = "`crate::local_idp::primitives`")]
+//!   outside this module.
 //! - `spire_agent` (feature `spire`, on Unix): an in-process SPIRE agent,
 //!   the SPIFFE Workload API on a Unix socket or a loopback TCP port,
-//!   serving the SVIDs and bundles a test sets. It plays rotations, dropped streams and refusals
-//!   for a client that needs no SPIRE installed.
+//!   serving the SVIDs and bundles a test sets. It plays rotations,
+//!   dropped streams and refusals, with no SPIRE installed.
 //! - `oauth_provider` (features `testing` and `oauth`): an
-//!   `OAuthProviderConfig`
-//!   discovered from an identity provider at a given address. Pair it with
-//!   `axess_testing::oauth_wiremock`, which stands the provider up, to
-//!   exercise the `begin_oauth_login` / `finish_oauth_login` /
-//!   `complete_oauth_login` ceremony without provisioning a real IdP.
-//!   The tracing capture and the wiremock fixture live in the
-//!   `axess-testing` crate, a dev-dependency, so that no production
-//!   dependency graph can reach `wiremock`. The edge-value tables
-//!   (`durations`, `ipv6_forms`) and the cancellation helpers (`stall`) live
-//!   there too.
+//!   `OAuthProviderConfig` discovered from an identity provider at a given
+//!   address. With `axess_testing::oauth_wiremock`, which stands the
+//!   provider up, it drives the `begin_oauth_login`, `finish_oauth_login`
+//!   and `complete_oauth_login` ceremony with no real provider.
+//!
+//! The wiremock fixture, the tracing capture, the edge-value tables
+//! (`durations`, `ipv6_forms`) and the cancellation helpers (`stall`) are in
+//! the `axess-testing` crate, so no production dependency graph reaches
+//! `wiremock`.
 //!
 //! ### Other helpers
 //!
@@ -84,9 +82,8 @@
 //!   instant, the tenant `"t1"`, its users, their password and TOTP
 //!   configurations, their login methods and their sessions), which this
 //!   crate's own integration tests are written against.
-//! - `AuthSessionTestExt`: re-exposes `pub(crate)` state-mutation methods
-//!   on `AuthSession` for fixtures
-//!   that need to plant a session in a known state.
+//! - `AuthSessionTestExt`: the login-state methods of `AuthSession`, to
+//!   plant a session in a known state.
 
 pub mod fixtures;
 pub mod mock_authn;
@@ -103,8 +100,26 @@ pub mod store_contract;
 #[cfg(feature = "device-keys")]
 pub mod device_key_parsers;
 
+// `ResolveContext::for_test` and its setters: a device resolver's context
+// for a test that has no session layer to build one.
+#[cfg(feature = "device")]
+mod resolve_context;
+
 #[cfg(all(test, any(feature = "postgres", feature = "mysql")))]
 pub(crate) mod sql_live;
+
+// Every SQL store's `init_schema`, run again after a crash part-way
+// through it, finishes the schema.
+#[cfg(all(
+    test,
+    any(
+        feature = "sqlite",
+        feature = "sqlite-unbundled",
+        feature = "postgres",
+        all(feature = "device", feature = "mysql")
+    )
+))]
+pub(crate) mod schema_repair;
 
 // The keys a test writes to a live Valkey, removed when the test ends,
 // also when it fails. The module's own documentation is the whole of it,
@@ -124,9 +139,6 @@ pub(crate) mod valkey_server;
 #[cfg(feature = "authz")]
 pub mod mock_policy;
 
-/// In-process IdP test fixture; see [`local_idp`] module docs.
-/// Gated on the `local-idp` feature, which has ES256 keys and compiles no
-/// `rsa`; its RSA keys are behind `local-idp-rsa`.
 #[cfg(feature = "local-idp")]
 pub mod local_idp;
 
@@ -137,8 +149,6 @@ pub mod local_idp;
 #[cfg(all(feature = "spire", unix))]
 pub mod spire_agent;
 
-/// A provider discovered from an identity provider at a given address, for
-/// adopter test suites that drive the OAuth/OIDC ceremony end-to-end.
 #[cfg(feature = "oauth")]
 pub mod oauth_provider;
 
@@ -158,11 +168,64 @@ pub const fn test_key(seed: u8) -> [u8; 32] {
     key
 }
 
+/// The edge of a test stack: [`Edge::new`](crate::stack::Edge::new) over a
+/// [`TrustedProxies`](crate::client_address::TrustedProxies) that trusts
+/// nothing, so every request's client address is the peer the test router
+/// gives it ([`Served::into_test_router`](crate::stack::Served::into_test_router)).
+pub fn test_edge() -> crate::stack::Edge {
+    crate::stack::Edge::new(crate::client_address::TrustedProxies::default())
+}
+
+/// The seed of the key [`test_sessions`] signs with and [`test_csrf`]
+/// mints with: [`test_key`] of it.
+pub const TEST_SESSION_KEY_SEED: u8 = 42;
+
+/// A [`SigningKey`](crate::session::SigningKey) for tests: [`test_key`] of
+/// `seed`, which is not a single repeated byte, so it is never refused.
+pub fn test_signing_key(seed: u8) -> crate::session::SigningKey {
+    match crate::session::SigningKey::try_from(test_key(seed)) {
+        Ok(key) => key,
+        Err(_) => unreachable!("test_key never answers a single repeated byte"),
+    }
+}
+
+/// The [`Sessions`](crate::session::Sessions) of a test stack: over
+/// `store`, held to a fresh
+/// [`MemorySessionRegistry`](crate::session::MemorySessionRegistry),
+/// signed with the key of [`TEST_SESSION_KEY_SEED`], and recording the
+/// sessions they end nowhere, without the error line
+/// [`UnrecordedSessionEnds::insecure`](crate::session::UnrecordedSessionEnds::insecure)
+/// logs. The settings are the defaults; chain the `with_*` setters for
+/// others.
+#[cfg(any(test, feature = "memory"))]
+pub fn test_sessions<St: crate::session::store::SessionStore>(
+    store: St,
+) -> crate::session::Sessions<St> {
+    crate::session::Sessions::new(
+        store,
+        test_signing_key(TEST_SESSION_KEY_SEED),
+        crate::session::MemorySessionRegistry::new().handle(),
+        std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
+    )
+}
+
+/// The [`CsrfConfig`](crate::middleware::csrf::CsrfConfig) of a test
+/// stack: the key of [`TEST_SESSION_KEY_SEED`], the default settings.
+pub fn test_csrf() -> crate::middleware::csrf::CsrfConfig {
+    crate::middleware::csrf::CsrfConfig::new(test_key(TEST_SESSION_KEY_SEED))
+}
+
 pub use mock_authn::{CallLog, MockFactorStore, MockIdentityStore, MockStoreError};
 pub use mock_clock::{MockClock, Shift};
 pub use mock_random::MockRng;
 pub use mock_refresh_store::{MemoryRefreshStoreError, MemoryRefreshTokenStore};
 pub use recording_metrics::RecordingMetrics;
+
+/// The record of the Argon2 parameters each password hash and verification
+/// on the current thread ran under, re-exported from `axess-factors` for a
+/// suite that reaches axess-factors only through this crate.
+#[cfg(feature = "testing")]
+pub use axess_factors::password::recording as password_recording;
 
 // `MockResolver` lives in the leaf `axess-identity` crate so
 // adopters who depend on `axess-identity` directly (without all of
@@ -250,10 +313,9 @@ pub fn test_session_with_rng(
 ) -> crate::session::extractor::AuthSession {
     use crate::session::layer::{SessionHandle, SessionInner};
     use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     let inner = SessionInner::detached(Arc::new(rng));
-    crate::session::extractor::AuthSession(SessionHandle(Arc::new(RwLock::new(inner))))
+    crate::session::extractor::AuthSession::from_handle(SessionHandle::new(inner))
 }
 
 /// [`test_session`] that the device subsystem has bound to `device_id`, as the
@@ -264,14 +326,14 @@ pub fn test_session_on_device(
 ) -> crate::session::extractor::AuthSession {
     let session = test_session();
     session
-        .0
+        .handle()
         .0
         .try_write()
         .expect("a fresh session is unshared")
         .data
         .device_id = Some(device_id);
     session
-        .0
+        .handle()
         .0
         .try_write()
         .expect("a fresh session is unshared")
@@ -288,7 +350,7 @@ pub fn test_session_on_unproven_device(
 ) -> crate::session::extractor::AuthSession {
     let session = test_session();
     session
-        .0
+        .handle()
         .0
         .try_write()
         .expect("a fresh session is unshared")
@@ -297,24 +359,15 @@ pub fn test_session_on_unproven_device(
     session
 }
 
-/// Test-fixture extension trait that re-exposes the
-/// state-mutation methods on
-/// [`AuthSession`](crate::session::extractor::AuthSession). The
-/// inherent methods (`set_authenticated`, `begin_authenticating`,
-/// `advance_factor`, `record_attempt_at`) are `pub(crate)` so handler
-/// code can't corrupt the factor-pipeline state machine by calling
-/// them directly; the service-side login flow drives them through
-/// audited entry points. Integration tests legitimately need to plant
-/// a session in a fixture state; importing this trait makes those
-/// methods callable on `AuthSession` again. Method names match the
-/// inherent surface so existing test code only needs the new `use`
-/// line: no per-site rewrite.
+/// The login-state methods of
+/// [`AuthSession`](crate::session::extractor::AuthSession), for a test that
+/// plants a session in a known state: `set_authenticated`,
+/// `begin_authenticating`, `advance_factor`, `advance_factor_with` and
+/// `record_attempt_at`.
 ///
-/// Always-on (not behind `cfg(test)`) so adopter integration tests
-/// pick up the trait via `axess-core` in `[dev-dependencies]`.
-/// Importing `AuthSessionTestExt` in handler code is itself a strong
-/// review signal that the handler is reaching past the audited entry
-/// points; code reviewers should treat the `use` line as a red flag.
+/// On `AuthSession` itself they are crate-private, so a handler cannot move
+/// the login state past the authentication service's audited flow. Handler
+/// code that imports this trait is doing exactly that.
 pub use session_ext::AuthSessionTestExt;
 
 mod session_ext {

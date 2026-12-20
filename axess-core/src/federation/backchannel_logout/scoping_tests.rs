@@ -77,7 +77,10 @@ async fn a_token_with_sub_and_sid_ends_only_the_sid_session() {
     let user = axess_identity::testing::user("user-1");
     let sub = "idp-subject-s";
     for s in [&x, &y] {
-        registry.register(&user, s).await.unwrap();
+        registry
+            .register(&user, s, crate::Admission::immediate())
+            .await
+            .unwrap();
         sid_map.register_subject_session(ISS, sub, None, user, *s);
     }
     sid_map.insert(
@@ -175,7 +178,10 @@ async fn azp_picks_the_provider_among_the_clients_in_aud() {
     let rng = MockRng::new(5);
     let session = SessionKey::of(&SessionId::new(&rng));
     let user = axess_identity::testing::user("user-2");
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     sid_map.insert(
         (ISS.to_string(), "sid-b".to_string()),
         "idp-subject-b",

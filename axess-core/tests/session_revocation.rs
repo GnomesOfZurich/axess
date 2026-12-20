@@ -8,13 +8,14 @@ use axess_core::session::SessionKey;
 use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
-use axess_core::authn::event::{AuthEvent, AuthEventStatus, AuthEventType};
+use axess_core::authn::RequestAudit;
+use axess_core::authn::event::{AuthEvent, AuthEventStatus, AuthEventType, IpSource};
 use axess_core::authn::ids::testing;
 use axess_core::authn::service::AuthnService;
 use axess_core::session::{SessionEndAudit, SessionEndReason, UnrecordedSessionEnds};
 use axess_core::session::{
     extractor::AuthSession,
-    layer::SessionLayer,
+    layer::Sessions,
     store::{
         MemorySessionRegistry, MemorySessionStore, SessionRegistryAdapter, SessionRegistryHandle,
         SessionStore,
@@ -48,11 +49,11 @@ fn world(max_age: Option<Duration>) -> World {
 }
 
 fn world_with(
-    configure: impl FnOnce(SessionLayer<MemorySessionStore>) -> SessionLayer<MemorySessionStore>,
+    configure: impl FnOnce(Sessions<MemorySessionStore>) -> Sessions<MemorySessionStore>,
 ) -> World {
     world_on(
         common::test_clock(),
-        Arc::new(UnrecordedSessionEnds),
+        UnrecordedSessionEnds::insecure(),
         configure,
     )
 }
@@ -62,7 +63,7 @@ fn world_with(
 fn world_on(
     clock: MockClock,
     audit: Arc<dyn SessionEndAudit>,
-    configure: impl FnOnce(SessionLayer<MemorySessionStore>) -> SessionLayer<MemorySessionStore>,
+    configure: impl FnOnce(Sessions<MemorySessionStore>) -> Sessions<MemorySessionStore>,
 ) -> World {
     let store = MemorySessionStore::new().with_clock(Arc::new(clock.clone()));
     let registry: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(
@@ -70,9 +71,9 @@ fn world_on(
     ));
     let reg = registry.clone();
     let layer = configure(
-        SessionLayer::new(
+        Sessions::new(
             store.clone(),
-            axess_core::testing::test_key(9),
+            axess_core::testing::test_signing_key(9),
             registry.clone(),
             audit,
         )
@@ -82,71 +83,93 @@ fn world_on(
     let clock_login = clock.clone();
     let (reg_impersonated, clock_impersonated) = (registry.clone(), clock.clone());
     let reg_kicked = registry.clone();
-    let app = Router::new()
-        .route(
-            "/login",
-            get(move |s: AuthSession| {
-                let reg = reg.clone();
-                let clock = clock_login.clone();
-                async move {
-                    let (u, t) = (testing::user("u1"), testing::tenant("t1"));
-                    s.set_authenticated(u, t, axess_clock::Clock::now(&clock))
-                        .await;
-                    let key = s.session_key().await;
-                    assert!(reg.register(&u, &key).await);
-                    "in"
-                }
-            }),
-        )
-        .route(
-            "/whoami",
-            get(|s: AuthSession| async move {
-                if s.is_authenticated().await {
-                    s.session_key().await.to_string()
-                } else {
-                    "guest".to_owned()
-                }
-            }),
-        )
-        .route(
-            "/regen",
-            get(|s: AuthSession| async move {
-                s.regenerate().await;
-                "regen"
-            }),
-        )
-        // Signs in as `u1` under an impersonation by `a1` whose registry
-        // entry under the administrator is not made: the next request finds
-        // the impersonation no longer held.
-        .route(
-            "/impersonated",
-            get(move |s: AuthSession| {
-                let (reg, clock) = (reg_impersonated.clone(), clock_impersonated.clone());
-                async move {
-                    let (u, t) = (testing::user("u1"), testing::tenant("t1"));
-                    let now = axess_clock::Clock::now(&clock);
-                    s.set_authenticated(u, t, now).await;
-                    assert!(s.set_impersonator(testing::user("a1"), now).await);
-                    assert!(reg.register(&u, &s.session_key().await).await);
-                    "in"
-                }
-            }),
-        )
-        // Rotates the session id while every session of `u1` is revoked.
-        .route(
-            "/regen-while-revoked",
-            get(move |s: AuthSession| {
-                let reg = reg_kicked.clone();
-                async move {
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route(
+                "/login",
+                get(move |s: AuthSession| {
+                    let reg = reg.clone();
+                    let clock = clock_login.clone();
+                    async move {
+                        let (u, t) = (testing::user("u1"), testing::tenant("t1"));
+                        s.set_authenticated(u, t, axess_clock::Clock::now(&clock))
+                            .await;
+                        let key = s.session_key().await;
+                        assert!(
+                            reg.register(&u, &key, axess_core::Admission::immediate())
+                                .await
+                        );
+                        "in"
+                    }
+                }),
+            )
+            .route(
+                "/whoami",
+                get(|s: AuthSession| async move {
+                    if s.is_authenticated().await {
+                        s.session_key().await.to_string()
+                    } else {
+                        "guest".to_owned()
+                    }
+                }),
+            )
+            // The client address the request's audit record holds.
+            .route(
+                "/address",
+                get(|audit: RequestAudit| async move {
+                    audit
+                        .record()
+                        .ip_address
+                        .map_or_else(|| "none".to_owned(), |ip| ip.to_string())
+                }),
+            )
+            .route(
+                "/regen",
+                get(|s: AuthSession| async move {
                     s.regenerate().await;
-                    reg.invalidate_user(&testing::user("u1"))
-                        .await
-                        .expect("revoke");
                     "regen"
-                }
-            }),
-        )
-        .layer(layer);
+                }),
+            )
+            // Signs in as `u1` under an impersonation by `a1` whose registry
+            // entry under the administrator is not made: the next request finds
+            // the impersonation no longer held.
+            .route(
+                "/impersonated",
+                get(move |s: AuthSession| {
+                    let (reg, clock) = (reg_impersonated.clone(), clock_impersonated.clone());
+                    async move {
+                        let (u, t) = (testing::user("u1"), testing::tenant("t1"));
+                        let now = axess_clock::Clock::now(&clock);
+                        s.set_authenticated(u, t, now).await;
+                        assert!(s.set_impersonator(testing::user("a1"), now).await);
+                        assert!(
+                            reg.register(
+                                &u,
+                                &s.session_key().await,
+                                axess_core::Admission::immediate()
+                            )
+                            .await
+                        );
+                        "in"
+                    }
+                }),
+            )
+            // Rotates the session id while every session of `u1` is revoked.
+            .route(
+                "/regen-while-revoked",
+                get(move |s: AuthSession| {
+                    let reg = reg_kicked.clone();
+                    async move {
+                        s.regenerate().await;
+                        reg.invalidate_user(&testing::user("u1"))
+                            .await
+                            .expect("revoke");
+                        "regen"
+                    }
+                }),
+            ),
+        layer,
+    );
     World {
         store,
         registry,
@@ -209,33 +232,38 @@ async fn without_a_registry_on_the_layer_the_row_outlives_revocation() {
         MemorySessionRegistry::new().with_clock(Arc::new(clock.clone())),
     ));
     let reg = registry.clone();
-    let app = Router::new()
-        .route(
-            "/login",
-            get(move |s: AuthSession| {
-                let reg = reg.clone();
-                async move {
-                    let u = testing::user("u1");
-                    s.set_authenticated(u, testing::tenant("t1"), common::start())
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route(
+                "/login",
+                get(move |s: AuthSession| {
+                    let reg = reg.clone();
+                    async move {
+                        let u = testing::user("u1");
+                        s.set_authenticated(u, testing::tenant("t1"), common::start())
+                            .await;
+                        reg.register(
+                            &u,
+                            &s.session_key().await,
+                            axess_core::Admission::immediate(),
+                        )
                         .await;
-                    reg.register(&u, &s.session_key().await).await;
-                    "in"
-                }
-            }),
-        )
-        .route(
-            "/whoami",
-            get(|s: AuthSession| async move { s.is_authenticated().await.to_string() }),
-        )
-        .layer(
-            SessionLayer::without_registry_insecure(
-                store,
-                axess_core::testing::test_key(9),
-                Arc::new(UnrecordedSessionEnds),
+                        "in"
+                    }
+                }),
             )
-            .with_clock(clock)
-            .with_secure(false),
-        );
+            .route(
+                "/whoami",
+                get(|s: AuthSession| async move { s.is_authenticated().await.to_string() }),
+            ),
+        Sessions::without_registry_insecure(
+            store,
+            axess_core::testing::test_signing_key(9),
+            UnrecordedSessionEnds::insecure(),
+        )
+        .with_clock(clock)
+        .with_secure(false),
+    );
     let mut jar = None;
     get_as(&app, &mut jar, "/login").await;
     registry
@@ -385,7 +413,7 @@ async fn a_session_ended_by_the_age_cap_leaves_a_session_expired_row() {
     assert_eq!(row.event_status, AuthEventStatus::Expired);
     assert_eq!(row.user_id, Some(testing::user("u1")));
     assert_eq!(row.tenant_id, Some(testing::tenant("t1")));
-    assert_eq!(row.session_id, Some(sid));
+    assert_eq!(row.session_key, Some(sid));
     assert_eq!(
         row.error.as_ref().map(|e| e.as_str()),
         Some(SessionEndReason::AgeCap.as_str())
@@ -399,6 +427,29 @@ async fn a_session_ended_by_the_age_cap_leaves_a_session_expired_row() {
     w.clock.advance_secs(60);
     assert_eq!(get_as(&w.app, &mut jar, "/whoami").await, "guest");
     assert_eq!(session_rows(&identity).len(), 1, "one row per ending");
+}
+
+/// A session the layer ends while it serves a request that carries a
+/// client address writes its row with no address and the source `unknown`:
+/// the client whose request met the session did not end it.
+#[tokio::test]
+async fn a_session_the_layer_ends_records_no_client_though_its_request_has_one() {
+    let (w, identity) = audited_world(Some(Duration::from_secs(3600)));
+    let mut jar = None;
+    get_as(&w.app, &mut jar, "/login").await;
+
+    w.clock.advance_secs(3601);
+    let address = get_as(&w.app, &mut jar, "/address").await;
+    assert_ne!(
+        address, "none",
+        "the request that met the session has an address"
+    );
+
+    let rows = session_rows(&identity);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].event_type, AuthEventType::SessionExpired);
+    assert_eq!(rows[0].ip_source, IpSource::Unknown);
+    assert_eq!(rows[0].ip_address, None);
 }
 
 /// A session the registry dropped is ended by the layer on its next
@@ -428,7 +479,7 @@ async fn a_session_the_registry_dropped_leaves_a_session_invalidated_row() {
     assert_eq!(row.event_status, AuthEventStatus::Success);
     assert_eq!(row.user_id, Some(testing::user("u1")));
     assert_eq!(row.tenant_id, Some(testing::tenant("t1")));
-    assert_eq!(row.session_id, Some(sid));
+    assert_eq!(row.session_key, Some(sid));
     assert_eq!(
         row.error.as_ref().map(|e| e.as_str()),
         Some(SessionEndReason::NotRegistered.as_str())
@@ -519,7 +570,7 @@ async fn a_session_revoked_while_its_id_rotates_leaves_a_row() {
         row.error.as_ref().map(|e| e.as_str()),
         Some(SessionEndReason::RevokedDuringRotation.as_str())
     );
-    let rotated = row.session_id.expect("the row names the session");
+    let rotated = row.session_key.expect("the row names the session");
     assert_ne!(rotated, old, "by the key its row was stored under");
     assert!(w.store.load(&rotated).await.unwrap().is_none());
     assert!(w.store.load(&old).await.unwrap().is_none());

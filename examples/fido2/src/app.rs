@@ -1,23 +1,26 @@
 //! The application: its settings, the seeded account, and the router.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axess::authn::{
     AuthMethod, AuthnScope, AuthnService, EntityState, FactorConfig, FactorKind, FactorStep,
-    FactorStore, IdentityAdmin, IdentityLookup, PasswordConfig, PasswordRules, Tenant, User,
-    UserId, ZeroizedString, generate_password_hash,
+    FactorStore, IdentityAdmin, IdentityLookup, LockoutPolicy, PasswordConfig, PasswordRules,
+    Tenant, User, UserId, ZeroizedString, generate_password_hash,
 };
-use axess::authz::{AssuranceContextProvider, AuthzError, AuthzInstallation, PolicyStore};
+use axess::authz::{AssuranceContextProvider, AuthzError, AuthzGates, PolicyStore};
 use axess::federation::fido2::{
     AttestationCaList, DefaultFido2Provider, DiscoverableCredential, Fido2Ceremony, Fido2Key,
     Fido2Options, Fido2Provider, SecurityKeyVerification,
 };
+use axess::prelude::*;
+use axess::profile::SecurityProfile;
 use axess::{
-    AuthSession, Clock, InMemoryBackend, KeyExtractor, MemorySessionRegistry, MemorySessionStore,
-    RateLimitConfig, RateLimitLayer, SecureRng, SessionLayer, SystemClock, SystemRng,
-    require_authz,
+    App, AuthSession, AuthStack, Clock, Edge, InMemoryBackend, MemorySessionRegistry,
+    MemorySessionStore, RateLimitConfig, RateLimiter, SecureRng, Served, SessionOnly, SigningKey,
+    Stacked, SystemClock, SystemRng,
 };
 use axum::extract::State;
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -45,12 +48,6 @@ pub const LOCAL_ORIGIN: &str = "http://localhost:3000";
 /// The name the provider holds the configured attestation roots under: the
 /// attested registration runs `attested_passkey:configured-roots`.
 pub const TRUST_ANCHOR: &str = "configured-roots";
-
-// Session limits tighter than the library's defaults (24 hours idle, 7 days
-// in all): a session left open on a shared machine, or a stolen cookie, is
-// useful for far less time.
-const STRICT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
-const STRICT_MAX_SESSION_AGE: Duration = Duration::from_secs(10 * 60 * 60);
 
 /// Requests one client address may make per minute on each sign-in route,
 /// the routes that begin a sign-in and those that finish one or a step-up.
@@ -100,6 +97,15 @@ pub enum AppError {
     /// The bundled Cedar policy or schema does not validate.
     #[error("the payment policy is refused: {0}")]
     Policy(#[from] AuthzError),
+    /// The session signing key is refused.
+    #[error("the session signing key is refused: {0}")]
+    SigningKey(#[from] axess::SigningKeyError),
+    /// The authentication service was built without a session registry.
+    #[error(transparent)]
+    NoRegistry(#[from] axess::authn::NoSessionRegistryError),
+    /// The stack refused a session setting.
+    #[error("the stack refused a setting: {0}")]
+    Stack(#[from] axess::StackError),
 }
 
 /// Where the example is served, and which attestation roots it trusts.
@@ -267,9 +273,11 @@ impl AppState {
 
 /// Build the application on the system clock, verifying with `webauthn-rs`.
 ///
-/// Returns the router and the session store, whose expired sessions the
-/// caller purges on a timer.
-pub async fn build_router(settings: &Settings) -> Result<(Router, MemorySessionStore), AppError> {
+/// Returns the served stack and the session store, whose expired sessions
+/// the caller purges on a timer.
+pub async fn build_router(
+    settings: &Settings,
+) -> Result<(Served<SocketAddr>, MemorySessionStore), AppError> {
     build_router_on(Arc::new(SystemClock), settings.provider()?, settings).await
 }
 
@@ -284,15 +292,20 @@ pub async fn build_router_on(
     clock: Arc<dyn Clock>,
     provider: impl Fido2Provider,
     settings: &Settings,
-) -> Result<(Router, MemorySessionStore), AppError> {
+) -> Result<(Served<SocketAddr>, MemorySessionStore), AppError> {
+    // The strict profile: the values a deployment that holds money or
+    // regulated data runs with. The service, its passkey options, the
+    // store's lockout policy and the session lifetimes below take them.
+    let strict = SecurityProfile::Strict.values();
     let backend = InMemoryBackend::new()
         .with_clock(clock.clone())
+        .with_lockout_policy(strict.lockout_policy(LockoutPolicy::default()))
         .with_default_tenant(TENANT, "Default tenant");
     let tenant = seed(&backend, &clock).await;
 
     // The registry is what a logout or a forced logout revokes against; the
-    // session layer below reads the same one. It is per process: production
-    // uses the Valkey registry.
+    // sessions below are built from the service and read the same one. It
+    // is per process: production uses the Valkey registry.
     let registry = MemorySessionRegistry::new().with_clock(clock.clone());
 
     // One ceremony per operation. A login's FIDO2 step is the security-key
@@ -302,16 +315,22 @@ pub async fn build_router_on(
     // ceremony from the policy that asks for it. A passkey is registered as
     // a credential the authenticator stores, so that every passkey, a
     // hardware key's included, can sign in with no username.
-    let fido2_options = Fido2Options {
+    // The passkey-change recency is the profile's, or this example's own
+    // where it is stricter.
+    let fido2_options = strict.fido2_options(Fido2Options {
         login_ceremony: Fido2Ceremony::SecurityKey(SecurityKeyVerification::Preferred),
         discoverable_credential: DiscoverableCredential::Required,
         ..Fido2Options::default()
-    };
+    });
     let max_authn_age = fido2_options.max_authn_age;
+    // Under the profile: its Argon2id cost, reset lifetimes and recency
+    // checks, applied first so the settings after them stay as written; the
+    // service refuses to build with one looser than the profile's.
     let authn = Arc::new(
-        AuthnService::builder_from_backend(backend.clone())
+        strict
+            .authn_service_builder(AuthnService::builder_from_backend(backend.clone()))
             .with_clock(clock.clone())
-            .with_registry(registry.clone())
+            .with_registry(registry)
             .with_fido2(provider)
             .with_fido2_options(fido2_options)
             .build(),
@@ -321,55 +340,50 @@ pub async fn build_router_on(
     let sessions = MemorySessionStore::new().with_clock(clock.clone());
     // A fresh random key per start: a restart signs everyone out. Production
     // loads the key from a secrets manager.
-    let mut signing_key = [0u8; 32];
-    SystemRng.fill_bytes(&mut signing_key);
-    let session_layer = SessionLayer::new(
-        sessions.clone(),
-        signing_key,
-        registry.handle(),
-        // The service's sink writes an audit row for each session the
-        // layer ends by itself: one past an age cap, one the registry no
-        // longer holds.
-        authn.session_end_audit(),
-    )
-    .with_clock(clock.clone())
-    .with_ttl(STRICT_IDLE_TTL)
-    .with_max_session_age(Some(STRICT_MAX_SESSION_AGE))
-    .with_secure(secure_cookies());
+    let mut key = [0u8; 32];
+    SystemRng.fill_bytes(&mut key);
+    // Built from the service: the sessions revoke through its registry, read
+    // its clock, and its sink writes an audit row for each session they end
+    // by themselves: one past an age cap, one the registry no longer holds.
+    let session_layer = authn
+        .sessions(sessions.clone(), SigningKey::try_from(key)?)?
+        // The profile's lifetimes: 15 minutes idle and 8 hours from the
+        // login, where the library's defaults are 24 hours and 7 days.
+        .with_config(strict.session_config_builder().build())
+        // `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` in a debug build.
+        .with_secure(axess_example_dev_env::secure_cookies());
 
-    // What `require_authz!` decides with, built in one call: the policies,
-    // the entity provider, and the context provider that turns what each
-    // factor of the session proved into `context.assurance`. The payment
-    // rule reads `context`, so leaving the provider out is refused here, at
-    // startup, and not at the first payment.
+    // What `require_authz!` decides with, held by value: the policies, the
+    // entity provider, the context provider that turns what each factor of
+    // the session proved into `context.assurance`, the session validator
+    // every gate asks first, and the namespace. The payment rule reads
+    // `context`, so leaving the provider out is refused here, at startup,
+    // and not at the first payment.
     let policies = Arc::new(PolicyStore::from_text(
         payments::POLICY,
         &payments::schema()?,
     )?);
-    let authz = AuthzInstallation::new(
+    let gates = AuthzGates::new(
         policies,
         Arc::new(payments::NoEntities),
         Some(Arc::new(AssuranceContextProvider::new(clock.clone()))),
+        authn.session_validator(),
+        payments::NAMESPACE,
     )?;
 
-    // Each sign-in route gets a limiter of its own: clones of one limiter
-    // share its bucket.
-    let limiter = || {
-        RateLimitLayer::new(
-            RateLimitConfig::builder()
-                .max_requests(LOGIN_LIMIT)
-                .window(LOGIN_WINDOW)
-                .key(KeyExtractor::ClientIp)
-                .clock(clock.clone())
-                .build(),
-        )
+    // Each sign-in route gets a limiter of its own, keyed on the client
+    // address: clones of one limiter share its bucket.
+    let config = || {
+        RateLimitConfig::builder()
+            .max_requests(LOGIN_LIMIT)
+            .window(LOGIN_WINDOW)
+            .clock(clock.clone())
+            .build()
     };
-    let payment_gate = require_authz!(
-        payments::NAMESPACE,
-        "ApprovePayment",
-        "Payment:{id}",
-        validator = authn.session_validator()
-    );
+    let limiter = || RateLimiter::by_client_address(config());
+    // The password login is also limited per account, from every address
+    // together, on the username the handler's own `Json` value names.
+    let per_account = RateLimiter::by_login_identifier(config(), 16 * 1024);
 
     let state = AppState {
         authn,
@@ -386,65 +400,73 @@ pub async fn build_router_on(
         passkey_holders: Arc::default(),
     };
 
-    let api = Router::new()
+    let api: Router<Stacked<SessionOnly, AppState>> = Router::new()
         .route("/api/session", get(session_info))
         .route(
             "/api/login/password",
-            post(login::password).route_layer(limiter()),
+            post(login::password.limit_logins(per_account)).gate_routes(limiter()),
         )
         .route(
             "/api/login/security-key/begin",
-            post(login::security_key_begin).route_layer(limiter()),
+            post(login::security_key_begin).gate_routes(limiter()),
         )
         .route(
             "/api/login/security-key/finish",
-            post(login::security_key_finish).route_layer(limiter()),
+            post(login::security_key_finish).gate_routes(limiter()),
         )
         .route(
             "/api/login/passkey/begin",
-            post(login::passkey_begin).route_layer(limiter()),
+            post(login::passkey_begin).gate_routes(limiter()),
         )
         .route(
             "/api/login/passkey/finish",
-            post(login::passkey_finish).route_layer(limiter()),
+            post(login::passkey_finish).gate_routes(limiter()),
         )
         .route(
             "/api/login/cancel",
-            post(login::cancel).route_layer(limiter()),
+            post(login::cancel).gate_routes(limiter()),
         )
         .route("/api/logout", post(login::logout))
         .route("/api/passkeys/begin", post(passkeys::begin))
         .route("/api/passkeys/finish", post(passkeys::finish))
-        .route("/api/passkeys/{id}", delete(passkeys::remove))
-        .route(
-            "/api/payments/{id}/approve",
-            post(payments::approve).layer(payment_gate),
-        )
+        .route("/api/passkeys/{id}", delete(passkeys::remove));
+    // The payment's id is the route's `{id}`, which the macro checks against
+    // the path where it is written.
+    let api = axess::route_gate!(api, "/api/payments/{id}/approve",
+        post(payments::approve) => axess::require_authz!(gates, "ApprovePayment", "Payment:{id}"),
+    );
+    let api = api
         .route("/api/step-up/begin", post(payments::step_up_begin))
         .route(
             "/api/step-up/finish",
-            post(payments::step_up_finish).route_layer(limiter()),
+            post(payments::step_up_finish).gate_routes(limiter()),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             Arc::<str>::from(settings.origin()),
             same_origin_only,
-        ))
-        .with_state(state);
+        ));
 
+    // The edge of the stack resolves the client address once, outside
+    // everything that reads one: the rate limits key on it and the audit
+    // rows record it. `loopback_only` suits a server bound to 127.0.0.1; a
+    // deployment behind a proxy names that proxy's ranges instead.
+    let stack = AuthStack::new(
+        state,
+        Edge::new(axess::client_address::TrustedProxies::loopback_only()),
+    );
+    // The API takes JSON from the page's own script, and its writes are
+    // held to the application's own origin (`same_origin_only`) rather than
+    // to a CSRF token: the routes say so by name. The page and its assets
+    // read no session, so they stand outside the sessions.
+    let api = stack
+        .session_without_csrf(api)
+        .sessions(session_layer, axess::SessionPrincipals::session())?;
     let app = Router::new()
         .route("/", get(index))
         .route("/app.js", get(script))
         .route("/style.css", get(style))
-        .merge(api)
-        .layer(authz)
-        .layer(session_layer);
-
-    // Resolve the client address once, outside everything that reads one:
-    // the rate limits key on it and the audit rows record it.
-    // `loopback_only` suits a server bound to 127.0.0.1; a deployment
-    // behind a proxy names that proxy's ranges instead.
-    let app = axess::client_ip::layer(app, axess::client_ip::TrustedProxies::loopback_only());
-    Ok((app, sessions))
+        .merge(api);
+    Ok((stack.edge(app).serve(), sessions))
 }
 
 /// Create the demo account: a password, and a login method whose one step
@@ -513,20 +535,6 @@ async fn seed(backend: &InMemoryBackend, clock: &Arc<dyn Clock>) -> Tenant {
     tenant
 }
 
-/// Cookies are `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` is set, for a
-/// browser that refuses `Secure` cookies over plain HTTP on `localhost`.
-/// Local use only.
-fn secure_cookies() -> bool {
-    let insecure = std::env::var("AXESS_DEV_INSECURE_COOKIES").is_ok_and(|v| v == "1");
-    if insecure {
-        tracing::warn!(
-            "AXESS_DEV_INSECURE_COOKIES=1: the session cookie is sent WITHOUT the Secure \
-             attribute. Local development only."
-        );
-    }
-    !insecure
-}
-
 /// Refuse a state-changing request that does not come from the
 /// application's own origin.
 ///
@@ -560,7 +568,7 @@ fn origin_allowed(headers: &axum::http::HeaderMap, origin: &str) -> bool {
 /// What the page shows about the session: who is signed in, what each
 /// factor of the session proved (the record the payment policy reads), the
 /// account's FIDO2 credentials, and the registrations on offer.
-async fn session_info(State(state): State<AppState>, session: AuthSession) -> Response {
+async fn session_info(App(state): App<AppState>, session: AuthSession) -> Response {
     let mut kinds = vec!["passkey", "security_key"];
     if state.attested.is_some() {
         kinds.push("attested_passkey");

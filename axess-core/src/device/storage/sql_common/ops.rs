@@ -7,10 +7,19 @@
 //! lock). The order of the statements, the transactions around them and the
 //! decisions taken between them live here, so the three stores cannot drift
 //! apart in what an operation does.
+//!
+//! A transaction runs again from its start, up to
+//! [`DeviceSql::SERIALIZATION_ATTEMPTS`] times in all, when the engine
+//! refuses it as a serialization failure (SQLSTATE 40001): it has then
+//! written nothing. A lone statement is run as its dialect runs one.
 
 use std::future::Future;
 
 use sqlx::{Database, Pool, Transaction};
+
+use crate::session::storage::sql_helpers::serialization::{
+    SerializationFailure, retry_serialization_failures,
+};
 
 use super::{
     BindingsCodec, BindingsSwap, DeviceRow, DeviceWrite, GuardedTrustWrite, Reseal,
@@ -29,9 +38,22 @@ pub(crate) trait DeviceSql: Send + Sync + 'static {
     /// The engine.
     type Db: Database;
 
+    /// How many times, in all, a transaction of an operation runs while the
+    /// engine refuses it as a serialization failure (SQLSTATE 40001).
+    const SERIALIZATION_ATTEMPTS: u32;
+
+    /// Begin the transaction a write of more than one statement runs in: a
+    /// save, and a bindings swap with its family index.
+    fn begin_write(
+        pool: &Pool<Self::Db>,
+    ) -> impl Future<Output = Result<Transaction<'static, Self::Db>, sqlx::Error>> + Send;
+
     /// Begin, on `conn`, the transaction a create of `device` runs in,
     /// serialised against every other create of its
-    /// `(tenant, fingerprint, owner)`.
+    /// `(tenant, fingerprint, owner)`. A read in the transaction sees every
+    /// create of that key that committed before this one was let through,
+    /// whatever isolation the server defaults to, or the engine refuses the
+    /// transaction as a serialization failure and the create runs again.
     fn begin_create<'c>(
         conn: &'c mut <Self::Db as Database>::Connection,
         device: &Device,
@@ -194,6 +216,15 @@ pub(crate) async fn fetch_trust_level<D: DeviceSql>(
     parse_stored_trust(D::trust_level(pool, tenant, device_id).await?)
 }
 
+/// A device store error is a serialization failure only when the engine
+/// refused the statement with SQLSTATE 40001; none of the store's own
+/// errors is one.
+impl SerializationFailure for SqlDeviceStoreError {
+    fn is_serialization_failure(&self) -> bool {
+        matches!(self, Self::Db(e) if e.is_serialization_failure())
+    }
+}
+
 /// `save`: upsert `device` (already passed through `for_save`) and rewrite
 /// its refresh-family index in one transaction, so a concurrent
 /// `find_by_refresh_family` sees the index before or after, never half of
@@ -205,14 +236,20 @@ pub(crate) async fn save<D: DeviceSql>(
     device: Device,
 ) -> Result<(), SqlDeviceStoreError> {
     let w = DeviceWrite::new(&codec, &device)?;
-    let mut tx = pool.begin().await?;
-    if !D::upsert(&mut tx, &w).await? {
-        tx.rollback().await?;
-        return Ok(());
+    let (pool, w) = (&pool, &w);
+    retry_serialization_failures(D::SERIALIZATION_ATTEMPTS, move || save_once::<D>(pool, w))
+        .await?;
+    Ok(())
+}
+
+/// One run of [`save`]'s transaction.
+async fn save_once<D: DeviceSql>(pool: &Pool<D::Db>, w: &DeviceWrite) -> Result<(), sqlx::Error> {
+    let mut tx = D::begin_write(pool).await?;
+    if !D::upsert(&mut tx, w).await? {
+        return tx.rollback().await;
     }
     D::rewrite_family_index(&mut tx, &w.tenant, &w.id, &w.family_ids).await?;
-    tx.commit().await?;
-    Ok(())
+    tx.commit().await
 }
 
 /// The connection a create runs on. It goes back to the pool only once the
@@ -252,29 +289,47 @@ pub(crate) async fn create_or_find<D: DeviceSql>(
     device: Device,
 ) -> Result<Device, SqlDeviceStoreError> {
     let w = DeviceWrite::new(&codec, &device)?;
-    // One connection for the lock and the transaction: a session lock
-    // belongs to the connection, and is released on it only after the
-    // transaction has ended.
-    let mut held = CreateConn::acquire(&pool).await?;
-    let mut tx = D::begin_create(&mut held.conn, &device).await?;
-    let outcome = create_locked::<D>(&codec, &mut tx, &w).await;
-    let ended = match &outcome {
-        Ok((None, _)) => tx.commit().await,
-        _ => tx.rollback().await,
-    };
-    ended?;
-    D::end_create(&mut held.conn, &device).await?;
-    held.released = true;
-    // The connection goes back before the re-seal asks the pool for one.
-    drop(held);
-    let (existing, reseal) = outcome?;
+    let (on, by, of, write) = (&pool, &codec, &device, &w);
+    // A run the engine refused has rolled back and released its lock, and
+    // its connection has gone back to the pool or been closed.
+    let (existing, reseal) = retry_serialization_failures(D::SERIALIZATION_ATTEMPTS, move || {
+        create_once::<D>(on, by, of, write)
+    })
+    .await?;
     match existing {
         Some(existing) => {
+            // The connection went back before the re-seal asks the pool for
+            // one.
             reseal_rows::<D>(&pool, reseal).await;
             Ok(existing)
         }
         None => Ok(device),
     }
+}
+
+/// One run of [`create_or_find`]: take the create lock on a connection of
+/// its own, read and insert under it, end the transaction and release the
+/// lock, and give the connection back.
+async fn create_once<D: DeviceSql>(
+    pool: &Pool<D::Db>,
+    codec: &BindingsCodec,
+    device: &Device,
+    w: &DeviceWrite,
+) -> Result<(Option<Device>, Option<Reseal>), SqlDeviceStoreError> {
+    // One connection for the lock and the transaction: a session lock
+    // belongs to the connection, and is released on it only after the
+    // transaction has ended.
+    let mut held = CreateConn::acquire(pool).await?;
+    let mut tx = D::begin_create(&mut held.conn, device).await?;
+    let outcome = create_locked::<D>(codec, &mut tx, w).await;
+    let ended = match &outcome {
+        Ok((None, _)) => tx.commit().await,
+        _ => tx.rollback().await,
+    };
+    ended?;
+    D::end_create(&mut held.conn, device).await?;
+    held.released = true;
+    outcome
 }
 
 /// The body of `create_or_find` under the create lock: the existing live row
@@ -309,25 +364,44 @@ pub(crate) async fn replace_bindings<D: DeviceSql>(
         SwapPlan::Settled(outcome) => return Ok(outcome),
         SwapPlan::Write(swap) => swap,
     };
-    let mut tx = pool.begin().await?;
+    let (on, t, id, sw) = (&pool, tenant.as_str(), device_id.as_str(), &swap);
+    let written = retry_serialization_failures(D::SERIALIZATION_ATTEMPTS, move || {
+        swap_once::<D>(on, t, id, sw)
+    })
+    .await?;
+    if !written {
+        // Nothing written. The transaction has ended before the re-read,
+        // which needs a pooled connection of its own: with a one-connection
+        // pool it would otherwise wait for the connection the transaction
+        // held.
+        let current = fetch_trust_level::<D>(&pool, &tenant, &device_id).await?;
+        return Ok(bindings_update_after_miss(current));
+    }
+    Ok(BindingsUpdate::Written)
+}
+
+/// One run of [`replace_bindings`]'s transaction: `true` when the swap was
+/// written with its family index, `false` when it matched no row.
+async fn swap_once<D: DeviceSql>(
+    pool: &Pool<D::Db>,
+    tenant: &str,
+    device_id: &str,
+    swap: &BindingsSwap,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = D::begin_write(pool).await?;
     // Only the bindings column is written, only on a row that is not
     // Revoked, and only while it still holds the bytes that were read: the
     // engine evaluates the conditions and the write together, so a
     // revocation cannot be undone, a revoked device cannot gain a binding,
     // and a concurrent bindings edit makes this match no row instead of
     // being overwritten.
-    if D::swap_bindings(&mut tx, &tenant, &device_id, &swap).await? == 0 {
-        // Nothing written. The transaction is ended before the re-read,
-        // which needs a pooled connection of its own: with a one-connection
-        // pool it would otherwise wait for the connection this transaction
-        // still holds.
+    if D::swap_bindings(&mut tx, tenant, device_id, swap).await? == 0 {
         tx.rollback().await?;
-        let current = fetch_trust_level::<D>(&pool, &tenant, &device_id).await?;
-        return Ok(bindings_update_after_miss(current));
+        return Ok(false);
     }
-    D::rewrite_family_index(&mut tx, &tenant, &device_id, &swap.family_ids).await?;
+    D::rewrite_family_index(&mut tx, tenant, device_id, &swap.family_ids).await?;
     tx.commit().await?;
-    Ok(BindingsUpdate::Written)
+    Ok(true)
 }
 
 /// `record_sighting`: move `last_seen_at` forward, then report the level the

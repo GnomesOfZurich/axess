@@ -10,7 +10,7 @@
 //! change what the registry holds before or after the call lands.
 //!
 //! ```rust
-//! use axess_core::SessionRegistry;
+//! use axess_core::{Admission, SessionRegistry};
 //! use axess_core::authn::ids::UserId;
 //! use axess_core::session::id::SessionKey;
 //! use axess_core::testing::registry_double::{RegistryCall, RegistryDouble, RegistryOp, Step};
@@ -25,7 +25,7 @@
 //! });
 //! let user = UserId::system();
 //! let session = SessionKey::from_bytes([1; 32]);
-//! assert!(registry.register(&user, &session).await.is_err());
+//! assert!(registry.register(&user, &session, Admission::immediate()).await.is_err());
 //! assert!(!registry.is_valid(&user, &session).await.unwrap());
 //! assert_eq!(registry.count(RegistryOp::Register), 1);
 //! assert_eq!(registry.calls().len(), 2);
@@ -38,13 +38,17 @@
 //!
 //! [`watch_revocation`](SessionRegistry::watch_revocation) is passed to the
 //! registry inside as it is, neither recorded nor put to a hook.
+//!
+//! [`miss_notices`](RegistryDouble::miss_notices) makes the double answer
+//! as a registry whose notices to the watchers of ended sessions fail: a
+//! cut-off is made and its answer carries a [`MissedNotice`].
 
 use crate::authn::ids::UserId;
 use crate::locked::lock;
 use crate::session::id::SessionKey;
 use crate::session::store::{
-    CutOff, MemoryRegistryError, MemorySessionRegistry, MoveOutcome, SessionRegistry,
-    SessionRegistryAdapter, SessionRegistryHandle,
+    Admission, CutOff, MemoryRegistryError, MemorySessionRegistry, MissedNotice, MoveOutcome,
+    RegisterOutcome, SessionRegistry, SessionRegistryAdapter, SessionRegistryHandle,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -59,6 +63,8 @@ pub enum RegistryCall {
         user: UserId,
         /// The session registered.
         session: SessionKey,
+        /// When the checks that admitted the session ran.
+        admission: Admission,
     },
     /// [`SessionRegistry::is_valid`].
     IsValid {
@@ -218,6 +224,7 @@ pub struct RegistryDouble {
     inner: MemorySessionRegistry,
     calls: Arc<Mutex<Vec<RegistryCall>>>,
     hooks: Arc<Mutex<Hooks>>,
+    notices_missed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for RegistryDouble {
@@ -250,7 +257,17 @@ impl RegistryDouble {
             inner,
             calls: Arc::default(),
             hooks: Arc::default(),
+            notices_missed: Arc::default(),
         }
+    }
+
+    /// While `missed` holds, answer as a registry whose notice to the
+    /// watchers of ended sessions fails: a cut-off the registry inside made
+    /// answers with a [`MissedNotice`] in its `missed`. Every clone answers
+    /// so.
+    pub fn miss_notices(&self, missed: bool) {
+        self.notices_missed
+            .store(missed, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Runs before a call and decides what becomes of it. It may wait.
@@ -344,15 +361,20 @@ impl RegistryDouble {
 impl SessionRegistry for RegistryDouble {
     type Error = RegistryDoubleError;
 
-    async fn register(&self, user: &UserId, session: &SessionKey) -> Result<(), Self::Error> {
+    async fn register(
+        &self,
+        user: &UserId,
+        session: &SessionKey,
+        admission: Admission,
+    ) -> Result<RegisterOutcome, Self::Error> {
         let call = RegistryCall::Register {
             user: *user,
             session: *session,
+            admission,
         };
-        self.run(
-            call,
-            |inner| async move { inner.register(user, session).await },
-        )
+        self.run(call, |inner| async move {
+            inner.register(user, session, admission).await
+        })
         .await
     }
 
@@ -401,10 +423,23 @@ impl SessionRegistry for RegistryDouble {
             user: *user,
             keep: *keep,
         };
-        self.run(call, |inner| async move {
-            inner.invalidate_other_sessions(user, keep).await
+        let cut = self
+            .run(call, |inner| async move {
+                inner.invalidate_other_sessions(user, keep).await
+            })
+            .await?;
+        if !self
+            .notices_missed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(cut);
+        }
+        let missed = Some(MissedNotice("registry double: notices miss".to_owned()));
+        Ok(match cut {
+            CutOff::KeptOne { ended, .. } => CutOff::KeptOne { ended, missed },
+            CutOff::KeptNone { ended, .. } => CutOff::KeptNone { ended, missed },
+            CutOff::NotHeld => CutOff::NotHeld,
         })
-        .await
     }
 
     async fn move_session(

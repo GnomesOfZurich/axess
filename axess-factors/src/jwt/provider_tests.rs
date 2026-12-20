@@ -21,7 +21,7 @@ use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde_json::json;
 
-use super::validation::{ALLOWED_ALGORITHMS, ValidationConfig, verify_jwt};
+use super::validation::{JwsPolicy, ValidationConfig, verify_jwt};
 
 /// The variable that tells a re-run of the test binary which case it is.
 const CASE: &str = "AXESS_JWT_PROVIDER_CASE";
@@ -76,7 +76,7 @@ fn assert_provider_is_the_one_ensure_installs() {
     #[cfg(feature = "jwt-aws-lc")]
     assert!(
         super::axess_installed_aws_lc(),
-        "the provider in place is not the aws-lc one axess installs"
+        "a provider was fixed before axess installed aws-lc"
     );
     #[cfg(feature = "jwt-aws-lc")]
     let later = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
@@ -111,7 +111,7 @@ fn hs256_token() -> String {
     super::encode(
         &Header::new(Algorithm::HS256),
         &json!({ "sub": "worker-1" }),
-        &EncodingKey::from_secret(SECRET),
+        &EncodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
     )
     .expect("an HMAC key signs")
 }
@@ -125,8 +125,12 @@ fn hs256_validation() -> Validation {
 }
 
 fn hs256_signature() -> String {
-    super::sign(MESSAGE, &EncodingKey::from_secret(SECRET), Algorithm::HS256)
-        .expect("an HMAC key signs")
+    super::sign(
+        MESSAGE,
+        &EncodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
+        Algorithm::HS256,
+    )
+    .expect("an HMAC key signs")
 }
 
 #[test]
@@ -139,7 +143,7 @@ fn encode_settles_the_provider_before_the_first_signature() {
             let token = hs256_token();
             let claims = super::decode::<serde_json::Value>(
                 &token,
-                &DecodingKey::from_secret(SECRET),
+                &DecodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
                 &hs256_validation(),
             )
             .expect("the token verifies");
@@ -157,7 +161,7 @@ fn decode_settles_the_provider_before_the_first_verification() {
         |token| {
             let claims = super::decode::<serde_json::Value>(
                 token,
-                &DecodingKey::from_secret(SECRET),
+                &DecodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
                 &hs256_validation(),
             )
             .expect("the token verifies");
@@ -177,7 +181,7 @@ fn sign_settles_the_provider_before_the_first_signature() {
             let holds = super::verify(
                 &signature,
                 MESSAGE,
-                &DecodingKey::from_secret(SECRET),
+                &DecodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
                 Algorithm::HS256,
             );
             assert_eq!(holds.ok(), Some(true));
@@ -195,14 +199,14 @@ fn verify_settles_the_provider_before_the_first_verification() {
             let holds = super::verify(
                 signature,
                 MESSAGE,
-                &DecodingKey::from_secret(SECRET),
+                &DecodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
                 Algorithm::HS256,
             );
             assert_eq!(holds.ok(), Some(true));
             let other = super::verify(
                 signature,
                 b"another message",
-                &DecodingKey::from_secret(SECRET),
+                &DecodingKey::from_secret(SECRET).expect("a non-empty HMAC key"),
                 Algorithm::HS256,
             );
             assert_eq!(other.ok(), Some(false));
@@ -269,7 +273,7 @@ fn verify_jwt_settles_the_provider_before_the_first_verification() {
                 token,
                 &jwks,
                 &config,
-                ALLOWED_ALGORITHMS,
+                &JwsPolicy::default(),
                 &axess_clock::testing::MockClock::at_reference(),
             )
             .expect("the token verifies");

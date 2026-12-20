@@ -4,6 +4,7 @@
 
 use super::super::AuthnService;
 use super::*;
+use crate::authn::RequestAudit;
 use crate::authn::event::{AuthEventStatus, AuthEventType, AuthFailureReason};
 use crate::authn::ids::{TenantId, UserId};
 use crate::authn::store::IdentityAuthnLog as _;
@@ -15,7 +16,6 @@ use crate::session::store::{MemorySessionRegistry, SessionRegistry};
 use crate::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_clock::testing::Shift;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 fn uid() -> UserId {
     axess_identity::testing::user("u-sec")
@@ -26,8 +26,8 @@ fn tid() -> TenantId {
 }
 
 fn session() -> AuthSession {
-    let inner = SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng));
-    AuthSession(SessionHandle(Arc::new(RwLock::new(inner))))
+    let inner = SessionInner::detached(Arc::new(axess_rng::SystemRng));
+    AuthSession::from_handle(SessionHandle::new(inner))
 }
 
 fn user(status: EntityState) -> User {
@@ -95,7 +95,7 @@ fn service(identity: MockIdentityStore) -> RequestAuthnService<MockIdentityStore
     AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(axess_clock::testing::MockClock::at_reference())
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 #[tokio::test]
@@ -203,7 +203,9 @@ async fn a_counter_lockout_is_concealed_on_begin_by_default() {
         });
     let observer = id.clone();
     for _ in 0..3 {
-        id.record_failed_attempt(&uid()).await.unwrap();
+        id.record_failed_attempt(&uid(), &crate::authn::types::LockoutPolicy::default())
+            .await
+            .unwrap();
     }
     assert_eq!(
         observer.failed_attempts_for("u-sec"),
@@ -228,7 +230,7 @@ async fn a_revealed_lockout_names_its_end() {
         .with_clock(axess_clock::testing::MockClock::at_reference())
         .with_lockout_revealed_on_begin()
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .begin_login("alice", "acme", &session())
         .await;
     assert!(
@@ -250,7 +252,7 @@ async fn a_revealed_lockout_does_not_reveal_an_administrative_suspension() {
         .with_clock(axess_clock::testing::MockClock::at_reference())
         .with_lockout_revealed_on_begin()
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .begin_login("alice", "acme", &session())
         .await;
     assert!(
@@ -272,7 +274,11 @@ async fn logout_ends_this_session_and_leaves_the_users_others() {
         )
         .await;
         registry
-            .register(&uid(), &s.session_key().await)
+            .register(
+                &uid(),
+                &s.session_key().await,
+                crate::Admission::immediate(),
+            )
             .await
             .unwrap();
     }
@@ -283,7 +289,7 @@ async fn logout_ends_this_session_and_leaves_the_users_others() {
     .with_clock(axess_clock::testing::MockClock::at_reference())
     .with_registry(registry.clone())
     .build()
-    .with_audit_context(AuditContext::default());
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let here_sid = here.session_key().await;
     let elsewhere_sid = elsewhere.session_key().await;
@@ -309,7 +315,11 @@ async fn logout_clears_the_session_even_when_the_audit_write_fails() {
     )
     .await;
     registry
-        .register(&uid(), &here.session_key().await)
+        .register(
+            &uid(),
+            &here.session_key().await,
+            crate::Admission::immediate(),
+        )
         .await
         .unwrap();
     let id = identity(EntityState::Active, EntityState::Active);
@@ -318,7 +328,7 @@ async fn logout_clears_the_session_even_when_the_audit_write_fails() {
         .with_clock(axess_clock::testing::MockClock::at_reference())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let before = here.session_key().await;
     let result = svc.logout(&here).await;
@@ -347,7 +357,10 @@ async fn rotate_session_moves_the_registry_entry_to_the_new_id() {
     )
     .await;
     let old = here.session_key().await;
-    registry.register(&uid(), &old).await.unwrap();
+    registry
+        .register(&uid(), &old, crate::Admission::immediate())
+        .await
+        .unwrap();
     let svc = AuthnService::builder(
         identity(EntityState::Active, EntityState::Active),
         MockFactorStore::new(),
@@ -355,7 +368,7 @@ async fn rotate_session_moves_the_registry_entry_to_the_new_id() {
     .with_clock(axess_clock::testing::MockClock::at_reference())
     .with_registry(registry.clone())
     .build()
-    .with_audit_context(AuditContext::default());
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     svc.rotate_session(&here).await.unwrap();
 

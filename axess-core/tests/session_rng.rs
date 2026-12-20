@@ -6,7 +6,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_core::authn::ids::testing as ids;
 use axess_core::session::id::{SessionId, SessionKey};
-use axess_core::session::{extractor::AuthSession, layer::SessionLayer, store::MemorySessionStore};
+use axess_core::session::{extractor::AuthSession, layer::Sessions, store::MemorySessionStore};
 use axess_core::testing::AuthSessionTestExt;
 use axess_core::testing::MockRng;
 use axum::{Router, body::Body, http::Request, routing::get};
@@ -25,22 +25,22 @@ async fn login(session: AuthSession) -> String {
 
 fn app(seed: u64) -> Router {
     let clock = common::test_clock();
-    Router::new()
-        .route("/whoami", get(whoami))
-        .route("/login", get(login))
-        .layer(
-            SessionLayer::new(
-                MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-                axess_core::testing::test_key(7),
-                axess_core::MemorySessionRegistry::new()
-                    .with_clock(std::sync::Arc::new(clock.clone()))
-                    .handle(),
-                std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
-            )
-            .with_clock(clock.clone())
-            .with_secure(false)
-            .with_rng(MockRng::new(seed)),
+    axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/whoami", get(whoami))
+            .route("/login", get(login)),
+        Sessions::new(
+            MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
+            axess_core::testing::test_signing_key(7),
+            axess_core::MemorySessionRegistry::new()
+                .with_clock(std::sync::Arc::new(clock.clone()))
+                .handle(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
+        .with_clock(clock.clone())
+        .with_secure(false)
+        .with_rng(MockRng::new(seed)),
+    )
 }
 
 async fn body(resp: axum::response::Response) -> String {

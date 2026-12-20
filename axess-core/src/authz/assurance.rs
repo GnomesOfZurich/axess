@@ -2,7 +2,7 @@
 //! the step-up a policy needs.
 //!
 //! [`AssuranceContext`] turns a session's record
-//! ([`AuthSession::assurance`](crate::session::extractor::AuthSession::assurance))
+//! ([`ReadOnlySession::assurance`](crate::session::extractor::ReadOnlySession::assurance))
 //! into the `context.assurance` attribute; [`ASSURANCE_SCHEMA_FRAGMENT`] is
 //! its schema, [`AssuranceContextProvider`] puts it in a `require_authz!`
 //! gate's context, and [`AuthzRefusal`] is the answer a gate gives when only
@@ -17,7 +17,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cedar_policy::{Context, EvalResult, RestrictedExpression};
 
-use super::context::RequestContextProvider;
+use super::context::{ContextRequest, RequestContextProvider};
 use super::error::AuthzError;
 use crate::authn::assurance::{CredentialBinding, FactorAssurance, StepUp};
 use crate::authn::factor::FactorKind;
@@ -313,9 +313,8 @@ pub(crate) fn replace_assurance(
 /// A [`RequestContextProvider`] that puts the session's assurance, as of the
 /// injected clock, in the context as `assurance`, and nothing else.
 ///
-/// Pass it to
-/// [`AuthzInstallation::new`](super::installation::AuthzInstallation::new)
-/// as the context provider of gates whose policies read only
+/// Pass it to [`AuthzGates::new`](super::gate::AuthzGates::new) as the
+/// context provider of gates whose policies read only
 /// `context.assurance`; a provider of
 /// your own that also emits other attributes adds
 /// [`AssuranceContext::to_expression`] beside them, or builds
@@ -334,12 +333,11 @@ impl AssuranceContextProvider {
 impl RequestContextProvider for AssuranceContextProvider {
     fn context_for<'a>(
         &'a self,
-        session: &'a crate::session::AuthSession,
-        _: &'a axum::http::request::Parts,
+        request: &'a ContextRequest<'_>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>
     {
         Box::pin(async move {
-            AssuranceContext::from_session(&session.assurance().await, self.clock.now())
+            AssuranceContext::from_session(&request.session().assurance().await, self.clock.now())
                 .to_context()
         })
     }

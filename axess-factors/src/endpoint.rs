@@ -1,5 +1,7 @@
 //! The rule an endpoint that receives credentials, or that a user is sent to,
 //! must meet: HTTPS, or plain HTTP to a loopback host for local development.
+//! Every client that sends credentials or sends a user to a remote endpoint
+//! holds it to this rule.
 
 /// Whether `url` is HTTPS, or HTTP to `localhost`, `127.0.0.1` or `[::1]`.
 ///

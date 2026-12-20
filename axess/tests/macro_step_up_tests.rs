@@ -8,10 +8,10 @@ use axess::testing::AuthSessionTestExt;
 use std::sync::Arc;
 
 use axess::authz::{
-    AssuranceContextProvider, AuthzInstallation, PolicyStore, RequestEntityProvider,
+    AssuranceContextProvider, AuthzGates, PolicyStore, RequestEntityProvider,
     merge_assurance_schema,
 };
-use axess::{MemorySessionStore, SessionLayer, require_authz};
+use axess::{MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked};
 use axess_core::authn::assurance::FactorAssurance;
 use axess_core::authn::factor::FactorKind;
 use axess_core::authz::AuthzError;
@@ -23,6 +23,27 @@ use axum::{
 };
 use cedar_policy::{Entities, EntityUid};
 use tower::ServiceExt;
+
+/// `routes` inside `sessions`, with CSRF opted out by name, served for a
+/// test.
+fn serve_session_only<St>(
+    routes: axum::Router<axess::Stacked<axess::SessionOnly>>,
+    sessions: axess::Sessions<St>,
+) -> axum::Router
+where
+    St: axess::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+{
+    let stack = axess::AuthStack::new((), axess::testing::test_edge());
+    let routes = stack
+        .session_without_csrf(routes)
+        .sessions(sessions, axess::SessionPrincipals::session())
+        .expect("the test's session settings stand");
+    stack
+        .edge(routes)
+        .serve()
+        .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)))
+}
 
 const RULE: &str = r#"
 @step_up("passkey")
@@ -72,7 +93,7 @@ struct NoEntities;
 impl RequestEntityProvider for NoEntities {
     fn entities_for<'a>(
         &'a self,
-        session: &'a axess::AuthSession,
+        session: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,
@@ -107,26 +128,19 @@ fn ago(seconds: i64) -> axess::Timestamp {
 fn app() -> Router {
     let clock = axess::testing::MockClock::at_reference();
     let store = Arc::new(PolicyStore::from_text(RULE, &schema()).expect("policies"));
-    // The rule reads `context.assurance`, so the installation is given the
+    // The rule reads `context.assurance`, so the gates are given the
     // provider that supplies it.
-    let installation = AuthzInstallation::new(
+    let gates = AuthzGates::new(
         store,
         Arc::new(NoEntities),
         Some(Arc::new(AssuranceContextProvider::new(Arc::new(
             clock.clone(),
         )))),
+        session_validator(&clock),
+        "App",
     )
     .expect("the provider is given");
-    Router::new()
-        .route(
-            "/payments/{id}/approve",
-            get(|| async { "approved" }).layer(require_authz!(
-                "App",
-                "ApprovePayment",
-                "Payment:{id}",
-                validator = session_validator(&clock)
-            )),
-        )
+    let routes: Router<Stacked<SessionOnly>> = Router::new()
         .route(
             "/login/passkey",
             post(|s: axess::AuthSession| {
@@ -153,18 +167,21 @@ fn app() -> Router {
             post(|s: axess::AuthSession| {
                 log_in(s, FactorAssurance::for_kind(FactorKind::Password, ago(10)))
             }),
+        );
+    let routes = axess::route_gate!(routes, "/payments/{id}/approve",
+        get(|| async { "approved" }) => require_authz!(gates, "ApprovePayment", "Payment:{id}"),
+    );
+    serve_session_only(
+        routes,
+        Sessions::without_registry_insecure(
+            MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
+            axess::testing::test_signing_key(42),
+            axess::session::UnrecordedSessionEnds::insecure(),
         )
-        .layer(installation)
-        .layer(
-            SessionLayer::without_registry_insecure(
-                MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-                axess::testing::test_key(42),
-                std::sync::Arc::new(axess::session::UnrecordedSessionEnds),
-            )
-            .with_clock(clock.clone())
-            .with_ttl(std::time::Duration::from_secs(3600))
-            .with_secure(false),
-        )
+        .with_clock(clock.clone())
+        .with_ttl(std::time::Duration::from_secs(3600))
+        .with_secure(false),
+    )
 }
 
 /// Log in through `login`, then approve; the status and the body.

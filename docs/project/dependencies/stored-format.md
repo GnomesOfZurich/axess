@@ -5,10 +5,9 @@
 Every session store (SQLite, PostgreSQL, MySQL, Valkey) writes a session as
 MessagePack, sealed with AES-256-GCM when the store holds a
 `SessionCrypto`: `SessionCodec::encode_bytes` serialises with
-`rmp_serde::to_vec_named` on every write, and has since 0.2.0, the first
-release that wrote MessagePack. A read accepts MessagePack and nothing
-else: `SessionCodec::decode_payload` reads the schema version first and
-decodes with `rmp_serde::from_slice`, in the shape this release writes. A
+`rmp_serde::to_vec_named` on every write. A read accepts MessagePack and
+nothing else: `SessionCodec::decode_payload` reads the schema version first and
+decodes with `rmp_serde::from_slice`, in the shape the library writes. A
 SQL store reads the binary column only. A row whose binary column is NULL
 fails with `SqlStoreError::Decode` and loads no session, whatever its text
 column holds; so does a row in any other encoding or shape. A row below the
@@ -24,12 +23,10 @@ plain text), and never how the session inside a blob is encoded.
 
 ## A session stored as JSON
 
-Before 0.2.0 a session could be stored as JSON. A JSON row, plain or
-sealed, whether the 0.1.x line or a hand-written tool wrote it, is
-refused: its load fails with `SqlStoreError::Decode` and its user signs in
-again. There is no conversion step. An operator who wants the rows gone
-deletes the session rows that do not load; a row that is never loaded
-expires with its TTL.
+A JSON row, plain or sealed, from the 0.1.x line or a hand-written tool,
+is refused: its load fails with `SqlStoreError::Decode` and its user signs
+in again. There is no conversion step. Delete the session rows that do not
+load, or let them expire with their TTL.
 
 ## rkyv
 

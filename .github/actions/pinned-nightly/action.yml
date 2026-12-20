@@ -3,9 +3,14 @@
 # for the job's later steps. The date is read from that file and written
 # nowhere else, so moving it is one line there.
 #
-# The later steps run with RUSTUP_TOOLCHAIN set to that nightly, which rustup
-# takes over rust-toolchain.toml (the stable pin a checkout builds with), so
+# The later steps run under a rustup directory override of the workspace to
+# that nightly, which rustup takes over rust-toolchain.toml (the stable
+# channel a checkout builds with) in the workspace and every directory below it, so
 # they call `cargo fuzz` and `cargo miri` with no `+toolchain` of their own.
+# The override is set with `rustup override set`, not by writing
+# RUSTUP_TOOLCHAIN to $GITHUB_ENV: a line an action writes to that file
+# becomes the environment of every later step, a way into code execution
+# that zizmor's github-env audit refuses.
 # scripts/check-workflow-pins.sh holds every nightly a workflow names to the
 # file's, and refuses an undated nightly in a workflow that runs on a push,
 # a pull request or a release.
@@ -38,4 +43,4 @@ runs:
       shell: bash
       env:
         CHANNEL: ${{ steps.pin.outputs.channel }}
-      run: echo "RUSTUP_TOOLCHAIN=$CHANNEL" >> "$GITHUB_ENV"
+      run: rustup override set "$CHANNEL"

@@ -307,6 +307,14 @@ async fn single_conditional_writes_keep_the_contract_when_calls_interleave() {
     consistency::two_claims_of_one_unowned_device_have_one_winner(interleaved_memory()).await;
 }
 
+/// Concurrent first sightings at the bound on `Unknown` devices settle back
+/// to it when every store call is a point where another sighting can run.
+#[tokio::test]
+async fn first_sightings_settle_back_to_the_bound_when_calls_interleave() {
+    consistency::concurrent_first_sightings_at_the_bound_settle_back_to_it(interleaved_memory())
+        .await;
+}
+
 /// The control for the bindings swap: a load followed by a save writes
 /// twice, and the contract says so.
 #[tokio::test]

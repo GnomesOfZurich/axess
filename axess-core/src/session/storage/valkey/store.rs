@@ -5,9 +5,9 @@
 
 use super::encryption::{encrypted_codec, encrypted_codec_with_rotation, plaintext_codec};
 use super::internal::{
-    COMPARE_DEL_SCRIPT, COMPARE_SET_SCRIPT, CYCLE_SCRIPT, DEFAULT_MAX_PAYLOAD_BYTES,
-    DEFAULT_PREFIX, FallbackNotice, KEYS_IN_TWO_SLOTS, RESEAL_SCRIPT, ScriptRoute,
-    ValkeyStoreError, ex_seconds, live_ex_seconds, script_route, script_unavailable,
+    COMPARE_DEL_SCRIPT, COMPARE_MOVE_SCRIPT, COMPARE_SET_SCRIPT, CYCLE_SCRIPT,
+    DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_PREFIX, FallbackNotice, KEYS_IN_TWO_SLOTS, RESEAL_SCRIPT,
+    ScriptRoute, ValkeyStoreError, ex_seconds, live_ex_seconds, script_route, script_unavailable,
     session_row_key,
 };
 use crate::session::{
@@ -16,7 +16,7 @@ use crate::session::{
     storage::session_codec::{Decoded, SessionCodec},
     store::{
         ConditionalUpdate, CycleOutcome, SessionStore,
-        cas::{CasRow, CasWrite, cas_by_revision, cycle_by_revision},
+        cas::{CAS_ATTEMPTS, CasRow, CasWrite, cas_by_revision, cycle_by_revision},
     },
 };
 use fred::bytes::Bytes;
@@ -178,7 +178,9 @@ impl ValkeySessionStore {
         Ok(self.codec.decode_bytes(key, bytes)?)
     }
 
-    /// Re-seal a blob that only the previous key opened. Best
+    /// Re-seal in the current form, under the current key, a blob the codec
+    /// marked for a re-seal: one that only the previous key opened, or one
+    /// sealed in the form the previous release wrote. Best
     /// effort and conditional on the key still holding the bytes that were
     /// read (so a save that landed meanwhile is kept); the key keeps its
     /// expiry. Without scripting the blob is re-sealed by its next save.
@@ -209,6 +211,65 @@ impl ValkeySessionStore {
 }
 
 impl ValkeySessionStore {
+    /// The rotation by revision of a stored session to another key in the
+    /// same slot: the old row is read, then compared, moved and removed in
+    /// one script, [`CAS_ATTEMPTS`] times at most. A row under another
+    /// revision is [`CycleOutcome::Conflict`]; no row is
+    /// [`CycleOutcome::SessionGone`] under `require_old`, and otherwise the
+    /// new row is written by the cycle script, which removes any remnant of
+    /// the old one in the same step.
+    async fn move_by_revision(
+        &self,
+        old: &SessionKey,
+        new: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+        require_old: bool,
+        expected_revision: u64,
+    ) -> Result<CycleOutcome, ValkeyStoreError> {
+        let bytes = self.encode(new, data)?;
+        for _ in 0..CAS_ATTEMPTS {
+            let step = match CasRow::read(self, old).await? {
+                None => CasWrite::Gone,
+                Some((revision, _)) if revision != expected_revision => {
+                    return Ok(CycleOutcome::Conflict);
+                }
+                Some((_, seen)) => {
+                    let moved: i64 = self
+                        .client
+                        .eval(
+                            COMPARE_MOVE_SCRIPT,
+                            vec![
+                                session_row_key(&self.prefix, old),
+                                session_row_key(&self.prefix, new),
+                            ],
+                            vec![
+                                Value::Bytes(Bytes::from(seen)),
+                                Value::Bytes(Bytes::from(bytes.clone())),
+                                Value::Integer(live_ex_seconds(ttl)),
+                            ],
+                        )
+                        .await?;
+                    script_outcome(moved)
+                }
+            };
+            match step {
+                CasWrite::Done => {
+                    debug!(
+                        old_session_id = %old.prefix(),
+                        new_session_id = %new.prefix(),
+                        "session cycled in valkey by revision, in one script"
+                    );
+                    return Ok(CycleOutcome::Rotated);
+                }
+                CasWrite::Missed => {}
+                CasWrite::Gone if require_old => return Ok(CycleOutcome::SessionGone),
+                CasWrite::Gone => return self.cycle(old, new, data, ttl, false).await,
+            }
+        }
+        Ok(CycleOutcome::Conflict)
+    }
+
     /// The rotation where the cycle script cannot run (scripting disabled, or
     /// the two keys in different cluster slots). The old key is deleted first
     /// because its count decides whether the session was live, then the new
@@ -416,6 +477,12 @@ impl SessionStore for ValkeySessionStore {
         Ok(CycleOutcome::Rotated)
     }
 
+    /// Where the two keys share a slot (a single node, or a cluster under a
+    /// hash-tag prefix) the old row is compared, the new one written and the
+    /// old one removed in one script, so no moment holds neither row; on a
+    /// cluster whose two keys lie in different slots, the rotation is a
+    /// one-key compare-and-delete followed by the write. A rotation to the
+    /// same key, or one whose TTL is zero, takes the shared form.
     async fn cycle_if_revision(
         &self,
         old: &SessionKey,
@@ -425,14 +492,21 @@ impl SessionStore for ValkeySessionStore {
         require_old: bool,
         expected_revision: u64,
     ) -> Result<CycleOutcome, Self::Error> {
-        cycle_by_revision(self, old, new, data, ttl, require_old, expected_revision).await
+        let (old_row, new_row) = (
+            session_row_key(&self.prefix, old),
+            session_row_key(&self.prefix, new),
+        );
+        let one_slot =
+            script_route(self.client.is_clustered(), [&old_row, &new_row]) == ScriptRoute::Script;
+        if !one_slot || old == new || ex_seconds(ttl).is_none() {
+            return cycle_by_revision(self, old, new, data, ttl, require_old, expected_revision)
+                .await;
+        }
+        self.move_by_revision(old, new, data, ttl, require_old, expected_revision)
+            .await
     }
 
-    /// Valkey/Redis evicts expired keys natively (active +
-    /// passive expiry, see Redis docs §EXPIRE). There is nothing for
-    /// the application to sweep; the server already does it. This
-    /// returns `Ok(0)` deliberately, not as the "unsupported" sentinel
-    /// the trait once defaulted to.
+    /// Returns `Ok(0)`: Valkey and Redis evict expired keys themselves.
     async fn prune_expired(&self) -> Result<u64, Self::Error> {
         Ok(0)
     }

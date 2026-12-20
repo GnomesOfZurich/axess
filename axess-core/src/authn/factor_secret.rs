@@ -8,7 +8,29 @@
 //!
 //! The cipher is built from 32-byte keys the application supplies, with an
 //! optional previous key for rotation (the same shape as
-//! [`SessionCrypto`](crate::session::SessionCrypto)), and handed to the
+#![cfg_attr(
+    any(
+        feature = "sqlite",
+        feature = "sqlite-unbundled",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "valkey",
+        feature = "delegated-stored-encrypted"
+    ),
+    doc = "[`SessionCrypto`](crate::session::SessionCrypto)),"
+)]
+#![cfg_attr(
+    not(any(
+        feature = "sqlite",
+        feature = "sqlite-unbundled",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "valkey",
+        feature = "delegated-stored-encrypted"
+    )),
+    doc = "`SessionCrypto`),"
+)]
+//! and handed to the
 //! service with
 //! [`with_factor_secret_cipher`](crate::authn::service::AuthnServiceBuilder::with_factor_secret_cipher).
 //! The service then opens a sealed secret to verify a code and keeps it
@@ -28,7 +50,14 @@
 //! A tenant OAuth credential sealed by 0.15 to 0.19 is bound to its issuer and
 //! client id only. The directory moves every such credential to the current
 //! binding when it starts
-//! ([`StoredTenantOAuthProviders::started`](crate::federation::oauth_tenant::StoredTenantOAuthProviders::started)),
+#![cfg_attr(
+    feature = "oauth",
+    doc = "([`StoredTenantOAuthProviders::started`](crate::federation::oauth_tenant::StoredTenantOAuthProviders::started)),"
+)]
+#![cfg_attr(
+    not(feature = "oauth"),
+    doc = "(`StoredTenantOAuthProviders::started`),"
+)]
 //! and at use the policy given to
 //! [`with_earlier_tenant_binding`](FactorSecretCipher::with_earlier_tenant_binding)
 //! decides: the default, [`Reject`](LegacyBlobs::Reject), refuses one;
@@ -327,7 +356,11 @@ impl FactorSecretCipher {
     ///
     /// The default is [`LegacyBlobs::Reject`]: such a credential is refused
     /// as [`FactorSecretError::Open`] at use.
-    /// [`StoredTenantOAuthProviders::started`](crate::federation::oauth_tenant::StoredTenantOAuthProviders::started)
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "[`StoredTenantOAuthProviders::started`](crate::federation::oauth_tenant::StoredTenantOAuthProviders::started)"
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "`StoredTenantOAuthProviders::started`")]
     /// moves every stored one to the current binding when the directory
     /// starts, reading the earlier binding whatever this policy says, so
     /// after the pass none is left to refuse. [`LegacyBlobs::Accept`] is the

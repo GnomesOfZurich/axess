@@ -303,7 +303,7 @@ fn a_sealed_row_does_not_open_under_another_device_id() {
     let s = offline_store();
     let a = device(DeviceTrustLevel::Trusted, t0());
     let sealed = s.encode_row(&a).unwrap();
-    assert!(sealed.starts_with(b"AXR\x82"));
+    assert!(sealed.starts_with(b"AXR\xc2"));
     let (tenant, id) = (a.tenant_id.to_string(), a.id.to_string());
     assert_eq!(s.decode_row(&tenant, &id, &sealed).unwrap(), a);
     assert!(s.decode_row(&tenant, "dev-2", &sealed).is_err());
@@ -322,12 +322,12 @@ fn a_legacy_row_reads_and_is_resealed_bound() {
         .unwrap()
         .encrypt_unbound(&rmp_serde::to_vec_named(&a).unwrap())
         .unwrap();
-    assert!(!legacy.starts_with(b"AXR\x82"));
+    assert!(!legacy.starts_with(b"AXR\xc2"));
     let (tenant, id) = (a.tenant_id.to_string(), a.id.to_string());
     let read = s.decode_row(&tenant, &id, &legacy).unwrap();
     assert_eq!(read, a);
     let resealed = s.encode_row(&read).unwrap();
-    assert!(resealed.starts_with(b"AXR\x82"));
+    assert!(resealed.starts_with(b"AXR\xc2"));
     assert!(s.decode_row(&tenant, "dev-2", &resealed).is_err());
 }
 
@@ -344,7 +344,7 @@ fn a_row_of_the_previous_sealed_format_reads_and_is_resealed() {
         .crypto
         .as_ref()
         .unwrap()
-        .encrypt_with_aad(
+        .seal_as_earlier_release(
             &BoundFormat::DEVICE_ROW_V1.aad(&device_row_id_v1(&tenant, &id)),
             &rmp_serde::to_vec_named(&a).unwrap(),
         )
@@ -354,7 +354,7 @@ fn a_row_of_the_previous_sealed_format_reads_and_is_resealed() {
 
     assert_eq!(s.decode_row(&tenant, &id, &old).unwrap(), a);
     assert!(s.decode_row(&tenant, "dev-2", &old).is_err());
-    assert!(s.encode_row(&a).unwrap().starts_with(b"AXR\x82"));
+    assert!(s.encode_row(&a).unwrap().starts_with(b"AXR\xc2"));
 
     // Under the default policy (and under Reject) the 0.11.0 format is
     // refused too, ambiguous zero-joined ids and all.

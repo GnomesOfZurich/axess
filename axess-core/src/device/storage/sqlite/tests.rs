@@ -28,6 +28,12 @@ pub(super) async fn fresh_store() -> SqliteDeviceStore {
     store
 }
 
+/// The health check answers `Healthy` from an open database.
+#[tokio::test]
+async fn an_open_database_is_healthy() {
+    assert_eq!(fresh_store().await.check().await, HealthStatus::Healthy);
+}
+
 fn ids() -> (TenantId, UserId, DeviceId) {
     (
         crate::authn::ids::testing::tenant("tenant-1"),

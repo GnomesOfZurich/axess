@@ -35,7 +35,6 @@ async fn compromise_of_one_family_ends_the_devices_other_families() {
                     user_id: &user,
                     tenant_id: &tenant,
                     device_info: None,
-                    family_id: None,
                     device_id: Some(device_id),
                 },
                 &config,

@@ -7,10 +7,10 @@ members = [
     "axess-events",
     "axess-factors",
     "axess-identity",
-    "axess-macros",
     "axess-rng",
     "axess-strings",
     "axess-testing",
+    "checks/validation-no-dev-deps",
     "examples/*",
 ]
 # `default-members` is what `cargo test`, `cargo build`, `cargo clippy` etc.
@@ -25,7 +25,6 @@ default-members = [
     "axess-events",
     "axess-factors",
     "axess-identity",
-    "axess-macros",
     "axess-rng",
     "axess-strings",
     "axess-testing",
@@ -37,10 +36,9 @@ resolver = "3"
 # Per-crate fields (`name`, `description`, `keywords`, `categories`, `exclude`)
 # stay local because they genuinely differ.
 [workspace.package]
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 rust-version = "1.95.0"
-authors = ["Gnomes"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GnomesOfZurich/axess"
 # `documentation` is per-crate (each crate gets its own docs.rs landing page,
@@ -52,14 +50,12 @@ repository = "https://github.com/GnomesOfZurich/axess"
 # Every member crate that takes a direct dep on one of these uses
 # `workspace = true` so the version stays consistent across the
 # workspace (axess-core's session fingerprint HMAC matches axess-factors'
-# HOTP HMAC, etc.). Transitive duplicate-majors pulled in by upstreams,
-# such as `openidconnect` 4.1 and `oauth2` 5 on `sha2 v0.10`, `hmac v0.12`,
-# `rand v0.8`, `base64 v0.22` and `thiserror v1`,
-# `webauthn-rs v0.6.2` on `argon2 v0.5`, `base64 v0.21`, `thiserror v1`
-# and the `p256 v0.14` / `rsa v0.10.0-rc` cohort, are out of our
-# control and accepted until the respective upstreams bump; the
-# `skip-tree` list in `deny.toml` gives each root's reason (the
-# backends themselves are in docs/production/security-posture.md).
+# HOTP HMAC, etc.). Duplicate versions that upstream crates hold are
+# accepted until those crates move, and `deny.toml`'s `[bans]` is the one
+# list of them: an exact `skip` names each duplicate with the crate that
+# holds it, and each `skip-tree` root's comment names the duplicates its
+# tree hides. `cargo deny check bans` refuses every duplicate that neither
+# names (the backends themselves are in docs/production/security-posture.md).
 # `x509-parser` has two consumers: axess-core (features `mtls` and
 # `spire`) and axess-factors (feature `mtls`).
 [workspace.dependencies]
@@ -72,28 +68,30 @@ repository = "https://github.com/GnomesOfZurich/axess"
 # uses is not kept: cargo warns on an unused workspace dependency.
 #
 # `default-features = false` on axess-core / axess-identity / axess-strings
-# is REQUIRED because at least one member (axess-macros, axess-events) opts
-# out of defaults: Cargo refuses a member-side `default-features = false`
+# is REQUIRED because members opt out of defaults (axess-events out of
+# axess-identity's and axess-strings', the facade out of axess-core's `authz`
+# and `device`): Cargo refuses a member-side `default-features = false`
 # override unless the workspace entry has it too. Members that want the
 # defaults restate them via `features = [...]`. The other entries leave
 # defaults enabled so the common case stays terse.
-axess-cache    = { path = "axess-cache",    version = "=0.20.0" }
-axess-clock    = { path = "axess-clock",    version = "=0.20.0" }
-axess-core     = { path = "axess-core",     version = "=0.20.0", default-features = false }
-axess-factors  = { path = "axess-factors",  version = "=0.20.0" }
-axess-identity = { path = "axess-identity", version = "=0.20.0", default-features = false }
-axess-macros   = { path = "axess-macros",   version = "=0.20.0" }
-axess-rng      = { path = "axess-rng",      version = "=0.20.0" }
-axess-strings  = { path = "axess-strings",  version = "=0.20.0", default-features = false }
-axess-testing  = { path = "axess-testing",  version = "=0.20.0" }
+axess-cache    = { path = "axess-cache",    version = "=0.21.0" }
+axess-clock    = { path = "axess-clock",    version = "=0.21.0" }
+axess-core     = { path = "axess-core",     version = "=0.21.0", default-features = false }
+axess-factors  = { path = "axess-factors",  version = "=0.21.0" }
+axess-identity = { path = "axess-identity", version = "=0.21.0", default-features = false }
+axess-rng      = { path = "axess-rng",      version = "=0.21.0" }
+axess-strings  = { path = "axess-strings",  version = "=0.21.0", default-features = false }
+axess-testing  = { path = "axess-testing",  version = "=0.21.0" }
 
 # RustCrypto family + x509-parser; see preamble above.
-# `zeroize` on the cipher and the hashes: a cipher's key schedule holds the
-# key, and the hash states an HMAC is built from hold what stands in for it.
-# With the feature each wipes itself when it is dropped, as an HMAC's
-# buffered block and output do (`hmac` has no state of its own to wipe).
+# `zeroize` on the cipher, the hashes and the MAC: a cipher's key schedule
+# holds the key, and the hash states an HMAC is built from hold what stands
+# in for it. With the feature each wipes itself when it is dropped, as an
+# HMAC's buffered block and output do. `hmac` has no state of its own to
+# wipe; its `zeroize` turns on digest's, which wipes those, and is named here
+# so an HMAC kept keyed for reuse is wiped whatever else the build enables.
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
-hmac = "0.13.0"
+hmac = { version = "0.13.0", features = ["zeroize"] }
 sha1 = { version = "0.11.0", features = ["zeroize"] }
 sha2 = { version = "0.11.1", features = ["zeroize"] }
 x509-parser = "0.18.1"
@@ -120,20 +118,19 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # (`scripts/check-clock-usage.sh`), reads it from the standard library.
 chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
 # Benchmark-only in this workspace (axess-strings compares ShortString
-# against it). Pinned to the version nomos uses so the comparison is
-# against the code the org actually links, not a nearby release.
+# against it). Pinned so the comparison is against one fixed release.
 compact_str = "0.10.0"
 criterion = "0.8.2"
 getrandom = "0.4.3"
 proptest = "1.12.0"
 rkyv = { version = "0.8.18", default-features = false, features = ["alloc", "bytecheck", "uuid-1"] }
-serde_json = { version = "1.0.154", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 subtle = "2.6.1"
 thiserror = { version = "2.0.21", default-features = false }
 tokio = { version = "1.54.1", default-features = false }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
-url = "2.5.8"
+url = "2.5.9"
 uuid = { version = "1.29.0", default-features = false }
 zeroize = { version = "1.9.1", features = ["zeroize_derive"] }
 

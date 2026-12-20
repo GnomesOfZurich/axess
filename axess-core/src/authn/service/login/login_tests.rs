@@ -10,6 +10,7 @@
 //! integration tests under `tests/` and `factor_pipeline/tests/`.
 use super::super::AuthnService;
 use super::*;
+use crate::authn::RequestAudit;
 use crate::authn::ids::{TenantId, UserId};
 use crate::authn::types::{EntityState, LockoutPolicy, Tenant, User};
 use crate::authn::{AuditContext, RequestAuthnService};
@@ -18,7 +19,6 @@ use crate::session::layer::{SessionHandle, SessionInner};
 use crate::session::store::MemorySessionRegistry;
 use crate::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 fn fixture_user_id() -> UserId {
     axess_identity::testing::user("u-login")
@@ -29,8 +29,8 @@ fn fixture_tenant_id() -> TenantId {
 }
 
 fn make_session() -> AuthSession {
-    let inner = SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng));
-    AuthSession(SessionHandle(Arc::new(RwLock::new(inner))))
+    let inner = SessionInner::detached(Arc::new(axess_rng::SystemRng));
+    AuthSession::from_handle(SessionHandle::new(inner))
 }
 
 async fn authenticated_session() -> AuthSession {
@@ -80,7 +80,7 @@ fn build_service_with_identity(
 ) -> RequestAuthnService<MockIdentityStore, MockFactorStore> {
     build_service_builder(identity)
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 /// The builder form, for tests that configure before building.
@@ -117,7 +117,7 @@ async fn check_session_registry_rejection_returns_false() {
     let service = build_service_builder(MockIdentityStore::new())
         .with_registry(MemorySessionRegistry::new())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = authenticated_session().await;
     assert!(
         !service.check_session(&session).await,
@@ -131,14 +131,19 @@ async fn check_session_registry_acceptance_returns_true() {
     let registry = MemorySessionRegistry::new();
     let session = authenticated_session().await;
     let sid = session.session_key().await;
-    crate::session::store::SessionRegistry::register(&registry, &fixture_user_id(), &sid)
-        .await
-        .unwrap();
+    crate::session::store::SessionRegistry::register(
+        &registry,
+        &fixture_user_id(),
+        &sid,
+        crate::Admission::immediate(),
+    )
+    .await
+    .unwrap();
 
     let service = build_service_builder(MockIdentityStore::new())
         .with_registry(registry)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert!(service.check_session(&session).await);
 }
 
@@ -165,13 +170,16 @@ async fn logout_invalidates_user_in_registry() {
     let registry = MemorySessionRegistry::new();
     let session = authenticated_session().await;
     let sid = session.session_key().await;
-    registry.register(&fixture_user_id(), &sid).await.unwrap();
+    registry
+        .register(&fixture_user_id(), &sid, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert!(registry.is_valid(&fixture_user_id(), &sid).await.unwrap());
 
     let service = build_service_builder(identity)
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     service.logout(&session).await.expect("logout must succeed");
 
     assert!(

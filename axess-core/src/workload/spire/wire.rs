@@ -8,7 +8,7 @@
 //! sliced, and nothing is allocated from a length the peer chose.
 
 use axum::body::Bytes;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// The most bytes a varint occupies: ten groups of seven bits cover 64.
 const MAX_VARINT_BYTES: usize = 10;
@@ -182,12 +182,21 @@ pub(crate) fn frame(message: &[u8]) -> Bytes {
 /// longer than the limit before any of its body is kept.
 ///
 /// A message may carry a private key or a bearer token, so the decoder wipes
-/// what it held of one: its buffer is wiped when it is replaced and when the
-/// decoder is dropped, and a message is handed out in memory that wipes
-/// itself. The chunks the HTTP/2 layer delivered are that layer's and are
-/// not within reach.
+/// what it held of one: the bytes of a frame it has handed out are wiped in
+/// place, a buffer it replaces is wiped, and so is its buffer when the
+/// decoder is dropped. A message is handed out in memory that wipes itself.
+/// The chunks the HTTP/2 layer delivered are that layer's and are not within
+/// reach.
+///
+/// The frames are read from one buffer at an offset, so a chunk holding many
+/// frames is not copied again for each. The unread bytes move to the front
+/// once the offset passes half the buffer, which keeps the copying linear in
+/// what arrives.
 pub(crate) struct FrameDecoder {
     buffer: Zeroizing<Vec<u8>>,
+    /// Where the unread bytes of `buffer` start. Every byte before it has
+    /// been handed out and is zero.
+    read: usize,
     max_message_bytes: usize,
 }
 
@@ -196,6 +205,7 @@ impl FrameDecoder {
     pub(crate) fn new(max_message_bytes: usize) -> Self {
         Self {
             buffer: Zeroizing::new(Vec::new()),
+            read: 0,
             max_message_bytes,
         }
     }
@@ -205,23 +215,28 @@ impl FrameDecoder {
         let needed = self.buffer.len().saturating_add(chunk.len());
         if needed > self.buffer.capacity() {
             // A `Vec` that grows in place frees its old bytes as they are.
-            // Growing into a new buffer lets the old one be wiped.
+            // Growing into a new buffer lets the old one be wiped; only the
+            // unread bytes move.
+            let unread = &self.buffer[self.read..];
+            let needed = unread.len().saturating_add(chunk.len());
             let room = needed.max(self.buffer.capacity().saturating_mul(2));
             let mut grown = Zeroizing::new(Vec::with_capacity(room));
-            grown.extend_from_slice(&self.buffer);
+            grown.extend_from_slice(unread);
             self.buffer = grown;
+            self.read = 0;
         }
         self.buffer.extend_from_slice(chunk);
     }
 
     /// Whether no partial frame is waiting for more bytes.
     pub(crate) fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
+        self.read == self.buffer.len()
     }
 
     /// The next whole message, `None` when more bytes are needed.
     pub(crate) fn next_message(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>, WireError> {
-        let Some((prefix, body)) = self.buffer.split_first_chunk::<FRAME_PREFIX_BYTES>() else {
+        let unread = &self.buffer[self.read..];
+        let Some((prefix, body)) = unread.split_first_chunk::<FRAME_PREFIX_BYTES>() else {
             return Ok(None);
         };
         match prefix[0] {
@@ -240,12 +255,40 @@ impl FrameDecoder {
             return Ok(None);
         }
         let message = Zeroizing::new(body[..len].to_vec());
-        // What follows the frame moves to a buffer of its own, and the one
-        // that held the message is wiped as it is dropped.
-        let rest = Zeroizing::new(body[len..].to_vec());
-        self.buffer = rest;
+        // The frame's bytes are wiped where they lie, and reading moves on.
+        let end = self.read + FRAME_PREFIX_BYTES + len;
+        self.buffer[self.read..end].zeroize();
+        self.read = end;
+        self.compact();
         Ok(Some(message))
     }
+
+    /// Move the unread bytes to the front once the offset has passed half
+    /// the buffer, wiping the tail they leave. All of it read: the buffer is
+    /// emptied, its zeroed bytes kept for what comes next.
+    fn compact(&mut self) {
+        let len = self.buffer.len();
+        if self.read == len {
+            self.buffer.clear();
+            self.read = 0;
+            return;
+        }
+        if self.read <= len / 2 {
+            return;
+        }
+        let unread = move_to_front(&mut self.buffer, self.read);
+        self.buffer.truncate(unread);
+        self.read = 0;
+    }
+}
+
+/// Move the bytes of `buffer` from `read` on to its front, and wipe the
+/// tail they leave, which the caller then cuts off. How many bytes moved.
+fn move_to_front(buffer: &mut [u8], read: usize) -> usize {
+    let unread = buffer.len() - read;
+    buffer.copy_within(read.., 0);
+    buffer[unread..].zeroize();
+    unread
 }
 
 #[cfg(test)]

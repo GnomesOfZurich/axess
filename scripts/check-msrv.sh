@@ -3,9 +3,9 @@
 #
 # `rust-version` in the workspace Cargo.toml is a promise to adopters: depend
 # on axess with that compiler and it will work. Nothing enforces it locally.
-# The development toolchain is pinned well above it (rust-toolchain.toml), so
-# a call to anything stabilised after the MSRV compiles cleanly here and breaks
-# only for the adopter who took the promise at face value.
+# The development toolchain is the stable channel (rust-toolchain.toml), well
+# above it, so a call to anything stabilised after the MSRV compiles cleanly
+# here and breaks only for the adopter who took the promise at face value.
 #
 # Mirrors the `msrv` job in .github/workflows/ci.yml, which is the
 # specification: build the workspace with all features, then run the lib tests.
@@ -29,6 +29,10 @@ if [ -z "$MSRV" ]; then
 fi
 
 echo "Declared MSRV: ${MSRV}"
+# The compiler the results come from, at their head: rust-toolchain.toml
+# names the stable channel, which moves, so a failure that a new release
+# causes reads as one.
+echo "Development toolchain: $(rustc --version 2>&1); $(cargo --version 2>&1)"
 
 # The workspace root must be the only place the floor is written. A member
 # (an example, the fuzz crate) that writes its own `rust-version` holds the
@@ -60,23 +64,23 @@ if ! grep -q -- "^${MSRV}-" <<<"$(rustup toolchain list)"; then
   exit 1
 fi
 
-# Every source Cargo.lock names is fetched by the pinned toolchain's cargo
-# first, `--locked` so nothing is resolved anew: the cargo of the MSRV then
-# builds from what is on disk and downloads and unpacks nothing itself, so
-# what it builds is what the pinned cargo fetched under the registry rules
-# of .cargo/config.toml.
-echo "Fetching Cargo.lock's sources with the pinned toolchain: $(cargo --version)"
+# Every source Cargo.lock names is fetched by the development toolchain's
+# cargo first, `--locked` so nothing is resolved anew: the cargo of the MSRV
+# then builds from what is on disk and downloads and unpacks nothing itself,
+# so what it builds is what the development cargo fetched under the registry
+# rules of .cargo/config.toml.
+echo "Fetching Cargo.lock's sources with the development toolchain: $(cargo --version)"
 if ! cargo fetch --locked; then
-  echo "ERROR: cargo fetch --locked failed with the pinned toolchain, so the" >&2
+  echo "ERROR: cargo fetch --locked failed with the development toolchain, so the" >&2
   echo "       MSRV build would fetch with the MSRV's cargo instead." >&2
   exit 1
 fi
 
-# `rust-toolchain.toml` pins the development compiler. rustup takes that file
-# over its default toolchain and takes RUSTUP_TOOLCHAIN over the file, so the
-# variable is what selects the MSRV here; in CI the msrv job's toolchain step
-# installs that release and this line selects it the same way.
-# Confirm the override actually took effect, if the pin won instead, every
+# `rust-toolchain.toml` names the development channel, stable. rustup takes
+# that file over its default toolchain and takes RUSTUP_TOOLCHAIN over the
+# file, so the variable is what selects the MSRV here; in CI the msrv job's
+# toolchain step installs that release and this line selects it the same way.
+# Confirm the override actually took effect: if the file won instead, every
 # command below would test the wrong compiler and still pass.
 export RUSTUP_TOOLCHAIN="$MSRV"
 ACTUAL="$(rustc --version | awk '{print $2}')"
@@ -87,8 +91,8 @@ if [ "$ACTUAL" != "$MSRV" ]; then
 fi
 echo "Building with rustc ${ACTUAL}"
 
-# Its own target dir: MSRV artifacts share no fingerprints with the pinned
-# toolchain's, so pointing both at one directory makes each run rebuild the
+# Its own target dir: MSRV artifacts share no fingerprints with the
+# development toolchain's, so pointing both at one directory makes each run rebuild the
 # other's work.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$AXESS_DIR/target}/msrv"
 

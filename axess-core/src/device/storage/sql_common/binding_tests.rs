@@ -103,7 +103,7 @@ fn a_blob_of_the_previous_format_decodes_and_is_replaced_on_encode() {
     use crate::session::crypto::{BoundFormat, device_row_id_v1};
     let crypto = SessionCrypto::new(crate::testing::test_key(6));
     let body = crypto
-        .encrypt_with_aad(
+        .seal_as_earlier_release(
             &BoundFormat::DEVICE_BINDINGS_V1.aad(&device_row_id_v1("t1", "d")),
             &rmp_serde::to_vec_named(&bindings()).unwrap(),
         )
@@ -124,7 +124,7 @@ fn a_blob_of_the_previous_format_decodes_and_is_replaced_on_encode() {
     let current = BASE64
         .decode(codec().encode("t1", "d", &bindings()).unwrap())
         .unwrap();
-    assert!(current.starts_with(b"AXD\x82"));
+    assert!(current.starts_with(b"AXD\xc2"));
 }
 
 /// Ids that differ only in where a zero byte falls do not share a blob.
@@ -150,7 +150,7 @@ fn rejecting_legacy_blobs_refuses_an_unmarked_bindings_blob() {
     assert!(strict.decode("t1", "d", &legacy).is_err());
     // The 0.11.0 marked format is refused as well, not only the unmarked one.
     let body = SessionCrypto::new(crate::testing::test_key(6))
-        .encrypt_with_aad(
+        .seal_as_earlier_release(
             &BoundFormat::DEVICE_BINDINGS_V1.aad(&device_row_id_v1("t1", "d")),
             &rmp_serde::to_vec_named(&bindings()).unwrap(),
         )
@@ -179,7 +179,7 @@ fn a_previous_format_blob_under_an_ambiguous_row_id_is_not_resealed_by_a_read() 
     let crypto = SessionCrypto::new(crate::testing::test_key(6));
     let stored_under = |tenant: &str, device: &str| {
         let body = crypto
-            .encrypt_with_aad(
+            .seal_as_earlier_release(
                 &BoundFormat::DEVICE_BINDINGS_V1.aad(&device_row_id_v1(tenant, device)),
                 &rmp_serde::to_vec_named(&bindings()).unwrap(),
             )

@@ -23,6 +23,7 @@ use totp_code::generate_totp_code;
 
 use axess_clock::Clock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::{
     authn::{
         event::AuthEventType,
@@ -62,7 +63,7 @@ async fn password_only_login_flow() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let outcome = service
@@ -103,7 +104,7 @@ async fn password_totp_login_flow() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let outcome = service
@@ -148,7 +149,7 @@ async fn wrong_password_returns_invalid_credential() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -171,7 +172,7 @@ async fn user_not_found_returns_invalid_credentials() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let outcome = service
@@ -208,7 +209,7 @@ async fn lockout_after_max_attempts() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     for i in 0..3 {
         let session = test_session();
@@ -260,7 +261,7 @@ async fn lockout_counter_accumulates_across_begin_login_cycles() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     // Cycle 1: password OK, 2 wrong TOTP.
     let s1 = test_session();
@@ -334,7 +335,7 @@ async fn totp_replay_rejected() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     // First login succeeds.
     let s1 = test_session();
@@ -405,7 +406,7 @@ async fn hotp_counter_advances_and_old_rejected() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let code_0 = generate_hotp_code(secret, 0);
 
     // Login with counter=0 code.
@@ -461,7 +462,7 @@ async fn session_regenerate_flag_set_on_authentication() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -503,7 +504,7 @@ async fn forced_logout_via_registry() {
         .with_registry(registry.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -558,7 +559,7 @@ async fn email_otp_prepare_and_verify() {
         .with_rng(rng)
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -608,7 +609,7 @@ async fn email_otp_cooldown_returns_already_sent() {
         .with_rng(MockRng::new(42))
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -660,7 +661,7 @@ async fn email_otp_expired_code_rejected() {
         .with_rng(MockRng::new(42))
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -701,7 +702,7 @@ async fn scope_fallback_to_system() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -749,7 +750,7 @@ async fn audit_events_recorded_on_login() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -817,7 +818,7 @@ fn recovery_world(
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (service, clock, shown, secret)
 }
 
@@ -934,7 +935,7 @@ async fn a_replay_that_loses_the_write_race_is_audited_and_counted() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     service
@@ -1016,7 +1017,7 @@ async fn a_replay_that_loses_the_write_race_is_not_counted_as_a_success() {
         )
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     service
         .begin_login("bob", "default", &session)

@@ -77,6 +77,7 @@ fn begin_grant_draws_verifier_then_state_from_the_injected_rng() {
 
 #[tokio::test]
 async fn complete_grant_at_measures_expiry_from_the_supplied_instant() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/token"))
@@ -103,6 +104,7 @@ async fn complete_grant_at_measures_expiry_from_the_supplied_instant() {
 
 #[tokio::test]
 async fn complete_grant_rejects_a_state_of_the_same_length_and_a_prefix() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let provider = provider("https://idp.example");
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
     let http = grant_client(|settings| settings).expect("client");

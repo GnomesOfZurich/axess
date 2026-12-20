@@ -83,7 +83,9 @@ async fn valkey_handlers_end_the_session_another_instance_logged_in() {
     let sweep = crate::testing::valkey_sweep::on_node("handlers");
     let prefix = sweep.prefix().to_owned();
     let client = valkey().await;
-    let store = ValkeySidStore::new(client.clone()).with_prefix(prefix.clone());
+    let store = ValkeySidStore::new(client.clone())
+        .with_prefix(prefix.clone())
+        .expect("a prefix with a tag");
     let log = ValkeyReplayLog::new(client).with_prefix(prefix);
     let registry = MemorySessionRegistry::new();
     let (m1, m2) = (
@@ -96,7 +98,10 @@ async fn valkey_handlers_end_the_session_another_instance_logged_in() {
     // The login, as the login path records it on the first instance.
     let user = axess_identity::testing::user("alice");
     let session = SessionKey::of(&SessionId::new(&MockRng::new(51)));
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     store
         .register_subject_session(ISS, "idp-sub", None, user, session)
         .await
@@ -157,7 +162,9 @@ async fn valkey_handlers_a_subject_record_of_the_earlier_release_is_not_read() {
     let sweep = crate::testing::valkey_sweep::on_node("handlers_earlier");
     let prefix = sweep.prefix().to_owned();
     let client = valkey().await;
-    let store = ValkeySidStore::new(client.clone()).with_prefix(prefix.clone());
+    let store = ValkeySidStore::new(client.clone())
+        .with_prefix(prefix.clone())
+        .expect("a prefix with a tag");
     let log = ValkeyReplayLog::new(client.clone()).with_prefix(prefix.clone());
     let registry = MemorySessionRegistry::new();
     let handler = instance(

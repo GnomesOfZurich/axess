@@ -3,7 +3,7 @@
 
 use crate::session::{
     id::SessionKey,
-    store::{CutOff, MoveOutcome, SessionRegistry},
+    store::{Admission, CutOff, MoveOutcome, RegisterOutcome, SessionRegistry},
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -13,7 +13,9 @@ use std::pin::Pin;
 // the logout surface (`invalidate_*`) and `SessionRegistryHandle` adds
 // the full registry surface used by `AuthnService`. Error handling is
 // baked in: `is_valid` fails closed, `invalidate_*` report a failed
-// revocation as a [`RevocationError`], `register` returns `bool`,
+// revocation as a [`RevocationError`], `register` returns `bool` (`false`
+// for an error and for a session admitted before the user's sessions were
+// last ended),
 // `held_sessions` returns the registry's error, and so does
 // `active_sessions`, which is built on it. With a concurrent-session cap
 // set, a login whose listing fails is refused.
@@ -129,14 +131,23 @@ pub trait SessionRegistryHandle: SessionRevoker {
         session: &'a SessionKey,
     ) -> Pin<Box<dyn Future<Output = SessionLiveness> + Send + 'a>>;
 
-    /// Register a session under the user. Returns `true` on success,
-    /// `false` on registry error. Callers that *require* the registry
-    /// to track the session (signup, factor completion) should react to
-    /// `false` by clearing the session and refusing authentication.
+    /// Register a session under the user, admitted when `admission` says
+    /// its checks ran: [`SessionRegistry::register`]. Returns `true` when
+    /// the registry holds it, `false` on registry error and when the user's
+    /// sessions were ended at or after the time it was admitted
+    /// ([`RegisterOutcome::EndedSince`]). A caller that needs the registry
+    /// to track the session (signup, factor completion) clears the session
+    /// and refuses authentication on `false`.
+    ///
+    /// A handler that signs a session in itself (after a refresh, say)
+    /// passes the time its checks ran: `Admission::since(checked_at,
+    /// clock.now())`, with `checked_at` read from the same clock before the
+    /// checks, so an ending that landed between them refuses the session.
     fn register<'a>(
         &'a self,
         user_id: &'a crate::authn::ids::UserId,
         session: &'a SessionKey,
+        admission: Admission,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
     /// Move the session under `old` to `new` in one step of the registry:
@@ -175,7 +186,7 @@ pub trait SessionRegistryHandle: SessionRevoker {
     /// [`SessionRegistry::invalidate_other_sessions`].
     /// `Ok(CutOff::NotHeld)` when the registry holds no session under
     /// `keep` for the user and no record of a move from it, with nothing
-    /// ended; `Ok(CutOff::KeptNone(..))` when another request had moved
+    /// ended; `Ok(CutOff::KeptNone { .. })` when another request had moved
     /// that session, which is then ended with the rest.
     ///
     /// The provided body refuses: a handle that is not built over a
@@ -323,10 +334,20 @@ impl<T: SessionRegistry + 'static> SessionRegistryHandle for SessionRegistryAdap
         &'a self,
         user_id: &'a crate::authn::ids::UserId,
         session: &'a SessionKey,
+        admission: Admission,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-            match self.0.register(user_id, session).await {
-                Ok(()) => true,
+            match self.0.register(user_id, session, admission).await {
+                Ok(RegisterOutcome::Registered) => true,
+                Ok(RegisterOutcome::EndedSince) => {
+                    tracing::warn!(
+                        user_id = %user_id,
+                        session_id = %session.prefix(),
+                        "session registry refused a session admitted before the user's \
+                         sessions were ended; caller must clear the session"
+                    );
+                    false
+                }
                 Err(e) => {
                     tracing::warn!(
                         user_id = %user_id,

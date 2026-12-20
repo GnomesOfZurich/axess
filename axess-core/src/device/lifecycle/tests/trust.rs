@@ -277,8 +277,8 @@ async fn a_trust_write_claims_an_unowned_device_for_its_user() {
 async fn a_keyed_device_is_proven_only_by_its_own_key_for_its_own_tenant() {
     use crate::device::proof::{DeviceToken, PresentedDevice};
     use crate::device_key::{
-        DeviceProof, KeyChallenge, KeyCheck, KeyEnforcement, KeyProofShape, KeyThumbprint,
-        P256PublicKey, ProvenKey,
+        DeviceProof, DevicePublicKey, KeyChallenge, KeyEnforcement, KeyProofShape, KeyThumbprint,
+        ProvenKey,
     };
     let rng = crate::testing::mock_random::MockRng::new(9);
     let service = DeviceLifecycleService::new(MemoryDeviceStore::new());
@@ -299,7 +299,7 @@ async fn a_keyed_device_is_proven_only_by_its_own_key_for_its_own_tenant() {
             token.binding(at(0)),
             crate::device::types::DeviceBinding::Key {
                 thumbprint,
-                public_key: P256PublicKey {
+                public_key: DevicePublicKey::P256 {
                     x: [1; 32],
                     y: [2; 32],
                 },
@@ -314,8 +314,11 @@ async fn a_keyed_device_is_proven_only_by_its_own_key_for_its_own_tenant() {
     service.store.save(&row, at(0)).await.unwrap();
     let presented = PresentedDevice { id, token };
     let (tenant, user) = (tenant(), user());
+    // The keys a request proved reach a resolution through the context the
+    // session layer builds; a test builds that context with them.
+    let head = axum::http::Request::new(()).into_parts().0;
     let proven_for = |tenant: TenantId, thumbprint: KeyThumbprint| {
-        KeyCheck::for_tests(vec![ProvenKey {
+        crate::device::ResolveContext::for_test(&head).with_proven_keys(vec![ProvenKey {
             tenant,
             device: id,
             thumbprint,
@@ -324,15 +327,12 @@ async fn a_keyed_device_is_proven_only_by_its_own_key_for_its_own_tenant() {
     let own = proven_for(tenant, thumbprint);
     let another_key = proven_for(tenant, KeyThumbprint::from_bytes([8; 32]));
     let another_tenant = proven_for(crate::authn::ids::testing::tenant("other"), thumbprint);
-    let nothing = KeyCheck::for_tests(Vec::new());
+    let nothing = crate::device::ResolveContext::for_test(&head).with_proven_keys(Vec::new());
     let cases = [
-        (
-            KeyEnforcement::for_tests(&own),
-            Some(DeviceProof::Key(thumbprint)),
-        ),
-        (KeyEnforcement::for_tests(&another_key), None),
-        (KeyEnforcement::for_tests(&another_tenant), None),
-        (KeyEnforcement::for_tests(&nothing), None),
+        (own.keys(), Some(DeviceProof::Key(thumbprint))),
+        (another_key.keys(), None),
+        (another_tenant.keys(), None),
+        (nothing.keys(), None),
         (KeyEnforcement::none_for_tests(), Some(DeviceProof::Token)),
     ];
     for (keys, expected) in cases {

@@ -10,13 +10,12 @@ use axess_core::testing::AuthSessionTestExt;
 use std::sync::Arc;
 
 use axess_core::authn::ids::{DeviceId, TenantId, testing};
-use axess_core::device::{BoundDevice, DeviceResolver};
-use axess_core::session::{extractor::AuthSession, layer::SessionLayer, store::MemorySessionStore};
+use axess_core::device::{BoundDevice, DeviceResolver, ResolveContext};
+use axess_core::session::{extractor::AuthSession, layer::Sessions, store::MemorySessionStore};
 use axess_core::{
     DefaultFingerprintExtractor, DeviceLifecycleService, DeviceStore, DeviceTrustLevel,
     LifecycleDeviceResolver, MemoryDeviceStore,
 };
-use axum::http::request::Parts;
 use axum::{
     Router,
     body::Body,
@@ -64,6 +63,7 @@ fn lifecycle_resolver(clock: &MockClock, store: &MemoryDeviceStore) -> impl Devi
         extractor(),
         DeviceLifecycleService::new(store.clone()),
         clock.clone(),
+        axess_core::TenantSource::Session,
     )
     .with_tenant_fn(|_| Some(tenant()))
 }
@@ -73,20 +73,20 @@ fn app(clock: &MockClock, store: &MemoryDeviceStore) -> Router {
 }
 
 fn app_with(resolver: impl DeviceResolver, clock: &MockClock) -> Router {
-    Router::new()
-        .route("/login/{user}", get(login))
-        .route("/device", get(device))
-        .route("/proven", get(proven))
-        .layer(
-            SessionLayer::without_registry_insecure(
-                MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-                axess_core::testing::test_key(42),
-                std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
-            )
-            .with_clock(clock.clone())
-            .with_secure(false)
-            .with_device_resolver(resolver),
+    axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/login/{user}", get(login))
+            .route("/device", get(device))
+            .route("/proven", get(proven)),
+        Sessions::without_registry_insecure(
+            MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
+        .with_clock(clock.clone())
+        .with_secure(false)
+        .with_device_resolver(resolver),
+    )
 }
 
 fn get_req(uri: &str, cookie: Option<&str>) -> Request<Body> {
@@ -128,14 +128,16 @@ async fn an_authenticated_user_does_not_get_another_users_trusted_device() {
         extractor(),
         DeviceLifecycleService::new(store.clone()),
         clock.clone(),
+        axess_core::TenantSource::Session,
     )
     .with_tenant_fn(|_| Some(tenant()))
     .with_user_fn(|_| Some(testing::user("victim")));
-    let owner_app = Router::new().route("/device", get(device)).layer(
-        SessionLayer::without_registry_insecure(
+    let owner_app = axess_core::testing::fixtures::serve_session_only(
+        Router::new().route("/device", get(device)),
+        Sessions::without_registry_insecure(
             MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-            axess_core::testing::test_key(42),
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_secure(false)
@@ -315,12 +317,12 @@ struct ProvesOnce<R> {
 impl<R: DeviceResolver> DeviceResolver for ProvesOnce<R> {
     type Error = R::Error;
 
-    async fn resolve(&self, parts: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
+    async fn resolve(&self, cx: &ResolveContext<'_>) -> Result<Option<BoundDevice>, Self::Error> {
         let seen = *self.seen.lock().unwrap();
         if let Some(id) = seen {
             return Ok(Some(BoundDevice::Unproven(id)));
         }
-        let resolved = self.inner.resolve(parts).await?;
+        let resolved = self.inner.resolve(cx).await?;
         *self.seen.lock().unwrap() = resolved.map(|bound| bound.id());
         Ok(resolved)
     }
@@ -373,12 +375,12 @@ struct ProvesThenFails<R> {
 impl<R: DeviceResolver> DeviceResolver for ProvesThenFails<R> {
     type Error = StoreDown;
 
-    async fn resolve(&self, parts: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
+    async fn resolve(&self, cx: &ResolveContext<'_>) -> Result<Option<BoundDevice>, Self::Error> {
         use std::sync::atomic::Ordering;
         if self.proved.load(Ordering::SeqCst) {
             return Err(StoreDown);
         }
-        let resolved = self.inner.resolve(parts).await.map_err(|_| StoreDown)?;
+        let resolved = self.inner.resolve(cx).await.map_err(|_| StoreDown)?;
         self.proved.store(resolved.is_some(), Ordering::SeqCst);
         Ok(resolved)
     }
@@ -546,9 +548,14 @@ async fn an_unowned_trusted_device_with_the_same_fingerprint_is_not_handed_over(
     use axess_core::DeviceFingerprintExtractor;
     let clock = common::test_clock();
     let store = MemoryDeviceStore::new();
-    let probe = get_req("/device", None).into_parts().0;
+    let probe = get_req("/device", None);
     let fingerprint = extractor()
-        .extract(&tenant(), &probe, None)
+        .extract(
+            &tenant(),
+            probe.headers(),
+            None,
+            axess_core::client_address::Ipv6Grouping::default(),
+        )
         .expect("a fingerprint");
     let legacy = DeviceId::try_new("11111111-1111-4111-8111-111111111111").unwrap();
     store

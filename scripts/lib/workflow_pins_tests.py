@@ -40,20 +40,51 @@ def run(files):
 SHA = "0123456789abcdef0123456789abcdef01234567"
 D = "sha256:" + "0" * 64
 R = "permissions:\n  contents: read\n"
+# A workflow another one calls, which installs nothing.
+CALLEE = "on: workflow_call\njobs:\n  b:\n    steps:\n      - run: echo\n" + R
 I = "cargo install --locked a@1.0.0"
 CALLED = ("jobs:\n  build:\n    runs-on: ubuntu-latest\n    env:\n      TOK: ${{ inputs.tok }}\n"
           "    steps:\n      - run: " + I + "\n" + R)
 TC = "jobs:\n  a:\n    steps:\n      - uses: dtolnay/rust-toolchain@" + SHA + " # master\n        with:\n          toolchain: %s\n"
 PIN = '[toolchain]\nchannel = "1.2.4"\n'
 NF = "nightly-toolchain.toml"
+# A job that holds a secret, and a toolchain step in it.
+HELD = "jobs:\n  a:\n    env:\n      T: ${{ secrets.T }}\n    steps:\n"
+TCS = "      - uses: dtolnay/rust-toolchain@" + SHA + " # master\n        with:\n          toolchain: %s\n"
+# A job that resolves a release in a run step, which tests it as a release
+# before it writes it, and hands it on as an output.
+TESTED = ("        run: |\n          v=$(cat v)\n          [[ \"$v\" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]\n"
+          "          echo \"release=$v\" >> \"$GITHUB_OUTPUT\"\n")
+RESOLVE = "  r:\n    outputs:\n      release: ${{ steps.r.outputs.release }}\n    steps:\n      - id: r\n" + TESTED
+# A held job that takes the release job r hands on.
+TAKES = "  a:\n    needs: [r]\n    env:\n      T: ${{ secrets.T }}\n      RUSTUP_TOOLCHAIN: ${{ needs.r.outputs.release }}\n    steps:\n      - run: echo\n"
+UT = ("a toolchain from job r (${{ needs.r.outputs.release }}) in job a, which holds a secret or an OIDC permission, that is not "
+      "the output of a run step of job r whose script tests it as a release (^[0-9]+[.][0-9]+[.][0-9]+$) before it writes "
+      "$GITHUB_OUTPUT: resolve the release in such a step, or name it, X.Y.Z")
+HT = "a toolchain that is not an exact version (%s) in job %s, which holds a secret or an OIDC permission: name the release, X.Y.Z, or the output of a job it needs"
+FT = ("a program of the toolchain (%s) runs with the channel %s names (%s), which is not an exact release, in job %s, "
+      "which holds a secret or an OIDC permission: set RUSTUP_TOOLCHAIN in the job's env to the release, X.Y.Z, or to the output of a job it needs")
+STABLE = '[toolchain]\nchannel = "stable"\n'
+# A job a held job needs, by the held job.
+UP = "job %s, which job %s needs, a job that holds a secret or an OIDC permission"
+UHT = "a toolchain that is not an exact version (%s) in %s: name the release, X.Y.Z, or the output of a job it needs"
+UFT = ("a program of the toolchain (%s) runs with the channel %s names (%s), which is not an exact release, in %s: "
+       "set RUSTUP_TOOLCHAIN in the job's env to the release, X.Y.Z, or to the output of a job it needs")
+# A job that signs what the job it needs built.
+ATTEST = "  attest:\n    needs: [package]\n    permissions:\n      id-token: write\n    steps:\n      - run: echo\n"
 NP = '[toolchain]\nchannel = "nightly-2026-02-02"\n'
 CASES = [
-  ('inputs of a workflow another calls, on a mapping', {'w.yml': "on:\n  workflow_call:\n" + CALLED},
-   (1, ['REFUSED: w.yml: a job that names a secret installs a tool on the same runner: job build, cargo install at line 9'])),
-  ('inputs of a workflow another calls, on a list', {'w.yml': "on: [push, workflow_call]\n" + CALLED},
-   (1, ['REFUSED: w.yml: a job that names a secret installs a tool on the same runner: job build, cargo install at line 8'])),
-  ('inputs of a workflow another calls, on a word', {'w.yml': "on: workflow_call\n" + CALLED},
-   (1, ['REFUSED: w.yml: a job that names a secret installs a tool on the same runner: job build, cargo install at line 8'])),
+  ('inputs of a workflow another calls name nothing, on a mapping', {'w.yml': "on:\n  workflow_call:\n" + CALLED},
+   (0, [])),
+  ('inputs of a workflow another calls name nothing, on a list', {'w.yml': "on: [push, workflow_call]\n" + CALLED},
+   (0, [])),
+  ('inputs of a workflow another calls name nothing, on a word', {'w.yml': "on: workflow_call\n" + CALLED},
+   (0, [])),
+  ('the job token handed to a called workflow as an input',
+   {'c.yml': "jobs:\n  call:\n    uses: ./w.yml\n    with:\n      tok: ${{ github.token }}\n      ref: ${{ github.ref }}\n" + R, 'w.yml': CALLEE},
+   (1, ["REFUSED: c.yml: line 5: job call hands the job's token or a secret to the workflow it calls as its input tok, which the called workflow reads as naming nothing: hand it on through secrets:"])),
+  ('the job token handed to a called workflow as a secret', {'c.yml': "jobs:\n  call:\n    uses: ./w.yml\n    secrets:\n      tok: ${{ github.token }}\n" + R, 'w.yml': CALLEE},
+   (0, [])),
   ('inputs of a workflow a person starts', {'w.yml': "on:\n  workflow_dispatch:\n" + CALLED},
    (0, [])),
   ('inputs of a workflow with no trigger', {'w.yml': CALLED},
@@ -75,17 +106,17 @@ CASES = [
   ('a toolchain a script selects, run twice beside a secret', {'w.yml': R + "jobs:\n  a:\n    steps:\n      - run: scripts/tc.sh\n      - run: scripts/tc.sh\n      - env:\n          T: ${{ secrets.T }}\n        run: cargo publish --locked\n",
    'scripts/tc.sh': "rustup default stable\n"},
    (1, ['REFUSED: w.yml: a job that names a secret runs what the check does not read: job a, scripts/tc.sh line 1: a program the check does not name (rustup)',
-        'REFUSED: w.yml: scripts/tc.sh, line 1: a toolchain that is not an exact version (stable) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
+        'REFUSED: w.yml: scripts/tc.sh, line 1: ' + HT % ('stable', 'a')])),
   ('a local action that is not YAML beside a secret', {'w.yml': R + "jobs:\n  a:\n    steps:\n      - uses: ./act\n      - env:\n          T: ${{ secrets.T }}\n        run: cargo publish --locked\n",
    'act/action.yml': "runs: [\n"},
    (1, ['REFUSED: act/action.yml: line 2: not read as YAML: a value in brackets that does not close',
         'REFUSED: w.yml: a job that names a secret installs a tool on the same runner: job a, a local action it cannot read at line 6 (act/action.yml, line 1)'])),
   ('a local action used twice beside a secret', {'w.yml': R + "jobs:\n  a:\n    steps:\n      - uses: ./act\n      - uses: ./act\n      - env:\n          T: ${{ secrets.T }}\n        run: cargo publish --locked\n",
    'act/action.yml': "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@" + SHA + " # v1\n      with:\n        toolchain: stable\n"},
-   (1, ['REFUSED: w.yml: act/action.yml, line 6: a toolchain that is not an exact version (stable) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
+   (1, ['REFUSED: w.yml: act/action.yml, line 6: ' + HT % ('stable', 'a')])),
   ('a legacy toolchain file over two lines beside a secret', {'w.yml': R + "jobs:\n  a:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: cargo publish --locked\n",
    'rust-toolchain': "stable\nbeta\n"},
-   (1, ['REFUSED: w.yml: rust-toolchain names a toolchain that is not an exact version (none named), in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
+   (1, ['REFUSED: w.yml: line 8: ' + FT % ('cargo', 'rust-toolchain', 'none named', 'a')])),
   ('inputs of a local action in a called workflow', {'w.yml': "on: workflow_call\n" + R + "jobs:\n  a:\n    steps:\n      - uses: ./act\n",
    'act/action.yml': "runs:\n  using: composite\n  steps:\n    - env:\n        X: ${{ inputs.x }}\n      run: echo\n      shell: bash\n    - run: " + I + "\n      shell: bash\n"},
    (0, [])),
@@ -284,29 +315,105 @@ CASES = [
    (0, [])),
   ('local action held as yaml', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: ./act\n', 'act/action.yaml': 'runs:\n  using: composite\n  steps: []\n'},
    (0, [])),
-  ('toolchain exact', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: dtolnay/rust-toolchain@0123456789abcdef0123456789abcdef01234567 # master\n        with:\n          toolchain: 1.2.3\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n'},
+  # In a job that holds a secret or an OIDC permission, every toolchain is
+  # an exact release or the output of a job it needs; a job beside it that
+  # holds neither builds with any channel.
+  ('toolchain exact', {'w.yml': R + HELD + TCS % '1.2.3'},
    (0, [])),
-  ('toolchain floating', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: dtolnay/rust-toolchain@0123456789abcdef0123456789abcdef01234567 # master\n        with:\n          toolchain: stable\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n'},
-   (1, ['REFUSED: w.yml: line 8: a toolchain that is not an exact version (stable) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
-  ('toolchain not scalar', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567 # v1\n        with:\n          toolchain: [stable]\n  b:\n    permissions:\n      id-token: write\n    steps:\n      - run: echo\n'},
-   (1, ['REFUSED: w.yml: line 6: a toolchain that is not an exact version (none named) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
-  ('toolchain input on another action', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567 # v1\n        with:\n          toolchain: stable\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n'},
-   (1, ['REFUSED: w.yml: line 8: a toolchain that is not an exact version (stable) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
-  ('toolchain action without input', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: dtolnay/rust-toolchain@1.2.3\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n'},
-   (1, ['REFUSED: w.yml: action not pinned to a full commit SHA with a version comment: 6:      - uses: dtolnay/rust-toolchain@1.2.3', 'REFUSED: w.yml: line 6: a toolchain that is not an exact version (none named) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
-  ('toolchain with not mapping', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: dtolnay/rust-toolchain@0123456789abcdef0123456789abcdef01234567 # master\n        with: x\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n'},
-   (1, ['REFUSED: w.yml: line 6: a toolchain that is not an exact version (none named) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
+  ('toolchain floating', {'w.yml': R + HELD + TCS % 'stable'},
+   (1, ['REFUSED: w.yml: line 10: ' + HT % ('stable', 'a')])),
+  ('toolchain floating in a job beside a held one', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: dtolnay/rust-toolchain@0123456789abcdef0123456789abcdef01234567 # master\n        with:\n          toolchain: stable\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n'},
+   (0, [])),
+  ('toolchain not scalar', {'w.yml': R + 'jobs:\n  a:\n    permissions:\n      id-token: write\n    steps:\n' + "      - uses: actions/upload-artifact@" + SHA + " # v1\n        with:\n          toolchain: %s\n" % '[stable]'},
+   (1, ['REFUSED: w.yml: line 8: ' + HT % ('none named', 'a')])),
+  ('toolchain input on another action', {'w.yml': R + HELD + "      - uses: actions/upload-artifact@" + SHA + " # v1\n        with:\n          toolchain: %s\n" % 'stable'},
+   (1, ['REFUSED: w.yml: line 10: ' + HT % ('stable', 'a')])),
+  ('toolchain action without input', {'w.yml': R + HELD + '      - uses: dtolnay/rust-toolchain@1.2.3\n'},
+   (1, ['REFUSED: w.yml: action not pinned to a full commit SHA with a version comment: 8:      - uses: dtolnay/rust-toolchain@1.2.3', 'REFUSED: w.yml: line 8: ' + HT % ('none named', 'a')])),
+  ('toolchain with not mapping', {'w.yml': R + HELD + '      - uses: dtolnay/rust-toolchain@' + SHA + ' # master\n        with: x\n'},
+   (1, ['REFUSED: w.yml: line 8: ' + HT % ('none named', 'a')])),
   ('toolchain floating no secret', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - uses: dtolnay/rust-toolchain@0123456789abcdef0123456789abcdef01234567 # master\n        with:\n          toolchain: stable\n'},
    (0, [])),
   ('toolchain selector in another file', {'w.yml': 'permissions:\n  contents: read\njobs:\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n', 'x.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - run: cargo +stable build\n'},
    (0, [])),
-  ('toolchain dated', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - run: cargo +nightly-2026-01-01 build; cargo +beta-2026-01-01 build; cargo +stable-2026-01-01 build\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n'},
+  ('toolchain dated', {'w.yml': R + HELD + '      - run: cargo +nightly-2026-01-01 build --locked; cargo +beta-2026-01-01 build --locked; cargo +stable-2026-01-01 build --locked\n'},
    (0, [])),
-  ('toolchain with suffix', {'w.yml': 'permissions:\n  contents: read\njobs:\n  a:\n    steps:\n      - run: cargo +1.2.3x build\n  b:\n    steps:\n      - env:\n          T: ${{ secrets.T }}\n        run: echo\n'},
-   (1, ['REFUSED: w.yml: line 6: a toolchain that is not an exact version (1.2.3x) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z'])),
-  # The pinned toolchain, in every workflow: a release written out is the
-  # one the toolchain file pins, and a workflow that runs on a change names
-  # no floating channel.
+  ('toolchain with suffix', {'w.yml': R + HELD + '      - run: cargo +1.2.3x build --locked\n'},
+   (1, ['REFUSED: w.yml: line 8: ' + HT % ('1.2.3x', 'a')])),
+  # A release the run resolved: the output of a job the held job needs,
+  # which that job declares. No other expression is read as a release.
+  ('toolchain from the output of a job it needs', {'w.yml': R + 'jobs:\n' + RESOLVE + '  a:\n    needs: [r]\n    env:\n      T: ${{ secrets.T }}\n    steps:\n' + TCS % '${{ needs.r.outputs.release }}'},
+   (0, [])),
+  ('RUSTUP_TOOLCHAIN from the output of the one job it needs', {'w.yml': R + 'jobs:\n' + RESOLVE + '  a:\n    needs: r\n    env:\n      T: ${{ secrets.T }}\n      RUSTUP_TOOLCHAIN: ${{ needs.r.outputs.release }}\n    steps:\n      - run: echo\n'},
+   (0, [])),
+  ('toolchain from the output of a job it does not need', {'w.yml': R + 'jobs:\n' + RESOLVE + '  a:\n    env:\n      T: ${{ secrets.T }}\n    steps:\n' + TCS % '${{ needs.r.outputs.release }}'},
+   (1, ['REFUSED: w.yml: line 19: ' + HT % ('${{ needs.r.outputs.release }}', 'a')])),
+  ('toolchain from an output the job it needs does not declare', {'w.yml': R + 'jobs:\n' + RESOLVE + '  a:\n    needs: [r]\n    env:\n      T: ${{ secrets.T }}\n    steps:\n' + TCS % '${{ needs.r.outputs.other }}'},
+   (1, ['REFUSED: w.yml: line 20: ' + HT % ('${{ needs.r.outputs.other }}', 'a')])),
+  ('toolchain from the event', {'w.yml': R + 'jobs:\n' + RESOLVE + '  a:\n    needs: [r]\n    env:\n      T: ${{ secrets.T }}\n    steps:\n' + TCS % '${{ github.event.inputs.release }}'},
+   (1, ['REFUSED: w.yml: line 20: ' + HT % ('${{ github.event.inputs.release }}', 'a')])),
+  # The job that resolves the release writes it in a run step of its own,
+  # whose script tests it as a release before it writes $GITHUB_OUTPUT: a
+  # value written out, one from the event, one from an action and one no
+  # test holds would hand a held job a channel that moves.
+  ('a release the job it needs writes out as a channel', {'w.yml': R + 'jobs:\n  r:\n    outputs:\n      release: stable\n    steps:\n      - run: echo\n' + TAKES},
+   (1, ['REFUSED: w.yml: line 13: ' + UT])),
+  ('a release the job it needs takes from the event', {'w.yml': R + 'on: workflow_dispatch\njobs:\n  r:\n    outputs:\n      release: ${{ github.event.inputs.tc }}\n    steps:\n      - run: echo\n' + TAKES},
+   (1, ['REFUSED: w.yml: line 14: ' + UT])),
+  ('a release the job it needs takes from an action', {'w.yml': R + 'jobs:\n  r:\n    outputs:\n      release: ${{ steps.r.outputs.release }}\n    steps:\n      - id: r\n        uses: actions/upload-artifact@' + SHA + ' # v1\n' + TAKES},
+   (1, ['REFUSED: w.yml: line 14: ' + UT])),
+  ('a release the job it needs writes without a test', {'w.yml': R + 'jobs:\n  r:\n    outputs:\n      release: ${{ steps.r.outputs.release }}\n    steps:\n      - id: r\n        run: echo "release=stable" >> "$GITHUB_OUTPUT"\n' + TAKES},
+   (1, ['REFUSED: w.yml: line 14: ' + UT])),
+  ('a release the job it needs writes before its test', {'w.yml': R + 'jobs:\n  r:\n    outputs:\n      release: ${{ steps.r.outputs.release }}\n    steps:\n      - id: r\n        run: |\n          echo "release=$v" >> "$GITHUB_OUTPUT"\n          [[ "$v" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]\n' + TAKES},
+   (1, ['REFUSED: w.yml: line 16: ' + UT])),
+  ('a release from a step the job it needs does not have', {'w.yml': R + 'jobs:\n  r:\n    outputs:\n      release: ${{ steps.s.outputs.release }}\n    steps:\n      - id: r\n' + TESTED + TAKES},
+   (1, ['REFUSED: w.yml: line 17: ' + UT])),
+  ('a release the job it needs writes beside other text', {'w.yml': R + 'jobs:\n  r:\n    outputs:\n      release: ${{ steps.r.outputs.release }}-x\n    steps:\n      - id: r\n' + TESTED + TAKES},
+   (1, ['REFUSED: w.yml: line 17: ' + UT])),
+  ('toolchain from a job output in the workflow env', {'w.yml': R + 'env:\n  RUSTUP_TOOLCHAIN: ${{ needs.r.outputs.release }}\n' + HELD + '      - run: echo\n'},
+   (1, ['REFUSED: w.yml: line 4: ' + HT % ('${{ needs.r.outputs.release }}', 'a')])),
+  # The toolchain file names a channel that moves: a held job that runs a
+  # program of the toolchain names its release in its env or the
+  # workflow's, which rustup takes over the file.
+  ('a floating file and a held job that runs cargo', {'w.yml': R + HELD + '      - run: cargo publish --locked\n', 'rust-toolchain.toml': STABLE},
+   (1, ['REFUSED: w.yml: line 8: ' + FT % ('cargo', 'rust-toolchain.toml', 'stable', 'a')])),
+  ('a floating file and a held job that names its release', {'w.yml': R + 'jobs:\n  a:\n    env:\n      T: ${{ secrets.T }}\n      RUSTUP_TOOLCHAIN: 1.2.3\n    steps:\n      - run: cargo publish --locked\n', 'rust-toolchain.toml': STABLE},
+   (0, [])),
+  ('a floating file and a workflow that names its release', {'w.yml': R + 'env:\n  RUSTUP_TOOLCHAIN: 1.2.3\n' + HELD + '      - run: cargo package --locked\n', 'rust-toolchain.toml': STABLE},
+   (0, [])),
+  ('a floating file and a held job that takes the release a job it needs resolved', {'w.yml': R + 'jobs:\n' + RESOLVE + '  a:\n    needs: [r]\n    env:\n      T: ${{ secrets.T }}\n      RUSTUP_TOOLCHAIN: ${{ needs.r.outputs.release }}\n    steps:\n      - run: cargo publish --locked\n', 'rust-toolchain.toml': STABLE},
+   (0, [])),
+  ('a floating file and a held job that runs no program of the toolchain', {'w.yml': R + HELD + '      - run: echo done\n', 'rust-toolchain.toml': STABLE},
+   (0, [])),
+  ('a floating file and a held job whose script runs cargo', {'w.yml': R + HELD + '      - run: scripts/x.sh\n', 'scripts/x.sh': 'cargo package --locked\n', 'rust-toolchain.toml': STABLE},
+   (1, ['REFUSED: w.yml: scripts/x.sh, line 1: ' + FT % ('cargo', 'rust-toolchain.toml', 'stable', 'a')])),
+  ('a floating file and a held job whose local action runs cargo', {'w.yml': R + HELD + '      - uses: ./act\n', 'act/action.yml': 'runs:\n  using: composite\n  steps:\n    - run: cargo package --locked\n      shell: bash\n', 'rust-toolchain.toml': STABLE},
+   (1, ['REFUSED: w.yml: act/action.yml, line 4: ' + FT % ('cargo', 'rust-toolchain.toml', 'stable', 'a')])),
+  ('a floating file and a job beside the held one that runs cargo', {'w.yml': R + 'jobs:\n  b:\n    steps:\n      - run: cargo build --locked\n  a:\n    env:\n      T: ${{ secrets.T }}\n    steps:\n      - run: echo done\n', 'rust-toolchain.toml': STABLE},
+   (0, [])),
+  ('a floating file and a held job with a release only on its step', {'w.yml': R + HELD + '      - env:\n          RUSTUP_TOOLCHAIN: 1.2.3\n        run: cargo publish --locked\n', 'rust-toolchain.toml': STABLE},
+   (1, ['REFUSED: w.yml: line 10: ' + FT % ('cargo', 'rust-toolchain.toml', 'stable', 'a')])),
+  # What a held job signs or publishes may be built by a job it needs,
+  # directly or through another: such a job is held to an exact release as
+  # well, all but the job that resolves the release, whose output is tested.
+  ('a floating toolchain in a job a held job needs', {'w.yml': R + 'jobs:\n  package:\n    steps:\n' + TCS % 'stable' + '      - run: cargo package --locked\n' + ATTEST},
+   (1, ['REFUSED: w.yml: line 8: ' + UHT % ('stable', UP % ('package', 'attest'))])),
+  ('a floating toolchain in a job a held job needs through another', {'w.yml': R + 'jobs:\n  build:\n    steps:\n' + TCS % 'beta' + '  package:\n    needs: build\n    steps:\n      - run: echo\n' + ATTEST},
+   (1, ['REFUSED: w.yml: line 8: ' + UHT % ('beta', UP % ('build', 'attest'))])),
+  ('a floating selector in a job a held job needs', {'w.yml': R + 'jobs:\n  package:\n    steps:\n      - run: cargo +stable package --locked\n' + ATTEST},
+   (1, ['REFUSED: w.yml: line 6: ' + UHT % ('stable', UP % ('package', 'attest'))])),
+  ('a floating file and a job a held job needs that runs cargo', {'w.yml': R + 'jobs:\n  package:\n    steps:\n      - run: cargo package --locked\n' + ATTEST, 'rust-toolchain.toml': STABLE},
+   (1, ['REFUSED: w.yml: line 6: ' + UFT % ('cargo', 'rust-toolchain.toml', 'stable', UP % ('package', 'attest'))])),
+  ('a floating file and a job a held job needs that takes the resolved release', {'w.yml': R + 'jobs:\n' + RESOLVE.replace('steps:\n', 'steps:\n' + TCS % 'stable', 1) + '  package:\n    needs: [r]\n    env:\n      RUSTUP_TOOLCHAIN: ${{ needs.r.outputs.release }}\n    steps:\n      - run: rustc --version; cargo package --locked\n' + ATTEST, 'rust-toolchain.toml': STABLE},
+   (0, [])),
+  ('a floating file and a held job that takes the release of a job that installs stable', {'w.yml': R + 'jobs:\n' + RESOLVE.replace('steps:\n', 'steps:\n' + TCS % 'stable', 1) + TAKES, 'rust-toolchain.toml': STABLE},
+   (0, [])),
+  ('a floating file and a job a job beside the held one needs', {'w.yml': R + 'jobs:\n  package:\n    steps:\n      - run: cargo package --locked\n  test:\n    needs: [package]\n    steps:\n      - run: cargo test --locked\n' + ATTEST.replace('needs: [package]', 'needs: []'), 'rust-toolchain.toml': STABLE},
+   (0, [])),
+  # The toolchain file's release, in every workflow: a release written out is the
+  # one the toolchain file pins, where it pins one. A workflow that runs on a
+  # change builds on any channel: CI meets each stable release the day it
+  # ships, and its beta job the next one.
   ('pinned release lags the file', {'w.yml': R + TC % "1.2.3", 'rust-toolchain.toml': PIN},
    (1, ['REFUSED: w.yml: line 8: the toolchain 1.2.3 is not the release rust-toolchain.toml pins (1.2.4): read the channel from that file, or write the same release'])),
   ('pinned release lags the legacy file', {'w.yml': R + TC % "1.2.3", 'rust-toolchain': '1.2.4\n'},
@@ -325,18 +432,18 @@ CASES = [
    (0, [])),
   ('pinned dated channel is not compared', {'w.yml': R + TC % "nightly-2026-01-01", 'rust-toolchain.toml': PIN},
    (0, [])),
-  ('floating on a push', {'w.yml': "on: push\n" + R + TC % "stable"},
-   (1, ['REFUSED: w.yml: line 9: a floating toolchain (stable) in a workflow that runs on a push, a pull request or a release: install the release rust-toolchain.toml pins'])),
-  ('floating on a pull request, as a list', {'w.yml': "on: [pull_request]\n" + R + TC % "beta"},
-   (1, ['REFUSED: w.yml: line 9: a floating toolchain (beta) in a workflow that runs on a push, a pull request or a release: install the release rust-toolchain.toml pins'])),
-  ('floating on a release, as a mapping', {'w.yml': "on:\n  release:\n    types: [published]\n" + R + TC % "1.2"},
-   (1, ['REFUSED: w.yml: line 11: a floating toolchain (1.2) in a workflow that runs on a push, a pull request or a release: install the release rust-toolchain.toml pins'])),
-  ('floating with a host on a call', {'w.yml': "on:\n  workflow_call:\n" + R + TC % "stable-x86_64-unknown-linux-gnu"},
-   (1, ['REFUSED: w.yml: line 10: a floating toolchain (stable-x86_64-unknown-linux-gnu) in a workflow that runs on a push, a pull request or a release: install the release rust-toolchain.toml pins'])),
-  ('floating in an env on a merge queue', {'w.yml': "on: merge_group\n" + R + 'jobs:\n  a:\n    env:\n      RUSTUP_TOOLCHAIN: stable\n    steps:\n      - run: echo\n'},
-   (1, ['REFUSED: w.yml: line 7: a floating toolchain (stable) in a workflow that runs on a push, a pull request or a release: install the release rust-toolchain.toml pins'])),
-  ('floating in a local action on a push', {'w.yml': "on: push\n" + R + 'jobs:\n  a:\n    steps:\n      - uses: ./act\n', 'act/action.yml': "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@" + SHA + " # v1\n      with:\n        toolchain: stable\n"},
-   (1, ['REFUSED: w.yml: act/action.yml, line 6: a floating toolchain (stable) in a workflow that runs on a push, a pull request or a release: install the release rust-toolchain.toml pins'])),
+  ('floating on a push passes', {'w.yml': "on: push\n" + R + TC % "stable"},
+   (0, [])),
+  ('floating on a pull request, as a list passes', {'w.yml': "on: [pull_request]\n" + R + TC % "beta"},
+   (0, [])),
+  ('floating on a release, as a mapping passes', {'w.yml': "on:\n  release:\n    types: [published]\n" + R + TC % "1.2"},
+   (0, [])),
+  ('floating with a host on a call passes', {'w.yml': "on:\n  workflow_call:\n" + R + TC % "stable-x86_64-unknown-linux-gnu"},
+   (0, [])),
+  ('floating in an env on a merge queue passes', {'w.yml': "on: merge_group\n" + R + 'jobs:\n  a:\n    env:\n      RUSTUP_TOOLCHAIN: stable\n    steps:\n      - run: echo\n'},
+   (0, [])),
+  ('floating in a local action on a push passes', {'w.yml': "on: push\n" + R + 'jobs:\n  a:\n    steps:\n      - uses: ./act\n', 'act/action.yml': "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@" + SHA + " # v1\n      with:\n        toolchain: stable\n"},
+   (0, [])),
   ('floating on a schedule alone, a canary', {'w.yml': "on:\n  schedule:\n    - cron: '0 3 * * 0'\n  workflow_dispatch:\n" + R + TC % "stable"},
    (0, [])),
   # Nightly: undated in no workflow that runs on a change, and every dated

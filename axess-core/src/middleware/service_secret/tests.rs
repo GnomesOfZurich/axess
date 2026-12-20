@@ -29,12 +29,19 @@ fn secret(name: &str, value: &str) -> ServiceSecret {
     ServiceSecret::new(name, value).expect("long enough")
 }
 
-async fn echo(caller: ServiceCaller, body: String) -> String {
+async fn echo(caller: ServiceSecretCaller, body: String) -> String {
     format!("{}:{body}", caller.name())
 }
 
-fn app(layer: ServiceSecretLayer) -> Router {
-    Router::new().route("/hook", post(echo)).layer(layer)
+/// `/hook` under `check`, served through the stack.
+fn app(check: ServiceSecretCheck) -> Router {
+    let stack = crate::stack::AuthStack::new((), crate::testing::test_edge());
+    let routes: Router<crate::stack::Stacked<crate::stack::level::ServiceSecret>> =
+        Router::new().route("/hook", post(echo));
+    stack
+        .edge(stack.service_secrets(check, routes))
+        .serve()
+        .into_test_router(crate::testing::fixtures::TEST_PEER)
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
@@ -61,7 +68,7 @@ fn post_with(header: Option<(&str, &str)>) -> Request<Body> {
 
 #[tokio::test]
 async fn a_matching_bearer_secret_names_its_caller() {
-    let app = app(ServiceSecretLayer::bearer(
+    let app = app(ServiceSecretCheck::bearer(
         ServiceSecrets::new().with(secret("mail-relay", RELAY)),
     ));
     let auth = format!("bearer {RELAY}");
@@ -72,7 +79,7 @@ async fn a_matching_bearer_secret_names_its_caller() {
 
 #[tokio::test]
 async fn a_wrong_or_missing_secret_is_unauthorized_with_a_bearer_challenge() {
-    let app = app(ServiceSecretLayer::bearer(
+    let app = app(ServiceSecretCheck::bearer(
         ServiceSecrets::new().with(secret("mail-relay", RELAY)),
     ));
     let basic = format!("Basic {RELAY}");
@@ -94,23 +101,62 @@ async fn a_wrong_or_missing_secret_is_unauthorized_with_a_bearer_challenge() {
 
 #[tokio::test]
 async fn an_unconfigured_route_answers_not_found_in_every_mode() {
-    for layer in [
-        ServiceSecretLayer::bearer(ServiceSecrets::new()),
-        ServiceSecretLayer::signed(ServiceSecrets::new(), addressed()).expect("addressed"),
+    for check in [
+        ServiceSecretCheck::bearer(ServiceSecrets::new()),
+        ServiceSecretCheck::signed(ServiceSecrets::new(), addressed()).expect("addressed"),
     ] {
         let (status, _, _) =
-            send(&app(layer), post_with(Some(("authorization", "Bearer x")))).await;
+            send(&app(check), post_with(Some(("authorization", "Bearer x")))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
 
+/// A path no route matches, answered by the routes of `/hook` under a
+/// configured check and a public route, merged in the order given.
+async fn unmatched(machine_merged_in: bool, public_fallback: bool) -> StatusCode {
+    use crate::stack::{AuthStack, Sessionless, Stacked};
+    let stack = AuthStack::new((), crate::testing::test_edge());
+    let routes: Router<Stacked<crate::stack::level::ServiceSecret>> =
+        Router::new().route("/hook", post(echo));
+    let machine = stack.service_secrets(
+        ServiceSecretCheck::bearer(ServiceSecrets::new().with(secret("mail-relay", RELAY))),
+        routes,
+    );
+    let mut public: Router<Stacked<Sessionless>> =
+        Router::new().route("/open", axum::routing::get(|| async { "open" }));
+    if public_fallback {
+        public = public.fallback(|| async { StatusCode::GONE });
+    }
+    let merged = if machine_merged_in {
+        public.merge(machine)
+    } else {
+        machine.merge(public)
+    };
+    let app = stack
+        .edge(merged)
+        .serve()
+        .into_test_router(crate::testing::fixtures::TEST_PEER);
+    let request = Request::get("/nowhere")
+        .body(Body::empty())
+        .expect("request");
+    send(&app, request).await.0
+}
+
+#[tokio::test]
+async fn the_router_merged_in_answers_unmatched_paths_unless_the_other_sets_a_fallback() {
+    assert_eq!(unmatched(true, false).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(unmatched(false, false).await, StatusCode::NOT_FOUND);
+    assert_eq!(unmatched(true, true).await, StatusCode::GONE);
+    assert_eq!(unmatched(false, true).await, StatusCode::GONE);
+}
+
 #[tokio::test]
 async fn a_named_header_carries_the_whole_secret_without_a_challenge() {
-    let layer = ServiceSecretLayer::header(
+    let check = ServiceSecretCheck::header(
         ServiceSecrets::new().with(secret("intake", RELAY)),
         HeaderName::from_static("x-intake-secret"),
     );
-    let app = app(layer);
+    let app = app(check);
     let padded = format!(" {RELAY} ");
     let (status, _, body) = send(&app, post_with(Some(("x-intake-secret", &padded)))).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "intake:"));
@@ -126,7 +172,7 @@ fn rotation_accepts_old_and_new_and_tells_them_apart() {
     let secrets: ServiceSecrets = [secret("relay-old", RELAY), secret("relay-new", OTHER)]
         .into_iter()
         .collect();
-    let name = |s: &str| secrets.identify(s.as_bytes()).map(|c| c.name().to_owned());
+    let name = |s: &str| secrets.identify(s.as_bytes()).map(|c| c.name());
     assert_eq!(name(RELAY).as_deref(), Some("relay-old"));
     assert_eq!(name(OTHER).as_deref(), Some("relay-new"));
     assert!(name("neither").is_none());
@@ -176,11 +222,48 @@ fn a_secret_file_is_read_and_a_missing_one_is_an_error() {
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }
 
+/// A request rebuilt without its extensions after the check is the
+/// defensive branch: a reader of its caller answers 500.
 #[tokio::test]
-async fn extracting_a_caller_without_the_layer_is_a_server_error() {
-    let app = Router::new().route("/hook", post(echo));
-    let (status, _, _) = send(&app, post_with(None)).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+async fn a_reader_of_a_request_the_check_never_saw_answers_500() {
+    let mut parts = Request::post("/hook")
+        .body(())
+        .expect("a request")
+        .into_parts()
+        .0;
+    let state = crate::stack::Stacked::<crate::stack::level::ServiceSecret>::new(());
+    assert_eq!(
+        ServiceSecretCaller::from_request_parts(&mut parts, &state).await,
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+}
+
+/// The check passes its inner service's readiness on: pending while the
+/// inner service is pending, and the inner service's error when its
+/// readiness fails. A check that answered `Ready` by itself would take
+/// requests its inner service has no room for.
+#[test]
+fn the_check_passes_readiness_through() {
+    use axess_testing::readiness::{NotReady, Unready, poll_ready_once};
+    let layer =
+        ServiceSecretCheck::bearer(ServiceSecrets::new().with(secret("relay", RELAY))).into_layer();
+
+    let inner = Unready::<Response>::pending();
+    let mut service = layer.layer(inner.clone());
+    assert!(
+        poll_ready_once::<_, Request<Body>>(&mut service).is_pending(),
+        "a pending inner service leaves the check pending"
+    );
+    assert_eq!(inner.polls(), 1, "the inner service was asked");
+
+    let inner = Unready::<Response>::failing();
+    let mut service = layer.layer(inner.clone());
+    assert_eq!(
+        poll_ready_once::<_, Request<Body>>(&mut service),
+        Poll::Ready(Err(NotReady::Failed)),
+        "the inner service's readiness error is the check's"
+    );
+    assert_eq!(inner.polls(), 1, "the inner service was asked");
 }
 
 // ── Signed requests ───────────────────────────────────────────────────────
@@ -190,7 +273,7 @@ fn signed_app(clock: &MockClock, config: SignedRequests) -> Router {
         .into_iter()
         .collect();
     app(
-        ServiceSecretLayer::signed(secrets, config.clock(Arc::new(clock.clone())))
+        ServiceSecretCheck::signed(secrets, config.clock(Arc::new(clock.clone())))
             .expect("addressed"),
     )
 }
@@ -484,13 +567,13 @@ async fn a_route_refuses_v1_and_a_v2_made_for_another_recipient() {
 /// fall back to, and the error names the missing setting.
 #[test]
 fn a_route_without_an_audience_or_a_window_refuses_to_build() {
-    let err = ServiceSecretLayer::signed(ServiceSecrets::new(), SignedRequests::default())
+    let err = ServiceSecretCheck::signed(ServiceSecrets::new(), SignedRequests::default())
         .expect_err("no audience");
     assert!(matches!(err, ServiceSecretError::MissingAudience));
     assert!(err.to_string().contains("audience"), "{err}");
 
     assert!(
-        ServiceSecretLayer::signed(
+        ServiceSecretCheck::signed(
             ServiceSecrets::new(),
             SignedRequests::default()
                 .accept_unaddressed_until(axess_clock::testing::MockClock::reference_time()),

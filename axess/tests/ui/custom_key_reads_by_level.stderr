@@ -1,0 +1,55 @@
+error[E0599]: the method `extensions` exists for reference `&KeyRequest<'_, Guarded>`, but its trait bounds were not satisfied
+  --> tests/ui/custom_key_reads_by_level.rs:16:11
+   |
+16 |         r.extensions().get::<ApiKeyUser>().map(|u| u.0.clone())
+   |           ^^^^^^^^^^ method cannot be called on `&KeyRequest<'_, Guarded>` due to unsatisfied trait bounds
+   |
+  ::: $WORKSPACE/axess-core/src/stack.rs
+   |
+   |     pub struct Guarded(pub(crate) super::Private);
+   |     ------------------ doesn't satisfy `Guarded: OutsideSession`
+   |
+   = note: the following trait bounds were not satisfied:
+           `Guarded: OutsideSession`
+
+error[E0599]: the method `extensions` exists for reference `&KeyRequest<'_, BeforeCsrf>`, but its trait bounds were not satisfied
+  --> tests/ui/custom_key_reads_by_level.rs:19:11
+   |
+19 |         r.extensions().get::<ApiKeyUser>().map(|u| u.0.clone())
+   |           ^^^^^^^^^^ method cannot be called on `&KeyRequest<'_, BeforeCsrf>` due to unsatisfied trait bounds
+   |
+  ::: $WORKSPACE/axess-core/src/stack.rs
+   |
+   |     pub struct BeforeCsrf(pub(crate) super::Private);
+   |     --------------------- doesn't satisfy `BeforeCsrf: OutsideSession`
+   |
+   = note: the following trait bounds were not satisfied:
+           `BeforeCsrf: OutsideSession`
+
+error[E0599]: the method `extensions` exists for reference `&KeyRequest<'_, SessionOnly>`, but its trait bounds were not satisfied
+  --> tests/ui/custom_key_reads_by_level.rs:22:11
+   |
+22 |         r.extensions().get::<ApiKeyUser>().map(|u| u.0.clone())
+   |           ^^^^^^^^^^ method cannot be called on `&KeyRequest<'_, SessionOnly>` due to unsatisfied trait bounds
+   |
+  ::: $WORKSPACE/axess-core/src/stack.rs
+   |
+   |     pub struct SessionOnly(pub(crate) super::Private);
+   |     ---------------------- doesn't satisfy `SessionOnly: OutsideSession`
+   |
+   = note: the following trait bounds were not satisfied:
+           `SessionOnly: OutsideSession`
+
+error[E0599]: the method `session` exists for reference `&KeyRequest<'_, Sessionless>`, but its trait bounds were not satisfied
+  --> tests/ui/custom_key_reads_by_level.rs:25:11
+   |
+25 |         r.session().map(|_| String::new())
+   |           ^^^^^^^ private field, not a method
+   |
+  ::: $WORKSPACE/axess-core/src/stack.rs
+   |
+   |     pub struct Sessionless(pub(crate) super::Private);
+   |     ---------------------- doesn't satisfy `Sessionless: InSession`
+   |
+   = note: the following trait bounds were not satisfied:
+           `Sessionless: InSession`

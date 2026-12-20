@@ -1,0 +1,47 @@
+error[E0308]: mismatched types
+  --> tests/ui/device_keys_need_a_device_resolver.rs:38:19
+   |
+38 |         .sessions(sessions(), SessionPrincipals::session());
+   |          -------- ^^^^^^^^^^ expected `Sessions<_, Devices>`, found `Sessions<MemorySessionStore>`
+   |          |
+   |          arguments to this method are incorrect
+   |
+   = note: expected struct `Sessions<_, Devices>`
+              found struct `Sessions<MemorySessionStore, NoDevices>`
+note: method defined here
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   |     pub fn sessions<St, D, Pk>(
+   |            ^^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/device_keys_need_a_device_resolver.rs:43:19
+   |
+43 |         .sessions(sessions(), SessionPrincipals::session());
+   |          -------- ^^^^^^^^^^ expected `Sessions<_, Devices>`, found `Sessions<MemorySessionStore>`
+   |          |
+   |          arguments to this method are incorrect
+   |
+   = note: expected struct `Sessions<_, Devices>`
+              found struct `Sessions<MemorySessionStore, NoDevices>`
+note: method defined here
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   |     pub fn sessions<St, D, Pk>(
+   |            ^^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/device_keys_need_a_device_resolver.rs:49:19
+   |
+49 |         .sessions(sessions(), SessionPrincipals::session());
+   |          -------- ^^^^^^^^^^ expected `Sessions<_, Devices>`, found `Sessions<MemorySessionStore>`
+   |          |
+   |          arguments to this method are incorrect
+   |
+   = note: expected struct `Sessions<_, Devices>`
+              found struct `Sessions<MemorySessionStore, NoDevices>`
+note: method defined here
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   |     pub fn sessions<St, D, Pk>(
+   |            ^^^^^^^^

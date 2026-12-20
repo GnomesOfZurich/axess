@@ -4,6 +4,7 @@
 use super::*;
 use base64::Engine as _;
 
+pub(super) mod blob_origin;
 mod seeded;
 
 /// A token minted with the system RNG, for the tests that only need a valid one.
@@ -27,14 +28,13 @@ pub(super) fn session_handle(seed: u64) -> SessionHandle {
     use crate::session::layer::SessionInner;
     use crate::testing::mock_random::MockRng;
     use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     let rng = MockRng::new(seed);
     let inner = SessionInner {
         session: CookieSession::mint(&rng),
-        ..SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng))
+        ..SessionInner::detached(Arc::new(axess_rng::SystemRng))
     };
-    SessionHandle(Arc::new(RwLock::new(inner)))
+    SessionHandle::new(inner)
 }
 
 #[test]
@@ -221,16 +221,6 @@ fn extract_cookie_token_accepts_value_at_cap() {
 }
 
 // ── Accessors, boundaries and single branches ────────────────────
-
-/// `CsrfToken::as_str` returns the inner string verbatim;
-/// pins both `-> ""` and `-> "xyzzy"` body replacements.
-#[test]
-fn csrf_token_as_str_returns_inner_value() {
-    let t = CsrfToken::new("abc.defg.hij");
-    assert_eq!(t.as_str(), "abc.defg.hij");
-    let empty = CsrfToken::new("");
-    assert_eq!(empty.as_str(), "");
-}
 
 /// `extract_presented_token` reads the configured header first and
 /// returns its value as `Option<String>`. Pins three body
@@ -549,6 +539,39 @@ fn require_origin_panics_on_an_empty_list() {
         .require_origin(empty);
 }
 
+/// An entry that is a URL with more than an origin (a path, a query, a
+/// fragment, a username or a password) is not the origin it reduces to, so
+/// it is rejected as a malformed one is rather than read as that origin.
+#[test]
+fn require_origin_rejects_an_entry_that_is_more_than_an_origin() {
+    let config = CsrfConfig::new([0u8; 32]).require_origin([
+        "https://app.example.com",
+        "https://login.example.com/sign-in",
+        "https://search.example.com/?q=1",
+        "https://docs.example.com/#top",
+        "https://user@files.example.com",
+        "https://user:pass@mail.example.com",
+        "https://empty-query.example.com?",
+    ]);
+    assert_eq!(
+        config.allowed_origins.as_ref(),
+        &[Arc::<str>::from("https://app.example.com")],
+        "only the entry that is an origin is kept"
+    );
+}
+
+/// Userinfo hides the origin an entry reduces to: `app.example@evil.example`
+/// is `evil.example`. A list of nothing but such entries is refused as a list
+/// of malformed ones is.
+#[test]
+#[should_panic(expected = "all 2 supplied origin(s) failed to canonicalize")]
+fn require_origin_panics_when_every_entry_is_more_than_an_origin() {
+    let _ = CsrfConfig::new([0u8; 32]).require_origin([
+        "https://app.example.com@evil.example",
+        "https://app.example.com/login",
+    ]);
+}
+
 /// The origins read back canonicalized, and a config that never named any
 /// reads back none.
 #[test]
@@ -591,7 +614,7 @@ async fn csrf_service_end_to_end_drives_call_path() {
 
     let key = [13u8; 32];
     let config = CsrfConfig::new(key);
-    let service = CsrfLayer::new(config.clone()).layer(echo_body);
+    let service = CsrfConfig::into_layer(config.clone()).layer(echo_body);
 
     // A single session handle threaded through every request below so the
     // token minted in step 1 stays bound to the same session id it is
@@ -736,7 +759,7 @@ async fn csrf_service_rejects_token_replayed_under_different_session() {
 
     let key = [21u8; 32];
     let config = CsrfConfig::new(key);
-    let service = CsrfLayer::new(config.clone()).layer(echo_body);
+    let service = CsrfConfig::into_layer(config.clone()).layer(echo_body);
 
     let handle_a = session_handle(1);
     let handle_b = session_handle(2);
@@ -806,8 +829,8 @@ async fn csrf_service_rejects_token_replayed_under_different_session() {
 }
 
 /// Fail-closed: a state-changing request with an otherwise-valid
-/// cookie+header pair but NO session handle (as happens when `CsrfLayer`
-/// is mis-ordered outside the session layer) is rejected rather than
+/// cookie+header pair but NO session handle (as happens when a layer
+/// rebuilds the request without its extensions) is rejected rather than
 /// validated against an unbound token. Pins the `let Some(session_id) =
 /// ... else { return 403 }` guard.
 #[tokio::test]
@@ -822,7 +845,7 @@ async fn csrf_service_fails_closed_without_session_handle() {
 
     let key = [23u8; 32];
     let config = CsrfConfig::new(key);
-    let service = CsrfLayer::new(config.clone()).layer(echo_body);
+    let service = CsrfConfig::into_layer(config.clone()).layer(echo_body);
 
     // A token that is internally valid for *some* session.
     let token = mint(b"some-session", &key);
@@ -866,7 +889,7 @@ async fn csrf_service_remints_stale_cookie_on_safe_verb() {
 
     let key = [29u8; 32];
     let config = CsrfConfig::new(key);
-    let service = CsrfLayer::new(config.clone()).layer(echo_body);
+    let service = CsrfConfig::into_layer(config.clone()).layer(echo_body);
 
     // A handle for session A carries a cookie that was minted under
     // a different session. This mirrors what happens after a
@@ -909,12 +932,12 @@ async fn csrf_service_remints_stale_cookie_on_safe_verb() {
         "refreshed cookie must differ from the stale one"
     );
 
-    // The refreshed cookie must validate against session A (the id
+    // The refreshed cookie must validate against session A (the key
     // on the handle at request time), not the stale binding.
     let sid_a = *handle_a.0.read().await.session.key();
     assert!(
         validate_token(&refreshed, sid_a.as_bytes(), &key),
-        "refreshed cookie must be HMAC-bound to the current session id"
+        "refreshed cookie must be HMAC-bound to the current session key"
     );
 }
 
@@ -944,7 +967,7 @@ async fn csrf_service_remints_when_handler_rotates_session() {
 
     let key = [31u8; 32];
     let config = CsrfConfig::new(key);
-    let service = CsrfLayer::new(config.clone()).layer(rotating_body);
+    let service = CsrfConfig::into_layer(config.clone()).layer(rotating_body);
 
     let handle = session_handle(1);
     let sid_before = *handle.0.read().await.session.key();
@@ -994,50 +1017,43 @@ async fn csrf_service_remints_when_handler_rotates_session() {
     );
 }
 
-/// End-to-end through the REAL `SessionLayer` (not a mock handle): a CSRF
+/// End-to-end through the REAL `Sessions` (not a mock handle): a CSRF
 /// token minted for a fresh guest on a safe GET must validate on that
 /// guest's next state-changing POST: the shape of the login flow. The
-/// token is HMAC-bound to the session id the request ran under, so the
-/// response cookie MUST carry that same id.
+/// token is bound to the session's key (the digest of the id the request
+/// ran under), so the response cookie MUST carry that same id.
 ///
 /// A `finalize_session` that minted a *second*, different id for a fresh
 /// guest's response cookie (by taking the id-cycle branch on
 /// `existing_id.is_none()`) would bind the token to one id while
 /// `axess.sid` carried another, and this POST would return `403`.
 /// The mock-handle tests above stub the session id and so cannot see this
-/// cross-layer interaction; stacking the real `SessionLayer` here is what
+/// cross-layer interaction; stacking the real `Sessions` here is what
 /// exposes it. Runs under `cargo test --lib`.
 #[tokio::test]
 async fn csrf_token_for_fresh_guest_survives_session_finalize() {
-    use crate::session::layer::SessionLayer;
     use crate::session::store::MemorySessionStore;
     use axum::Router;
     use axum::http::Method;
     use axum::routing::{get, post};
     use tower::ServiceExt;
 
-    let session_layer = SessionLayer::new(
-        MemorySessionStore::new(),
-        crate::testing::test_key(42),
-        crate::MemorySessionRegistry::new().handle(),
-        std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-    )
-    .with_secure(false);
-    let csrf_layer = CsrfLayer::new(CsrfConfig::new([7u8; 32]).secure(false));
-    let app = Router::new()
+    let sessions = crate::testing::test_sessions(MemorySessionStore::new()).with_secure(false);
+    let routes: Router<crate::stack::Stacked<crate::stack::Guarded>> = Router::new()
         .route(
             "/safe",
-            get(
-                |axum::Extension(token): axum::Extension<CsrfToken>| async move {
-                    // Using the token is what asks for the session to be stored.
-                    assert!(!token.as_str().is_empty());
-                    "ok"
-                },
-            ),
+            get(|token: CsrfFormToken| async move {
+                // Taking the token is what asks for the session to be stored.
+                assert!(!token.into_string().is_empty());
+                "ok"
+            }),
         )
-        .route("/change", post(|| async { "changed" }))
-        .layer(csrf_layer) // inner: sees the SessionHandle
-        .layer(session_layer); // outer: injects the handle first
+        .route("/change", post(|| async { "changed" }));
+    let app = crate::testing::fixtures::serve_guarded(
+        routes,
+        CsrfConfig::new([7u8; 32]).secure(false),
+        sessions,
+    );
 
     // 1. Safe GET, no cookies → mints axess.sid + the CSRF cookie, both
     //    bound to the same fresh-guest session id.
@@ -1107,8 +1123,8 @@ async fn csrf_service_hands_the_handler_a_valid_token_when_cookie_is_stale() {
     let echo_token = service_fn(|req: Request<Body>| async move {
         let token = req
             .extensions()
-            .get::<CsrfToken>()
-            .map(|t| t.as_str().to_owned())
+            .get::<Issuer>()
+            .map(Issuer::entry_token)
             .unwrap_or_default();
         Ok::<_, Infallible>(
             Response::builder()
@@ -1120,7 +1136,7 @@ async fn csrf_service_hands_the_handler_a_valid_token_when_cookie_is_stale() {
 
     let key = [31u8; 32];
     let config = CsrfConfig::new(key);
-    let service = CsrfLayer::new(config.clone()).layer(echo_token);
+    let service = CsrfConfig::into_layer(config.clone()).layer(echo_token);
 
     let handle = session_handle(5);
     let stale_token = mint(b"the-session-before-it-changed", &key);
@@ -1172,10 +1188,10 @@ async fn csrf_service_hands_the_handler_a_valid_token_when_cookie_is_stale() {
 
 /// `SameSite=None` without `Secure` is a cookie no browser stores, so the
 /// CSRF cookie would never arrive and every state-changing request would
-/// fail. The layer refuses the combination at construction, as
-/// `SessionConfigBuilder::build` does for the session cookie.
+/// fail. The stack refuses the combination when it is assembled, as it
+/// does for the session cookie.
 #[test]
-fn same_site_none_without_secure_is_refused_at_construction() {
+fn same_site_none_without_secure_is_refused_by_the_stack() {
     use cookie::SameSite;
     let insecure_none = CsrfConfig::new([7u8; 32])
         .secure(false)
@@ -1184,21 +1200,18 @@ fn same_site_none_without_secure_is_refused_at_construction() {
         !insecure_none.secure && insecure_none.same_site == SameSite::None,
         "the refused combination is configured"
     );
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        CsrfLayer::new(insecure_none)
-    }));
     assert!(
-        refused.is_err(),
-        "CsrfLayer::new must refuse SameSite=None without Secure"
+        matches!(
+            insecure_none.refused_settings(),
+            Some(crate::stack::StackError::CsrfSettings(message)) if message.contains("SameSite=None")
+        ),
+        "SameSite=None without Secure is refused, with the setting named"
     );
 
     let secure_none = CsrfConfig::new([7u8; 32])
         .secure(true)
         .same_site(SameSite::None);
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| CsrfLayer::new(secure_none)))
-            .is_ok()
-    );
+    assert!(secure_none.refused_settings().is_none());
 }
 
 /// A constant CSRF signing key is a placeholder that reached production:
@@ -1261,13 +1274,13 @@ async fn an_unverifiable_cookie_is_not_handed_to_handlers_as_the_token() {
     let echo_token = service_fn(|req: Request<Body>| async move {
         let token = req
             .extensions()
-            .get::<CsrfToken>()
-            .map(|t| t.as_str().to_owned())
+            .get::<Issuer>()
+            .map(Issuer::entry_token)
             .unwrap_or_else(|| "no extension".to_owned());
         Ok::<_, Infallible>(Response::new(Body::from(token)))
     });
     let config = CsrfConfig::new([31u8; 32]);
-    let service = CsrfLayer::new(config.clone()).layer(echo_token);
+    let service = CsrfConfig::into_layer(config.clone()).layer(echo_token);
     let req = Request::builder()
         .method(Method::GET)
         .uri("/form")
@@ -1300,14 +1313,13 @@ async fn a_token_is_bound_to_the_sessions_key_and_not_to_its_id() {
     use crate::testing::mock_random::MockRng;
     use axum::http::{Method, Request};
     use std::convert::Infallible;
-    use tokio::sync::RwLock;
     use tower::{Layer, ServiceExt, service_fn};
 
     let echo = service_fn(|req: Request<Body>| async move {
         let token = req
             .extensions()
-            .get::<CsrfToken>()
-            .map(|t| t.as_str().to_owned())
+            .get::<Issuer>()
+            .map(Issuer::entry_token)
             .unwrap_or_default();
         Ok::<_, Infallible>(
             Response::builder()
@@ -1318,13 +1330,13 @@ async fn a_token_is_bound_to_the_sessions_key_and_not_to_its_id() {
     });
     let key = [43u8; 32];
     let config = CsrfConfig::new(key);
-    let service = CsrfLayer::new(config.clone()).layer(echo);
+    let service = CsrfConfig::into_layer(config.clone()).layer(echo);
 
     let id = SessionId::new(&MockRng::new(5));
-    let handle = SessionHandle(std::sync::Arc::new(RwLock::new(SessionInner {
+    let handle = SessionHandle::new(SessionInner {
         session: CookieSession::of_id(id),
         ..SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng))
-    })));
+    });
     let own = SessionKey::of(&id);
     let another = SessionKey::of(&SessionId::new(&MockRng::new(6)));
 
@@ -1381,4 +1393,25 @@ async fn a_token_is_bound_to_the_sessions_key_and_not_to_its_id() {
         !validate_token(&handed, id.as_bytes(), &key),
         "not for the id"
     );
+}
+
+/// The CSRF service passes its inner service's readiness on: pending while
+/// the inner service is pending, and its error when it fails.
+#[test]
+fn the_csrf_service_passes_readiness_through() {
+    use axess_testing::readiness::{NotReady, Unready, poll_ready_once};
+    let layer = CsrfConfig::into_layer(CsrfConfig::new(crate::testing::test_key(42)));
+
+    let inner = Unready::<Response<Body>>::pending();
+    let mut service = layer.layer(inner.clone());
+    assert!(poll_ready_once::<_, Request<Body>>(&mut service).is_pending());
+    assert_eq!(inner.polls(), 1, "the inner service was asked");
+
+    let inner = Unready::<Response<Body>>::failing();
+    let mut service = layer.layer(inner.clone());
+    assert_eq!(
+        poll_ready_once::<_, Request<Body>>(&mut service),
+        Poll::Ready(Err(NotReady::Failed)),
+    );
+    assert_eq!(inner.polls(), 1, "the inner service was asked");
 }

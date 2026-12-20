@@ -63,6 +63,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axess_clock::Timestamp;
+use axess_factors::egress::TrustAnchors;
 use reqwest::header::CONTENT_TYPE;
 use serde::Deserialize;
 use url::Url;
@@ -313,6 +314,7 @@ pub enum AwsStsError {
 pub struct AwsStsClient {
     endpoint: Arc<Url>,
     http: reqwest::Client,
+    trust_anchors: TrustAnchors,
     timeout: Duration,
 }
 
@@ -324,16 +326,40 @@ impl AwsStsClient {
     /// ([`with_timeout`](Self::with_timeout)), which replaces the default
     /// client's 30-second request bound.
     ///
+    /// The trust anchors are the operating system's store
+    /// ([`TrustAnchors::platform`](axess_factors::egress::TrustAnchors::platform));
+    /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names others.
+    ///
     /// # Errors
     ///
-    /// [`AwsStsError::ClientBuild`] when the default HTTP client cannot be built (the
-    /// TLS backend failed to initialise). No client with the protections
-    /// missing is built in its place.
+    /// [`AwsStsError::ClientBuild`] when the default HTTP client cannot be built: the
+    /// process installed no rustls crypto provider, or the operating system's
+    /// trust store holds no certificate (a Linux host or container with no CA
+    /// bundle; [`new_with_trust_anchors`](Self::new_with_trust_anchors) names
+    /// other anchors). No client with the protections missing is built in its
+    /// place.
     pub fn new() -> Result<Self, AwsStsError> {
-        let http = crate::outbound_http::hardened_client(|settings| settings)?;
+        Self::new_with_trust_anchors(TrustAnchors::platform())
+    }
+
+    /// As [`new`](Self::new), the HTTP client believing `trust_anchors` in
+    /// place of the operating system's store: the bundled web roots
+    /// (`bundled-roots` feature) on a host or in a container with no CA
+    /// bundle, or the deployment's own set. The anchors stay when
+    /// [`with_client_settings`](Self::with_client_settings) builds the client
+    /// again, unless its settings name others.
+    ///
+    /// # Errors
+    ///
+    /// [`AwsStsError::ClientBuild`] when the HTTP client cannot be built: the
+    /// process installed no rustls crypto provider, or `trust_anchors` are
+    /// the operating system's and its store holds no certificate.
+    pub fn new_with_trust_anchors(trust_anchors: TrustAnchors) -> Result<Self, AwsStsError> {
+        let http = crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?;
         Ok(Self {
             endpoint: Arc::new(default_endpoint()),
             http,
+            trust_anchors,
             timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
@@ -370,14 +396,17 @@ impl AwsStsClient {
             axess_factors::egress::ClientSettings,
         ) -> axess_factors::egress::ClientSettings,
     ) -> Result<Self, AwsStsError> {
-        self.http = crate::outbound_http::hardened_client(configure)?;
+        self.http = crate::outbound_http::hardened_client(&self.trust_anchors, configure)?;
         Ok(self)
     }
 
     /// Bound each call to `timeout` (default 30 seconds). The bound applies
-    /// to the request whichever HTTP client is configured.
+    /// to the request whichever HTTP client is configured, and is itself at
+    /// most
+    /// [`MAX_CREDENTIAL_REQUEST_TIMEOUT`](axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT)
+    /// (two minutes): a longer one is held to it.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = timeout.min(axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT);
         self
     }
 
@@ -519,7 +548,8 @@ fn parse_success(body: &str) -> Result<AssumeRoleWithWebIdentityResponse, AwsSts
     })?;
 
     let creds = parsed.result.credentials;
-    let expiration = Timestamp::parse_rfc3339(&creds.expiration)
+    // The endpoint's text: read to the grammar of RFC 3339 alone.
+    let expiration = Timestamp::parse_rfc3339_strict(&creds.expiration)
         .map_err(|e| AwsStsError::MalformedResponse(format!("Expiration not RFC3339: {e}")))?;
 
     if creds.access_key_id.is_empty()
@@ -548,8 +578,8 @@ fn parse_success(body: &str) -> Result<AssumeRoleWithWebIdentityResponse, AwsSts
 }
 
 /// The fields of an STS error document: `Type`, `Code` and `Message` inside
-/// the root's `Error`, and the root's `RequestId`. Raw: each passes through
-/// `log_safe` before it reaches an error.
+/// the root's `Error`, and the root's request id element. Raw: each passes
+/// through `log_safe` before it reaches an error.
 #[derive(Debug, Default)]
 struct StsErrorFields {
     fault_type: Option<String>,
@@ -558,10 +588,6 @@ struct StsErrorFields {
     request_id: Option<String>,
 }
 
-/// An element the reader is inside: its local name and the text read in it
-/// so far, the text of the elements inside it included.
-type OpenElement = (String, String);
-
 impl StsErrorFields {
     /// Read `body` element by element, the first element of each name
     /// counting, and the text of an element taken as written, with the text
@@ -569,43 +595,67 @@ impl StsErrorFields {
     /// the first thing that is not well-formed XML, a reference XML does not
     /// define included, and keeps the fields whose end tag came before, so a
     /// body cut at the read bound still names a code that came before the
-    /// cut. A `Code`, `Type` or `RequestId` the stop fell inside is not kept,
-    /// since its start is not the value; a `Message` keeps its text up to
-    /// the stop.
+    /// cut. A `Code`, a `Type` or the request id the stop fell inside is not
+    /// kept, since its start is not the value; a `Message` keeps its text up
+    /// to the stop.
+    ///
+    /// Text is kept only inside an element that is one of the fields and is
+    /// the first of its name, and of each no more than one character past
+    /// [`MAX_MESSAGE_BYTES`] ([`add_text`]), so the work is linear in the
+    /// body, however deep its elements nest.
     fn read(body: &str) -> Self {
         use quick_xml::events::Event;
 
         let mut reader = quick_xml::Reader::from_str(body);
         let mut fields = Self::default();
-        let mut open: Vec<OpenElement> = Vec::new();
+        let mut open: Vec<String> = Vec::new();
+        let mut field: Option<OpenField> = None;
         loop {
             match reader.read_event() {
-                Ok(Event::Start(element)) => open.push((local_name(&element), String::new())),
+                Ok(Event::Start(element)) => {
+                    let name = local_name(&element);
+                    if field.is_none() && matches!(fields.slot(&open, &name), Some(None)) {
+                        field = Some(OpenField {
+                            depth: open.len(),
+                            text: String::new(),
+                        });
+                    }
+                    open.push(name);
+                }
                 Ok(Event::Empty(element)) => fields.keep(&open, &local_name(&element), ""),
                 Ok(Event::End(_)) => {
-                    if let Some((name, text)) = open.pop() {
-                        fields.keep(&open, &name, &text);
-                        append_to_parent(&mut open, &text);
+                    if let Some(name) = open.pop()
+                        && let Some(closed) = field.take_if(|field| field.depth == open.len())
+                    {
+                        fields.keep(&open, &name, &closed.text);
                     }
                 }
-                Ok(Event::Text(chunk)) => append_to_parent(&mut open, &chunk.xml10_content()),
-                Ok(Event::CData(chunk)) => append_to_parent(&mut open, &chunk.xml10_content()),
+                Ok(Event::Text(chunk)) => add_text(&mut field, &chunk.xml10_content()),
+                Ok(Event::CData(chunk)) => add_text(&mut field, &chunk.xml10_content()),
                 Ok(Event::GeneralRef(reference)) => match resolve_reference(&reference) {
-                    Some(resolved) => append_to_parent(&mut open, &resolved),
+                    Some(resolved) => add_text(&mut field, &resolved),
                     None => break,
                 },
                 Ok(Event::Eof) | Err(_) => break,
                 Ok(_) => {}
             }
         }
-        fields.keep_cut(open);
+        // Reading stopped inside the field: only a `Message` is kept.
+        if let Some(cut) = field {
+            open.truncate(cut.depth + 1);
+            if let Some(name) = open.pop()
+                && name == "Message"
+            {
+                fields.keep(&open, &name, &cut.text);
+            }
+        }
         fields
     }
 
     /// The field an element named `name` inside `open` is, if it is one.
-    fn slot(&mut self, open: &[OpenElement], name: &str) -> Option<&mut Option<String>> {
+    fn slot(&mut self, open: &[String], name: &str) -> Option<&mut Option<String>> {
         match open {
-            [_, (error, _)] if error == "Error" => match name {
+            [_, error] if error == "Error" => match name {
                 "Type" => Some(&mut self.fault_type),
                 "Code" => Some(&mut self.code),
                 "Message" => Some(&mut self.message),
@@ -618,35 +668,38 @@ impl StsErrorFields {
 
     /// Keep `text` as the field an element named `name` inside `open` is,
     /// unless an element of that name came first.
-    fn keep(&mut self, open: &[OpenElement], name: &str, text: &str) {
+    fn keep(&mut self, open: &[String], name: &str, text: &str) {
         if let Some(slot @ None) = self.slot(open, name) {
             *slot = Some(text.to_owned());
         }
     }
+}
 
-    /// Close the elements open where reading stopped, innermost first,
-    /// keeping only a `Message` among them.
-    fn keep_cut(&mut self, mut open: Vec<OpenElement>) {
-        while let Some((name, text)) = open.pop() {
-            if name == "Message" {
-                self.keep(&open, &name, &text);
-            }
-            append_to_parent(&mut open, &text);
-        }
+/// The field element the reader is inside: how many elements were open
+/// around it, and its text so far, the text of the elements inside it
+/// included.
+struct OpenField {
+    depth: usize,
+    text: String,
+}
+
+/// Add `text` to the text of the field the reader is inside, up to the
+/// first character past [`MAX_MESSAGE_BYTES`]; text outside every field is
+/// dropped. A field's text then is either all of it or a start longer than
+/// any cut `log_safe` makes of it here, so the error reads as it would with
+/// the whole text.
+fn add_text(field: &mut Option<OpenField>, text: &str) {
+    if let Some(field) = field
+        && field.text.len() <= MAX_MESSAGE_BYTES
+    {
+        let room = MAX_MESSAGE_BYTES + 1 - field.text.len();
+        field.text.push_str(&text[..text.ceil_char_boundary(room)]);
     }
 }
 
 /// The local name of `element`, its namespace prefix dropped.
 fn local_name(element: &quick_xml::events::BytesStart<'_>) -> String {
     element.local_name().as_ref().to_owned()
-}
-
-/// Add `text` to the text of the innermost open element; text outside every
-/// element is dropped.
-fn append_to_parent(open: &mut [OpenElement], text: &str) {
-    if let Some((_, parent)) = open.last_mut() {
-        parent.push_str(text);
-    }
 }
 
 /// What a character reference or a predefined entity reference stands for;

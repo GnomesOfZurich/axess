@@ -9,20 +9,15 @@ use super::MintClaims;
 
 // ── Issuance audit hook ──────────────────────────────────────────────────────
 
-/// A single mint event observed by an [`IssuanceListener`]. Borrowed
-/// fields mirror what the fixture knew at signing time; the listener
-/// can copy whichever pieces it needs into its own log type. The
-/// signed JWT is **not** included: listeners that need to record
-/// per-token state should use [`MintClaims::with_jwt_id`] and key off
-/// `claims.jwt_id`.
+/// One mint, as an [`IssuanceListener`] sees it.
 ///
-/// `IssuanceEvent` is non-`Clone` and borrows from the fixture's
-/// internal state, so listeners must extract owned data inside
-/// [`IssuanceListener::on_mint`] rather than retaining the event
-/// itself.
+/// The signed JWT is not included: to record per-token state, set
+/// [`MintClaims::with_jwt_id`] and key on `claims.jwt_id`. The event borrows
+/// the issuer's state, so copy what you need inside
+/// [`IssuanceListener::on_mint`].
 #[derive(Debug)]
 pub struct IssuanceEvent<'a> {
-    /// `iss` claim: the fixture's configured issuer.
+    /// `iss` claim: the configured issuer.
     pub issuer: &'a str,
     /// JWT header `kid`: the signing key's id.
     pub key_id: &'a str,
@@ -32,25 +27,35 @@ pub struct IssuanceEvent<'a> {
     pub claims: &'a MintClaims,
 }
 
-/// Adopter-supplied callback fired after every successful mint.
-/// Models the production-side audit log boundary: adopters writing
-/// integration tests against axess can assert on issuance behaviour
-/// (count, subject, audience, lifetime) without parsing the resulting
-/// JWT.
+/// Callback after every successful mint: an audit log in production, a
+/// recorder in tests.
 ///
 /// The listener fires **after** the token is signed but **before**
-/// [`LocalIdpFixture::mint`](crate::testing::local_idp::LocalIdpFixture::mint)
+#[cfg_attr(
+    feature = "testing",
+    doc = "[`LocalIdpFixture::mint`](crate::testing::local_idp::LocalIdpFixture::mint)"
+)]
+#[cfg_attr(not(feature = "testing"), doc = "`LocalIdpFixture::mint`")]
 /// returns. Mints that violate the fixture's
-/// [`with_max_ttl`](crate::testing::local_idp::LocalIdpFixture::with_max_ttl)
+#[cfg_attr(
+    feature = "testing",
+    doc = "[`with_max_ttl`](crate::testing::local_idp::LocalIdpFixture::with_max_ttl)"
+)]
+#[cfg_attr(not(feature = "testing"), doc = "`with_max_ttl`")]
 /// cap panic before reaching the listener, so the listener only sees mints
 /// the fixture actually issued.
 ///
 /// Implement this trait directly for custom recording shapes, or use
-/// the included [`MockIssuanceListener`](crate::testing::local_idp::MockIssuanceListener)
+/// the included
+#[cfg_attr(
+    feature = "testing",
+    doc = "[`MockIssuanceListener`](crate::testing::local_idp::MockIssuanceListener)"
+)]
+#[cfg_attr(not(feature = "testing"), doc = "`MockIssuanceListener`")]
 /// for the common "capture everything, assert later" pattern.
 pub trait IssuanceListener: Send + Sync {
-    /// Invoked once per successful mint. Implementations should be
-    /// fast and panic-free; the fixture is on the caller's hot path.
+    /// Called once per successful mint, inside the mint call. Keep it fast
+    /// and free of panics.
     fn on_mint(&self, event: &IssuanceEvent<'_>);
 }
 

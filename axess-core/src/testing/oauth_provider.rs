@@ -1,4 +1,6 @@
-//! A provider discovered from an identity provider at a given address.
+//! A provider discovered from an identity provider at a given address, for
+//! adopter test suites that drive the OAuth/OIDC ceremony end-to-end
+//! (`oauth` feature).
 //!
 //! The helpers a test calls after standing an OIDC identity provider up (see
 //! `axess_testing::oauth_wiremock`): run discovery against the provider's
@@ -14,10 +16,17 @@ use std::sync::Arc;
 /// the builder of a provider pointed at it, for a test that adds settings
 /// before [`build`](OAuthProviderBuilder::build).
 ///
+/// Installs axess's default rustls crypto provider for the process first
+/// ([`install_default_provider`](crate::tls::install_default_provider)),
+/// as an application does at start, unless the test installed one, which
+/// then stays: the provider's HTTP client runs on the process's provider.
+///
 /// # Panics
 ///
 /// Panics when discovery fails, since a test has nothing to continue with.
 pub async fn oauth_discover_provider(issuer: &str) -> OAuthProviderBuilder {
+    // A provider the test installed itself stays.
+    let _ = crate::tls::install_default_provider();
     OAuthProviderConfig::discover_screened(
         "test",
         issuer,

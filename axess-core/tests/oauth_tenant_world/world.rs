@@ -4,6 +4,7 @@
 //! in to.
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::FederatedProvider;
 use axess_core::authn::ids::TenantId;
 use axess_core::authn::service::OAuthCallbackRoute;
@@ -94,8 +95,13 @@ pub struct Idp {
 }
 
 impl Idp {
+    /// An IdP on a server of its own. `MockServer::start` would hand out a
+    /// server from wiremock's pool, which another test of this binary may
+    /// have used and handed back while a request of its own was still on
+    /// the way; that request would then count among this IdP's, and the
+    /// tests here count the requests an IdP received.
     pub async fn start(label: &str, client_id: &str) -> Self {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         let uri = server.uri();
         let mut doc = oauth_discovery_document(&uri);
         doc["end_session_endpoint"] = json!(format!("{uri}/logout"));
@@ -211,6 +217,8 @@ pub fn record(tenant_id: TenantId, idp: &Idp) -> TenantOAuthProviderRecord {
         credential: TenantClientCredential::Secret(FactorSecret::Plain("s3cret".into())),
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -331,6 +339,19 @@ pub async fn world() -> World {
 
 /// The world, with beta's provider configured with `kind`.
 pub async fn world_with_beta_kind(kind: Option<FederatedProvider>) -> World {
+    assemble(kind, |builder| builder).await
+}
+
+/// The world, with `global` registered beside the tenants' providers.
+pub async fn world_beside_global(global: impl axess_factors::oauth::OAuthProvider) -> World {
+    assemble(None, move |builder| builder.with_oauth_provider(global)).await
+}
+
+type Builder = axess_core::authn::service::AuthnServiceBuilder<MockIdentityStore, MockFactorStore>;
+
+/// The world, with beta's provider configured with `kind` and the
+/// service's builder passed through `add` before it is built.
+async fn assemble(kind: Option<FederatedProvider>, add: impl FnOnce(Builder) -> Builder) -> World {
     let clock = frozen_clock();
     let acme = Idp::start("acme", "client-acme").await;
     let beta = Idp::start("beta", "client-beta").await;
@@ -360,12 +381,13 @@ pub async fn world_with_beta_kind(kind: Option<FederatedProvider>) -> World {
         .with_tenant(tenant_row("beta"))
         .with_user(user("alice", "acme"))
         .with_user(user("bob", "beta"));
-    let authn = AuthnService::builder(identity.clone(), MockFactorStore::new())
+    let builder = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .with_tenant_oauth_providers(directory)
-        .with_registry(registry.clone())
+        .with_registry(registry.clone());
+    let authn = add(builder)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     World {
         clock,
         acme,

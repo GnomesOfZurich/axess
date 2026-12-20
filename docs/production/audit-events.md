@@ -1,66 +1,32 @@
 # Audit events
 
-Axess records what happened to an authentication as an `AuthEvent`: one
-flat struct, with `AuthEventType` naming the operation and
-`AuthEventStatus` the outcome. Authorisation is not recorded
-here: a Cedar decision is a `tracing` event on its own target, for the
-reason *Cedar providers* explains, and *What is not here* below says
-where to find it.
+axess records each authentication operation as an `AuthEvent`: one flat
+struct, with `AuthEventType` naming the operation and `AuthEventStatus`
+the outcome. Authorisation is not recorded here: a Cedar decision is a
+`tracing` event on its own target (see [What is not
+here](#what-is-not-here)).
 
 The write is synchronous with the operation, so an operation that
-succeeded has its event. The sink is **fail-closed**: a
-`record_event` error fails the authentication, because an
-authentication that leaves no evidence has not, for evidence purposes,
-happened. A sink that wants to drop an event under load says so with
-`AuditOutcome::Shed`, which continues the flow; see *Audit pipeline*
-for why that valve exists and the rule for using it safely.
+succeeded has its event. The sink is **fail-closed**: a `record_event`
+error fails the authentication. A sink that must drop an event under
+load returns `AuditOutcome::Shed`, which lets the flow continue; [Audit
+pipeline](audit-pipeline.md) gives the rule for using it safely and how
+events reach the regulatory and analytics stores.
 
-The chapter pairs with *Audit pipeline*, which covers how the
-events get from the application into the regulatory store and the
-analytics path.
-
-## What the events are for
-
-Authentication is security-sensitive and needs a defensible audit
-trail. Three audiences read it.
-
-**The compliance auditor.** A regulator, or an external
-auditor working to a regulator's requirements, needs
-to verify that the application enforced the controls the
-regulation requires: that MFA was demanded where required,
-that lockouts fired when configured, that no cross-tenant access
-happened. The audit trail answers these questions.
-
-**The incident responder.** When something goes wrong (a
-user reports unauthorised access, a SIEM rule fires on an
-anomalous pattern, a breach is suspected), the responder needs to
-reconstruct what happened: which sessions were active, what
-authentications succeeded, what was refused. The audit trail supports
-the reconstruction.
-
-**The operational dashboard.** The audit trail
-shows the deployment's running state: how many logins succeed
-per hour, what fraction trigger lockouts, which tenants are
-active. The trail feeds the SIEM rules and the operational
-metrics.
-
-The three audiences want different things from the same data,
-which drives the dual-stream design: a regulatory stream
-optimised for completeness and immutability, an analytics stream
-optimised for query latency and aggregation. *Audit pipeline*
-covers the streams; this chapter covers the events themselves.
+The trail serves three readers: the compliance auditor (was MFA demanded,
+did lockouts fire, was there cross-tenant access), the incident responder
+(which sessions were live, what succeeded, what was refused), and the
+operational dashboard (login rates, lockout fractions, active tenants).
 
 ## The shape of an event
 
-One flat struct, `AuthEvent`, carries every event. What happened and
-how it turned out are **separate fields**, not separate types:
-`event_type` says which operation, `event_status` says the outcome.
-So a failed login is `LoginAttempt` + `Failure`, not a `LoginFailed`
-type, and a locked one is `LoginAttempt` + `Locked`.
+What happened and how it turned out are **separate fields**:
+`event_type` names the operation, `event_status` the outcome. A failed
+login is `LoginAttempt` + `Failure`, a locked one `LoginAttempt` +
+`Locked`.
 
-`AuthEventStatus` has five values, and the same split applies as to the
-event names: axess sets three on its own paths, sets the other two on one
-path each, and leaves those two to you everywhere else.
+`AuthEventStatus` has five values. axess sets three on its own paths and
+the other two on one path each; elsewhere those two are the adopter's.
 
 | status | wire | means | set by |
 |---|---|---|---|
@@ -74,32 +40,26 @@ path each, and leaves those two to you everywhere else.
 `FactorVerified`. Filter on the status column for those, not on a
 substring of `error`.
 
-`Expired` is set by axess in one place: the row of a session the session
-layer ended because it outlived an age cap (see *Sessions* below).
-`Suspicious` is set by axess in one place too: the `DeviceKeyProofRefused`
-row (see *Devices* below). Every other expiry, and every other
-`Suspicious`, is unset for the same structural reason the adopter-emitted
-event names are. The paths where they would apply sit outside the service
-layer that owns the log: refresh-token expiry is `Refresh::run`, which runs
-over a `RefreshTokenStore` with no audit sink in its signature, and a
-fingerprint mismatch comes from your `DeviceResolver`. Use them when you
-write those rows; a SIEM rule that matches on `Suspicious` fires, among
-the rows axess wrote, only on refused device-key proofs, and one that
-matches on `Expired` only on the age-cap rows.
+axess sets `Expired` only on the row of a session the session layer
+ended at an age cap ([Sessions](#sessions)), and `Suspicious` only on
+`DeviceKeyProofRefused` ([Devices](#devices)). Other paths where they
+would apply have no audit sink: refresh-token expiry is `Refresh::run`,
+over a `RefreshTokenStore`, and a fingerprint mismatch comes from the
+adopter's `DeviceResolver`. Set them when writing those rows. Among
+axess's own rows, a SIEM rule on `Suspicious` matches only refused
+device-key proofs, and one on `Expired` only the age-cap rows.
 
 ## The event catalogue
 
-These are the `AuthEventType` values. The wire string is the stable
-contract: it is what lands in the audit row and what a SIEM rule
-matches, and `axess-core`'s own tests pin every one of them.
+The `AuthEventType` values. The wire string is the stable contract: it
+lands in the audit row and is what a SIEM rule matches. `axess-core`'s
+tests pin each one.
 
-The **Emitted by** column matters. Axess emits from
-its own service layer, the part that owns an `IdentityStore`
-to write through. The rest of the vocabulary exists for glue the
-adopter implements: a `DeviceResolver`, a `SessionStore`, device
-revocation and the retention sweep. Axess defines the name and the wire
-string so every deployment spells these the same way; the adopter
-emits them, because axess is not on the call path.
+axess emits from its own service layer, which owns an `IdentityStore` to
+write through. The names marked *adopter* are for glue the adopter
+implements (a `DeviceResolver`, a `SessionStore`, device revocation, the
+retention sweep), where axess is not on the call path. axess defines them
+so every deployment spells them the same way.
 
 ### Authentication
 
@@ -114,17 +74,24 @@ emits them, because axess is not on the call path.
 status separates them. `Authenticated` is the end-to-end success,
 emitted once every required factor has passed.
 
-A refusal is emitted even when there is nothing to attribute it to. An
-attempt against a tenant that does not exist writes an unattributed row
-with `error = "unknown_tenant"`; one against a real tenant with an
-unknown identifier writes a tenant-attributed row with
-`error = "unknown_identifier"`. Two things follow:
+`LoginAttempt` is also the row of a failed UserInfo call made through
+`oauth_for_session`, `oauth_in_tenant`, `oauth_global` or
+`oauth_global_for_session`: a `Failure` whose `factor_kind` names the
+provider, whose `user_id` and `tenant_id` are the scope's, and whose
+`error` says why: `userinfo_no_token`,
+`userinfo_unknown_provider`, `userinfo_subject_mismatch` (the response is
+about another subject, the sign of a substituted access token),
+`userinfo_dpop_key_missing` (a provider that binds tokens was asked
+without the key, and nothing was sent) or `userinfo_provider_rejected`.
+A UserInfo call that succeeds writes no row.
 
-- A credential-stuffing run over unregistered addresses is visible in
-  the trail, not only in a metric. That is usually the first sign of one.
-- Because every rejection path writes, an audit-store outage fails them
-  all identically, so it cannot be used to tell registered identifiers
-  from unregistered ones.
+A refusal is written even with nothing to attribute it to: an unknown
+tenant writes an unattributed row with `error = "unknown_tenant"`, an
+unknown identifier in a real tenant a tenant-attributed row with
+`error = "unknown_identifier"`. So a credential-stuffing run over
+unregistered addresses shows in the trail, and an audit-store outage
+fails every rejection path alike, revealing nothing about which
+identifiers are registered.
 
 ### Factors and methods
 
@@ -144,7 +111,12 @@ administrator as `actor_id`, the provider as `factor_kind` (`Federated` with
 the kind the OAuth provider is configured with, `Custom(name)` when it names
 none; `Fido2`; `LdapBind`) and, for a tenant's provider, the tenant. The rows
 of an operator's attestation of a client and of a pair's hand-over name each
-record's provider the same way, by the kind the record is configured with. A refused change is the same row with `Failure` and the refusal in
+record's provider the same way, by the kind the record is configured with.
+The attestation's row names the issuer, the client id and the redirect URL
+in `error` (`CLIENT_OWNERSHIP_ATTESTED_REASON`), never the credential. The
+rows of one hand-over share a `request_id`, the audit context's or, when it
+has none, one drawn for the hand-over (`client-pair-hand-over-` and 32 hex
+digits). A refused change is the same row with `Failure` and the refusal in
 `error`. A change whose row cannot be written is undone, so the trail never
 lacks a change that took effect.
 
@@ -162,15 +134,25 @@ lacks a change that took effect.
 | `AccountDeleted` | `account_deleted` | axess |
 | `Impersonation` | `impersonation` | axess |
 
-`SignupResumed` is a resubmit from the session that started a signup still
-waiting for verification; nothing is created.
+`SignupStarted` is a `Success` for a signup now pending its verification.
+No account is stored yet, so the row names the tenant and the session, not
+a user. It is a `Failure` for a refused signup, whose `error` names the
+reason: `already_exists` for a taken identifier (the caller is answered as
+for a free one), `password_rules`, `password_breached` or
+`breach_check_unavailable` for a refused password, and `invalid_input`,
+`unknown_tenant` or `tenant_not_active` for the rest.
 
-`SignupCompleted` is a `Success` when the account was activated and the
-session authenticated. It is a `Failure` whose `error` is
-`session_not_registered` (`SIGNUP_SESSION_NOT_REGISTERED_REASON`) when the
-session registry did not register the session: the account was not
-activated and the signup is still pending, so the same secret completes it
-later.
+`SignupResumed` is a resubmit of a signup begun before 0.21.0, which
+stored a `Candidate` account; the row names that account, and the
+resubmit gets a new secret. A signup begun since is begun afresh when
+submitted again, and writes `SignupStarted`.
+
+`SignupCompleted` is a `Success` when the account was created (or, for a
+signup begun before 0.21.0, activated) and the session authenticated.
+It is a `Failure` whose `error` is `session_not_registered`
+(`SIGNUP_SESSION_NOT_REGISTERED_REASON`) when the session registry did not
+register the session: nothing was written and the signup is still pending,
+so the same secret completes it later.
 
 `Impersonation` records an administrator assuming another
 user's identity, on both the successful and the refused
@@ -187,14 +169,17 @@ carry the reason `impersonated`, whichever operation was refused.
 
 `LogoutAttempt` is also the row of an OAuth token revocation made through
 `oauth_for_session` or `oauth_in_tenant`. Each revocation writes two rows
-under one `request_id`: `factor_kind` names the provider, and `user_id` and
+under one `request_id`, the audit context's or, when it has none, one drawn
+for the revocation (`oauth-revocation-` and 32 hex digits): `factor_kind`
+names the provider, and `user_id` and
 `tenant_id` are the session's. The request row, written before the provider is asked, is a
 `Failure` whose `error` is `oauth_token_revocation_requested`
 (`OAUTH_REVOCATION_REQUESTED_REASON`), so a request with no recorded outcome
 never reads as a revoked token. The outcome row is a `Success` when the
 provider revoked the token, and a `Failure` whose `error` starts with
 `oauth token revocation refused` when it refused, or with
-`oauth token revocation unconfirmed` when it did not answer.
+`oauth token revocation unconfirmed` when it did not answer; the provider's
+error text follows, escaped and cut at 1024 bytes.
 
 A session that idles out belongs to the `SessionStore` implementation: the
 row's TTL removes it, no request is on the call path, and a
@@ -239,14 +224,16 @@ key when its registration window, which runs from its login, has passed.
 Three are
 met at the end of a request that rotated the session's id: the session was
 revoked while the id rotated, the registry could not register or confirm
-the rotated id (under `UnknownLiveness::Reject`, the default), or the
-session store could not move the session to its new id. The seventh is
-met by the session validator (`SessionValidator::enforce`, which
-`require_valid_session` runs): the identity store
-does not confirm the tenant the session names for its user.
+the key of the rotated id (under `UnknownLiveness::Reject`, the default),
+or the session store could not move the session to the key of its new id.
+The seventh is met by the session validator
+(`SessionValidator::enforce`, which `AuthGate::live` and every
+authorization gate run): the identity store does not confirm the tenant
+the session names for its user.
 
 Each of these endings is one row, written through the audit sink every
-`SessionLayer` constructor takes: pass `authn.session_end_audit()`. The row
+`Sessions` constructor takes: pass `authn.session_end_audit()`, or build
+the sessions with `AuthnService::sessions`, which passes it. The row
 names the user, the tenant and the session, and carries the reason in
 `error`. The tenant is the one the session signed in to, read from the
 session itself, so the row is the same for a user who has been deleted
@@ -262,7 +249,7 @@ it.
 | the registry no longer holds the session (at the load, or in the session validator) | `SessionInvalidated` | `Success` | `session_not_registered` |
 | the registry no longer holds the administrator's entry | `SessionInvalidated` | `Success` | `impersonation_not_registered` |
 | the session was revoked while its id rotated | `SessionInvalidated` | `Success` | `session_revoked_during_rotation` |
-| the registry could not track the rotated id | `SessionInvalidated` | `Success` | `session_not_tracked` |
+| the registry could not track the key of the rotated id | `SessionInvalidated` | `Success` | `session_not_tracked` |
 | the store could not rotate the session | `SessionInvalidated` | `Success` | `session_rotation_failed` |
 | device keys are required and the session is still not bound | `SessionInvalidated` | `Success` | `key_binding_required` |
 | the session validator: the identity store does not confirm the session's tenant | `SessionInvalidated` | `Success` | `session_tenant_not_confirmed` |
@@ -273,22 +260,29 @@ audit write fails, a session past an age cap, gone from the registry or past
 its key registration window unbound stays stored and is refused on every
 request: the request runs as a guest, the client keeps its cookie, and
 each request that presents the session tries the write again. A session to be ended at the end of a rotating request keeps its row
-and its cookie when the write fails, and the next request that presents it
-meets the registry again: a session the registry does not hold is ended
-there, with its row. A session left stored this way and never presented
+when the write fails. One the registry did not track keeps its cookie as
+well, and the next request that presents it meets the registry again: a
+session the registry does not hold is ended there, with its row. One revoked
+while its request ran gets no cookie: the revocation was recorded by
+whoever made it, and a cookie would let the session be served again
+wherever the registry cannot answer and the layer accepts that
+(`UnknownLiveness::Accept`). Its row stays under a key no cookie names. A
+session left stored this way and never presented
 again idles out with its row's lifetime, as any abandoned session does, and
 that expiry has no row (see the idle case above). The work runs in a task
 of its own, so a client that disconnects in the middle of a request loses
 neither the row nor the ending.
 
-The session a row names is the one whose stored row the layer removes. For
-a session revoked or untracked while its id rotated, that is the rotated id,
-where the row has moved by then. When the store could not move the row, the
-same user's session is named by the id it had before the request. A login
-whose rotation failed is named by the id the login registered, which no row
-ever held. A request that changed who the session is (the start or the end
-of an impersonation) and could not rotate leaves two rows, one for the
-stored session it ended and one for the session that was to replace it.
+The session a row names is the one whose stored row the layer removes, and
+the row names it by its key. For a session revoked or untracked while its
+id rotated, that is the key of the rotated id, where the row has moved by
+then. When the store could not move the row, the same user's session is
+named by the key of the id it had before the request. A login whose
+rotation failed is named by the key of the id the login registered, which
+no row ever held. A request that changed who the session is (the start or
+the end of an impersonation) and could not rotate leaves two rows, one for
+the stored session it ended and one for the session that was to replace
+it.
 
 One ending is one row. Several requests that carry the same ended cookie at
 once write one between them: the layer claims the session with a
@@ -300,9 +294,14 @@ request that made it stopped, or the session store failed to remove the
 row) finishes the ending for that reason, whatever the checks would say of
 the session by then: a claimed session is never served again.
 
-That is where one ending can leave two rows: the first request wrote its
-row and the session's row was not removed, and the request that finishes
-the ending writes the row again. The two rows differ in `event_time` and in
+Once the sink has answered, the layer marks the claim recorded, and a
+request that finishes a recorded ending removes the session's row and
+writes no second row: a removal that failed after the mark leaves one row.
+That leaves two ways for one ending to leave two rows, each with the
+session's row not removed: the first request wrote its row and stopped
+before it marked the claim, or the session store could not write the mark
+and then failed the removal. The request that finishes the ending writes
+the row again. The two rows differ in `event_time` and in
 nothing else: the same `session_id`, user, tenant, actor and `error`.
 `session_id` is the session's key, the 64 hexadecimal characters the
 session table, the registry and the logs name the session by, and it is
@@ -310,10 +309,12 @@ the identifier of the ending. One session has one key at a time, a key is
 never issued twice and the layer ends a session once, so a consumer keeps
 the first row for each `session_id` among the rows whose `error` is one of
 the nine
-reasons above, and drops any later one. The same holds for a session ended at
-the end of a rotating request whose row the store then failed to remove: its
-row stays claimed with its reason, and a later request that presents it
-writes the same row again, the same reason included.
+reasons above, and drops any later one. A session ended at the end of a
+rotating request whose row the store then failed to remove is finished the
+same way: its row stays claimed with its reason and marked recorded, and a
+later request that presents it removes the row and writes nothing, unless
+the mark was not written, when it writes the same row again, the same
+reason included.
 
 The row of a kick and the row of a back-channel
 logout name the session as well; they carry no `error` and are rows of
@@ -321,7 +322,7 @@ their own. The row of a kick names the key the session was under when it
 ended: a kick may name a key the session held before a rotation, and the
 row names the key it rotated to. The `LogoutAttempt` row of
 `RequestAuthnService::logout` names the key whose registry entry the logout
-ended (`AuthSession::registered_key`): after a rotation earlier in the same
+ended (`ReadOnlySession::registered_key`): after a rotation earlier in the same
 request that the registry has not followed yet, the key the request arrived
 with, not the key the session carries. The row of a back-channel logout names the
 key the session's login registered, which the session may have rotated away
@@ -354,7 +355,11 @@ A layer that records none of this says so by name: build it with
 `UnrecordedSessionEnds::insecure()`, which logs at `error` when it is
 called; its endings are then logged and not recorded. An application with a
 sink of its own implements `SessionEndAudit` instead of passing the
-service's.
+service's. Such a sink can be called twice for one ending when a request
+stops after the sink answered and before the layer marked the ending
+recorded; both calls carry the same `session_key` and `claimed_at`, the
+stamp of the ending's first claim, so a sink that records each ending once
+can tell the second call by them.
 
 A request that fails the session binding check is not an ending: the
 request is refused the session and runs as a guest, the stored session
@@ -396,8 +401,9 @@ the administrator as actor.
 what was copied from the device and not the key, or sends one proof twice:
 the device's current challenge came back with a signature that is not its
 key's; a keyed device's refresh token was presented with no proof, with a
-value that is no proof, or with another key's proof; a request proof by the
-key was presented a second time; or a request that held a session bound to
+value that is no proof, with another key's proof, or with a proof in the
+browser shape, which refresh-token rotation does not take; a request proof
+by the key was presented a second time; or a request that held a session bound to
 the device carried a request proof by another key. A device without a key
 writes none. When `KeyBindingPolicy::Require` ends a session because it never
 bound, that is not a device-key row: it is one of the endings the session layer
@@ -414,7 +420,7 @@ carried a valid device cookie whose recomputed fingerprint did not
 match. Record it `Suspicious`. The stock `LifecycleDeviceResolver`
 finds a device by its token and compares no fingerprint, so it never
 has this to report; the name is there for a `DeviceResolver` of your
-own that does compare one. See *Device identity* for what a resolver
+own that does compare one. See [Device identity](../identity/device.md) for what a resolver
 does.
 
 ### What is not here
@@ -424,7 +430,7 @@ Authorisation gets no events of its own. A Cedar decision is not an
 `axess::authz::decision`, carrying `principal`, `action`, `resource`,
 `decision` (`allow` or `deny`), `reasons` and `latency_us`. Axess ships
 no audit transport of its own, so route that target with
-`tracing-subscriber` to wherever the audit goes. *Cedar providers*
+`tracing-subscriber` to wherever the audit goes. [Entity providers and request context](../authorization/cedar-providers.md)
 covers the schema.
 
 The catalogue covers authentication only. It has no workload-identity,
@@ -456,26 +462,28 @@ Every event is the same struct. There are no per-variant field sets:
 | `event_time` | `i64` | epoch **microseconds**, not a `Timestamp`, so the event is rkyv-archivable end to end |
 | `user_id` | `Option<UserId>` | `None` when attribution was not available, e.g. a login for a user that does not exist |
 | `tenant_id` | `Option<TenantId>` | `None` when the tenant could not be identified |
-| `session_id` | `Option<SessionKey>` | session-related events: the session's key, 64 hexadecimal characters (a row written before 0.20.0 holds the session id, which reads as the key of that id) |
+| `session_key` | `Option<SessionKey>` | session-related events: the session's key, 64 hexadecimal characters. Serialised as `session_id`, and so named in the columns below. A row written before 0.20.0 holds the session id, which reads as the key of that id |
 | `factor_kind` | `Option<FactorKind>` | which factor, where one is involved |
 | `device_id` | `Option<DeviceId>` | omitted from the wire form entirely when absent |
-| `ip_address` | `Option<IpAddr>` | typed, so a forged or malformed value cannot be stored. `None` where nothing trustworthy resolved |
-| `ip_source` | `Source` | how the address was arrived at: `unknown`, `peer`, `forwarded` or `supplied` |
+| `ip_address` | `Option<IpAddr>` | typed, so a forged or malformed value cannot be stored. `None` where the row attributes no client |
+| `ip_source` | `IpSource` | how the address was arrived at: `peer`, `forwarded` or `supplied`; `unknown` when no client address is attributed to the row |
 | `user_agent` | `Option<String>` | from the request the context was extracted from, cut to 512 bytes (on a character boundary, with `...` appended when anything was cut) because the client sets it |
-| `request_id` | `Option<String>` | the typed value the request-id layer left behind, under the `request-id` feature; `None` without it |
-| `trace_id` | `Option<String>` | the W3C trace id, under the `trace-context` feature |
+| `request_id` | `Option<String>` | the id the edge assigned (`Edge::request_ids`), under the `request-id` feature; `None` without it |
+| `trace_id` | `Option<String>` | the W3C trace id the edge's trace context carries (`Edge::trace_context`), under the `trace-context` feature |
 | `geo_country` | `Option<String>` | ISO 3166-1 alpha-2, derived from the IP |
 | `error` | `Option<AuthFailureReason>` | *why* it failed, as a tag a dashboard can group by. Not the place to look for the outcome; that is `event_status` |
 | `actor_id` | `Option<UserId>` | the administrator who acted on the subject's behalf, distinct from `user_id` (the subject) |
 | `factors_completed` | `Vec<(FactorKind, i64)>` | on `Authenticated` events: the factors verified to reach the state, each with its time in epoch microseconds, in completion order |
 
 Every event carries an [`AuditContext`], because the methods that write
-one live on `RequestAuthnService` and the only way to hold a `RequestAuthnService` is
-to have supplied a context. What the context contains is a separate
-question: axess cannot resolve a trustworthy client address by itself,
-since that needs the TCP peer and your trusted-proxy set. Install
-`axess::client_ip::layer` and the address is there; leave it out and
-`ip_address` is `None`, with `ip_source = 'unknown'` saying so; the first
+one live on `RequestAuthnService`, and the only ways to hold one are
+`AuthnService::with_audit_context`, which takes the request's
+`RequestAudit`, and `AuthnService::without_client()`, which says by name
+that the flow attributes no client. The `RequestAudit` comes from the
+request, and the address with it: the stack's edge resolves the client
+address of every request it serves, from the TCP peer and your
+trusted-proxy set, so there is no layer to leave out. A row written through
+`without_client()` says `ip_source = 'unknown'` with no address; the first
 query below finds those rows.
 
 [`AuditContext`]: https://docs.rs/axess-core/latest/axess_core/authn/event/struct.AuditContext.html
@@ -494,10 +502,10 @@ Rules match on the type and the status together, not on a type alone,
 because the outcome lives in `event_status`.
 
 **`factor_verified` + `failure` from a single source IP above one per
-second** indicates brute-forcing. The per-IP lockout (see
-*Multi-tenancy* §"Three-lever lockout") catches the worst cases at the
-application layer; the SIEM alert covers the rate even when individual
-attempts stay under the lockout threshold.
+second** indicates brute-forcing. The throttle per account and address,
+and a rate limiter keyed on the client address, catch the worst cases in
+the application ([Multi-tenancy, Lockout](../identity/tenancy.md#lockout)); the SIEM alert
+covers a rate spread across accounts that stays under each threshold.
 
 **Any `locked` status at all** is worth reviewing. A legitimate user
 occasionally mistypes and trips a lockout, so a handful per day across
@@ -521,9 +529,9 @@ policy denying what it should permit, or someone probing for a
 privilege-escalation hole. The same target carries `latency_us`, so the
 rule that alerts on denials can also alert on evaluation getting slow.
 
-Workload-identity refusals, rate-limit rejections and delegated-consent
-moments produce no events today. If you need them, emit your own from
-the glue that performs them.
+Workload-identity refusals, rate-limit rejections and delegated consent
+produce no events. To record them, emit rows from the glue that performs
+them.
 
 ## SIEM query patterns
 
@@ -537,33 +545,37 @@ lower-snake-case (`login_attempt`), not the Rust variant names. And
 timestamp type, so it needs converting before any date function
 touches it.
 
-These queries assume the request path wired an `AuditContext` and that
-`client_ip::layer` is installed. If either is missing, `ip_address` is NULL and
-the IP-keyed queries below return one useless bucket.
+A row a request wrote carries the address its `RequestAudit` held. A row
+written through `without_client()` has none, and the IP-keyed queries
+below put such rows in one bucket of their own.
 
-Check for rows without an address:
+Check for rows that attribute no client:
 
 ```sql
--- Rows whose address nothing resolved. Should be zero.
+-- Rows with no client address attributed to them, by event type.
 SELECT event_type, COUNT(*)
 FROM auth_events
 WHERE ip_source = 'unknown' AND event_time > <recent>
 GROUP BY event_type;
 ```
 
-A non-zero count names the operations whose routes need fixing, and `ip_source` distinguishes
-the two causes that look identical in `ip_address`: `unknown` means
-nothing resolved an address, `peer` on a deployment that runs a proxy
-means the trusted set does not name it. Run it once after wiring and
-again after any route is added.
+On a correctly wired application these rows come from flows that
+attribute no client. axess's own run through `without_client()` and
+write `session_expired` and `session_invalidated` for sessions the
+session layer ends and for IdP back-channel logouts, and
+`method_enabled` and `method_disabled` for the changes the provider
+follower makes. Any other event type names a flow of your own run through
+`without_client()`, or a stored context replayed as it was. In rows
+written before 0.21.0 it can also be a route that no address layer
+covered. `ip_source` also tells apart what looks identical in
+`ip_address`: `peer` on a deployment that runs a proxy means the trusted
+set does not name it. Run it once after wiring and again after any route
+is added.
 
-No runtime policy fails a login for a route without a context. Whether a
-route attached a context at all is a compile-time property, checked by
-putting the authenticating methods on a type you cannot construct without
-a context. Such a policy also could not tell how much a context contains,
-so a context carrying no address would satisfy it. The query above answers
-the case the type cannot: a route that attached a context while the layer
-was missing.
+Whether a route attached a context is checked at compile time: the
+authenticating methods are on a type that cannot be built without one.
+The query above covers what the type cannot: a context that carries no
+address.
 
 ```sql
 -- Brute-force: top failing source IPs per minute.
@@ -624,47 +636,35 @@ and Splunk SPL and the Sumo Logic query language are not SQL.
 
 ## Extending the catalogue
 
-You cannot add an `AuthEventType`. It is a closed enum in
-`axess-core`, and the wire strings are a contract the crate's own
-tests pin, so a new variant is an axess change and a breaking one.
+`AuthEventType` is a closed enum in `axess-core`, and its wire strings
+are a pinned contract, so a new variant is a breaking axess change.
 
-What you can do is own the sink. `IdentityAuthnLog::record_event` is
-yours to implement, and every axess event arrives there before it goes
-anywhere. A domain event of your own (a fund transfer, a configuration
-change, a sensitive read) can be written to the same table, through the
-same connection, in the same transaction if you want it atomic with the
-thing it records. Axess leaves you to it: `record_event` takes only an
-`AuthEvent`, and axess ships no audit transport. The envelope `Event<P>`
-and the `EventPayload` trait in `axess-events` carry domain payloads to
-an `EventSink`, which *Audit pipeline* places on the analytics stream, not
-through this sink.
+The sink is the adopter's: every axess event arrives at
+`IdentityAuthnLog::record_event` first. A domain event of the
+application's (a fund transfer, a configuration change, a sensitive
+read) can go to the same table, in the same transaction if it must be
+atomic with what it records; `record_event` takes only an `AuthEvent`,
+so that write is the application's own. The envelope `Event<P>` and the
+`EventPayload` trait in `axess-events` carry domain payloads to an
+`EventSink`, on the analytics stream ([Audit
+pipeline](audit-pipeline.md)), not through this sink.
 
-The trade-off is schema. An event type your SIEM does not know about
-feeds no dashboard and fires no alert, so agree the shape with whoever
-owns the SIEM before you start writing rows.
+An event type the SIEM does not know feeds no dashboard and fires no
+alert, so agree the shape with the SIEM's owner first.
 
-## Answering an auditor
+## Limits of the trail
 
-The catalogue is what makes a deployment answerable to an auditor: who
-authenticated, when, from where, and what was refused. The events are
-typed, the wire strings are stable, and the sink is the deployment's
-own, so the trail lives wherever the rest of the compliance evidence
-already lives.
-
-The trail has limits. Authorisation decisions go to a
-`tracing` target rather than the audit trail; workload identity, rate
-limiting, delegated access and tenant provisioning emit nothing; and
-three of the vocabulary's names are for glue you implement, with four
-more that axess writes on its own paths and leaves to you on the others,
-so they only appear there if you emit them. *Audit pipeline* covers how events flow from
-the application to storage.
+Authorisation decisions go to a `tracing` target, not the audit trail.
+Workload identity, rate limiting, delegated access and tenant
+provisioning emit nothing. Three names are only for glue the adopter
+implements, and four more axess writes on some paths and leaves to the
+adopter on others, so those appear only where the adopter emits them.
 
 ## Further reading
 
-*Audit pipeline* covers the dual-stream architecture (regulatory
-plus analytics), the hot/cold retention tiering, and the
-reliability of the asynchronous dispatch. *Multi-tenancy*
-covers the tenant-scoped routing of events. *Cedar policy
-fundamentals* covers the policy evaluator, whose decisions go to the
-`axess::authz::decision` tracing target rather than to an audit row. *Security posture* covers the GDPR and PCI-DSS
-posture for audit-event PII.
+- [Audit pipeline](audit-pipeline.md): the regulatory and analytics
+  streams and retention.
+- [Entity providers and request context](../authorization/cedar-providers.md):
+  the decision trace on `axess::authz::decision`.
+- [Security posture](security-posture.md): GDPR and PCI-DSS for
+  audit-event PII.

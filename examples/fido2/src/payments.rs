@@ -8,11 +8,12 @@
 //! nothing rests on it: the second request is decided by the policy again,
 //! on what the step-up actually proved.
 
-use axess::AuthSession;
-use axess::authn::{AuditContext, FactorCredential, FactorOutcome, PrepareOutcome, StepUp};
+use axess::App;
+use axess::authn::{FactorCredential, FactorOutcome, PrepareOutcome, RequestAudit, StepUp};
 use axess::authz::{AuthzError, RequestEntityProvider, merge_assurance_schema};
+use axess::{AuthSession, ReadOnlySession};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cedar_policy::{Entities, EntityUid};
@@ -62,7 +63,7 @@ pub(crate) struct NoEntities;
 impl RequestEntityProvider for NoEntities {
     fn entities_for<'a>(
         &'a self,
-        session: &'a AuthSession,
+        session: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,
@@ -101,9 +102,9 @@ pub(crate) struct StepUpRequest {
 /// waiting for a factor, and its first step takes the password: a request
 /// that arrives here with one open ends it and is refused.
 pub(crate) async fn step_up_begin(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Json(request): Json<StepUpRequest>,
 ) -> Response {
     let service = state.authn.with_audit_context(audit);
@@ -173,9 +174,9 @@ async fn refuse_an_open_login(session: &AuthSession) -> Option<Response> {
 /// is counted and audited like any factor failure, and the route is rate
 /// limited.
 pub(crate) async fn step_up_finish(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Json(proof): Json<Proof>,
 ) -> Response {
     if !session.step_up_pending().await {

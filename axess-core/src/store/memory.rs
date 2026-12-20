@@ -1,12 +1,10 @@
-//! In-memory [`Store`] backend for tests, single-process dev, and
-//! prototyping. Implements [`Store<K, V>`] over a `RwLock<HashMap>` with
-//! deadlines held as an `Until`, driven by an injectable
-//! [`axess_clock::Clock`] (so DST tests can advance time via
-//! `MockClock` without `tokio::time::sleep`).
+//! The in-memory [`Store`] backend, for tests, single-process development
+//! and prototypes.
 //!
-//! Not for production: process-local, lost on restart, no encryption
-//! at rest. Per-store wrappers like `MemorySessionStore` are thin
-//! newtypes around this backend.
+//! Not for production: it is process-local, lost on restart and not
+//! encrypted at rest. It is compiled only under `cfg(any(test, feature =
+//! "memory"))`. Values are stored by `Clone`, not serialised.
+//! `MemorySessionStore` and `MemoryRefreshTokenStore` wrap it.
 
 use crate::locked::{read, write};
 use crate::store::Store;
@@ -18,23 +16,14 @@ use std::hash::Hash;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-/// In-memory `Store<K, V>` backend.
+/// The in-memory `Store<K, V>` backend: a `RwLock<HashMap>` with a
+/// deadline per entry.
 ///
-/// `K` must be `Eq + Hash + Clone + Sized + Send + Sync + 'static` for
-/// the underlying `HashMap`; `V` must be `Clone + Send + Sync +
-/// 'static`. (`Store<K, V>` allows `K: ?Sized`, but a memory map keys
-/// by value so we tighten here.)
-///
-/// `prune_expired` reclaims entries whose deadline has passed. Backends
-/// with native TTL (Valkey) implement `prune_expired` as a no-op;
-/// this one actually deletes: it owns its own row table.
-///
-/// Time source is the injected [`axess_clock::Clock`] (default
-/// [`SystemClock`]); tests inject a
-/// `MockClock` and call
-/// `advance_secs` instead of sleeping. The injected clock flows into
-/// every wrapper that delegates to this backend, so the wrapper's
-/// own `with_clock(...)` is just a re-export of the backend's.
+/// `K` is `Sized`, because the map keys by value. Deadlines are read from
+/// the injected [`axess_clock::Clock`] (default [`SystemClock`]), so a test
+/// can move time with `MockClock` instead of sleeping.
+/// [`prune_expired`](Store::prune_expired) deletes the entries whose
+/// deadline has passed.
 pub struct MemoryStore<K, V>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -106,21 +95,13 @@ where
         self
     }
 
-    /// Shared handle to the injected clock: wrappers that delegate to
-    /// this backend re-expose `now()` through their own clock view by
-    /// reaching here.
+    /// The injected clock, for wrappers that read the same time.
     pub fn clock(&self) -> Arc<dyn Clock> {
         self.clock.clone()
     }
 
-    /// Snapshot every live (non-expired) entry as `(key, value)` clones.
-    /// Wrappers use this for secondary-index scans (`find_by_hash`,
-    /// `active_for_user`, …): the [`Store`] trait carries no
-    /// iteration primitive because byte-serialising backends can't
-    /// implement one cheaply.
-    ///
-    /// Allocates a `Vec` per call; appropriate for in-memory dev/test
-    /// loads, not production hot paths.
+    /// Clone every live entry as `(key, value)`, for scans by a field other
+    /// than the key. Allocates a `Vec` per call.
     pub fn snapshot(&self) -> Vec<(K, V)> {
         let now = self.clock.now();
         read(&self.inner)
@@ -219,9 +200,7 @@ where
         Until::after(now, ttl)
     }
 
-    /// Synchronous prune for callers that want to reclaim expired
-    /// entries without an `await`. The async [`Store::prune_expired`]
-    /// wraps this; both have identical semantics.
+    /// [`Store::prune_expired`] without an `await`.
     pub fn prune_expired_sync(&self) -> u64 {
         let now = self.clock.now();
         // Count what this call removes. Subtracting two `len()` readings
@@ -249,13 +228,9 @@ where
         read(&self.inner).is_empty()
     }
 
-    /// Whether the key has a physical entry in the map, **including
-    /// expired-not-yet-pruned**. Primarily for diagnostics + tests
-    /// that need to distinguish "absent" from "expired-still-present"
-    /// (e.g. asserting that an eviction sweep ran).
-    ///
-    /// Most callers want [`Store::get`] (which returns `None` for
-    /// expired entries) instead.
+    /// Whether the map holds an entry for the key, expired or not. For tests
+    /// that check a sweep ran; [`Store::get`] answers `None` for an expired
+    /// entry.
     pub fn physically_contains_key(&self, key: &K) -> bool {
         read(&self.inner).contains_key(key)
     }

@@ -13,6 +13,7 @@ use axess_clock::Clock;
 use axess_clock::testing::MockClock;
 use axess_clock::{SignedDuration, Timestamp};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor_secret::{FactorSecretBinding, FactorSecretCipher};
 use axess_core::{
@@ -83,7 +84,9 @@ fn service(
     if let Some(cipher) = cipher {
         builder = builder.with_factor_secret_cipher(Arc::new(cipher));
     }
-    builder.build().with_audit_context(AuditContext::default())
+    builder
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 async fn login(
@@ -277,7 +280,7 @@ async fn with_the_plaintext_opt_out_a_plain_secret_works_as_before() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     assert!(matches!(
         login(&svc, 0).await.unwrap(),

@@ -1,6 +1,6 @@
 //! FIDO2 registration: beginning and finishing the typed ceremony.
 
-use super::{CredentialChange, RequestAuthnService, fido2_keys};
+use super::{RequestAuthnService, fido2_keys};
 use crate::authn::{
     error::AuthnError,
     event::{AuthEventBuilder, AuthEventType, AuthFailureReason},
@@ -17,17 +17,21 @@ where
 {
     /// Begin FIDO2 passkey registration.
     ///
-    /// `session` must be authenticated as `user`, or pending signup for
-    /// them, recently enough for
+    /// `session` must be authenticated as `user` (a pending signup enrols
+    /// once it completes), recently enough for
     /// [`Fido2Options::max_authn_age`](crate::authn::factor::Fido2Options::max_authn_age)
     /// when one is set, and not impersonated; any other session is refused
     /// with [`AuthnError::NoFlow`] and a failed audit row.
     ///
-    /// Returns the challenge for the browser and, for a user with no
-    /// [`webauthn_id`](crate::authn::types::User::webauthn_id) yet, the id
-    /// minted for them: the caller persists it on the user row before the
-    /// next ceremony, since WebAuthn needs the same handle for every
-    /// credential of the user. `None` means the user already had one.
+    /// Returns the challenge for the browser. WebAuthn needs the same user
+    /// handle for every credential of the user, so the handle
+    /// ([`webauthn_id`](crate::authn::types::User::webauthn_id)) is read from
+    /// the identity store rather than from `user`, and for a user who has
+    /// none one is minted and stored there through
+    /// [`IdentityAdmin::assign_webauthn_id`](crate::authn::store::IdentityAdmin::assign_webauthn_id)
+    /// before the challenge goes out; the application writes no handle
+    /// itself. A user the store does not hold, or a store that keeps no
+    /// handles, is refused with [`AuthnError::NoFlow`].
     ///
     /// The ceremony is [`Fido2Options::registration_ceremony`](crate::authn::factor::Fido2Options::registration_ceremony);
     /// [`begin_fido2_registration_with`](Self::begin_fido2_registration_with)
@@ -40,7 +44,7 @@ where
         &self,
         user: &crate::authn::types::User,
         session: &AuthSession,
-    ) -> Result<(serde_json::Value, Option<uuid::Uuid>), AuthnError<I::Error>> {
+    ) -> Result<serde_json::Value, AuthnError<I::Error>> {
         let ceremony = self.inner.fido2_options.registration_ceremony.clone();
         self.begin_fido2_registration_with(user, session, &ceremony)
             .await
@@ -63,25 +67,20 @@ where
         user: &crate::authn::types::User,
         session: &AuthSession,
         ceremony: &crate::authn::factor::Fido2Ceremony,
-    ) -> Result<(serde_json::Value, Option<uuid::Uuid>), AuthnError<I::Error>> {
+    ) -> Result<serde_json::Value, AuthnError<I::Error>> {
         // An earlier registration ends here: whatever becomes of this
         // begin, the challenge the browser already holds cannot be finished.
         self.clear_ceremony_state(session, fido2_keys::REG_STATE)
             .await;
 
-        let fido2 = self.inner.fido2.load_full();
+        let fido2 = self.fido2_provider("begin a passkey registration");
         let webauthn = match &fido2 {
             Some(w) => w,
             None => return Err(AuthnError::NoFlow),
         };
 
-        self.require_enrolment_context(
-            user,
-            session,
-            AuthEventType::FactorEnabled,
-            CredentialChange::Enrolment,
-        )
-        .await?;
+        self.require_enrolment_context(user, session, AuthEventType::FactorEnabled)
+            .await?;
         let status = self.current_account_status(&user.id).await?;
         if !status.allows_login() {
             return Err(self
@@ -106,15 +105,7 @@ where
             Err(e) => return Err(AuthnError::Store(e)),
         };
 
-        let (user_unique_id, new_id) = match user.webauthn_id {
-            Some(id) => (id, None),
-            None => {
-                let mut bytes = [0u8; 16];
-                self.inner.rng.fill_bytes(&mut bytes);
-                let id = uuid::Uuid::from_bytes(bytes);
-                (id, Some(id))
-            }
-        };
+        let user_unique_id = self.webauthn_handle(user).await?;
 
         let exclude_ids: Vec<_> = existing.iter().map(|pk| pk.cred_id().clone()).collect();
 
@@ -138,7 +129,13 @@ where
             .discoverable_credential
             .apply(ceremony, &mut challenge);
 
-        let state_json = serde_json::to_value(&reg_state).map_err(|_| AuthnError::NoFlow)?;
+        // The handle goes with the state: the finish holds the user's record
+        // to the handle this challenge carries.
+        let in_flight = RegistrationInFlight {
+            handle: user_unique_id,
+            state: reg_state,
+        };
+        let state_json = serde_json::to_value(&in_flight).map_err(|_| AuthnError::NoFlow)?;
         if !session.set_custom(fido2_keys::REG_STATE, state_json).await {
             // The ceremony state did not fit; a challenge handed out without
             // it could never be finished.
@@ -154,8 +151,7 @@ where
             return Err(unstamped);
         }
 
-        let challenge_json = serde_json::to_value(&challenge).map_err(|_| AuthnError::NoFlow)?;
-        Ok((challenge_json, new_id))
+        serde_json::to_value(&challenge).map_err(|_| AuthnError::NoFlow)
     }
 
     /// Complete FIDO2 passkey registration.
@@ -164,6 +160,12 @@ where
     /// [`begin_fido2_registration`](Self::begin_fido2_registration), so a
     /// session swapped, impersonated or aged out between begin and finish
     /// cannot complete the ceremony.
+    ///
+    /// A user whose stored [`webauthn_id`](crate::authn::types::User::webauthn_id)
+    /// is no longer the handle the challenge carried is refused with
+    /// [`AuthnError::NoFlow`] and a failed `FactorSetup` audit row naming
+    /// `user_handle_mismatch`: the credential would name a handle the user's
+    /// record does not, and no passwordless login could finish with it.
     ///
     /// A credential id the user already holds is refused with
     /// [`AuthnError::NoFlow`] and nothing is stored. So is an id another user
@@ -187,7 +189,7 @@ where
         credential_name: &str,
         session: &AuthSession,
     ) -> Result<(), AuthnError<I::Error>> {
-        let fido2 = self.inner.fido2.load_full();
+        let fido2 = self.fido2_provider("finish a passkey registration");
         let webauthn = match &fido2 {
             Some(w) => w,
             None => return Err(AuthnError::NoFlow),
@@ -195,13 +197,8 @@ where
 
         // A session that is not this user's cannot finish a ceremony it did
         // not begin, and a refusal here leaves any state it holds in place.
-        self.require_enrolment_context(
-            user,
-            session,
-            AuthEventType::FactorSetup,
-            CredentialChange::Enrolment,
-        )
-        .await?;
+        self.require_enrolment_context(user, session, AuthEventType::FactorSetup)
+            .await?;
 
         // Take the state first so two parallel finishes cannot both consume
         // one challenge, and so a failed finish leaves nothing to replay.
@@ -221,10 +218,13 @@ where
             _ => return Err(AuthnError::NoFlow),
         };
 
-        // The state names the ceremony that began it; state from before the
-        // ceremonies were typed does not read and the ceremony begins again.
-        let reg_state: axess_factors::fido2::Fido2Registration =
-            serde_json::from_value(state_json).map_err(|_| AuthnError::NoFlow)?;
+        // The state names the ceremony that began it and the handle its
+        // challenge carried; state an earlier release wrote does not read
+        // and the ceremony begins again.
+        let RegistrationInFlight {
+            handle,
+            state: reg_state,
+        } = serde_json::from_value(state_json).map_err(|_| AuthnError::NoFlow)?;
 
         // The account may have been suspended or locked since the
         // ceremony began; begin refused it, so finish refuses it too, under
@@ -235,6 +235,7 @@ where
                 .refuse_inactive_account(user, status, AuthEventType::FactorSetup, Some(session))
                 .await);
         }
+        self.require_begun_handle(user, session, handle).await?;
 
         let key = match webauthn.finish_registration(response, &reg_state) {
             Ok(key) => key,
@@ -310,6 +311,78 @@ where
         Ok(())
     }
 
+    /// The WebAuthn user handle `user` registers under, as the identity store
+    /// holds it. A user with none gets one through
+    /// [`IdentityAdmin::assign_webauthn_id`](crate::authn::store::IdentityAdmin::assign_webauthn_id),
+    /// which keeps a handle another begin stored first. `user` is not read
+    /// for it: the caller may hold the record from before a handle was
+    /// stored, and a fresh handle would part the user's credentials.
+    async fn webauthn_handle(
+        &self,
+        user: &crate::authn::types::User,
+    ) -> Result<uuid::Uuid, AuthnError<I::Error>> {
+        let identity = &self.inner.identity;
+        let stored = identity
+            .get_user_in_tenant(&user.id, &user.tenant_id)
+            .await
+            .map_err(AuthnError::Store)?
+            .ok_or(AuthnError::NoFlow)?;
+        if let Some(handle) = stored.webauthn_id {
+            return Ok(handle);
+        }
+        let mut bytes = [0u8; 16];
+        self.inner.rng.fill_bytes(&mut bytes);
+        let minted = uuid::Uuid::from_bytes(bytes);
+        let Some(held) = identity
+            .assign_webauthn_id(&user.id, minted)
+            .await
+            .map_err(AuthnError::Store)?
+        else {
+            tracing::warn!(
+                user_id = %user.id,
+                "FIDO2 registration could not begin: the identity store holds no handle for the user"
+            );
+            return Err(AuthnError::NoFlow);
+        };
+        Ok(held)
+    }
+
+    /// Refuse a finish whose user no longer holds `handle`, the handle the
+    /// begin put in the challenge, read from the identity store: the
+    /// credential would name a handle the user's record does not. The
+    /// refusal is [`AuthnError::NoFlow`] with a failed `FactorSetup` row
+    /// naming `user_handle_mismatch`.
+    async fn require_begun_handle(
+        &self,
+        user: &crate::authn::types::User,
+        session: &AuthSession,
+        handle: uuid::Uuid,
+    ) -> Result<(), AuthnError<I::Error>> {
+        let stored = self
+            .inner
+            .identity
+            .get_user_in_tenant(&user.id, &user.tenant_id)
+            .await
+            .map_err(AuthnError::Store)?
+            .and_then(|record| record.webauthn_id);
+        if stored == Some(handle) {
+            return Ok(());
+        }
+        tracing::warn!(
+            user_id = %user.id,
+            "FIDO2 registration refused: the user's handle is not the one its challenge carried"
+        );
+        self.emit_audit(
+            AuthEventBuilder::failure(AuthEventType::FactorSetup)
+                .attributed_to(&user.id, &user.tenant_id)
+                .with_factor(FactorKind::Fido2)
+                .with_session(session.session_key().await)
+                .with_error(AuthFailureReason::UserHandleMismatch),
+        )
+        .await?;
+        Err(AuthnError::NoFlow)
+    }
+
     /// Claim `cred_id` for `user` through the store's atomic step (see
     /// [`FactorStore::claim_fido2_credential`]), so two accounts racing to
     /// register one id cannot both pass. A refused claim is
@@ -335,9 +408,17 @@ where
             Fido2CredentialClaim::HeldBy(holder) if holder != user.id => {
                 "credential_held_by_another_user"
             }
-            Fido2CredentialClaim::HeldBy(_) | Fido2CredentialClaim::Refused => {
+            Fido2CredentialClaim::HeldBy(_) => {
+                // The contract answers `Claimed` to the holder's own claim.
+                tracing::error!(
+                    tenant_id = %user.tenant_id,
+                    user_id = %user.id,
+                    "the factor store answered a passkey credential-id claim as held by \
+                     the claiming user, against its contract; the registration is refused"
+                );
                 "credential_id_claim_refused"
             }
+            Fido2CredentialClaim::Refused => "credential_id_claim_refused",
         };
         self.emit_audit(
             AuthEventBuilder::failure(AuthEventType::FactorSetup)
@@ -349,6 +430,15 @@ where
         .await?;
         Err(AuthnError::NoFlow)
     }
+}
+
+/// What a registration begin keeps in the session for its finish: the
+/// ceremony state, and the user handle its challenge carries, which the
+/// state of `webauthn-rs` does not hold.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RegistrationInFlight {
+    handle: uuid::Uuid,
+    state: axess_factors::fido2::Fido2Registration,
 }
 
 /// Log a registration whose credential write failed, and hand its error back.

@@ -65,8 +65,16 @@
 //! or replaced takes its item with it, so the set is never larger than the
 //! map.
 //!
+//! A last structure holds the sessions owed an end: a session whose mapping
+//! the login path's store displaced ([`SidStore::insert_displacing`]) stays
+//! owed, with the issuer and user to end it under, until the end is settled
+//! or its mapping is put back. See
+//! [`SidStore::owed_ends_before`](crate::federation::sid_store::SidStore::owed_ends_before).
+//!
 //! No registry call happens under the lock. Eviction returns what it removed
 //! and the caller decides what to do with the sessions.
+//!
+//! [`SidStore::insert_displacing`]: crate::federation::sid_store::SidStore::insert_displacing
 
 use crate::authn::ids::{TenantId, UserId};
 use crate::session::id::SessionKey;
@@ -104,6 +112,21 @@ pub struct DisplacedSid {
     pub inserted_at: Timestamp,
 }
 
+/// What [`restore_if_vacant`](SidMap::restore_if_vacant) found for a mapping
+/// that a refused login had displaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The mapping is back, with its original insertion time.
+    Restored,
+    /// Another login has mapped the key since, and its mapping stays. The
+    /// displaced session is now out of reach of every logout for its `sid`,
+    /// so the caller ends it.
+    Taken,
+    /// The displaced session has left the subject registry: it has ended,
+    /// and a mapping for it would only accumulate.
+    Gone,
+}
+
 /// Shared map from `(issuer, sid)` to the local session.
 ///
 /// Cheap to clone; clones share one map. See the [module docs](self) for the
@@ -126,6 +149,14 @@ impl Stored {
     fn entry(&self) -> SidEntry {
         (self.user, self.session, self.at)
     }
+}
+
+/// A session owed an end: the issuer and user to end it under, and when the
+/// mapping that displaced its own was written.
+struct Owed {
+    issuer: String,
+    user: UserId,
+    since: Timestamp,
 }
 
 /// What the subject registry knows about one session.
@@ -156,6 +187,10 @@ struct SidState {
     /// Rotation queue over the subject triples, for the bounded sweep. May
     /// hold items whose triple has since been forgotten.
     subject_order: VecDeque<(String, UserId, SessionKey)>,
+    /// Sessions owed an end because a mapping displaced theirs.
+    owed: HashMap<SessionKey, Owed>,
+    /// One item per owed session, by the time it became owed, oldest first.
+    owed_order: BTreeSet<(Timestamp, SessionKey)>,
 }
 
 /// Compact the subject sweep queue once it exceeds this many items beyond
@@ -256,6 +291,29 @@ impl SidState {
         true
     }
 
+    /// Record `session` as owed an end since `since`, under `issuer` and
+    /// `user`, in place of any earlier record of it.
+    fn owe(&mut self, issuer: &str, user: UserId, session: SessionKey, since: Timestamp) {
+        let owed = Owed {
+            issuer: issuer.to_string(),
+            user,
+            since,
+        };
+        if let Some(earlier) = self.owed.insert(session, owed) {
+            self.owed_order.remove(&(earlier.since, session));
+        }
+        self.owed_order.insert((since, session));
+    }
+
+    /// Drop the record of the end owed `session`; whether there was one.
+    fn settle_owed(&mut self, session: &SessionKey) -> bool {
+        let Some(owed) = self.owed.remove(session) else {
+            return false;
+        };
+        self.owed_order.remove(&(owed.since, *session));
+        true
+    }
+
     fn unlink_session(&mut self, session: &SessionKey, key: &SidKey) {
         if let Some(keys) = self.keys_of_session.get_mut(session) {
             keys.remove(key);
@@ -306,6 +364,17 @@ impl SidState {
         }
         evicted
     }
+}
+
+/// Put `stored` under `key`, returning the mapping it displaced in full.
+fn displace(state: &mut SidState, key: SidKey, stored: Stored) -> Option<DisplacedSid> {
+    state.insert(key, stored).map(|old| DisplacedSid {
+        subject: old.subject,
+        tenant: old.tenant,
+        user: old.user,
+        session: old.session,
+        inserted_at: old.at,
+    })
 }
 
 /// Whether a record made for `recorded` is visible to a logout verified for
@@ -363,37 +432,91 @@ impl SidMap {
         session: SessionKey,
         inserted_at: Timestamp,
     ) -> Option<DisplacedSid> {
-        self.lock()
-            .insert(
-                key,
-                Stored {
-                    subject: subject.to_string(),
-                    tenant,
-                    user,
-                    session,
-                    at: inserted_at,
-                },
-            )
-            .map(|old| DisplacedSid {
-                subject: old.subject,
-                tenant: old.tenant,
-                user: old.user,
-                session: old.session,
-                inserted_at: old.at,
+        let stored = Stored {
+            subject: subject.to_string(),
+            tenant,
+            user,
+            session,
+            at: inserted_at,
+        };
+        displace(&mut self.lock(), key, stored)
+    }
+
+    /// [`insert_displacing`](Self::insert_displacing), recording a displaced
+    /// mapping of another session, in the same step, as owed an end since
+    /// `inserted_at`: what the login path writes, through
+    /// [`SidStore::insert_displacing`](crate::federation::sid_store::SidStore::insert_displacing).
+    pub(crate) fn insert_owing(
+        &self,
+        key: SidKey,
+        subject: &str,
+        tenant: Option<TenantId>,
+        user: UserId,
+        session: SessionKey,
+        inserted_at: Timestamp,
+    ) -> Option<DisplacedSid> {
+        let issuer = key.0.clone();
+        let stored = Stored {
+            subject: subject.to_string(),
+            tenant,
+            user,
+            session,
+            at: inserted_at,
+        };
+        let mut state = self.lock();
+        let displaced = displace(&mut state, key, stored);
+        if let Some(old) = &displaced
+            && old.session != session
+        {
+            state.owe(&issuer, old.user, old.session, inserted_at);
+        }
+        displaced
+    }
+
+    /// Up to `max` sessions owed an end since before `cutoff`, oldest first,
+    /// each with the issuer and user to end it under. Nothing is removed.
+    pub(crate) fn owed_ends_before(
+        &self,
+        cutoff: Timestamp,
+        max: usize,
+    ) -> Vec<(String, UserId, SessionKey)> {
+        let state = self.lock();
+        state
+            .owed_order
+            .iter()
+            .take_while(|(since, _)| *since < cutoff)
+            .take(max)
+            .filter_map(|(_, session)| {
+                state
+                    .owed
+                    .get(session)
+                    .map(|owed| (owed.issuer.clone(), owed.user, *session))
             })
+            .collect()
+    }
+
+    /// The end owed `session` is done: drop its record. Whether there was
+    /// one.
+    pub(crate) fn settle_owed_end(&self, session: &SessionKey) -> bool {
+        self.lock().settle_owed(session)
     }
 
     /// Put back a mapping that [`insert_displacing`](Self::insert_displacing)
     /// took out, with its original insertion time, because the login that
-    /// displaced it was refused. Does nothing, and returns `false`, when the
-    /// key has been mapped again since (the newer mapping wins) or when the
-    /// displaced session has left the subject registry (it has ended, and a
-    /// mapping for a dead session would only accumulate).
-    pub fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> bool {
+    /// displaced it was refused. Does nothing when the key has been mapped
+    /// again since ([`Taken`](RestoreOutcome::Taken): the newer mapping wins)
+    /// or when the displaced session has left the subject registry
+    /// ([`Gone`](RestoreOutcome::Gone)). A mapping put back is no longer
+    /// owed an end.
+    pub fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> RestoreOutcome {
         let mut state = self.lock();
-        if state.entries.contains_key(&key) || !state.subject_of.contains_key(&displaced.session) {
-            return false;
+        if state.entries.contains_key(&key) {
+            return RestoreOutcome::Taken;
         }
+        if !state.subject_of.contains_key(&displaced.session) {
+            return RestoreOutcome::Gone;
+        }
+        state.settle_owed(&displaced.session);
         state.insert(
             key,
             Stored {
@@ -404,7 +527,7 @@ impl SidMap {
                 at: displaced.inserted_at,
             },
         );
-        true
+        RestoreOutcome::Restored
     }
 
     /// The entry for `key`, if any.

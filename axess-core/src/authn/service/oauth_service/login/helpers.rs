@@ -2,38 +2,12 @@
 //!
 //! Used only by the login module:
 //!
-//! - [`normalize_issuer`]: canonicalises an OIDC issuer URL.
 //! - [`is_valid_pkce_verifier`]: validates a PKCE `code_verifier` per RFC 7636.
 //! - [`compute_claim_lock`]: SHA-256 binding of (provider, subject, session key).
 //! - [`encode_dpop_key`], [`decode_dpop_key`]: the spelling in the ceremony
 //!   state of the DPoP key a login makes at begin and presents at finish.
 
 use crate::session::extractor::AuthSession;
-
-/// Normalize an OIDC issuer URL for safe comparison.
-///
-/// Strips trailing slashes and lowercases the scheme+host portion.
-/// This prevents mismatches from trivial URL differences (e.g.
-/// `"https://accounts.google.com/"` vs `"https://accounts.google.com"`).
-pub(super) fn normalize_issuer(issuer: &str) -> String {
-    let trimmed = issuer.trim_end_matches('/');
-    match url::Url::parse(trimmed) {
-        Ok(parsed) => {
-            // Reconstruct with normalized host (lowercased by url::Url) and path.
-            let mut normalized =
-                format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
-            if let Some(port) = parsed.port() {
-                normalized.push_str(&format!(":{port}"));
-            }
-            let path = parsed.path().trim_end_matches('/');
-            if !path.is_empty() {
-                normalized.push_str(path);
-            }
-            normalized
-        }
-        Err(_) => trimmed.to_string(),
-    }
-}
 
 /// Validate a PKCE `code_verifier` against RFC 7636 §4.1.
 ///
@@ -149,117 +123,78 @@ mod pkce_verifier_tests {
     }
 }
 
-#[cfg(test)]
-mod normalize_issuer_tests {
-    use super::normalize_issuer;
-
-    /// The trailing `/` on an issuer URL is meaningless to OIDC
-    /// but breaks naive string compare. `normalize_issuer` strips it
-    /// before the equality check that gates the cross-provider replay
-    /// guard. A mutation to `String::new()` or `"xyzzy".into()` would
-    /// neuter that gate; this test pins the canonical output.
-    #[test]
-    fn strips_single_trailing_slash() {
-        assert_eq!(
-            normalize_issuer("https://accounts.google.com/"),
-            "https://accounts.google.com"
-        );
-    }
-
-    #[test]
-    fn passes_through_already_normalised_issuer() {
-        assert_eq!(
-            normalize_issuer("https://accounts.google.com"),
-            "https://accounts.google.com"
-        );
-    }
-
-    #[test]
-    fn preserves_path_component() {
-        assert_eq!(
-            normalize_issuer("https://idp.example.com/realms/main"),
-            "https://idp.example.com/realms/main"
-        );
-    }
-
-    #[test]
-    fn preserves_explicit_port() {
-        assert_eq!(
-            normalize_issuer("https://idp.example.com:8443/"),
-            "https://idp.example.com:8443"
-        );
-    }
-
-    /// Two textually-different but semantically-equivalent issuer URLs
-    /// must normalise to the same canonical form so the equality check
-    /// gating cross-provider replay actually succeeds.
-    #[test]
-    fn trailing_slash_variants_are_equal() {
-        let a = normalize_issuer("https://accounts.google.com/");
-        let b = normalize_issuer("https://accounts.google.com");
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn strips_trailing_slash_on_path() {
-        assert_eq!(
-            normalize_issuer("https://idp.example.com/realms/main/"),
-            "https://idp.example.com/realms/main"
-        );
-    }
-
-    /// `https://host/` and `https://host` must both normalise to
-    /// `https://host` (no trailing slash, no empty path component).
-    #[test]
-    fn root_path_normalises_to_host_only() {
-        assert_eq!(normalize_issuer("https://host/"), "https://host");
-        assert_eq!(normalize_issuer("https://host"), "https://host");
-    }
-}
-
 /// The ceremony-state spelling of a DPoP key: the URL-safe base64 of its
-/// seed, from which [`decode_dpop_key`] restores the same key.
+/// tagged bytes ([`DpopKey::to_bytes`](axess_factors::oauth::DpopKey::to_bytes),
+/// which name its curve), from which [`decode_dpop_key`] restores the same
+/// key.
 pub(super) fn encode_dpop_key(key: &axess_factors::oauth::DpopKey) -> String {
     use base64::Engine as _;
-    let seed = key.to_seed_bytes();
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(seed.as_slice())
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.to_bytes().as_slice())
 }
 
 /// The key [`encode_dpop_key`] spelled, or `None` for anything else.
 ///
-/// The seed is decoded into a zeroizing stack buffer and handed on by value
-/// to [`DpopKey::from_seed`](axess_factors::oauth::DpopKey::from_seed), which
-/// wipes its own copy, so no unwiped copy of it is left behind here.
+/// A ceremony begun before 0.21 stored the bare 32-byte seed of a P-256 key,
+/// which is read as that key through 0.21.x, so a login in flight across the
+/// upgrade completes; 0.22 reads the tagged form alone. The bytes are decoded
+/// into a zeroizing stack buffer, and a seed is handed on by value to
+/// [`DpopKey::from_seed`](axess_factors::oauth::DpopKey::from_seed), which
+/// wipes its own copy, so no unwiped copy of the key is left behind here.
 pub(super) fn decode_dpop_key(encoded: &str) -> Option<axess_factors::oauth::DpopKey> {
+    use axess_factors::oauth::DpopKey;
     use base64::Engine as _;
-    // Room for the longest input that can decode to 32 bytes (43 characters
-    // decode to 33 bytes of buffer estimate); anything longer fails to
+    // Room for a tagged P-384 key, the longest form (49 bytes), with the
+    // slack the decoder's length estimate asks for; anything longer fails to
     // decode and is refused.
-    let mut buf = zeroize::Zeroizing::new([0u8; 36]);
+    let mut buf = zeroize::Zeroizing::new([0u8; 52]);
     let len = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode_slice(encoded, &mut *buf)
         .ok()?;
-    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    seed.copy_from_slice(buf.get(..len).filter(|b| b.len() == 32)?);
-    Some(axess_factors::oauth::DpopKey::from_seed(*seed))
+    let bytes = buf.get(..len)?;
+    if bytes.len() == 32 {
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(bytes);
+        return Some(DpopKey::from_seed(*seed));
+    }
+    DpopKey::from_bytes(bytes)
 }
 
 #[cfg(test)]
 mod dpop_key_tests {
     use super::{decode_dpop_key, encode_dpop_key};
+    use axess_factors::oauth::{DpopAlgorithm, DpopKey};
+    use base64::Engine as _;
 
-    #[test]
-    fn a_key_round_trips_through_its_spelling() {
-        let key = axess_factors::oauth::DpopKey::from_seed([7u8; 32]);
-        let back = decode_dpop_key(&encode_dpop_key(&key)).expect("decodes");
-        assert_eq!(*back.to_seed_bytes(), *key.to_seed_bytes());
+    fn thumbprint(key: &DpopKey) -> String {
+        key.thumbprint().expect("a thumbprint")
     }
 
     #[test]
-    fn anything_but_a_32_byte_seed_is_refused() {
-        use base64::Engine as _;
+    fn a_key_of_either_curve_round_trips_through_its_spelling() {
+        let rng = axess_rng::testing::MockRng::new(7);
+        for algorithm in [DpopAlgorithm::Es256, DpopAlgorithm::Es384] {
+            let key = DpopKey::generate_for(algorithm, &rng);
+            let back = decode_dpop_key(&encode_dpop_key(&key)).expect("decodes");
+            assert_eq!(back.algorithm(), algorithm);
+            assert_eq!(thumbprint(&back), thumbprint(&key));
+        }
+    }
+
+    /// A ceremony begun before the upgrade stored the bare 32-byte P-256
+    /// seed; the callback after the upgrade restores the same key from it.
+    #[test]
+    fn a_ceremony_state_written_by_0_20_restores_its_p256_key() {
+        let seed = [7u8; 32];
+        let written = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(seed);
+        let back = decode_dpop_key(&written).expect("decodes");
+        assert_eq!(back.algorithm(), DpopAlgorithm::Es256);
+        assert_eq!(thumbprint(&back), thumbprint(&DpopKey::from_seed(seed)));
+    }
+
+    #[test]
+    fn anything_but_a_seed_or_a_tagged_key_is_refused() {
         let enc = |n: usize| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![7u8; n]);
-        for n in [0, 31, 33, 64, 200] {
+        for n in [0, 31, 33, 49, 64, 200] {
             assert!(decode_dpop_key(&enc(n)).is_none(), "{n} bytes");
         }
         assert!(decode_dpop_key("not base64!").is_none());

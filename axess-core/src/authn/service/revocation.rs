@@ -10,7 +10,7 @@ use crate::authn::{
 };
 use crate::session::{
     id::SessionKey,
-    store::{CutOff, RevocationError},
+    store::{CutOff, MissedNotice, RevocationError},
 };
 
 /// Who performs an administrative action, as its audit row records it.
@@ -101,22 +101,18 @@ pub enum OtherSessionsError<E: std::error::Error + Send + Sync + 'static> {
     CallerEnded,
 }
 
-/// The error a handler that answers with [`AuthnError`] gives: the refusal,
-/// the registry's or the refresh store's failure, or the audit failure, and
-/// [`AuthnError::NoFlow`] for [`OtherSessionsError::CallerEnded`], what such
-/// a handler saw for that race before. What was done and what was recorded
-/// are lost on the way; match on [`OtherSessionsError`] to keep them.
-impl<E> From<OtherSessionsError<E>> for AuthnError<E>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    fn from(error: OtherSessionsError<E>) -> Self {
-        match error {
-            OtherSessionsError::Refused(error) | OtherSessionsError::Unrecorded(error) => error,
-            OtherSessionsError::SessionsNotEnded { cause, .. }
-            | OtherSessionsError::RefreshTokensNotRevoked { cause, .. } => cause,
-            OtherSessionsError::CallerEnded => AuthnError::NoFlow,
-        }
+/// Report, apart from the cut-off it followed, a notice of ended sessions
+/// the registry could not give: the sessions are ended, their rows deleted
+/// and the success row written; the watchers of them on other nodes were not
+/// told, so a long-lived connection of one stays open until it checks the
+/// registry again.
+fn note_missed(user_id: &UserId, missed: Option<MissedNotice>) {
+    if let Some(missed) = missed {
+        tracing::warn!(
+            user_id = %user_id,
+            error = %missed,
+            "the other sessions were ended and their watchers on other nodes were not told"
+        );
     }
 }
 
@@ -354,7 +350,7 @@ where
     /// identity provider.
     ///
     /// `keep` is the key the registry holds for the caller's session:
-    /// [`AuthSession::registered_key`](crate::session::AuthSession::registered_key),
+    /// [`ReadOnlySession::registered_key`](crate::session::ReadOnlySession::registered_key),
     /// before or after an
     /// [`AuthSession::regenerate`](crate::session::AuthSession::regenerate)
     /// or a [`rotate_session`](Self::rotate_session) in the same handler (the
@@ -430,13 +426,15 @@ where
         // request had moved it, and the step ended it (see `CutOff`).
         let mut caller_ended = false;
         let sessions = match reg.invalidate_other_sessions(user_id, keep).await {
-            Ok(CutOff::KeptOne(ended)) => {
+            Ok(CutOff::KeptOne { ended, missed }) => {
                 self.delete_session_rows(&ended).await;
+                note_missed(user_id, missed);
                 Ok(())
             }
-            Ok(CutOff::KeptNone(ended)) => {
+            Ok(CutOff::KeptNone { ended, missed }) => {
                 caller_ended = true;
                 self.delete_session_rows(&ended).await;
+                note_missed(user_id, missed);
                 Ok(())
             }
             Ok(CutOff::NotHeld) => {

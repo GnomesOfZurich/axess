@@ -8,7 +8,8 @@
 //! add is the limiter's side and the check that the two agree.
 
 use crate::authn::{TenantId, Throttle, UserId};
-use crate::middleware::ratelimit::keys::{ip_bucket, ip_group};
+use crate::client_address::Ipv6Grouping;
+use crate::middleware::ratelimit::keys;
 use axess_testing::ipv6_forms::{
     IPV6_FORMS, different_64_pairs, embedding_v4, local_use_nat64, same_64_pairs,
 };
@@ -18,6 +19,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 const ONE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 /// A second client, carried in the same form.
 const TWO: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+
+/// The bucket name of `address` under the default grouping.
+fn ip_bucket(address: IpAddr) -> String {
+    keys::ip_bucket(address, Ipv6Grouping::default()).to_string()
+}
+
+/// The group of `address` under the default grouping.
+fn ip_group(address: IpAddr) -> String {
+    keys::ip_group(address, Ipv6Grouping::default()).to_string()
+}
 
 /// The address of the form `name` in axess-testing's table that carries
 /// `client`.
@@ -31,10 +42,20 @@ fn form(name: &str, client: Ipv4Addr) -> IpAddr {
 /// The limiter keys `address` as the login throttle does: the network the
 /// throttle keeps for it is the network the limiter's bucket names.
 fn assert_the_throttle_agrees(address: IpAddr, label: &str) {
+    assert_the_throttle_agrees_under(address, Ipv6Grouping::default(), label);
+}
+
+/// As [`assert_the_throttle_agrees`], under `grouping`.
+fn assert_the_throttle_agrees_under(address: IpAddr, grouping: Ipv6Grouping, label: &str) {
     let throttle = Throttle::default()
-        .subject(&TenantId::system(), &UserId::system(), Some(address))
+        .subject(
+            &TenantId::system(),
+            &UserId::system(),
+            Some(address),
+            grouping,
+        )
         .address;
-    let bucket = ip_bucket(address);
+    let bucket = keys::ip_bucket(address, grouping).to_string();
     let limiter: IpAddr = bucket
         .split('/')
         .next()
@@ -222,4 +243,39 @@ fn assert_plain(address: &str, bucket: &str, group: &str) {
     assert_eq!(ip_bucket(parsed), bucket, "{address}");
     assert_eq!(ip_group(parsed), group, "{address}");
     assert_the_throttle_agrees(parsed, address);
+}
+
+/// Under a grouping other than the default, a plain IPv6 address is keyed
+/// on its prefix of the grouping's length and grouped 16 bits wider, the
+/// throttle agreeing; a form that carries an IPv4 client is keyed as that
+/// client whatever the grouping.
+#[test]
+fn a_plain_ipv6_address_keys_on_the_grouping_prefix_and_the_throttle_agrees() {
+    let address: IpAddr = "2001:db8:abcd:1234::1".parse().expect("an IPv6 address");
+    for (bits, bucket, group) in [
+        (64, "2001:db8:abcd:1234::/64", "2001:db8:abcd::/48"),
+        (56, "2001:db8:abcd:1200::/56", "2001:db8:ab00::/40"),
+        (48, "2001:db8:abcd::/48", "2001:db8::/32"),
+        (32, "2001:db8::/32", "2001::/16"),
+    ] {
+        let grouping = Ipv6Grouping::new(bits).expect("a grouping");
+        assert_eq!(
+            keys::ip_bucket(address, grouping).to_string(),
+            bucket,
+            "/{bits}"
+        );
+        assert_eq!(
+            keys::ip_group(address, grouping).to_string(),
+            group,
+            "/{bits}"
+        );
+        assert_the_throttle_agrees_under(address, grouping, bucket);
+        let carried = form("nat64", ONE);
+        assert_eq!(
+            keys::ip_bucket(carried, grouping).to_string(),
+            "203.0.113.7",
+            "/{bits}"
+        );
+        assert_the_throttle_agrees_under(carried, grouping, "nat64");
+    }
 }

@@ -14,6 +14,9 @@ const DISCOVERY: &str = "/.well-known/openid-configuration";
 
 /// An IdP with discovery and a JWKS, and its issuer.
 pub(super) async fn idp() -> (MockServer, String) {
+    // A directory discovers its providers with an HTTP client, which needs a
+    // process-wide rustls provider that no other test is relied on for.
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     let (_, jwk, _) = oauth_generate_rsa_keypair();
     oauth_mount_oidc_endpoints(&server, &jwk).await;
@@ -47,6 +50,8 @@ pub(super) fn record(
         credential,
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }

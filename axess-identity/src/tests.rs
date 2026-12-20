@@ -14,7 +14,7 @@ fn human_principal_tenant_id_accessor() {
     let human = HumanPrincipal {
         user_id: sample_user(),
         tenant_id: tenant,
-        session_id: None,
+        session_key: None,
         impersonator: None,
         attributes: BTreeMap::new(),
     };
@@ -67,7 +67,7 @@ fn attributes_accessor_returns_populated_human_map() {
     let human = HumanPrincipal {
         user_id: sample_user(),
         tenant_id: sample_tenant(),
-        session_id: None,
+        session_key: None,
         impersonator: None,
         attributes: attrs,
     };
@@ -149,7 +149,7 @@ fn principal_serde_round_trip_human() {
     let human = HumanPrincipal {
         user_id: sample_user(),
         tenant_id: sample_tenant(),
-        session_id: None,
+        session_key: None,
         impersonator: None,
         attributes: BTreeMap::new(),
     };

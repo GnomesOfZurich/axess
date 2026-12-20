@@ -96,6 +96,11 @@ impl SqliteTenantOAuthProviderStore {
     /// the `client_id` column to a table an earlier release created.
     /// Idempotent: safe to call on every startup.
     ///
+    /// The statements run one by one. Each acts only where its work is
+    /// still to be done (`IF NOT EXISTS`, and the column only when the
+    /// table lacks it), so a crash part-way leaves the statements before it
+    /// applied, and the next call finishes the schema.
+    ///
     /// # Errors
     ///
     /// The database error, or [`sqlx::Error::Configuration`] naming every

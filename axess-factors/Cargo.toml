@@ -3,7 +3,6 @@ name = "axess-factors"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/axess-factors"
@@ -37,35 +36,50 @@ base64 = { workspace = true, optional = true }
 # converted where they cross. No public item of this crate names chrono.
 chrono = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
-# No backend chosen here: `jsonwebtoken` 11 takes its crypto from a cargo
+# No backend chosen here: `jsonwebtoken` takes its crypto from a cargo
 # feature, and pinning one makes that choice for every adopter. An adopter
 # that had already chosen the other ends up with both enabled, and
 # `jsonwebtoken` then cannot determine a provider at all, and panics on the
 # first verification. So the choice is theirs, through `jwt-aws-lc` or
 # `jwt-rust-crypto` below, and `jwt` without either does not compile.
-# Held at 11: jsonwebtoken 12 requires rsa ^0.10, which openidconnect and
-# crypto-glue keep out of the lock (see rsa).
-jsonwebtoken = { version = "11.1.0", default-features = false, optional = true }
-ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"], optional = true }
+jsonwebtoken = { version = "12.0.0", default-features = false, optional = true }
+# TLS through rustls on aws-lc-rs, the provider the HTTP clients run on,
+# so no build of `ldap` names ring. The connection runs on the provider the
+# process installed (`ldap.rs` refuses a TLS connection when none is).
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"], optional = true }
 # `timing-resistant-secret-traits` makes secret types refuse `PartialEq` / `Hash`.
-openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "rustls-tls", "timing-resistant-secret-traits"], optional = true }
-# The DPoP key (`oauth`). On the 0.14 line, with openidconnect, so it adds
-# no copy to the tree; jsonwebtoken's `rust_crypto` backend still pins 0.13
-# and with it crypto-bigint 0.5 (RUSTSEC-2026-0387, accepted in deny.toml).
+# No HTTP client feature: openidconnect's and oauth2's requests are sent
+# through the egress client, which implements their HTTP client trait, so
+# neither names a reqwest of its own (their `reqwest` feature requires 0.12).
+openidconnect = { version = "4.1.0", default-features = false, features = ["timing-resistant-secret-traits"], optional = true }
+# The DPoP key (`oauth`) and the point check of a proof's key (`oauth`,
+# `key-proof`), on P-256 and P-384. On the 0.14 line, with openidconnect and
+# jsonwebtoken's `rust_crypto` backend, so neither adds a copy to the tree.
 p256 = { version = "0.14.0", features = ["ecdsa"], optional = true }
+p384 = { version = "0.14.0", features = ["ecdsa"], optional = true }
 # Hashing and verification both go through `argon2` directly, with the explicit
 # `Params` in `password.rs` for new hashes and the parameters read from the
 # stored PHC string for verification, so a release cannot move the work factors.
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"], optional = true }
-# 0.12 to match axess-core's pin; avoids a duplicate-major in the resolved tree
-# (openidconnect 4.1.0 -> oauth2 5.0.0 transitively pins reqwest = "0.12").
-# Held at 0.12 until oauth2 and openidconnect require reqwest 0.13: a
-# ScreenedClient is handed to openidconnect as its own reqwest client.
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json"], optional = true }
+# `rustls-no-provider`: rustls with no crypto provider and no trust anchors
+# of reqwest's choosing. The egress policy builds each client's rustls
+# configuration itself, from the provider the process installed and the
+# trust anchors it names, and hands it to reqwest whole; it refuses to build
+# a client when no provider is installed, where reqwest would panic. `form`
+# for the token requests (`oauth`, `social`, `outbound-oauth`).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"], optional = true }
+# The operating system's trust store, read as a set of roots for the egress
+# policy's default trust anchors (`egress`), which rustls's own verifier
+# checks a server against in process: a handshake makes no request of its
+# own. ldap3 links the same crate.
+rustls-native-certs = { version = "0.8.5", optional = true }
+# The process's crypto provider, asked for and never named here (`egress`,
+# `ldap`), and the client configurations the egress policy builds on it.
+rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 rustls-pki-types = { version = "1.15.1", optional = true }
 # `rc` is required by `EmailOtpConfig::email: Arc<str>` (Deserialize for
 # `Arc<str>` is not implemented without it).
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 # `std` re-enabled: workspace pin disables defaults for `alloc`-only embedded.
 serde_json = { workspace = true, features = ["std"] }
 sha1 = { workspace = true, optional = true }
@@ -73,17 +87,32 @@ sha2 = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time", "macros", "net"], optional = true }
-tower = { version = "0.5.3", features = ["util"], optional = true }
 # Optional: the modules that log are behind features, and a build of a
 # feature set with none of them has no use for it.
 tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"], optional = true }
+# The Mozilla root program's authorities, compiled in, as a choice of trust
+# anchors for the egress clients (`bundled-roots`).
+webpki-roots = { version = "1.0.12", optional = true }
 # `danger-allow-state-serialisation` is required to store a
 # ceremony's registration/authentication state between the two requests;
 # keep that state SERVER-SIDE only (never in a cookie or any field the
 # client can read or return), because it is the ceremony's trust anchor.
-webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"], optional = true }
+# 0.6.3 is the floor because its webauthn-rs-core requires crypto-glue
+# ^0.2.3, on rsa 0.10.0 and argon2 0.6. 0.6.2's ^0.2.1 admitted crypto-glue
+# 0.2.2, which is on the rsa 0.10.0-rc.19 pre-release (RUSTSEC-2023-0071
+# counts it as affected) and on argon2 0.5.
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "conditional-ui"], optional = true }
+# The request-option values `fido2` writes into a challenge (`Mediation`,
+# `PublicKeyCredentialHints`, `ResidentKeyRequirement`), which webauthn-rs
+# does not re-export. Already in the lock under webauthn-rs, and required as
+# webauthn-rs is, with a caret. A build holds one version of the 0.6 line,
+# and webauthn-rs-core requires webauthn-rs-proto at its own version
+# exactly, so the copy here is always the one webauthn-rs's challenges
+# carry. An exact requirement here would hold every application to one
+# patch release of webauthn-rs and refuse the later ones.
+webauthn-rs-proto = { version = "0.6.3", optional = true }
 x509-parser = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
@@ -98,6 +127,9 @@ axess-rng = { workspace = true, features = ["testing", "allow-testing-in-release
 # wiremock identity provider. A dev-dependency edge only, as the dependency
 # policy requires of this crate.
 axess-testing = { workspace = true }
+# Criterion runs the keyless JWT-SVID bench (`benches/keyless_verify.rs`)
+# and the `htu` comparison bench (`benches/htu_compare.rs`).
+criterion = { workspace = true }
 # The wipe test builds a response in process, its body in chunks, to watch
 # what each body reader frees: `http` for the response, `http-body` for the
 # chunked body (renamed, beside this crate's `http-body` feature). Both are
@@ -109,19 +141,21 @@ http-body-one = { package = "http-body", version = "1.1.0" }
 trybuild = "1.0.122"
 # rcgen mints SPIFFE-shape X509-SVID certs for mTLS resolver tests.
 rcgen = "0.14.10"
-# Held at 0.9 until openidconnect accepts rsa 0.10 and crypto-glue (through
-# webauthn-rs) moves from its rsa 0.10 release candidate to rsa 0.10.0.
-rsa = { version = "0.9.10", features = ["pkcs5"] }
+# The system generator the rsa fixture keys are made from (`SysRng`, the
+# `rand_core` 0.10 source `rsa` takes). Already in the graph under rsa.
+getrandom = { workspace = true, features = ["sys_rng"] }
+rsa = { version = "0.10.0", features = ["pkcs5"] }
 # The tests build a `Webauthn` for UV-discouraged security keys, which
 # `webauthn-rs` offers only behind this feature; adopters who want that
 # ceremony enable it in their own build. The library does not use it.
-webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui", "danger-user-presence-only-security-keys"] }
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation", "conditional-ui", "danger-user-presence-only-security-keys"] }
 # The breached-password screening is async; its unit tests need a runtime.
 # `net` and `io-util` serve the TLS endpoint of the private-root test.
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
 # Terminates TLS for the test that a client trusts a private root it was
-# given: the same rustls the HTTP client links, on the ring provider.
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+# given, and installs the process's crypto provider in the tests that build
+# a client: the same rustls the HTTP client links, on aws-lc-rs.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 wiremock = "0.6.5"
 
 [features]
@@ -153,8 +187,13 @@ recovery_code = ["password", "dep:axess-rng", "dep:axess-clock", "dep:hmac", "de
 totp = ["dep:axess-rng", "dep:subtle", "dep:base32", "dep:axess-clock", "dep:hmac", "dep:sha1", "dep:sha2", "dep:tracing"]
 
 # Asymmetric / transport-bound factors
-fido2 = ["dep:webauthn-rs", "dep:url", "dep:axess-clock", "dep:uuid", "dep:tracing"]
-ldap = ["dep:ldap3", "dep:subtle", "dep:tokio", "dep:thiserror"]
+# `fido2` brings a pre-release crate into the build through webauthn-rs
+# 0.6.3 and its crypto-glue 0.2.3: kbkdf 0.1.0-rc.1 (compiled, never called
+# by webauthn-rs). The `fido2` module's documentation says what it is for
+# and how an application holds its own lockfile to it. It is not pinned
+# with `=` here.
+fido2 = ["dep:webauthn-rs", "dep:webauthn-rs-proto", "dep:url", "dep:axess-clock", "dep:uuid", "dep:tracing"]
+ldap = ["dep:ldap3", "dep:rustls", "dep:subtle", "dep:tokio", "dep:thiserror", "dep:tracing", "dep:url"]
 mtls = ["dep:rustls-pki-types", "dep:x509-parser", "dep:thiserror", "dep:tracing"]
 
 # JWT / OIDC primitives (consumed by federation adapters, bearer, oauth)
@@ -176,55 +215,49 @@ jwt = ["dep:jsonwebtoken", "dep:axess-clock", "dep:base64", "dep:thiserror", "de
 jwt-aws-lc = ["jwt", "jsonwebtoken?/aws_lc_rs"]
 jwt-rust-crypto = ["jwt", "jsonwebtoken?/rust_crypto"]
 # `jwt` for the backend guard, not only for the primitives: `oidc` verifies
-# an IdP's signed ID token through `jsonwebtoken`, and without `jwt` the
-# backend features and the `compile_error!` that demands one are both out of
-# scope. It resolved to `jsonwebtoken []`, no crypto at all, and panicked
+# an IdP's signed logout token through `jsonwebtoken` (its ID tokens go
+# through `openidconnect`, on RustCrypto whichever backend is named), and
+# without `jwt` the backend features and the `compile_error!` that demands
+# one are both out of scope. It resolved to `jsonwebtoken []`, no crypto at all, and panicked
 # on the first verification, which is the bug the backend features exist for.
 oidc = ["egress", "http-body", "jwt", "dep:jsonwebtoken", "dep:openidconnect", "dep:tokio", "dep:thiserror", "dep:base64", "dep:url"]
 
 # Device-key proofs (`axess_factors::key_proof`): a signature by a key the
 # client holds over a server challenge, verified through `jsonwebtoken` like
 # every other JWS here, so it needs a backend beside it as `jwt` does. `p256`
-# checks that a key a proof carries is a point of the curve, and is what the
-# software key of the `testing` feature signs with.
-key-proof = ["jwt", "dep:p256", "dep:sha2", "dep:subtle"]
+# and `p384` check that a key a proof carries is a point of its curve, and
+# are what the software keys of the `testing` feature sign with.
+key-proof = ["jwt", "dep:p256", "dep:p384", "dep:sha2", "dep:subtle"]
 
 # Bounded reads of remote HTTP response bodies (`axess_factors::http_body`).
 http-body = ["dep:reqwest"]
 
 # Where the server may connect for a URL it was handed
 # (`axess_factors::egress`): the screen every outbound client of this crate
-# builds its HTTP client through.
-egress = ["dep:reqwest", "dep:url", "dep:tokio", "dep:thiserror"]
+# builds its HTTP client through. Its clients believe the operating system's
+# trust store unless the policy names other trust anchors.
+egress = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:url", "dep:tokio", "dep:thiserror"]
+
+# The bundled web roots as a choice of trust anchors for the egress clients
+# (`egress::TrustAnchors::bundled`), for a host or container with no usable
+# trust store.
+bundled-roots = ["egress", "dep:webpki-roots"]
 
 # OAuth ceremony surface. Both halves of DPoP (the client's proofs and the
 # resource server's `verify_dpop_proof`) and the FAPI 2.0 client profile sit
 # under `oauth`; `fapi` is kept as an alias for it.
 fapi = ["oauth"]
-oauth = ["oidc", "jwt", "dep:url", "dep:uuid", "dep:axess-rng", "dep:subtle", "dep:chrono", "dep:p256", "dep:sha2"]
-
-# Signs `private_key_jwt` client assertions (`oauth`, `outbound-oauth`) with
-# an RSA key (RS256 to RS512, PS256 to PS512) on the `jwt-rust-crypto`
-# backend, where the signature runs in rsa 0.9, the code RUSTSEC-2023-0071
-# describes (RSA private-key operations that leak timing; fixed in rsa
-# 0.10.0, which jsonwebtoken does not accept yet). Without it such a signer
-# is refused when it is built, by name, before its key is read. On
-# `jwt-aws-lc` an RSA key signs in aws-lc-rs and needs nothing, where the
-# jsonwebtoken provider in place is the aws-lc one axess installed; a
-# provider installed before axess's is refused as well. It adds no
-# dependency: the choice is the whole of it. Prefer an ES256, ES384 or
-# EdDSA client key, or `jwt-aws-lc`.
-client-assertion-rsa = []
+oauth = ["oidc", "jwt", "reqwest/form", "dep:url", "dep:uuid", "dep:axess-rng", "dep:subtle", "dep:chrono", "dep:p256", "dep:p384", "dep:sha2"]
 
 # Bearer + outbound + federation adapters (all sit on `jwt`)
-bearer = ["jwt", "dep:axum", "dep:tower", "dep:thiserror"]
+bearer = ["jwt", "dep:axum", "dep:thiserror"]
 # Plain-OAuth-2.0 user login ("social login") for providers that do
 # not support OIDC (GitHub user login, Twitter/X, Discord, Reddit,
 # Spotify, …). OFF BY DEFAULT: the security model is weaker than
 # OIDC (no signed identity assertion; identity comes from a
 # TLS-trusted userinfo HTTPS GET). See `src/social.rs` module docs
 # for the full delta and when to reach for this vs OIDC.
-social = ["egress", "http-body", "dep:reqwest", "dep:sha2", "dep:base64", "dep:thiserror", "dep:axess-rng", "dep:tokio", "dep:url", "dep:subtle"]
+social = ["egress", "http-body", "dep:reqwest", "reqwest/form", "dep:sha2", "dep:base64", "dep:thiserror", "dep:axess-rng", "dep:tokio", "dep:url", "dep:subtle"]
 # SPIFFE JWT-SVID: kept separate because it implements the SPIFFE
 # *spec* (mandatory `spiffe://` URI in `sub`, trust-domain extracted
 # from the URI), not just a claim shape. The generic `WorkloadResolver`
@@ -233,7 +266,19 @@ social = ["egress", "http-body", "dep:reqwest", "dep:sha2", "dep:base64", "dep:t
 # an adopter-supplied claim parser plus mapping closure; see the
 # `axess-example-workload-identity` crate for ready-made recipes.
 jwt-svid = ["jwt", "axess-identity/serde"]
-outbound-oauth = ["egress", "http-body", "jwt", "dep:reqwest", "dep:tokio", "dep:url", "dep:uuid", "dep:axess-clock", "dep:axess-rng", "dep:base64", "dep:thiserror"]
+outbound-oauth = ["egress", "http-body", "jwt", "dep:reqwest", "reqwest/form", "dep:tokio", "dep:url", "dep:uuid", "dep:axess-clock", "dep:axess-rng", "dep:base64", "dep:thiserror"]
 
 # Umbrella over the full federation surface
 federation = ["jwt", "jwt-svid", "oauth", "bearer", "outbound-oauth"]
+
+[[bench]]
+name = "keyless_verify"
+harness = false
+required-features = ["jwt-svid", "jwt-rust-crypto"]
+
+# The `htu` comparison of a key proof and a DPoP proof against a byte
+# compare (`benches/htu_compare.rs`); it builds the comparison from its
+# source file, so it needs no feature.
+[[bench]]
+name = "htu_compare"
+harness = false

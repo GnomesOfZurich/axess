@@ -1,0 +1,15 @@
+error[E0599]: no method named `sessions` found for struct `GuardedAssembly<(), Edge, CsrfDue>` in the current scope
+  --> tests/ui/guarded_steps_out_of_order.rs:21:43
+   |
+21 |     let _ = stack.guarded(routes.clone()).sessions(sessions(), axess::SessionPrincipals::session());
+   |                                           ^^^^^^^^ method not found in `GuardedAssembly<(), Edge, CsrfDue>`
+   |
+   = note: the method was found for `GuardedAssembly<A, E, CsrfApplied, K>`
+
+error[E0599]: no method named `gate` found for struct `GuardedAssembly<(), Edge, CsrfDue>` in the current scope
+  --> tests/ui/guarded_steps_out_of_order.rs:22:35
+   |
+22 |     let _ = stack.guarded(routes).gate(gate_fn(pass));
+   |                                   ^^^^ method not found in `GuardedAssembly<(), Edge, CsrfDue>`
+   |
+   = note: the method was found for `GuardedAssembly<A, E, CsrfApplied, K>`

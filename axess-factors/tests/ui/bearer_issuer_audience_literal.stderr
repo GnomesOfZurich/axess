@@ -1,0 +1,28 @@
+error: cannot construct `BearerIssuerConfig` with struct literal syntax due to private fields
+  --> tests/ui/bearer_issuer_audience_literal.rs:8:13
+   |
+ 8 |     let _ = BearerIssuerConfig {
+   |             ^^^^^^^^^^^^^^^^^^
+ 9 |         issuer: "https://idp.example.com".to_owned(),
+10 |         audience: Audience::AnyDangerous,
+   |         -------------------------------- private field
+   |
+   = note: ...and other private fields `expected_typ`, `access_tokens` and `policy` that were not provided
+help: you might have meant to use an associated function to build this type
+   |
+ 8 -     let _ = BearerIssuerConfig {
+ 9 -         issuer: "https://idp.example.com".to_owned(),
+10 -         audience: Audience::AnyDangerous,
+11 -         jwks: Arc::new(JwkSet { keys: Vec::new() }),
+12 -         extra_claims: Vec::new(),
+13 -     };
+ 8 +     let _ = BearerIssuerConfig::new(_, _, _);
+   |
+ 8 -     let _ = BearerIssuerConfig {
+ 9 -         issuer: "https://idp.example.com".to_owned(),
+10 -         audience: Audience::AnyDangerous,
+11 -         jwks: Arc::new(JwkSet { keys: Vec::new() }),
+12 -         extra_claims: Vec::new(),
+13 -     };
+ 8 +     let _ = BearerIssuerConfig::any_audience_dangerous(_, _);
+   |

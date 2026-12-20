@@ -8,6 +8,7 @@
 
 use super::super::AuthnService;
 use super::*;
+use crate::authn::RequestAudit;
 use crate::authn::event::AuthFailureReason;
 use crate::authn::ids::UserId;
 use crate::authn::types::{EntityState, IpPolicy, Tenant, User};
@@ -20,7 +21,6 @@ use axess_clock::testing::Shift;
 use axess_rng::SecureRng;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::RwLock;
 
 /// What a refused-before-user request is expected to do, in order.
 const PRE_USER_SEQUENCE: [&str; 7] = [
@@ -35,7 +35,7 @@ const PRE_USER_SEQUENCE: [&str; 7] = [
 
 fn session() -> AuthSession {
     let inner = SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng));
-    AuthSession(SessionHandle(Arc::new(RwLock::new(inner))))
+    AuthSession::from_handle(SessionHandle::new(inner))
 }
 
 fn tenant(identifier: &str, status: EntityState) -> Tenant {
@@ -106,7 +106,9 @@ fn rig(
         builder = builder.with_rng(rng);
     }
     Rig {
-        svc: builder.build().with_audit_context(ctx),
+        svc: builder
+            .build()
+            .with_audit_context(RequestAudit::for_test(ctx)),
         log,
         identity,
         kdf,

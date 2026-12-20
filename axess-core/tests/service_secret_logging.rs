@@ -1,9 +1,9 @@
-#![cfg(feature = "service-secret")]
-//! What the service-secret middleware logs about a refusal, and what it keeps
+#![cfg(all(feature = "service-secret", feature = "testing"))]
+//! What the service-secret check logs about a refusal, and what it keeps
 //! out of the log. Its own test binary: these assertions read a thread-scoped
 //! tracing capture, and sibling tests in a shared binary can disturb the
 //! thread-local dispatch state between the capture's install and the event
-//! (measured 2026-10-29: the callsite read enabled before the replay and
+//! (observed: the callsite read enabled before the replay and
 //! disabled inside the logger, on one thread, with the capture alive).
 
 use std::sync::Arc;
@@ -11,9 +11,11 @@ use std::sync::Arc;
 use axess_clock::Timestamp;
 use axess_clock::testing::MockClock;
 use axess_core::middleware::service_secret::{
-    SIGNATURE_HEADER, ServiceCaller, ServiceSecret, ServiceSecretLayer, ServiceSecrets,
+    SIGNATURE_HEADER, ServiceSecret, ServiceSecretCaller, ServiceSecretCheck, ServiceSecrets,
     SignedRequests,
 };
+use axess_core::stack::{AuthStack, Stacked, level};
+use axess_core::testing::fixtures::TEST_PEER;
 use axess_testing::mock_tracing::TracingCapture;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
@@ -35,12 +37,18 @@ fn secret(name: &str, value: &str) -> ServiceSecret {
     ServiceSecret::new(name, value).expect("long enough")
 }
 
-async fn echo(caller: ServiceCaller, body: String) -> String {
+async fn echo(caller: ServiceSecretCaller, body: String) -> String {
     format!("{}:{body}", caller.name())
 }
 
-fn app(layer: ServiceSecretLayer) -> Router {
-    Router::new().route("/hook", post(echo)).layer(layer)
+/// `/hook` under `check`, served through the stack.
+fn app(check: ServiceSecretCheck) -> Router {
+    let stack = AuthStack::new((), axess_core::testing::test_edge());
+    let routes: Router<Stacked<level::ServiceSecret>> = Router::new().route("/hook", post(echo));
+    stack
+        .edge(stack.service_secrets(check, routes))
+        .serve()
+        .into_test_router(TEST_PEER)
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
@@ -73,7 +81,7 @@ fn signed_app(config: SignedRequests) -> Router {
     let secrets: ServiceSecrets = [secret("relay", RELAY), secret("other", OTHER)]
         .into_iter()
         .collect();
-    app(ServiceSecretLayer::signed(secrets, config).expect("addressed"))
+    app(ServiceSecretCheck::signed(secrets, config).expect("addressed"))
 }
 
 fn signed(value: &str, at: i64, method: Method, target: &str, body: &str) -> Request<Body> {
@@ -153,7 +161,7 @@ async fn bad_credentials_are_logged_at_debug_with_their_reason() {
     assert_eq!(send(&signed_app, forged).await.0, StatusCode::UNAUTHORIZED);
 
     let secrets: ServiceSecrets = [secret("relay", RELAY)].into_iter().collect();
-    let bearer = app(ServiceSecretLayer::bearer(secrets));
+    let bearer = app(ServiceSecretCheck::bearer(secrets));
     assert_eq!(
         send(&bearer, post_with(None)).await.0,
         StatusCode::UNAUTHORIZED

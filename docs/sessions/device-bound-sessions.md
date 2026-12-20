@@ -1,12 +1,11 @@
 # Design: device-bound sessions
 
-Status: built in part, behind the `device-keys` feature.
-[What is built and what is not](#what-is-built-and-what-is-not) lists both
-halves, and the page describes the whole design. The browser protocol's wire
-details were compared with the W3C editor's draft of 9 November 2026, and no
-browser has run against the implementation:
-[The browser front-end and the draft](#the-browser-front-end-and-the-draft)
-says what matched, what the comparison changed and what stays open.
+Status: built in part, behind the `device-keys` feature; this page describes
+the whole design, and [What is built and what is not](#what-is-built-and-what-is-not)
+separates the two. The browser front-end follows the W3C editor's draft of
+Device Bound Session Credentials dated 9 November 2026. No browser has run
+against it yet: [The browser front-end and the draft](#the-browser-front-end-and-the-draft)
+lists what matches and what is open.
 
 ## The gap
 
@@ -17,7 +16,7 @@ cookie taken off the device (malware that reads the browser's cookie store,
 a stolen backup, a proxy log that kept the `Cookie` header):
 
 - **The fingerprint binding**, when the adopter configured one with
-  `SessionLayer::with_binding`; none is configured by default. The one that
+  `Sessions::with_binding`; none is configured by default. The one that
   ships, `UserAgentBinding`, compares a header the thief copies together with
   the cookie.
 - **The lifetime.** 24 hours sliding and 7 days from authentication by
@@ -35,7 +34,7 @@ The device token is the same kind of secret. `__Host-axess_device` holds a
 random token whose digest is on the device row (`DeviceBinding::Cookie`), and
 a request that presents it is answered `BoundDevice::Proven`. It sits in the
 same cookie store as the session cookie, so whoever copied one copied the
-other. On the thief's machine `AuthSession::proven_device` answers the
+other. On the thief's machine `ReadOnlySession::proven_device` answers the
 victim's device, and the per-account lockout exempts it when the row is
 `Seen` or `Trusted`. For a device without a key, "proven" means "holds the
 token"; it does not mean "is the machine".
@@ -47,8 +46,10 @@ then the thief who refreshed first holds a working session, and the
 
 ## What binding answers, and what it does not
 
-The client generates a P-256 key pair where the private half can be used and
-cannot be read: a TPM, a Secure Enclave, a platform key store. The server
+The client generates a key pair where the private half can be used and
+cannot be read: a TPM, a Secure Enclave, a platform key store. A browser
+makes the P-256 key the server offers it (`ES256`); an app may make a P-384
+key (`ES384`) or a P-256 one. The server
 keeps the public half on the device row. From then on the long-lived cookies
 are not enough. A session bound to the key is served, and the device counted
 as proven, only for a request that also proves the key. A browser proves it
@@ -209,8 +210,8 @@ header when all of these hold:
 - this is the request on which the session came to hold both its login and
   that device.
 
-The device condition covers the device the resolver created on this request
-and a device from before the upgrade alike.
+The device condition covers a device the resolver created on this request and
+an existing keyless device alike.
 
 The offer therefore rides on one response per login. A step-up, begun or
 finished, keeps the login's time and is offered nothing: its window is the
@@ -233,21 +234,22 @@ the id its cookie carries), the tenant, the device id and the expiry. The
 expiry is `signed_in_at` plus `registration_window`. It is good for one session and one device until the
 window closes, and making an offer writes nothing.
 
-**The registration.** The registration path is one of two routes
-`DeviceKeyService::router` supplies, merged into the application's router
-inside the session layer. The layer marks a `POST` to either path, and a
-CSRF layer between the session layer and the routes lets a marked request
-through without a token:
+**The registration.** The registration path is one of the two routes a
+session assembly's `device_keys(..)` mounts among its routes, inside the
+session layer. The layer marks a `POST` to either path, and the guarded
+assembly's CSRF step, between the session layer and the routes, lets a
+marked request through without a token:
 the signature over the offer is what authenticates it. The registration
 refuses unless all of these hold: the session cookie verifies and loads a
 trusted, signed-in row (`Authenticated`, or in a step-up of that session)
 whose `signed_in_at` is inside the window; the session's device is the one
-the offer was made for; and the offer's MAC and expiry hold. Then it verifies the proof: size bound, `alg` exactly `ES256`,
-the expected `typ`, a P-256 public key with no private member, the signature
-under that key, and the challenge claim equal to the offer in constant time.
+the offer was made for; and the offer's MAC and expiry hold. Then it verifies the proof: size bound, an `alg` its shape
+takes (`ES256` for a browser; `ES384` or `ES256` for an app), the expected
+`typ`, a public key on the curve of that `alg` (P-256 or P-384) with no
+private member, the signature under that key, and the challenge claim equal to the offer in constant time.
 An app's proof must also name the method and the URL (`htm`, `htu`). The
-browser's is bound to its endpoint by the offer alone, because the later
-draft's proof carries no audience claim; the constant
+browser's is bound to its endpoint by the offer alone, because the draft's
+proof carries no audience claim; the constant
 `PROOF_AUDIENCE_CLAIM` is where that is decided. Last, it reads the
 device row: a device another user owns is refused, and one with no owner is
 claimed for the session's user by `DeviceStore::claim_owner` before it takes
@@ -261,7 +263,11 @@ On success it makes two writes, in this order:
    already has a key refuses a second.
 2. The session row gains its binding if it has none, as a compare-and-swap
    on its revision merged like any other session write. A session that is
-   already bound (to another device's key) keeps its binding.
+   already bound (to another device's key) keeps its binding. The session
+   is read again under its lock once the device row is written, and is bound
+   only if its user, its tenant, its impersonating administrator and its
+   device are still the ones the registration read before that write;
+   otherwise it is left unbound and the device keeps its key.
 
 If the second write fails, the device has a key and the session is not
 bound: under `Prefer` the session carries on as it was, and under `Require`
@@ -315,6 +321,13 @@ signing-key rotation does not cost every browser a failed request.
   Nothing in the name reads back as the id.
 - Where request proofs are taken, a registration in the app shape sets no
   proof cookie (see [The app front-end](#the-app-front-end)).
+- A secure configuration's name starts with `__Host-`, in that case, and
+  `validate` refuses one that does not: no other host of the site can then
+  set a cookie under it. A browser that matches cookie prefixes
+  case-sensitively gives `__host-` no protection.
+  `DeviceKeyConfig::insecure_for_local_development` names it
+  `axess_device_proof`, since a browser drops a `__Host-` cookie on plain
+  HTTP.
 
 ### Refreshing the proof
 
@@ -369,7 +382,11 @@ write the lifecycle already makes every five minutes.
 Under a layer that enforces keys, the request path is:
 
 1. Load the session (cookie, row, registry, age caps, fingerprint).
-2. Verify the request's proof cookies, at most eight of them. Each valid one
+2. Verify the request's proof cookies. The cookie named for the device a
+   bound session is bound to is read first; then the others. A value that
+   does not parse as a proof cookie is skipped and costs nothing, and at most
+   eight MACs are checked, so cookies another page set beside the bound
+   device's cannot push its proof out. Each valid one
    is a key the request proved: tenant, device and thumbprint. Where request
    proofs are taken, a proof in the `DPoP` header of a request off the two
    key paths is verified too (see [The app front-end](#the-app-front-end)).
@@ -567,7 +584,11 @@ The replay store must record what it is handed: `with_request_proofs`
 refuses `NoReplay`. A fleet shares one (`ValkeyJtiReplayStore`), since a
 store in one process (`MemoryJtiReplayStore`) lets a proof be accepted once
 per node. A store that cannot answer, or one that is full, leaves the proof
-unaccepted.
+unaccepted. Each proof is recorded with its tenant and its key as the
+sender, and the in-process store holds at most a share of its capacity for
+one sender (half unless `with_sender_capacity` sets it), so one device
+that floods it with proofs is refused alone while every other device still
+proves; `capacity_refusals` counts the refusals for want of room.
 
 What a copy of everything such an app holds is worth: where request proofs
 are taken, a registration in the app shape sets no proof cookie, and an app
@@ -591,9 +612,11 @@ separately, and the registrations live side by side in the browser:
   so one registration's refresh does not overwrite another's proof, under
   the default random ids and under an id scheme of the deployment's own
   (`LifecycleDeviceResolver::with_new_id_fn`) alike.
-- At most eight of a request's proof cookies are read, as the device cookie
-  holds at most eight entries. A profile shared by more accounts proves only the
-  first eight.
+- At most eight of a request's proof cookies are verified, as the device
+  cookie holds at most eight entries. A profile shared by more accounts proves
+  only the first eight. The cookie of the device a session is bound to is
+  read first and is one of the eight, so beside it at most seven others are
+  verified.
 - Before sign-in nothing says which account is signing in, so a request
   whose cookie proves several devices is recognised as none. The session is
   then bound at the first request inside its registration window that
@@ -627,7 +650,7 @@ device was proven by token or by key.
 ### With the lockout exemption and step-up
 
 The per-account lockout exempts the session's device only as a
-`ProvenDevice` (`AuthSession::proven_device`). That call does not change; what
+`ProvenDevice` (`ReadOnlySession::proven_device`). That call does not change; what
 it answers does. On a keyed device it answers only for a request that proved
 the key, and because the refresh works signed out, the owner's sign-in
 request carries a valid proof cookie and the thief's copy does not. A bound
@@ -652,7 +675,7 @@ promotes nothing.
 
 A trust write is made for the session's own user.
 `DeviceLifecycleService::promote_on_authn`, `promote_if_authenticated` and
-`grant_trust` take the `UserDevice` that `AuthSession::user_device` answers:
+`grant_trust` take the `UserDevice` that `ReadOnlySession::user_device` answers:
 the device the request proved, with the user and tenant the session is
 authenticated as. They write nothing to a row another user owns, and claim a
 row with no owner for the user first, so one account's login never promotes
@@ -680,7 +703,7 @@ another account's device.
 - **A second sign-in.** A login begun on a bound session, by another person
   or by the binding's owner again, ends the binding's force at the
   transition: nobody is signed in while the login is open, and another
-  person is not the owner once it completes. `AuthSession::key_bound`
+  person is not the owner once it completes. `ReadOnlySession::key_bound`
   answers false from then on in that request, the row is written without
   the binding, and a later request that proves the first person's key is
   not key-bound. The new login is bound as any login is, inside its own
@@ -691,9 +714,9 @@ another account's device.
 - **Logout.** `AuthSession::clear` resets the row, binding included. The
   device keeps its key and the browser its proof, so the next sign-in needs
   no registration. It is bound by the request that completes it when the
-  resolver has a tenant for a guest (a `TenantId` request extension, or a
-  `tenant_fn` of the deployment's own), and by the first request after it
-  otherwise: the default resolver gives a guest no device.
+  resolver has a tenant for a guest (a `TenantSource::from_fn` of the
+  deployment's own), and by the first request after it otherwise:
+  `TenantSource::Session` gives a guest no device.
 - **Impersonation.** The binding is to the browser, not to the user, and
   stays: it names the administrator as its owner, and only the owner is
   compared, not the tenant, so it holds within the administrator's tenant
@@ -734,12 +757,17 @@ knows them:
   token's device and key;
 - a valid signature over a stale challenge: nothing is rotated, and
   `RefreshError::KeyProofRequired` carries the current challenge to sign;
-- no proof, or a proof that is not the device key's: the token is in hands
-  that do not hold the key. The family is revoked and
-  `RefreshTokenStore::on_token_compromise` runs, exactly as for a rotated-out
-  token that comes back, so `CascadingRefreshStore` revokes the family's
-  devices. The answer is `RefreshError::KeyProofInvalid`, and a `Suspicious`
+- no proof, a proof that is not the device key's, or a proof in the browser
+  shape: the token is in hands that do not hold the key. The family is
+  revoked and `RefreshTokenStore::on_token_compromise` runs, exactly as for
+  a rotated-out token that comes back, so `CascadingRefreshStore` revokes
+  the family's devices. The answer is `RefreshError::KeyProofInvalid`, and a `Suspicious`
   `DeviceKeyProofRefused` row is written.
+
+Only the app shape is taken here. A browser-shaped proof names no endpoint,
+so the challenge alone binds it to one, and a browser's key signs only at
+the session layer's two key paths: a browser-shaped proof that comes with a
+token was made for one of them and is refused as the wrong shape.
 
 A client therefore holds the device's current challenge before it refreshes
 a token: the registration and every refresh of the proof hand out the next
@@ -756,10 +784,13 @@ written for it.
 A refresh that cannot check a key does not refresh a keyed device's token.
 One given the device store and not the key service refuses it with
 `RefreshError::KeyCheckMissing`, with nothing rotated or revoked, and so does
-a build with `device` and without `device-keys`. `Refresh::without_device_check`
-with no key service is the one call that refreshes such a token unchecked,
-into a session that is not bound. It loads no device, so a revoked device's
-token and a token of a device another user owns refresh too.
+a build with `device` and without `device-keys`. One given neither the device
+store nor the key service (`Refresh::without_device_check` alone) cannot tell
+whether the device holds a key, and refuses every token that names a device
+the same way. `Refresh::without_device_or_key_check` is the one call that
+refreshes such a token unchecked, into a session that is not bound. It loads
+no device, so a revoked device's token and a token of a device another user
+owns refresh too.
 
 ### With revocation, the sweep and the cache
 
@@ -783,7 +814,7 @@ token and a token of a device another user owns refresh too.
 ### With Cedar
 
 `StandardRequestContext::with_key_bound` emits a `key_bound` Boolean, from
-`AuthSession::key_bound`: the session is bound by a binding in force for
+`ReadOnlySession::key_bound`: the session is bound by a binding in force for
 the person at its browser, and the layer verified a proof by exactly the
 bound key on this request, a proof cookie or a request proof. An action that reads it declares `key_bound: Bool`; a single Boolean
 needs no schema fragment. A deployment on `Prefer` can then require a bound
@@ -825,13 +856,13 @@ everything else in `axess-core`. The facade re-exports the module as
 device-keys = ["device", "axess-factors/key-proof"]
 
 # axess-factors. Verifies through `jsonwebtoken`, like the DPoP verifier.
-key-proof = ["jwt", "dep:p256", "dep:sha2", "dep:subtle"]
+key-proof = ["jwt", "dep:p256", "dep:p384", "dep:sha2", "dep:subtle"]
 ```
 
 A build that turns it on also picks a verification backend, `jwt-aws-lc` or
-`jwt-rust-crypto`, as every user of `jwt` does. `p256` checks that the
-coordinates of a key a proof carries are a point of the curve, and is what
-the software key of the test fixtures signs with. With the feature on and
+`jwt-rust-crypto`, as every user of `jwt` does. `p256` and `p384` check that
+the coordinates of a key a proof carries are a point of its curve, and the
+software key of the test fixtures signs with them. With the feature on and
 the in-memory stores, the whole protocol runs in one process with no
 database, cache or network call.
 
@@ -844,7 +875,9 @@ that row's requests as a guest (see
 
 The stored values are compiled whatever the features: the `Key` variant of
 `DeviceBinding`, the `key_binding` field of `SessionData`, `KeyThumbprint`,
-`P256PublicKey`, `KeyChallenge`, `SessionKeyBinding`. A device row and a
+`DevicePublicKey`, `KeyChallenge`, `SessionKeyBinding`. A `DevicePublicKey`
+names its curve on the row; a row written by 0.20 holds a P-256 key without
+one and reads as that key through 0.21.x. A device row and a
 session row therefore have one shape in every build.
 
 ### The verifier
@@ -858,12 +891,21 @@ session row therefore have one shape in every build.
   time, and `ParsedKeyProof::verify` checks the target (`ProofTarget`) and
   the signature under a `ProofKey`: the key the proof carries for a
   registration, the stored key for every later proof.
-- `verify_key_proof` does all of it, challenge first.
+- `verify_key_proof` does all of it, challenge first. A browser-shaped proof
+  names no target, so its challenge is all that binds it to an endpoint: the
+  caller makes each challenge single-use and takes a browser proof over it
+  at one endpoint only, as the session layer's refresh path does.
 - `ParsedKeyProof::verify_request` checks a proof that rides on an ordinary
   request against a `RequestProofCheck`: the target, an `iat` no more than
   `max_age` before and `max_ahead` after the time the caller hands
   it, a `jti`, and the signature under the stored key. The caller records
   the `jti`.
+- `ParsedKeyProof::verify_request_carried` makes the same checks with the
+  signature under the key the proof carries, which costs no store read. It
+  answers a `CarriedKeyProof`, which shows only that the sender holds that
+  key: it becomes a `VerifiedRequestProof`, with the `jti` to record, only
+  through `CarriedKeyProof::for_key` or `CarriedKeyProof::for_thumbprint`,
+  which compare the key with the one held for the device.
 - `KeyProofError` has one variant per check and carries none of the
   sender's text.
 - `key_proof::browser_draft` holds the browser draft's wire names, and
@@ -874,29 +916,62 @@ session row therefore have one shape in every build.
 ```rust,ignore
 let keys = DeviceKeyService::new(devices.clone(), DeviceKeyConfig::new("https://app.example"))?
     .with_event_sink(audit_sink);
+let per_client = RateLimiter::by_client_address(
+    RateLimitConfig::builder()
+        .max_requests(60)
+        .window(Duration::from_secs(60))
+        .build(),
+);
 
-let app = Router::new()
-    .merge(application_routes)
-    .merge(keys.router())
-    .layer(
-        SessionLayer::new(store, signing_key, registry, audit)
-            .with_device_resolver(LifecycleDeviceResolver::new(extractor, lifecycle, SystemClock))
-            .with_device_keys(keys),
-    );
+let app = stack
+    .guarded(application_routes)
+    .device_keys(keys, |routes| routes.gate(per_client))
+    .csrf(csrf)
+    .sessions(
+        authn.sessions(store, signing_key)?
+            .with_device_resolver(LifecycleDeviceResolver::new(
+                extractor,
+                lifecycle,
+                SystemClock,
+                TenantSource::Session,
+            )),
+        SessionPrincipals::session(),
+    )?;
 ```
 
 `DeviceKeyService::new` refuses a configuration `DeviceKeyConfig::validate`
-refuses. `DeviceKeyService::router` supplies the two routes; they read what
-they need from the request, where the layer put it, and answer 404 when the
-layer enforces no keys. A rate limit that should cover them sits outside the
-session layer; without one, a caller with no credentials costs one
-device-row read per refresh attempt, past any cache.
+refuses. `device_keys(keys, f)` on a session assembly
+(`GuardedAssembly::device_keys`, `SessionOnlyAssembly::device_keys`) mounts
+the two routes among the assembly's routes, inside the session layer, its
+slot and, on the guarded assembly, CSRF, and holds the assembly's sessions
+to `keys`. The routes read what they need from the request, where the layer
+put it, and answer 404 when the layer enforces no keys (policy `Off`). The
+layer then marks no request either, so on the guarded assembly CSRF answers
+first: a `POST` without a token, as a browser sends to these paths, gets
+403.
+
+`f` receives the routes as `KeyRoutes` and hands them back with a rate
+limiter in front, `routes.gate(limiter)`: a `LimitedKeyRoutes`, which
+nothing else makes. A refresh needs no session and costs one device-row
+read past any cache, so the limiter keys on the client address. A deployment that limits the key routes
+elsewhere, in front of the edge, mounts them by name with
+`device_keys_without_rate_limit(keys)`; without any limit, a caller with no
+credentials costs one device-row read per refresh attempt.
 
 Keys are registered on, and sessions bound to, the device the resolver
-proves. A layer given a key service and no device resolver proves no device,
-so it offers no key and binds no session, and under `Require` it ends every
-session at the end of its registration window; it logs that at `error` when
-it is built.
+proves, so an assembly held to device keys takes only `Sessions` given
+a device resolver (`Sessions::with_device_resolver`): its `sessions(..)`
+does not compile with sessions that have none.
+
+A router serves each path once. Of its session assemblies over one session
+store, one mounts the key routes, and every other holds its sessions to the
+same key service by name with `device_keys_without_routes(keys)`
+(`GuardedAssembly::device_keys_without_routes`,
+`SessionOnlyAssembly::device_keys_without_routes`). Such an assembly checks
+keys, binds sessions and offers keys as the one with the routes does. It
+answers neither path and lets no request to them through its CSRF step. It
+takes only sessions given a device resolver too. An assembly that holds no
+key service runs a bound session's request as a guest.
 
 Registration is not a public operation. The layer's registration path is its
 one caller, because only the layer can check that the offer was made to this
@@ -911,7 +986,8 @@ session for this device. The public operations:
   the device row first, so a device with no key is `Keyless` whatever came
   with the secret. For a device that has a key the signature is judged
   before the challenge, and a refusal of the proof is the theft signal the
-  caller acts on.
+  caller acts on. It takes only a proof in the app shape: a browser-shaped
+  one is refused as the wrong shape (`KeyProofError::Shape`).
 - `DeviceKeyService::prove_request` verifies a proof that rides on an
   ordinary request for a device of a tenant, records its `jti`, and answers
   the key the signature held under; a caller that serves a bound session
@@ -930,12 +1006,13 @@ request proof where none are taken (`RequestProofsOff`), or the device store
 (`Store`).
 
 A resolver of the deployment's own builds its `DeviceRequest` with
-`keys: KeyEnforcement::of(&parts)`, which reads what the layer left in the
-request. The field is required and `KeyEnforcement::of` is its one
-constructor outside tests, so `DeviceLifecycleService::resolve_or_keep` and
-`resolve_proven` hold a keyed device to its key under a layer that enforces
-keys, whichever resolver asks. `KeyCheck`, the value the layer leaves, is
-made only by the layer; `LifecycleDeviceResolver` reads it the same way.
+`keys: cx.keys()`, which answers what the layer verified of the request
+(`ResolveContext::keys`). The field is required and `ResolveContext::keys`
+is its one source with keys enforced outside tests, so
+`DeviceLifecycleService::resolve_or_keep` and `resolve_proven` hold a keyed
+device to its key under a layer that enforces keys, whichever resolver asks.
+What the layer verified stays inside axess; `LifecycleDeviceResolver` reads
+it the same way.
 
 ### Configuration and defaults
 
@@ -943,7 +1020,7 @@ made only by the layer; `LifecycleDeviceResolver` reads it the same way.
 
 | Setting | Default | Accepted | Meaning |
 |---|---|---|---|
-| origin | none, required | `https` and a host with no path; `http` only from `DeviceKeyConfig::insecure_for_local_development` | the scheme and host an app's proof must name in `htu`, and the origin of the session description; a browser's proof names no origin and is bound by its challenge. `DeviceKeyConfig::with_origins` lists one per host and holds each request to its host's, and `DeviceKeyConfig::with_origin_fn` answers it from the request's head (`RequestHead`); a request to a host with no origin is answered 404 at both paths |
+| origin | none, required | `https` and a host with no path; `http` only from `DeviceKeyConfig::insecure_for_local_development` | the scheme and host an app's proof must name in `htu`, and the origin of the session description; a browser's proof names no origin and is bound by its challenge. `DeviceKeyConfig::with_origins` lists one per host and holds each request to its host's, and `DeviceKeyConfig::with_origin_fn` answers it from the request's head (`RequestHead`) as a `KeyOrigin`; a request to a host with no origin is answered 404 at both paths. Every origin is held in its ASCII serialization, as `RequestHost` normalises it (lower case, the default port dropped, an internationalised name in its punycode form), when the configuration is built, so the proof URL and an app proof's `htu` compare like with like; an origin that does not parse is refused by `validate`. An app proof's `htu` is compared as RFC 9449 section 4.3 says: the scheme's and the host's case, a written default port and the case of a percent-escape do not matter, and the query and fragment are ignored |
 | `DeviceKeyConfig::with_policy` | `Prefer` | | see [Failure and downgrade](#failure-and-downgrade) |
 | `DeviceKeyConfig::with_proof_ttl` | 10 minutes | 1 minute to 1 hour | the proof cookie's `Max-Age` |
 | `DeviceKeyConfig::with_acceptance_grace` | 30 seconds | 0 to 5 minutes | how long past its expiry the server still accepts a proof cookie |
@@ -951,10 +1028,13 @@ made only by the layer; `LifecycleDeviceResolver` reads it the same way.
 | `DeviceKeyConfig::with_registration_window` | 2 minutes | 10 seconds to 15 minutes | how long after a login (`signed_in_at`) an offer stands and a registration or a binding is accepted, and how long `Require` serves an unbound session, in a step-up too |
 | `DeviceKeyConfig::with_registration_path` | `/axess/device-key` | an absolute path of visible ASCII with no `?`, `#`, double quote or backslash | a route of the router; sent to the browser inside a quoted string |
 | `DeviceKeyConfig::with_refresh_path` | `/axess/device-key/refresh` | another such path | a route of the router |
-| `DeviceKeyConfig::with_proof_cookie_name` | `__Host-axess_device_proof` | a cookie name; `__Host-` needs `Secure` | the device suffix is appended |
+| `DeviceKeyConfig::with_proof_cookie_name` | `__Host-axess_device_proof` | a cookie name; with `Secure` it starts with `__Host-`, in that case, and without it it does not start with `__Host-` in any case | the device suffix is appended |
 
-The algorithm is not an option: `ES256`, and a proof that names another is
-refused. Both proof shapes are accepted on both paths.
+The algorithms are not an option: `KeyProofShape::algorithms` names them,
+`ES256` for the browser shape and `ES384` or `ES256` for the app shape, and a
+proof that names another, or one other than its key's curve signs with, is
+refused. Both proof shapes are accepted on both paths; refresh-token
+rotation takes the app shape alone.
 
 Request proofs are a setting of the service, not of the configuration:
 `DeviceKeyService::with_request_proofs(replay, max_age)`, with `max_age` from
@@ -1005,7 +1085,7 @@ written.
 
 Ending a session under `Require` writes no device-key row. The session
 layer makes that ending by itself and records it as it records its other
-endings, through the `SessionEndAudit` every `SessionLayer` constructor
+endings, through the `SessionEndAudit` every `Sessions` constructor
 takes, before the row is removed. With `AuthnService::session_end_audit`,
 the record is a `SessionInvalidated` row with the status `Success` and
 `key_binding_required` as its reason; it names the user, the tenant and the
@@ -1050,16 +1130,15 @@ write a `Revoked` row.
 | `PostgresSessionStore` | none |
 | `MysqlSessionStore` | none |
 | `ValkeySessionStore` | none |
-| `ValkeySessionStore` on a cluster | none: one key per session, as before |
+| `ValkeySessionStore` on a cluster | none: one key per session |
 
 `key_binding` is a field of `SessionData`, which the encrypted stores write
 as MessagePack with field names inside the sealed blob and the in-memory
-store keeps as a value. It is skipped when empty. `SESSION_DATA_VERSION`
-becomes 3. No row an earlier release wrote is read: the upgrade signs every
-session out once, and a row below version 3 is not served, so there is no
-step from 2 to 3 to describe. No store method is added. `cycle` and `cycle_if_revision` carry the binding because they carry
-the row, and `update_if_revision` is the compare-and-swap the registration
-uses.
+store keeps as a value. It is skipped when empty. `SESSION_DATA_VERSION` is
+3, and a row below it is not served (see [Schema migration](migration.md)). No
+store method is needed: `cycle` and `cycle_if_revision` carry the binding
+because they carry the row, and `update_if_revision` is the compare-and-swap
+the registration uses.
 
 ### Refresh-token stores
 
@@ -1068,42 +1147,33 @@ None. The token's device decides whether a proof is required, so an adopter's
 store of the SQLite example. The token has no thumbprint column, because a store that did not persist
 the column would turn every bound token into an unbound one without a sign.
 
-### Sessions and devices that exist at the upgrade
+### Turning keys on
 
-- **Sessions** from an earlier release are not carried over: the upgrade
-  signs every one of them out once, and each user signs in again. That
-  login makes the offer or, on a device that has a key by then, binds the
-  new session. Switching `Require` on signs
-  out every session that is not bound: a session signed in under 0.20.0
-  before the switch is older than the window at its first request after
-  it, unless its login was in the last few minutes, and it ends there.
-- **Devices** read as keyless and are proven by their token as before. Each
-  is offered a key at its user's next login and keeps its row and its trust
-  level when it takes one.
-- There is no backfill, no statement to run and no job to schedule.
+- **Devices** read as keyless and are proven by their token. Each is offered
+  a key at its user's next login and keeps its row and trust level when it
+  takes one. There is no backfill, statement or job.
+- **Sessions** are not bound until their user signs in again; that login
+  makes the offer or, on a device that has a key by then, binds the new
+  session. Switching to `Require` ends every session that is not bound at its
+  first request past `registration_window` from its login, so run `Prefer`
+  first.
 
-### Upgrade and rollback
-
-All nodes are upgraded together. A 0.19.0 node names a session by its id and
-a 0.20.0 node by its key, so neither finds a session row the other stored.
-Device rows are shared, and a 0.19.0 node cannot decode a `bindings` list
-that holds the `Key` variant. So 0.20.0 is deployed to every node before any
-layer is given a key service, and no offer is made while a 0.19.0 node still
-reads the device store.
-
-Every layer that shares the session store is then given the key service, or
-one whose policy is `Off`. A layer that was given none, and a build
+Every session assembly that shares the session store holds its sessions to
+the key service, or to one whose policy is `Off`: with `device_keys(..)`
+where it mounts the key routes, and `device_keys_without_routes(keys)`
+beside the assembly of the router that does. A layer given none, and a build
 without the `device-keys` feature, cannot check a key: it runs a request
-whose row is bound as a guest and leaves the row for a layer that can check
-it, logging the first such request at `error` with what is missing. Every
+whose row is bound as a guest, leaves the row for a layer that can check it,
+and logs the first such request at `error` naming what is missing. Every
 refresh of a refresh token is likewise given the device store and the key
 service; one given the store alone refuses a keyed device's token.
 
-Rolling back to 0.19.0 after keys exist: a 0.19.0 node finds no session row
-this release stored, so every session, bound or not, is signed out again.
-Device rows with a key do not decode. Before such a rollback, set the policy
-to `Off` and remove the keys with the maintenance call (`forget_device_key`
-over each tenant's devices).
+All nodes run 0.20.0 or later before any layer is given a key service: a
+0.19.0 node cannot decode a `bindings` list that holds the `Key` variant.
+Before rolling back below 0.20.0 once keys exist, set the policy to `Off` and
+remove the keys with the maintenance call (`forget_device_key` over each
+tenant's devices); the [migration guide](../production/migrating.md) covers
+the session rows.
 
 ## Failure and downgrade
 
@@ -1131,7 +1201,7 @@ The policies:
 | | `Off` | `Prefer` (default) | `Require` |
 |---|---|---|---|
 | Offers a key | no | yes | yes |
-| Answers the two paths | no (404) | yes | yes |
+| Answers the two paths | no (404; on the guarded assembly CSRF refuses a `POST` without a token first, with 403) | yes | yes |
 | A bound session without proof | served, as a bearer session | not served | not served |
 | A keyed device with only its token | proven by its token | not proven | not proven |
 | A signed-in session that is not bound, in a step-up too | served | served | served for `registration_window` from its login, then ended and recorded through the layer's audit sink |
@@ -1179,347 +1249,154 @@ Operational failures:
   served, and the user signs in to a new `Unknown` device. Trust earned on
   the old row is not carried over; that is the point of the key.
 
-## Test plan
+## Tests
 
-The tests named below are in the tree. They run on
-a `MockClock` and a seeded `MockRng`, against a software key: a P-256 key
-drawn from a seed that signs both proof shapes, shipped behind the `testing`
-feature of `axess-factors` (`key_proof::testing::SoftwareKey`).
+The tests run on a `MockClock` and a seeded `MockRng`, against a software key
+behind the `testing` feature of `axess-factors`
+(`key_proof::testing::SoftwareKey`): a P-256 or P-384 key from a seed that
+signs both proof shapes. They cover:
 
-**The verifier** (`axess-factors/src/key_proof/tests.rs`)
+- **the verifier** (`axess-factors/src/key_proof/tests.rs`,
+  `curve_tests.rs`): one test per refusal, the stored key over a carried one,
+  request proofs and their `iat` window, both curves, and refusals that carry
+  none of the sender's text. The RFC 7638 thumbprint is checked against
+  canonical JSON written by hand (`axess-factors/src/jwk_ec/tests.rs`), and
+  each constant of `key_proof::browser_draft` is pinned in that module;
+- **the proof cookie and the offer** (`axess-core/src/device_key/cookie/`);
+- **the key service** (`axess-core/src/device_key/service/`);
+- **the layer end to end** on the in-memory stores, and what the feature
+  touches elsewhere: the three-way merge of the binding, the session row
+  below the version, the `key_bound` Cedar attribute, the replay stores, and
+  two compile-fail cases in `axess/tests/ui/` (a `DeviceStore` without
+  `replace_bindings`, a `Refresh` that says nothing about the token's device);
+- **store contracts**: the device-store key contract
+  (`axess-core/src/device/store/key_contract.rs`), run for memory and SQLite
+  and in the live suites of Postgres, MySQL, Valkey and a Valkey cluster; and
+  `assert_key_binding_contract` for session stores, which
+  `assert_update_if_revision_contract` runs;
+- **the invariants** (`axess-core/tests/device_keys.rs`): one test per
+  invariant of [The model](#the-model), `invariant_1` to `invariant_8`, with
+  a step-up and an impersonation on a bound session, a key registered under
+  impersonation landing on the administrator's device, the lockout
+  exemption, the family revocation reaching the device cascade and a
+  signing-key rotation;
+- **the example** (`examples/sqlite/tests/device_keys.rs`): a copied session
+  cookie without the key opens nothing, and a browser without a key store
+  still signs in;
+- **fuzzing**: `key_proof_parse`, `device_proof_cookie`, `device_key_offer`
+  and `device_identifier_header`, the last three through
+  `axess_core::testing::device_key_parsers`.
 
-- A test per refusal: `each_structural_fault_is_refused_by_name`,
-  `the_size_bound_is_inclusive`, `every_algorithm_but_es256_is_refused`,
-  `the_typ_must_be_the_shapes_own`, `a_header_with_crit_is_refused`,
-  `a_key_that_is_not_a_p256_public_key_is_refused`,
-  `a_point_off_the_curve_is_refused`,
-  `a_proof_for_another_request_is_refused`,
-  `a_proof_for_another_challenge_or_none_is_refused_before_its_signature`
-  and `an_altered_payload_or_signature_fails_the_signature_check`.
-- `the_stored_key_is_used_when_the_proof_carries_another`.
-- Request proofs: `a_request_proof_verifies_and_hands_back_its_jti`,
-  `a_request_proofs_iat_window_is_inclusive` and
-  `a_request_proof_is_refused_for_each_fault`.
-- `no_refusal_carries_the_senders_text`.
-- The thumbprint, in `axess-factors/src/jwk_p256.rs`:
-  `the_thumbprint_is_the_rfc_7638_digest_for_every_key`, over a sweep of
-  coordinates.
-- Each constant of `key_proof::browser_draft` is pinned by a test in that
-  module.
-
-**The proof cookie and the offer** (`axess-core/src/device_key/cookie/`)
-
-- `a_proof_ends_exactly_at_its_expiry_plus_the_grace`,
-  `changing_any_field_of_a_proof_makes_it_fail`,
-  `a_rotation_reads_the_previous_keys_proofs`,
-  `the_cookie_name_gives_each_device_a_slot_of_its_own`,
-  `at_most_the_bound_of_proof_cookies_is_read`,
-  `an_offer_holds_for_its_session_tenant_and_device_until_it_expires` and
-  `the_two_domains_do_not_verify_each_others_tags`.
-- Property tests: `a_proof_is_accepted_exactly_inside_its_window`,
-  `a_changed_proof_never_proves_another_key`,
-  `an_offer_holds_only_for_what_it_was_made_for` and
-  `arbitrary_text_proves_nothing`.
-
-**The key service** (`axess-core/src/device_key/service/`)
-
-- Registration:
-  `a_registration_adds_the_key_and_hands_out_the_first_challenge`,
-  `a_registration_is_refused_for_a_wrong_offer_a_second_key_or_another_owner`
-  and `a_registration_claims_an_unowned_device_for_its_user`.
-- Proofs: `a_proof_rotates_the_challenge_and_is_not_accepted_twice`,
-  `the_current_challenge_signed_by_another_key_is_refused_and_recorded`,
-  `a_challenge_ends_exactly_at_its_lifetime` and
-  `a_revoked_or_missing_device_registers_and_proves_nothing`.
-- A caller that holds a secret of the device:
-  `a_secret_holder_is_judged_by_signature_before_challenge` and
-  `a_keyless_device_is_keyless_whatever_its_secret_holder_sends`.
-- Request proofs:
-  `request_proofs_take_a_lifetime_within_its_bounds_and_a_store_that_records`,
-  `a_request_proof_stands_once_for_the_devices_key`,
-  `a_revocation_on_another_node_ends_request_proofs_at_once` and
-  `a_wrong_key_under_a_bound_session_is_recorded`.
-- A property test over sequences of refreshes, stale proofs, replays,
-  foreign keys and clock steps:
-  `a_proof_is_accepted_exactly_once_and_only_over_the_current_challenge`.
-- Races, against a store double that loses compare-and-swaps and lets a
-  rival at the row between the read and the write (`tests/contention.rs`):
-  `a_lost_swap_is_made_again_on_the_fresh_row`,
-  `a_row_that_keeps_changing_is_contended`,
-  `of_two_registrations_one_key_is_left`,
-  `of_two_refreshes_with_one_proof_one_is_accepted` and
-  `a_refresh_that_races_a_revocation_proves_nothing`.
-
-**The layer, end to end on the in-memory stores**
-(`axess-core/tests/device_keys.rs`)
-
-- What a bound session is served for:
-  `a_bound_session_is_served_only_with_its_proof` (both proof shapes),
-  `a_proof_cookie_ends_at_its_lifetime_and_a_refresh_restores_it` and
-  `a_bound_request_without_the_device_token_is_still_key_bound`.
-- The two paths: `a_registration_needs_its_offer_and_its_window`,
-  `the_registration_offer_is_delivered_once`,
-  `the_refresh_path_hands_out_challenges_and_accepts_each_once`,
-  `revoking_the_device_ends_its_proofs`,
-  `the_refresh_path_answers_alike_for_a_device_gone_revoked_or_keyless`,
-  `a_failing_store_or_a_contended_row_is_answered_503`,
-  `the_csrf_exemption_covers_the_two_key_paths_and_nothing_else` and
-  `each_host_holds_proofs_to_its_own_origin` (two tenants on two hosts, both
-  paths, both proof shapes).
-- The identifier header, in the layer's unit tests
-  (`axess-core/src/session/layer/device_keys/paths/tests.rs`):
-  `the_identifier_names_one_tenant_and_one_device` and the property tests
-  `arbitrary_text_without_a_dot_names_no_device` and
-  `arbitrary_text_never_panics`. The property that text names a device only as a
-  tenant id and a device id is stated by the fuzz target
-  `device_identifier_header` (see Fuzzing below) and by no deterministic
-  test.
-- The registration window, in the same file:
-  `the_registration_window_runs_from_the_login`,
-  `a_session_in_a_step_up_registers_as_the_signed_in_one`,
-  `the_offer_expires_with_the_logins_window` and
-  `a_step_up_carries_no_offer`.
-- Sign-in: `a_sign_in_on_a_proven_key_is_bound_at_once` and
-  `a_sign_in_is_not_bound_to_another_accounts_device`.
-- A binding holds for the person it was made for:
-  `a_second_person_signing_in_on_a_bound_session_is_not_key_bound`,
-  `a_new_login_of_the_owner_unbinds_until_it_completes_and_binds_again`,
-  `an_impersonation_keeps_the_administrators_binding_within_and_across_tenants`
-  and `require_holds_a_second_person_to_their_own_window`; in the layer's
-  unit tests, `a_binding_made_for_another_person_does_not_stop_a_bind`;
-  and over every kind of state, the property
-  `a_binding_is_in_force_exactly_for_the_signed_in_person_at_the_browser`
-  (`axess-core/src/session/data/device/tests.rs`).
-- Policies and layers: `require_ends_an_unbound_session_after_the_window`,
-  `require_ends_an_unbound_session_in_a_step_up_after_the_window`,
-  `a_finished_step_up_does_not_restart_the_window`,
-  `a_bound_session_in_a_step_up_outlives_the_window`,
-  `off_offers_nothing_and_answers_neither_path`,
-  `off_serves_a_bound_session_and_proves_a_keyed_device_by_its_token`,
-  `prefer_leaves_a_client_without_a_key_as_it_was` and
-  `a_layer_without_the_key_service_does_not_serve_a_bound_session`.
-- Refresh tokens: `a_refresh_token_of_a_keyed_device_needs_the_key`,
-  `a_refresh_without_the_key_service_refuses_a_keyed_devices_token` and
-  `a_keyless_devices_token_refreshes_whatever_comes_with_it`.
-- Request proofs: `an_app_proves_its_key_on_every_request`,
-  `an_app_is_recognised_by_its_request_proof_at_the_next_sign_in` and
-  `a_request_proof_counts_for_nothing_where_none_are_taken`.
-- Metrics: `the_layer_reports_to_the_device_key_concern`.
-- The ending `Require` makes, through the layer's audit sink:
-  `two_concurrent_requests_end_an_unbound_session_once`,
-  `the_ending_of_an_impersonation_names_the_administrator` and
-  `a_failing_audit_sink_keeps_the_unbound_session`.
-- The window counted from the login at the other readers:
-  `a_step_up_is_offered_no_registration` and
-  `a_key_proven_past_the_window_binds_nothing`; a step-up over two requests
-  keeps the device its key proves, and the lockout exemption with it:
-  `a_step_up_over_two_requests_keeps_the_key_proven_device`.
-- The `SessionKeyBound` row follows the write:
-  `the_bound_row_follows_the_write_that_stores_the_binding` and
-  `a_binding_whose_write_fails_has_no_row`.
-
-**What the feature touches elsewhere**
-
-- Trust writes and the rule for a keyed device
-  (`axess-core/src/device/lifecycle/tests/trust.rs`):
-  `a_login_writes_no_trust_onto_another_accounts_device`,
-  `a_trust_write_claims_an_unowned_device_for_its_user` and
-  `a_keyed_device_is_proven_only_by_its_own_key_for_its_own_tenant`.
-- The lockout exemption, at the check itself
-  (`axess-core/src/authn/service/known_device.rs`):
-  `a_token_proven_device_is_known_only_where_keys_are_not_required`.
-- The three-way merge (`axess-core/src/session/data/merge/tests.rs`):
-  `a_binding_is_never_dropped_or_restored_by_a_request_that_did_not_change_it`,
-  `the_binding_follows_the_field_rule_in_every_combination`,
-  `a_sign_out_that_races_a_bind_leaves_no_binding`,
-  `another_persons_sign_in_that_races_a_bind_leaves_no_binding` and
-  `a_step_up_that_races_a_registration_keeps_the_binding`.
-- The store kit carries the binding's owner through a rotation:
-  `a_store_that_rebuilds_the_binding_for_another_person_is_caught`.
-- A session row from before the field, planted as raw bytes and refused
-  (`axess-core/src/session/layer/lifecycle/planted_row_tests.rs`):
-  `a_row_below_the_version_under_the_key_is_counted_and_left_as_it_lies`.
-- The Cedar attribute: `the_standard_context_carries_key_bound_only_when_asked`.
-- The replay stores: `a_jti_is_recorded_once_until_its_ttl_ends` and
-  `a_full_store_refuses_as_a_fault_and_forgets_nothing_live` for the store in
-  the process, `only_a_server_that_never_evicts_passes_the_policy_check` for
-  the Valkey store, and
-  `the_record_names_the_verifier_and_the_key_and_lasts_the_window` for the
-  DPoP verifier.
-- What does not compile (`axess/tests/ui/`): a `DeviceStore` without
-  `replace_bindings` (`device_store_without_replace_bindings.rs`) and a
-  `Refresh` that says nothing about the token's device
-  (`refresh_without_device_choice.rs`).
-- The example (`examples/sqlite/tests/device_keys.rs`):
-  `a_copied_session_cookie_without_the_key_opens_nothing` and
-  `a_browser_without_a_key_store_still_signs_in`.
-
-**Store contract checks**
-
-- Device stores (`axess-core/src/device/store/key_contract.rs`), run in the
-  unit tests of the memory and SQLite stores and in the live suites of
-  Postgres, MySQL, Valkey and a Valkey cluster. `a_key_binding_round_trips`:
-  a `Key` entry reads back equal through `load` and `load_fresh`.
-  `a_challenge_is_replaced_by_one_compare_and_swap`: a replacement through
-  `replace_bindings` writes on a match and conflicts on a list that moved,
-  of two replacements from one read exactly one writes, a `Revoked` row
-  takes nothing and a missing one says so.
-- Session stores: `assert_key_binding_contract`, which
-  `assert_update_if_revision_contract` runs. A bound row round-trips;
-  `cycle` and `cycle_if_revision` deliver the binding under the new id and
-  leave nothing under the old; `update_if_revision` on a stale revision
-  leaves the stored binding as it was.
-
-**The invariants, end to end** (`axess-core/tests/device_keys.rs`). One
-test is named for each invariant of [The model](#the-model), `invariant_1`
-to `invariant_8`: no private key and nothing stored that mints a proof; a
-proof cookie minted only for a valid signature; a challenge accepted once; a
-keyed device never proven by its token alone; a bound session served only
-with its key and never unbound; a key registered only against its offer;
-only a request proof reading the client's clock; and two worlds built alike
-on one clock handing out the same bytes. The same file holds a step-up and
-an impersonation on a bound session, a key registered under impersonation
-landing on the administrator's device, the lockout exemption through a
-login, the family revocation reaching the device cascade and a signing-key
-rotation through the layer.
-
-**Fuzzing.** Four targets. `key_proof_parse`: the parser of the proof
-against an independent statement of what parses, and every proof that
-parses through the three verifications (under the key it carries, under a
-stored key, as a request proof). `device_proof_cookie` and
-`device_key_offer`: arbitrary text proves nothing and is no offer, a genuine
-value stands exactly until it ends, and with one byte changed it does not.
-`device_identifier_header`: the reader of the identifier header against an
-independent statement of it. The last three reach parsers that are private
-to the crate through `axess_core::testing::device_key_parsers`.
-
-**One thing no deterministic test covers** is a real browser. A walk with a
-browser that implements the draft, against the SQLite example built with
-`device-keys`, is where the wire details listed below are confirmed. It has
-not been made.
+No deterministic test covers a real browser.
 
 ## The browser front-end and the draft
 
-The browser front-end's wire details were compared, detail by detail, with
-the W3C editor's draft of Device Bound Session Credentials dated 9 November
-2026, which calls itself an early draft. No browser has run against the
-implementation. The app front-end follows RFC 9449 and RFC 7638, as
-`dpop_verify.rs` implements them, and does not depend on the draft.
+The browser front-end follows the W3C editor's draft of Device Bound Session
+Credentials dated 9 November 2026, which calls itself an early draft. No
+browser has run against it. The app front-end follows RFC 9449 and RFC 7638,
+as `dpop_verify.rs` implements them, and does not depend on the draft.
 
-What the draft and the code agree on:
+What the front-end implements as the draft states it:
 
-- The header names: `Secure-Session-Registration`,
+- the header names: `Secure-Session-Registration`,
   `Secure-Session-Challenge`, `Secure-Session-Response` and
-  `Sec-Secure-Session-Id`.
-- The registration header: a structured-field list of algorithms with
-  `path` and `challenge` parameters. The challenge header: the challenge as
-  a string with an `id` parameter.
-- The proof: a JWS with the `typ` `dbsc+jwt`, the challenge in `jti`, the
-  public key as a JWK in the `jwk` header, and no audience claim, so the
-  browser's proof is bound to its endpoint by the challenge alone.
-- The JSON a registration answers with: `session_identifier`,
-  `refresh_url`, `scope` with `origin` and `include_site`, and `credentials`
-  naming the cookie with the attributes it is set with.
-- The refresh exchange: the identifier header, 403 with a challenge for a
+  `Sec-Secure-Session-Id`;
+- the registration header: a structured-field list of algorithms with `path`
+  and `challenge` parameters; the challenge header: the challenge as a string
+  with an `id` parameter;
+- the proof: a JWS with `typ` `dbsc+jwt`, the challenge in `jti`, the public
+  key as a JWK in the `jwk` header, and no audience claim, so the browser's
+  proof is bound to its endpoint by the challenge alone;
+- the registration answer: `session_identifier`, `refresh_url`, `scope` with
+  `origin` and `include_site`, and `credentials` naming the cookie with its
+  attributes;
+- the refresh exchange: the identifier header, 403 with a challenge for a
   proof still to be made, a fresh cookie and the next challenge for one that
-  stands, and a registration answer that carries the first challenge.
-- Ending a session: a JSON body with `continue` set to false.
+  stands, and a registration answer carrying the first challenge;
+- ending a session: a JSON body with `continue` set to false.
 
-What the comparison changed in the code:
+Where the draft leaves room, the front-end reads it this way:
 
 - **The two request headers are read quoted or bare.** The draft defines
   `Secure-Session-Response` and `Sec-Secure-Session-Id` as structured-field
-  strings and shows them in double quotes, while its own algorithm appends
-  the bare value. A browser that quoted them would have registered nothing
-  and refreshed nothing. `browser_draft::request_header_string` reads both
-  forms and ignores parameters.
-- **A final refusal at the refresh path is 400, not 403.** The draft gives
-  403 one meaning there (sign again with the cached challenge) and states no
-  limit on the repeats; any other status from 400 to 499 except 407 and 429
-  ends the browser's session (`REFRESH_REFUSED_STATUS`).
+  strings and shows them quoted, while its own algorithm appends the bare
+  value. `browser_draft::request_header_string` reads both and ignores
+  parameters.
+- **A final refusal at the refresh path is 400.** The draft gives 403 one
+  meaning there (sign again with the cached challenge) with no limit on
+  repeats; any other status from 400 to 499 except 407 and 429 ends the
+  browser's session (`REFRESH_REFUSED_STATUS`).
 - **The two paths hold only characters a quoted string carries unescaped.**
-  The registration path is sent inside a structured-field string, so a
-  configured path with a double quote, a backslash or a byte outside visible
-  ASCII is refused when the configuration is validated.
-- **The answers of the two paths refuse to be embedded**, as the draft
-  recommends for the refresh endpoint
-  (`Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY`).
+  The registration path travels inside a structured-field string, so a path
+  with a double quote, a backslash or a byte outside visible ASCII is refused
+  when the configuration is validated.
+- **The two paths' answers refuse embedding**, as the draft recommends for
+  the refresh endpoint (`Cross-Origin-Resource-Policy: same-origin`,
+  `X-Frame-Options: DENY`).
 
-Parts of the draft the front-end does not use, each optional there:
+Parts of the draft not used, each optional there:
 
-- The `authorization` parameter of the registration header and the claim a
-  browser copies it into. A registration is tied to its sign-in by the
-  session cookie and the offer's MAC.
-- Sessions shared with another site (`provider_key`, `provider_session_id`,
+- the registration header's `authorization` parameter and the claim a
+  browser copies it into: a registration is tied to its sign-in by the
+  session cookie and the offer's MAC;
+- sessions shared with another site (`provider_key`, `provider_session_id`,
   `provider_url`) and the `/.well-known/device-bound-sessions` document,
-  which a browser fetches only for a session whose scope includes the site.
-  The description always says `include_site` false.
-- `allowed_refresh_initiators`. Without it the draft lets only a request
-  whose origin is the session's own start a refresh, so a request started
-  from another origin after the proof cookie ran out arrives without it and
-  runs as a guest until a same-origin request has refreshed.
-- `Secure-Session-Skipped`, the request header a browser adds when it sends
-  a request without the bound cookie on purpose (the refresh endpoint was
-  unreachable, answered an error, or the browser's quota was spent). It is
-  not read, so such a request is told apart from a copied session cookie by
-  nothing: both run as a guest and count as `bound_session_unproven`.
+  fetched only for a scope that includes the site; the description always
+  says `include_site` false;
+- `allowed_refresh_initiators`. Without it the draft lets only a same-origin
+  request start a refresh, so a cross-origin request after the proof cookie
+  ran out runs as a guest until a same-origin request has refreshed;
+- `Secure-Session-Skipped`, which a browser adds to a request it sends
+  without the bound cookie on purpose (refresh endpoint unreachable or
+  failing, quota spent). It is not read, so such a request runs as a guest
+  and counts as `bound_session_unproven`, like a copied session cookie;
 - `Clear-Site-Data`. The draft has a browser delete its sessions and keys
-  when a site clears its storage or its cookies. An application that sends
-  that header leaves a device row whose key the browser no longer holds;
-  the device's token then proves nothing, and the browser's next sign-in is
-  given a new device and offered a key for it.
+  when a site clears storage or cookies. An application that sends it leaves
+  a device row whose key the browser no longer holds; the device token then
+  proves nothing, and the browser's next sign-in gets a new device and a key
+  offer.
 
-The draft leaves the following to the browser; where the design depends on an
-item, the item says so:
+Left to the browser by the draft:
 
 - whether a registration outlives a sign-in, which keying the device rather
   than the session assumes;
 - what a browser does with a registration whose key it can no longer use;
-- how often a browser registers or refreshes before its own quota stops it:
-  the draft asks for backoff and names no number, so a request without the
-  bound cookie can arrive at any time;
-- whether a shipping browser writes the two request headers quoted or bare,
-  which reading both forms makes immaterial;
-- which browsers ship it, and on which platforms.
+- how often it registers or refreshes before its own quota stops it: the
+  draft asks for backoff and names no number, so a request without the bound
+  cookie can arrive at any time;
+- whether a shipping browser quotes the two request headers (both forms are
+  read);
+- which browsers ship it, on which platforms.
 
-Not compared, because the texts were not at hand: the structured-fields
-specification the draft's header syntax rests on (the rule that a double
-quote and a backslash are escaped inside a string is stated from that
-specification's known text), the cookie specification's rules for when a
-cookie is set and attached, and the Fetch rules for the credentials mode and
-the origin of the browser's own registration and refresh requests.
+Not checked against their own texts: the structured-fields specification (the
+escaping of a double quote and a backslash inside a string is taken from its
+known rules), the cookie specification's rules for setting and attaching
+cookies, and the Fetch rules for the credentials mode and origin of the
+browser's registration and refresh requests.
 
-Where the wire format lives: the header and parameter names, the status
-codes, the body that ends a session, the `typ`, the challenge claim, the
-absent audience claim, the place of the key and the member names of the
-session description are constants in
-`axess_factors::key_proof::browser_draft`; the two response header values
-(`registration_header_value`, `challenge_header_value`) and the reading of
-the two request header values (`request_header_string`) are functions
-there, each pinned by a test in that module. Three things are written
-outside it: the `<tenant>.<device>` identifier and the composition of the
-session description (its members, `include_site` set to false, the
-attributes of the credential), in the session layer
-(`axess-core/src/session/layer/device_keys.rs`), and which claims the
-verifier compares, in `axess-factors/src/key_proof.rs`.
-
-The walk with a
-browser that implements the draft, against the SQLite example built with
-`device-keys`, is not done: the deterministic tests hold the server to the
-draft's text as compared, not to what a browser sends.
+The wire format lives in `axess_factors::key_proof::browser_draft`: header
+and parameter names, status codes, the session-ending body, the `typ`, the
+challenge claim, the absent audience, the key's place and the member names of
+the session description are constants; `registration_header_value`,
+`challenge_header_value` and `request_header_string` are functions; each is
+pinned by a test there. The `<tenant>.<device>` identifier and the session
+description's composition (its members, `include_site` false, the
+credential's attributes) are in `axess-core/src/session/layer/device_keys.rs`,
+and which claims the verifier compares is in `axess-factors/src/key_proof.rs`.
 
 ## Decisions
 
-The twelve questions this design raised were decided as it recommended:
+The design rests on twelve decisions:
 
 1. **The key lives on the device row**, not on each session. If a browser
    turns out to end a registration at sign-out, the same design registers
    again at each sign-in and loses only the binding from the first request.
-2. **Built now**, not when the draft settles: only the browser front-end
-   depends on the draft.
+2. **Built against the draft**, not after it settles: only the browser
+   front-end depends on the draft.
 3. **The feature stays out of `default`**; a layer given a key service runs
    `Prefer`; `Require` is chosen by name and never by a profile.
-4. **`ES256` only.**
+4. **`ES256`, and `ES384` for an app**: a browser signs what the server
+   offers, and an app may hold its key on P-384.
 5. **A refresh token of a keyed device presented without the key revokes
    its family** and runs the cascade, at a refresh that was given the key
    service.
@@ -1548,12 +1425,11 @@ The twelve questions this design raised were decided as it recommended:
 Built, with tests on the in-memory stores and SQLite:
 
 - the proof verifier, both shapes, and the software key for tests;
-- the `Key` variant, its value types and the device-store key contract, run
-  for memory and SQLite and in the live suites of Postgres, MySQL, Valkey
-  and a Valkey cluster, with `DeviceStore::replace_bindings` a required
-  method;
+- the `Key` variant, its value types and the device-store key contract (run
+  for memory and SQLite and in the live suites of Postgres, MySQL, Valkey and
+  a Valkey cluster), with `DeviceStore::replace_bindings` a required method;
 - the key service: registration through the layer's path, prove and forget,
-  with its audit rows;
+  with audit rows;
 - how a device was proven, and the rule for a keyed device, which every
   resolver is held to through `DeviceRequest::keys`;
 - the session field, version 3 and the merge;
@@ -1567,63 +1443,34 @@ Built, with tests on the in-memory stores and SQLite:
 - refresh tokens held to the key, with the family revocation, and the
   required choice about a token's device (`Refresh::device_store` or
   `Refresh::without_device_check`);
-- the lockout exempting only a key-proven device where the service asks
-  for it, and the `key_bound` Cedar attribute;
-- property tests of the proof cookie, the offer and the identifier header,
-  a test of the merge rule of the binding in every combination, and the
-  session-store contract check of a bound row
-  (`assert_key_binding_contract`);
-- a property test over sequences of refreshes, stale proofs, replays,
-  foreign keys and clock steps, and tests of the three races above the
-  store contract;
-- property tests of the proof cookie's and the offer's parsers, held to the
-  property that arbitrary text proves nothing;
+- the lockout exempting only a key-proven device where the service asks for
+  it, and the `key_bound` Cedar attribute;
 - the metrics concern `DeviceKeyMetrics`, fed through
   `DeviceKeyService::with_metrics`;
 - the strict profile's device-key lifetimes,
   `ProfileValues::device_key_config`;
 - origins per host: `DeviceKeyConfig::with_origins` and
   `DeviceKeyConfig::with_origin_fn`, so a deployment with a host per tenant
-  holds each request's app-shaped proofs to its own host's origin, and a
-  host it does not serve has no key paths;
+  holds each request's app-shaped proofs to its own host's origin, and a host
+  it does not serve has no key paths;
 - a proof on every request for apps (decision 10):
-  `DeviceKeyService::with_request_proofs` takes a replay store that records
-  and a lifetime. A request that carries an RFC 9449 proof by the device key
-  (`htm`, `htu`, `iat`, `jti`) is proven by it, a bound session's request is
-  served without a proof cookie, and a sign-in is bound by it. The
-  signature is checked under the key the proof carries before any store
-  read; a bound session's device row is then read past any cache, so a
-  revocation ends the session at its next request on every node, and the
-  `jti` is recorded once under the tenant and the key;
+  `DeviceKeyService::with_request_proofs` takes a replay store and a
+  lifetime. A request carrying an RFC 9449 proof by the device key (`htm`,
+  `htu`, `iat`, `jti`) is proven by it, a bound session's request is served
+  without a proof cookie, and a sign-in is bound by it. The signature is
+  checked under the key the proof carries before any store read; the bound
+  session's device row is then read past any cache, so a revocation ends the
+  session at its next request on every node; the `jti` is recorded once
+  under the tenant and the key;
 - the replay stores (decision 10): `MemoryJtiReplayStore` for one process,
   `ValkeyJtiReplayStore` for a fleet, with its check that the server never
   evicts, `verify_dpop_proof_with_store`, and `MemoryJtiCache` as a
   `JtiReplayStore`;
 - the example: the SQLite example built with `device-keys` offers a key on
-  the first signed-in page under `Prefer`, and its test shows a copied
-  session cookie, with the device cookie beside it but not the proof
-  cookie, served as a guest and redirected to the login from a page that
-  needs a sign-in, while the owner keeps the session;
-- the tests the design calls for: one named for each invariant; a step-up
-  and an impersonation on a bound session; the family revocation of a
-  refresh token presented without its key reaching the device cascade; a
-  signing-key rotation through the layer; the lockout exemption through a
-  login; the device-store contract check of a registration beside a
-  sighting, run by every backend's suite; and fuzz targets for the proof
-  parser and verifier, the proof cookie, the offer and the identifier
-  header (`key_proof_parse`, `device_proof_cookie`, `device_key_offer`,
-  `device_identifier_header`), the last three through entry points the
-  crate keeps under its `testing` feature.
+  the first signed-in page under `Prefer`; its test serves a copied session
+  cookie (with the device cookie, without the proof cookie) as a guest and
+  redirects it to the login, while the owner keeps the session;
+- the tests and fuzz targets listed under [Tests](#tests).
 
-Not built:
-
-- **The walk with a real browser**, which
-  [The browser front-end and the draft](#the-browser-front-end-and-the-draft)
-  waits on.
-- **The mutation sweep** of the files where one changed operator is a
-  bypass: the proof verifier; the proof cookie (the expiry comparison, the
-  grace addition, the fields under the MAC); the bound-session check (the
-  equality on tenant, device and thumbprint, the policy match); the rule for
-  a keyed device; the offer's conditions; the challenge comparison and its
-  age check; the refresh-token branch that revokes; the merge's handling of
-  the binding.
+Not verified: no real browser has run against the browser front-end (see
+[The browser front-end and the draft](#the-browser-front-end-and-the-draft)).

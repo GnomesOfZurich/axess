@@ -77,6 +77,12 @@ async fn valkey_device_shared_contract() {
     shared::two_swaps_from_one_read_have_one_winner(store("swaps").await.clone()).await;
     shared::two_trust_changes_from_one_level_have_one_winner(store("levels").await.clone()).await;
     shared::two_claims_of_one_unowned_device_have_one_winner(store("claims").await.clone()).await;
+    shared::concurrent_first_sightings_at_the_bound_settle_back_to_it(store("bound").await.clone())
+        .await;
+    shared::a_missing_device_deletes_quietly_and_refuses_a_trust_change(
+        store("missing").await.clone(),
+    )
+    .await;
     shared::sweep_decisions_agree_to_the_second(
         store("second")
             .await
@@ -489,4 +495,109 @@ async fn valkey_device_delete_clears_a_row_that_cannot_be_decoded() {
     assert!(s.load(&d.tenant_id, &d.id).await.unwrap().is_none());
     let left: bool = s.client.exists(key).await.unwrap();
     assert!(!left, "the damaged row is gone");
+}
+
+/// The commands the server runs while it is held, as `MONITOR` prints them:
+/// one line per command, with the address of the client that sent it, or
+/// `lua` for a command a script ran.
+struct Monitor {
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::TcpStream>>,
+}
+
+impl Monitor {
+    async fn start() -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let url = url::Url::parse(&crate::testing::valkey_sweep::node_url()).expect("VALKEY_URL");
+        let host = url.host_str().expect("VALKEY_URL names a host").to_owned();
+        let mut stream = tokio::net::TcpStream::connect((host, url.port().unwrap_or(6379)))
+            .await
+            .expect("connect to VALKEY_URL");
+        if let Some(password) = url.password() {
+            let user = if url.username().is_empty() {
+                "default"
+            } else {
+                url.username()
+            };
+            let auth = format!("AUTH {user} {password}\r\n");
+            stream.write_all(auth.as_bytes()).await.expect("AUTH");
+        }
+        stream.write_all(b"MONITOR\r\n").await.expect("MONITOR");
+        let mut lines = tokio::io::BufReader::new(stream).lines();
+        loop {
+            let line = lines.next_line().await.expect("read").expect("an answer");
+            assert!(!line.starts_with('-'), "refused: {line}");
+            if line == "+OK" {
+                break;
+            }
+        }
+        Self { lines }
+    }
+
+    /// Every line before the first that holds `marker`.
+    async fn until(&mut self, marker: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            let line =
+                tokio::time::timeout(std::time::Duration::from_secs(10), self.lines.next_line())
+                    .await
+                    .expect("the monitor printed the marker")
+                    .expect("read")
+                    .expect("the monitor stayed open");
+            if line.contains(marker) {
+                return seen;
+            }
+            seen.push(line);
+        }
+    }
+}
+
+/// Deleting a row that cannot be decoded takes the device out of its
+/// tenant's index in the script that deletes the row: no command of the
+/// client's own touches the index, so no failure between two calls can
+/// leave the member behind.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_device_deleting_a_row_that_cannot_be_decoded_unlists_it_in_the_same_script() {
+    let s = store("undecodable_index").await;
+    let d = shared::device("damaged-listed", 0x78, DeviceTrustLevel::Seen, at(0));
+    s.save(&d, at(0)).await.unwrap();
+    let (t, id) = (tenant().to_string(), d.id.to_string());
+    let index = tenant_index_key(&s.prefix, &t);
+    assert!(member(&s, index.clone(), &id).await, "listed when saved");
+    let key = device_key(&s.prefix, &t, &id);
+    let _: () = s
+        .client
+        .set(key, "not a row", None, None, false)
+        .await
+        .unwrap();
+
+    let mut monitor = Monitor::start().await;
+    s.delete(&d.tenant_id, &d.id).await.unwrap();
+    let marker = format!("{}:marker", s.prefix);
+    let _: Option<String> = s.client.get(marker.as_str()).await.unwrap();
+    let ran = monitor.until(&marker).await;
+
+    let quoted = format!("\"{index}\"");
+    let on_index: Vec<&String> = ran.iter().filter(|l| l.contains(&quoted)).collect();
+    assert!(
+        on_index
+            .iter()
+            .any(|l| l.contains(" lua]") && l.to_ascii_uppercase().contains("\"SREM\"")),
+        "the script takes the device out of the index: {on_index:?}"
+    );
+    // The client's own EVAL names the index among the script's keys; it is
+    // the call of the script, not a touch outside it.
+    let outside_script: Vec<&&String> = on_index
+        .iter()
+        .filter(|l| !l.contains(" lua]"))
+        .filter(|l| {
+            let upper = l.to_ascii_uppercase();
+            !upper.contains("\"EVAL\"") && !upper.contains("\"EVALSHA\"")
+        })
+        .collect();
+    assert!(
+        outside_script.is_empty(),
+        "only the script touches the index: {outside_script:?}"
+    );
+    assert!(!member(&s, index, &id).await, "unlisted");
 }

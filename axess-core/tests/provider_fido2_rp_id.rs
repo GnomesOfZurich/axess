@@ -10,6 +10,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::{
     AuthnService, BuiltProvider, ProviderChangeKind, ProviderEntry, ProviderKey,
     ProviderReloadError, ProviderSource, ProviderSourceError, ReloadFido2,
@@ -53,7 +54,7 @@ async fn the_same_relying_party_id_swaps() {
     let metrics = Arc::new(RecordingMetrics::default());
     let service = service(&metrics, mock("example.com"));
     let change = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_fido2_as(&provider_admin(), async {
             Ok::<_, String>(mock("example.com"))
         })
@@ -68,7 +69,7 @@ async fn a_changed_relying_party_id_is_refused_by_name_and_the_old_provider_stay
     let metrics = Arc::new(RecordingMetrics::default());
     let service = service(&metrics, mock("example.com"));
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_fido2_as(&provider_admin(), async {
             Ok::<_, String>(mock("example.org"))
         })
@@ -91,7 +92,7 @@ async fn a_changed_relying_party_id_is_refused_by_name_and_the_old_provider_stay
     // to its id is accepted, one to the refused id is refused again.
     assert!(
         service
-            .with_audit_context(AuditContext::default())
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
             .reload_fido2_as(&provider_admin(), async {
                 Ok::<_, String>(mock("example.com"))
             })
@@ -100,7 +101,7 @@ async fn a_changed_relying_party_id_is_refused_by_name_and_the_old_provider_stay
     );
     assert!(
         service
-            .with_audit_context(AuditContext::default())
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
             .reload_fido2_as(&provider_admin(), async {
                 Ok::<_, String>(mock("example.org"))
             })
@@ -114,7 +115,7 @@ async fn a_changed_relying_party_id_with_the_acknowledgement_swaps_and_is_record
     let metrics = Arc::new(RecordingMetrics::default());
     let service = service(&metrics, mock("example.com"));
     let change = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_fido2_with_as(
             &provider_admin(),
             async { Ok::<_, String>(mock("example.org")) },
@@ -128,7 +129,7 @@ async fn a_changed_relying_party_id_with_the_acknowledgement_swaps_and_is_record
 
     // The new id is the one in force now: the old id is a change again.
     let back = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_fido2_as(&provider_admin(), async {
             Ok::<_, String>(mock("example.com"))
         })
@@ -151,7 +152,7 @@ async fn adding_the_first_provider_has_no_id_to_change() {
     .with_metrics(MetricSinks::all(metrics.clone()))
     .build();
     let added = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_fido2_as(&provider_admin(), async {
             Ok::<_, String>(mock("example.com"))
         })

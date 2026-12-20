@@ -4,38 +4,38 @@ use crate::web::app::AppState;
 use crate::web::auth;
 use crate::web::csrf_hidden_input;
 use axess::authn::{AuthnScope, FactorKind, FactorStore};
-use axess::csrf::CsrfToken;
-use axess::{AuthSession, RateLimitLayer, require_authn};
+use axess::csrf::CsrfFormToken;
+use axess::prelude::*;
+use axess::{App, AuthGate, AuthSession, Guarded, RateLimiter, Stacked, limit_key};
 use axum::{
-    Extension, Router,
-    extract::State,
+    Router,
     response::{Html, IntoResponse},
     routing::{get, post},
 };
 
 /// Build the sub-router for protected routes.
 ///
-/// All routes are guarded by `require_authn!`; unauthenticated requests are
-/// redirected to `/login`.
+/// All routes are gated by `AuthGate::authenticated()`; unauthenticated
+/// requests are redirected to `/login`.
 ///
 /// `limit` is the rate limiter for the one route here that checks a password
-/// (`POST /setup-totp`); it runs after the guard, so guests are turned away
-/// before they use up any of its budget.
-pub fn router(limit: RateLimitLayer) -> Router<AppState> {
+/// (`POST /setup-totp`), keyed on the client address; it runs inside the
+/// guard, so guests are turned away before they use up any of its budget.
+pub fn router(limit: RateLimiter<limit_key::ClientAddress>) -> Router<Stacked<Guarded, AppState>> {
     Router::new()
         .route("/dashboard", get(dashboard))
         .route(
             "/setup-totp",
-            get(auth::setup_totp_page).merge(post(auth::post_setup_totp).layer(limit)),
+            get(auth::setup_totp_page).merge(post(auth::post_setup_totp.gate(limit))),
         )
-        .route_layer(require_authn!("/login"))
+        .gate_routes(AuthGate::authenticated().redirect_to("/login", "next"))
 }
 
 /// GET /dashboard; requires authentication.
 pub async fn dashboard(
     session: AuthSession,
-    State(state): State<AppState>,
-    Extension(csrf): Extension<CsrfToken>,
+    App(state): App<AppState>,
+    csrf: CsrfFormToken,
 ) -> impl IntoResponse {
     let user_id = session.user_id().await;
     let tenant_id = session.tenant_id().await;

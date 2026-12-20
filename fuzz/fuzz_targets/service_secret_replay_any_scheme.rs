@@ -2,17 +2,19 @@
 // header for the same (stamp, method, target, body) is accepted under ANY
 // scheme (v3, v2 or v1 stripped/recombined). A header with one mutated hex
 // digit is never accepted.
-// Drives the real public API end to end: ServiceSecretLayer::signed +
-// ServiceSigner::sign_for through an axum Router (Verifier::check is
-// pub(super), so no `fuzzing` feature is needed for this one). Needs
-// axess-core feature `service-secret`. While the gap is open it finds: the v3 request
+// Drives the real public API end to end: ServiceSecretCheck::signed +
+// ServiceSigner::sign_for through the stack's service-secret routes
+// (Verifier::check is pub(super), so no `fuzzing` feature is needed for
+// this one). Needs axess-core features `service-secret` and `testing`. While the gap is open it finds: the v3 request
 // replayed as `t=..,v2=..` is accepted once.
 #![no_main]
 
 use axess_clock::{Clock, Timestamp};
+use axess_core::client_address::TrustedProxies;
 use axess_core::middleware::service_secret::{
-    SIGNATURE_HEADER, ServiceSecret, ServiceSecretLayer, ServiceSecrets, SignedRequests,
+    SIGNATURE_HEADER, ServiceSecret, ServiceSecretCheck, ServiceSecrets, SignedRequests,
 };
+use axess_core::stack::{AuthStack, Edge, Stacked, level};
 use axum::{
     Router,
     body::Body,
@@ -54,9 +56,14 @@ fn app() -> Router {
         .clock(Arc::new(Fixed(
             Timestamp::from_unix_seconds(EPOCH).expect("ts"),
         )));
-    Router::new()
-        .route("/hook", post(|| async { "ok" }))
-        .layer(ServiceSecretLayer::signed(secrets, config).expect("addressed"))
+    let stack = AuthStack::new((), Edge::new(TrustedProxies::default()));
+    let routes: Router<Stacked<level::ServiceSecret>> =
+        Router::new().route("/hook", post(|| async { "ok" }));
+    let check = ServiceSecretCheck::signed(secrets, config).expect("addressed");
+    stack
+        .edge(stack.service_secrets(check, routes))
+        .serve()
+        .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)))
 }
 
 async fn send(app: &Router, header: &str, body: &[u8]) -> StatusCode {

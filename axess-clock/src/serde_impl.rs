@@ -43,8 +43,8 @@ impl Serialize for Timestamp {
     }
 }
 
-/// Read from a string through [`Timestamp::parse_rfc3339`], so every form an
-/// earlier release stored still reads. A number is refused.
+/// Read from a string through [`Timestamp::parse_rfc3339`], the compatible
+/// reader. A number is refused.
 #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 impl<'de> Deserialize<'de> for Timestamp {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
@@ -56,7 +56,7 @@ impl<'de> Deserialize<'de> for Timestamp {
 }
 
 /// Written as the text of [`Until::to_timestamp`]: `Forever` is the text of
-/// [`Until::LEGACY_FOREVER`], the value earlier releases stored for it.
+/// [`Until::LEGACY_FOREVER`].
 #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
 impl Serialize for Until {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

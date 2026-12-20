@@ -1,40 +1,25 @@
-//! Plain-OAuth-2.0 user login (a.k.a. "social login").
+//! User login over plain OAuth 2.0 ("social login").
 //!
-//! # Security model; read first
+//! # Security
 //!
-//! **Social providers authenticate users without a signed identity
-//! assertion.** Identity comes from a userinfo HTTPS endpoint;
-//! your only defense is TLS to the IdP and your trust in that IdP.
-//! There is no ID token to verify, no JWKS, no `iss` / `aud` / `exp`
-//! claims protecting you against token replay or confused-deputy
-//! attacks at the OIDC layer. The IdP can return *anything* in its
-//! userinfo response and the adopter must accept it absolutely.
+//! **A social provider asserts identity without a signed token.** The
+//! identity comes from its userinfo endpoint, protected by TLS alone: there
+//! is no ID token, no JWKS and no `iss`, `aud` or `exp` to check, and
+//! whatever the endpoint returns is taken as the user. A compromised
+//! provider can sign in as any of its users.
 //!
-//! Use this **only** when:
+//! Use it only for a provider without OIDC, such as GitHub user login.
+//! Where the provider supports OIDC, use
+#![cfg_attr(
+    feature = "oauth",
+    doc = "[`OAuthProviderConfig::discover`](crate::oauth::OAuthProviderConfig::discover)"
+)]
+#![cfg_attr(not(feature = "oauth"), doc = "`OAuthProviderConfig::discover`")]
+//! (`oauth` feature), which verifies a signed ID token.
 //!
-//! - The provider does not support OIDC (GitHub user login, Twitter,
-//!   Discord, Reddit, Spotify, Strava, …).
-//! - You explicitly trust the provider's userinfo response not to
-//!   misattribute identity (i.e. a compromised IdP can impersonate
-//!   any of its users to your service, and you accept that blast
-//!   radius).
-//!
-//! Prefer
-//! [`OAuthProviderConfig::discover`](crate::oauth::OAuthProviderConfig::discover)
-//! whenever the IdP supports OIDC. Google, Microsoft, GitLab, Auth0,
-//! Okta, Keycloak, Logto, Zitadel; all OIDC-compliant. Going through
-//! the OIDC path means signed ID tokens, JWKS rotation handled for
-//! you, and standard claim validation.
-//!
-//! # Why one generic struct, no per-provider sub-features
-//!
-//! Each provider's userinfo shape is small (a JSON GET) and adopters
-//! care about their *specific* provider's exact fields. Hard-coding
-//! per-company features (`social-github`, `social-discord`, …) would
-//! invite endless additions without any reuse benefit beyond what a
-//! small claim parser already provides. Adopters supply the claim
-//! parser per provider they care about; this module handles the OAuth
-//! 2.0 ceremony + userinfo HTTP + PKCE + CSRF state.
+//! There are no per-provider features: you supply a claim parser for each
+//! provider, and this module runs the OAuth 2.0 flow with PKCE and the
+//! state check, and fetches userinfo.
 //!
 //! # Usage
 //!
@@ -110,10 +95,12 @@ pub enum SocialError {
     #[error("social provider HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
-    /// The HTTP client could not be built, which happens when the TLS
-    /// backend fails to initialise. The builder's error is the source.
+    /// The HTTP client could not be built: the process installed no rustls
+    /// crypto provider, or the TLS configuration was refused (a certificate
+    /// that does not parse, or an operating system trust store that holds no
+    /// certificate). The cause is the source.
     #[error("social provider HTTP client could not be built: {0}")]
-    ClientBuild(#[source] reqwest::Error),
+    ClientBuild(#[source] crate::egress::ClientBuildError),
 
     /// IdP returned a successful HTTP response with an unexpected shape.
     #[error("social provider invalid response: {0}")]
@@ -149,7 +136,12 @@ fn require_secure_endpoint(url: &str, what: &str) -> Result<(), SocialError> {
 /// User identity extracted from a social provider's userinfo response.
 ///
 /// Distinct type from
-/// [`OAuthClaims`](crate::oauth::types::OAuthClaims) so the security
+#[cfg_attr(
+    feature = "oauth",
+    doc = " [`OAuthClaims`](crate::oauth::types::OAuthClaims)"
+)]
+#[cfg_attr(not(feature = "oauth"), doc = " `OAuthClaims`")]
+/// (`oauth` feature) so the security
 /// difference is visible at every call site: claims here come from a
 /// TLS-trusted JSON GET, not from a signed assertion. Treating one as
 /// the other is a type error.
@@ -292,23 +284,17 @@ where
     /// Construct a provider from a [`SocialProviderConfig`] and a
     /// claim-mapping closure.
     ///
-    /// PKCE (RFC 7636) is ON by default. Disable via
-    /// [`without_pkce`](Self::without_pkce) for the rare provider that
-    /// rejects unrecognised query parameters; modern OAuth 2.0
-    /// implementations accept PKCE even when not required, and it's a
-    /// strict security improvement.
+    /// PKCE (RFC 7636) is on. [`without_pkce`](Self::without_pkce) turns
+    /// it off for a provider that rejects unknown query parameters.
     ///
     /// The HTTP client is built here with no redirects, a 30-second
     /// per-operation timeout and an `axess-social/<version>` `User-Agent`
     /// (GitHub, among others, refuses requests without one).
     ///
-    /// The token and userinfo endpoints receive the client secret, the
-    /// code, the PKCE verifier and the access token, and the user is sent to
-    /// the authorization endpoint, so all three must be HTTPS (plain HTTP
-    /// only to `localhost`, `127.0.0.1` or `[::1]`); so must the
-    /// `redirect_uri`, which the authorization code is returned to. They are
-    /// checked here,
-    /// once: the provider's fields do not change after construction.
+    /// The three endpoints and the `redirect_uri` must be HTTPS (plain HTTP
+    /// only to `localhost`, `127.0.0.1` or `[::1]`): they carry the client
+    /// secret, the code, the PKCE verifier and the access token. They are
+    /// checked here, once.
     ///
     /// The client and the endpoints are under
     /// [`EgressPolicy::screened`](crate::egress::EgressPolicy::screened), the
@@ -361,7 +347,7 @@ where
                 .check_url(url, what)
                 .map_err(|e| SocialError::Config(e.to_string()))?;
         }
-        let http = build_http_client(policy, |settings| settings)?;
+        let http = build_http_client(&policy, |settings| settings)?;
         Ok(Self {
             name: Arc::from(config.name.as_str()),
             authorization_endpoint: config.authorization_endpoint,
@@ -406,10 +392,8 @@ where
         self
     }
 
-    /// Swap the RNG used to mint the PKCE verifier and CSRF state.
-    /// Tests inject a `MockRng` here
-    /// so both are deterministic under DST; production keeps the
-    /// default [`SystemRng`].
+    /// Replace the generator of the PKCE verifier and the state (default
+    /// [`SystemRng`]); a test passes a `MockRng`.
     pub fn with_rng(mut self, rng: Arc<dyn SecureRng>) -> Self {
         self.rng = rng;
         self
@@ -421,14 +405,10 @@ where
     /// client certificate, a connect timeout.
     ///
     /// The client is built again under the provider's egress policy, with
-    /// `configure`'s settings before the library's own: the 30-second
-    /// per-operation timeout, the no-redirect rule (SSRF defense) and, under
-    /// a screened policy, no proxy and the address screen on every name the
-    /// client resolves. A
-    /// [`ClientSettings`](crate::egress::ClientSettings) offers nothing that
-    /// could undo them (no redirect policy, no proxy, no fixed answer for a
-    /// host name), and neither a raw `reqwest` builder nor a whole client is
-    /// taken, for that reason.
+    /// `configure`'s settings applied before the library's own: the
+    /// 30-second timeout, no redirects and, under a screened policy, no
+    /// proxy and the address screen. [`ClientSettings`](crate::egress::ClientSettings)
+    /// offers nothing that could undo them.
     ///
     /// # Errors
     ///
@@ -438,13 +418,12 @@ where
         mut self,
         configure: impl FnOnce(crate::egress::ClientSettings) -> crate::egress::ClientSettings,
     ) -> Result<Self, SocialError> {
-        self.http = build_http_client(self.egress, configure)?;
+        self.http = build_http_client(&self.egress, configure)?;
         Ok(self)
     }
 
-    /// Mint a fresh CSRF state token: 32 random bytes, base64url, 43 chars.
-    /// Routes through the same injected RNG as PKCE so DST tests pin both
-    /// deterministically.
+    /// Mint a state token: 32 random bytes from the injected generator,
+    /// base64url, 43 characters.
     fn mint_csrf_state(&self) -> String {
         use base64::Engine as _;
         let mut buf = [0u8; 32];
@@ -636,20 +615,22 @@ where
 /// RFC 7636 §4.1: a code verifier is at least 43 characters.
 const MIN_PKCE_VERIFIER_LEN: usize = 43;
 
-/// The HTTP client: the default `User-Agent`, then the adopter's settings,
-/// then a 30-second per-operation timeout and the egress policy's settings
-/// (no redirects, and under a screened policy no proxy and the address
-/// screen), which come last so nothing before them can undo them.
+/// The HTTP client, built as a client that carries credentials (the code
+/// exchange sends the client secret): the default `User-Agent`, then the
+/// adopter's settings, the connect timeout held to thirty seconds, then a
+/// 30-second per-operation timeout and the egress policy's settings (no
+/// redirects, and under a screened policy no proxy and the address screen),
+/// which come last so nothing before them can undo them.
 fn build_http_client(
-    policy: crate::egress::EgressPolicy,
+    policy: &crate::egress::EgressPolicy,
     configure: impl FnOnce(crate::egress::ClientSettings) -> crate::egress::ClientSettings,
 ) -> Result<reqwest::Client, SocialError> {
     policy
-        .build_client(|settings| {
+        .build_credential_client(|settings| {
             configure(settings.user_agent(concat!("axess-social/", env!("CARGO_PKG_VERSION"))))
                 .timeout(std::time::Duration::from_secs(30))
         })
-        .map(crate::egress::ScreenedClient::into_inner)
+        .map(crate::egress::EgressClient::into_inner)
         .map_err(SocialError::ClientBuild)
 }
 

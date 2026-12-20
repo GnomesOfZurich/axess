@@ -115,7 +115,7 @@ fn key_rotation_still_opens_bound_blobs() {
 
 fn v1_device_blob(crypto: &SessionCrypto, tenant: &str, device: &str, plaintext: &[u8]) -> Vec<u8> {
     let body = crypto
-        .encrypt_with_aad(
+        .seal_as_earlier_release(
             &BoundFormat::DEVICE_BINDINGS_V1.aad(&device_row_id_v1(tenant, device)),
             plaintext,
         )
@@ -369,28 +369,65 @@ fn a_legacy_blob_whose_nonce_starts_with_the_subkeyed_marker_still_opens() {
 }
 
 /// An application that seals its own data with the public `encrypt_with_aad`
-/// under the session key must not be able to forge a session row: output made
-/// with an AAD that names the session format and a row id, marked as the
-/// direct layout, is refused unless legacy blobs are read.
+/// under the session key must not be able to forge a row: output made with
+/// an AAD that names the format and a row id, marked as the direct layout,
+/// is refused under every policy, because the public seal runs under a key
+/// of its own and a legacy blob is read under the configured key alone. The
+/// direct layout as an earlier release sealed it is still read where legacy
+/// blobs are.
 #[test]
-fn the_direct_layout_is_refused_under_the_default_policy() {
+fn the_public_seal_never_opens_as_a_row() {
     let crypto = SessionCrypto::new(KEY);
     let body = crypto
         .encrypt_with_aad(&BoundFormat::SESSION.aad(A), b"forged")
         .unwrap();
     let mut blob = BoundFormat::SESSION.magic.to_vec();
     blob.extend_from_slice(&body);
+    for reader in [SessionCrypto::new(KEY), accepting()] {
+        assert!(
+            reader
+                .open_bound(BoundFormat::SESSION, A, &[], &blob)
+                .is_err(),
+            "a blob made with encrypt_with_aad opened as a row"
+        );
+    }
+    let earlier = crypto
+        .seal_direct_layout(BoundFormat::SESSION, A, b"from an earlier release")
+        .unwrap();
     assert!(
         crypto
-            .open_bound(BoundFormat::SESSION, A, &[], &blob)
-            .is_err(),
-        "a blob made with encrypt_with_aad opened as a session row"
+            .open_bound(BoundFormat::SESSION, A, &[], &earlier)
+            .is_err()
     );
     assert!(
         accepting()
-            .open_bound(BoundFormat::SESSION, A, &[], &blob)
+            .open_bound(BoundFormat::SESSION, A, &[], &earlier)
             .is_ok(),
         "a policy that reads legacy blobs still reads the direct layout"
+    );
+}
+
+/// Output of the public `encrypt_with_aad`, made with the AAD of a row and
+/// marked as the direct layout, opens as no row under a policy that reads
+/// legacy blobs: not as a session, and not as either device format.
+#[test]
+fn the_public_seal_opens_as_no_row_where_legacy_blobs_are_read() {
+    assert_the_public_seal_opens_as_no_row(BoundFormat::SESSION);
+    assert_the_public_seal_opens_as_no_row(BoundFormat::DEVICE_BINDINGS);
+    #[cfg(all(feature = "device", feature = "valkey"))]
+    assert_the_public_seal_opens_as_no_row(BoundFormat::DEVICE_ROW);
+}
+
+fn assert_the_public_seal_opens_as_no_row(format: BoundFormat) {
+    let body = SessionCrypto::new(KEY)
+        .encrypt_with_aad(&format.aad(A), b"forged")
+        .unwrap();
+    let mut blob = format.magic.to_vec();
+    blob.extend_from_slice(&body);
+    assert!(
+        accepting().open_bound(format, A, &[], &blob).is_err(),
+        "a blob made with encrypt_with_aad opened as the row of {:?}",
+        format.magic
     );
 }
 
@@ -431,7 +468,7 @@ mod open_current {
             let sealed = crypto
                 .seal_bound(BoundFormat::SESSION, A, b"a session")
                 .unwrap();
-            assert_eq!(sealed[..4], [0x41, 0x58, 0x53, 0x82]);
+            assert_eq!(sealed[..4], [0x41, 0x58, 0x53, 0xC2]);
             let opened = crypto
                 .open_current(BoundFormat::SESSION, A, &sealed)
                 .expect("the row it was sealed for");
@@ -467,7 +504,7 @@ mod open_current {
         for policy in policies() {
             let crypto = crypto(policy);
             let first_format = crypto
-                .seal_bound(BoundFormat::SESSION_V1, A, b"earlier")
+                .seal_bound_as_earlier_release(BoundFormat::SESSION_V1, A, b"earlier")
                 .unwrap();
             assert_eq!(first_format[..4], [0x41, 0x58, 0x53, 0x81]);
             let unbound = crypto.encrypt_unbound(b"earlier").unwrap();

@@ -13,13 +13,13 @@ pub const DEFAULT_JTI_PREFIX: &str = "axess:jti";
 
 /// A [`JtiReplayStore`] on Valkey (or Redis).
 ///
-/// A record is one key, `<prefix>:<hex of SHA-256 of the jti>`, written with
-/// `SET NX PX`: the write is the check, so of two nodes recording one `jti`
-/// at once exactly one succeeds, and the key expires with the `ttl` the
-/// verifier asks for. The `jti` is hashed because the sender chose it: the
-/// key has one length whatever it sent, and nothing it sends can name
-/// another key or a hash slot. One key per record, so the store works on a
-/// cluster as it does on one server.
+/// A record is one key, `<prefix>:<hex of SHA-256 of the sender and the jti
+/// joined>`, written with `SET NX PX`: the write is the check, so of two
+/// nodes recording one `jti` at once exactly one succeeds, and the key
+/// expires with the `ttl` the verifier asks for. The `jti` is hashed because
+/// the sender chose it: the key has one length whatever it sent, and nothing
+/// it sends can name another key or a hash slot. One key per record, so the
+/// store works on a cluster as it does on one server.
 ///
 /// Give each verifier a prefix of its own (`with_prefix`): two kinds of
 /// token that share one would refuse each other's `jti` values.
@@ -32,36 +32,46 @@ pub const DEFAULT_JTI_PREFIX: &str = "axess:jti";
 /// a live record, and a dropped record is a token accepted twice. Keep the
 /// replay records on a server (or a logical instance with memory of its
 /// own) that runs `noeviction`; when it is full it refuses the write, which
-/// this store reports as a store that cannot answer. Build the store with
-/// [`checked`](ValkeyJtiReplayStore::checked), which asks the server at
-/// start and refuses any other policy; [`new`](ValkeyJtiReplayStore::new)
-/// asks nothing, for a managed server that does not answer `CONFIG GET`,
-/// where the policy is the operator's to confirm.
+/// this store reports as a store that cannot answer.
+/// [`new`](ValkeyJtiReplayStore::new) asks the server when the store is built
+/// and refuses any other policy;
+/// [`assuming_noeviction`](ValkeyJtiReplayStore::assuming_noeviction) asks
+/// nothing, for a managed server that does not answer `CONFIG GET`, where
+/// the policy is the operator's to confirm.
 ///
 /// `C` is what the store's one command goes through ([`SetOnce`]): a
-/// [`Client`], which [`new`](ValkeyJtiReplayStore::new) takes.
+/// [`Client`] outside tests.
 #[derive(Clone)]
 pub struct ValkeyJtiReplayStore<C = Client> {
     client: C,
     prefix: String,
 }
 
-impl ValkeyJtiReplayStore {
-    /// A store on `client`, which the caller built and `init()`ed. The
-    /// server's eviction policy is not checked: see
-    /// [`checked`](Self::checked).
-    pub fn new(client: Client) -> Self {
-        Self::over(client)
-    }
-
-    /// [`new`](Self::new), after asking the server for its
-    /// `maxmemory-policy`: anything but `noeviction` may drop a live record
-    /// and is refused, as is a server that does not say. Every node of a
-    /// cluster is asked, since each evicts by its own setting.
-    pub async fn checked(client: Client) -> Result<Self, EvictionPolicyError> {
+impl<C: SetOnce> ValkeyJtiReplayStore<C> {
+    /// A store on `client`, which the caller built and `init()`ed, once the
+    /// server has said its `maxmemory-policy` is `noeviction`: any other
+    /// policy may drop a live record and is refused, as is a server that
+    /// does not say. Every node of a cluster is asked, since each evicts by
+    /// its own setting.
+    pub async fn new(client: C) -> Result<Self, EvictionPolicyError> {
         let store = Self::over(client);
         store.check_eviction_policy().await?;
         Ok(store)
+    }
+
+    /// Deprecated alias of [`new`](Self::new).
+    #[deprecated(note = "renamed to `new`")]
+    pub async fn checked(client: C) -> Result<Self, EvictionPolicyError> {
+        Self::new(client).await
+    }
+
+    /// A store on `client` that asks the server nothing, for a managed
+    /// server that does not answer `CONFIG GET`. The name is the
+    /// assumption: the server must run `noeviction`, which the operator
+    /// confirms, since a server that evicts may forget a live record and
+    /// accept a token twice.
+    pub fn assuming_noeviction(client: C) -> Self {
+        Self::over(client)
     }
 }
 
@@ -110,13 +120,17 @@ impl<C> ValkeyJtiReplayStore<C> {
         }
     }
 
-    /// The key a `jti` is recorded under.
-    fn key(&self, jti: &str) -> String {
-        format!(
-            "{}:{}",
-            self.prefix,
-            axess_rng::hex::encode(Sha256::digest(jti.as_bytes()))
-        )
+    /// The key a record is kept under: the digest of the sender and the
+    /// `jti` joined, the sender first. The verifiers of axess end the sender
+    /// with a separator, and the JWT verifier puts the issuer's length before
+    /// it; two pairs that join to one text share a key, and the second is
+    /// refused as a replay, never accepted twice.
+    fn key(&self, sender: &str, jti: &str) -> String {
+        let digest = Sha256::new()
+            .chain_update(sender.as_bytes())
+            .chain_update(jti.as_bytes())
+            .finalize();
+        format!("{}:{}", self.prefix, axess_rng::hex::encode(digest))
     }
 }
 
@@ -218,10 +232,15 @@ async fn policy_of<C: ClientLike>(client: &C) -> Result<String, Error> {
 }
 
 impl<C: SetOnce> JtiReplayStore for ValkeyJtiReplayStore<C> {
-    async fn check_and_record(&self, jti: &str, ttl: Duration) -> Result<(), JtiReplayError> {
+    async fn check_and_record(
+        &self,
+        sender: &str,
+        jti: &str,
+        ttl: Duration,
+    ) -> Result<(), JtiReplayError> {
         match self
             .client
-            .set_once(&self.key(jti), expiry_millis(ttl))
+            .set_once(&self.key(sender, jti), expiry_millis(ttl))
             .await
         {
             Ok(true) => Ok(()),

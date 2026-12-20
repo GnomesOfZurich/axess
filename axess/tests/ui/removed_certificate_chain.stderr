@@ -1,0 +1,5 @@
+error[E0425]: cannot find type `PeerCertChain` in module `axess::federation::mtls`
+ --> tests/ui/removed_certificate_chain.rs:4:44
+  |
+4 |     let _: Option<axess::federation::mtls::PeerCertChain> = None;
+  |                                            ^^^^^^^^^^^^^ not found in `axess::federation::mtls`

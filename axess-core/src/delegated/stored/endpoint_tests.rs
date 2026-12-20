@@ -30,6 +30,7 @@ fn provider_at(token_endpoint: &str) -> Arc<DelegatedProvider> {
 
 #[tokio::test]
 async fn a_plain_http_remote_token_endpoint_is_refused_before_any_request() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let provider = provider_at("http://192.0.2.1:9/token");
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
     let err = complete_grant(
@@ -179,6 +180,7 @@ fn a_loopback_or_https_redirect_uri_is_accepted_by_begin_grant() {
 /// too, before any request.
 #[tokio::test]
 async fn a_plain_http_remote_redirect_uri_is_refused_by_complete_grant() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let provider = provider_with_redirect_uri("http://app.example/cb");
     let context = GrantContext {
         state: "state-value".to_string(),

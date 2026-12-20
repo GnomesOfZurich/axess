@@ -3,7 +3,12 @@
 use super::MysqlDeviceStore;
 
 impl MysqlDeviceStore {
-    /// Create tables + indexes. Idempotent.
+    /// Create the tables, with their indexes, that are missing. Idempotent:
+    /// safe to call on every startup.
+    ///
+    /// Each table is one `CREATE TABLE IF NOT EXISTS` that declares its
+    /// indexes and keys. A crash between the two leaves `devices` alone, and
+    /// the next call creates the other.
     pub async fn init_schema(&self) -> Result<(), sqlx::Error> {
         sqlx::query(DEVICES_DDL).execute(&self.pool).await?;
         sqlx::query(DEVICE_BINDINGS_REFRESH_DDL)

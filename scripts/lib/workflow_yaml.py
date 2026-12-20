@@ -12,9 +12,11 @@ line of text.
 
 A form the reader does not take is refused by name, with its line, rather
 than read some other way: a tag (`!!str`), an explicit key (`? key`), a
-merge key (`<<`), a key that is not a scalar, a duplicate key, a directive,
-more than one document, a tab in the indentation, and anything that is not
-YAML. So a rule never judges a workflow it read differently from the runner.
+merge key (`<<`), a key that is not a scalar, a duplicate key, an anchor
+name used twice, a plain value that starts with an indicator (`,b`,
+`[?b]`), a document marker inside a quoted value, a directive, more than
+one document, a tab in the indentation, and anything that is not YAML. So
+a rule never judges a workflow it read differently from the runner.
 
 Each scalar keeps the file line every stretch of its text came from
 (`Scalar.line_at`), and a block-style scalar the comment that ends its line,
@@ -189,7 +191,7 @@ class Reader:
         """(key scalar, column after its colon) for an implicit key at r, c."""
         line = self.lines[r]
         text = line[c:]
-        if text[0] in "#|>%@`!":
+        if text[0] in "#|>%@`!,]}":
             return None
         if text[0] == "&":
             name, j = self.anchor(r, c)
@@ -289,10 +291,18 @@ class Reader:
         m = ANCHOR.match(self.lines[r], i + 1)
         if not m:
             raise Refusal(r + 1, "an anchor with no name")
+        self.new_anchor(r, m.group(0))
         j = m.end()
         while j < len(self.lines[r]) and self.lines[r][j] in " \t":
             j += 1
         return m.group(0), j
+
+    def new_anchor(self, r, name):
+        """Refuse a second anchor of one name. YAML would let the second
+        replace the first, and an alias inside the node the second names
+        would then be that node itself; parsers differ on both."""
+        if name in self.anchors:
+            raise Refusal(r + 1, "the anchor &%s twice" % name)
 
     def sequence(self, r, c):
         node = Sequence(r + 1)
@@ -354,7 +364,7 @@ class Reader:
             node, end_r, end_i = self.quoted(r, i)
             node.comment = self.rest_is_comment(end_r, end_i, "a quoted value")
             return node, end_r + 1
-        if ch in "%@`" or (ch in "?:-" and self.lines[r][i + 1:i + 2] in ("", " ", "\t")):
+        if ch in "%@`,]}" or (ch in "?:-" and self.lines[r][i + 1:i + 2] in ("", " ", "\t")):
             raise Refusal(r + 1, "a value that starts with the indicator %s" % ch)
         return self.plain(r, i, parent)
 
@@ -401,6 +411,9 @@ class Reader:
         breaks = [(0, r + 1)]
         j = i + 1
         start = r
+        # The length of `out` up to the last escape: white space an escape
+        # wrote is text, and stays when the line folds.
+        kept = 0
         while True:
             line = self.lines[r]
             while j < len(line):
@@ -418,12 +431,13 @@ class Reader:
                     if j + 1 == len(line):
                         break
                     j = self.escape(r, j, out)
+                    kept = len(out)
                     continue
                 out.append(ch)
                 j += 1
             escaped_break = quote == '"' and line.endswith("\\") and j + 1 == len(line)
             if not escaped_break:
-                while out and out[-1] in " \t":
+                while len(out) > kept and out[-1] in " \t":
                     out.pop()
             r += 1
             empty = 0
@@ -432,9 +446,17 @@ class Reader:
                 r += 1
             if r >= len(self.lines):
                 raise Refusal(start + 1, "a quoted value that does not close")
-            if not escaped_break:
-                out.append("\n" * empty if empty else " ")
+            # A line break folds to a space, or to one line break for each
+            # empty line after it; an escaped line break is no text, but the
+            # empty lines after it still are.
+            if empty:
+                out.append("\n" * empty)
+            elif not escaped_break:
+                out.append(" ")
+            kept = len(out)
             line = self.lines[r]
+            if re.match(r"(---|\.\.\.)(\s|$)", line):
+                raise Refusal(r + 1, "a document marker inside a quoted value")
             j = len(line) - len(line.lstrip(" \t"))
             breaks.append((len("".join(out)), r + 1))
 
@@ -482,12 +504,22 @@ class Reader:
                 break
             rows.append((nxt, text[content:]))
             nxt += 1
+        # A row has a line break when the text goes on after it: the last
+        # line of a file that does not end in one has none.
+        last = len(self.lines) - 1
+        trailing = 0
         while rows and rows[-1][1] == "":
-            rows.pop()
+            row, _ = rows.pop()
+            if row < last:
+                trailing += 1
         end = rows[-1][0] + 1 if rows else r + 1
         value, breaks = self.fold(rows) if style == "folded" else self.literal(rows)
-        if rows and chomp != "-":
+        # Chomping: strip (`-`) drops the final line break, clip keeps it,
+        # keep (`+`) keeps it and the line breaks of the empty lines after it.
+        if rows and chomp != "-" and rows[-1][0] < last:
             value += "\n"
+        if chomp == "+":
+            value += "\n" * trailing
         return Scalar(value, rows[0][0] + 1 if rows else r + 1, style, breaks or None), end
 
     @staticmethod
@@ -587,6 +619,7 @@ class FlowReader:
             m = ANCHOR.match(self.lines[self.r], self.i + 1)
             if not m:
                 raise Refusal(self.r + 1, "an anchor with no name")
+            self.reader.new_anchor(self.r, m.group(0))
             self.i = m.end()
             node = self.node()
             self.reader.anchors[m.group(0)] = node
@@ -634,6 +667,12 @@ class FlowReader:
             node, self.r, self.i = self.reader.quoted(self.r, self.i)
             return node
         start = self.i
+        first, after = line[start], line[start + 1:start + 2]
+        # A plain value may not start with an indicator. `-` may start one
+        # when text follows it; `?` and `:` may by YAML 1.2, but a parser
+        # reads `[?a]` as a mapping, so both are refused.
+        if first in "#|>%@`?:" or (first == "-" and after in ("", " ", "\t", ",", "[", "]", "{", "}")):
+            raise Refusal(self.r + 1, "a value in brackets that starts with the indicator %s" % first)
         j = self.i
         while j < len(line):
             ch = line[j]

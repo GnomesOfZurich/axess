@@ -56,7 +56,6 @@ async fn a_device_revoked_elsewhere_stops_the_refresh_despite_a_cached_trusted_r
             user_id: &user,
             tenant_id: &tenant,
             device_info: None,
-            family_id: None,
             device_id: Some(device_id),
         },
         &config,

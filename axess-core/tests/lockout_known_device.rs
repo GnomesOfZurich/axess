@@ -8,6 +8,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::ids::{DeviceId, TenantId};
 use axess_core::{
     DeviceStore, DeviceTrustLevel, MemoryDeviceStore,
@@ -69,7 +70,7 @@ fn attacker_address(n: u8) -> AuditContext {
         ip_address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
             203, 0, 113, n,
         ))),
-        ip_source: axess_core::client_ip::Source::Peer,
+        ip_source: axess_core::authn::event::IpSource::Peer,
         ..AuditContext::default()
     }
 }
@@ -95,7 +96,7 @@ async fn locked_world(clock: &MockClock, with_device_store: bool) -> World {
     }
     let service = builder.build();
     for n in 1..=3 {
-        let from_attacker = service.with_audit_context(attacker_address(n));
+        let from_attacker = service.with_audit_context(RequestAudit::for_test(attacker_address(n)));
         let attacker = test_session();
         from_attacker
             .begin_login("alice", "default", &attacker)
@@ -107,7 +108,7 @@ async fn locked_world(clock: &MockClock, with_device_store: bool) -> World {
             .await
             .unwrap();
     }
-    let service = service.with_audit_context(AuditContext::default());
+    let service = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert_eq!(
         identity.failed_attempts_for("u1"),
         3,

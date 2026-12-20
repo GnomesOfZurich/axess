@@ -5,8 +5,8 @@
 use super::*;
 use crate::authn::ids::testing::tenant;
 use crate::federation::oauth_tenant::{
-    BrokenTenantProvider, IssuerFuture, IssuerProviders, ProviderFuture, TenantOAuthProviders,
-    TenantProvider,
+    BrokenTenantProvider, IssuerFuture, IssuerProviders, ProviderWithKindFuture,
+    TenantOAuthProviders, TenantProvider,
 };
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::{MemorySessionRegistry, SessionRegistry, SessionRegistryAdapter};
@@ -39,7 +39,7 @@ impl TenantOAuthProviders for PartlyBroken {
         self.providers.iter().map(|p| p.provider.clone()).collect()
     }
 
-    fn provider<'a>(&'a self, _: &'a TenantId, _: &'a str) -> ProviderFuture<'a> {
+    fn provider_with_kind<'a>(&'a self, _: &'a TenantId, _: &'a str) -> ProviderWithKindFuture<'a> {
         Box::pin(async { Ok(None) })
     }
 
@@ -84,13 +84,20 @@ impl TenantOAuthProviders for Source {
         self.providers.iter().map(|p| p.provider.clone()).collect()
     }
 
-    fn provider<'a>(&'a self, t: &'a TenantId, name: &'a str) -> ProviderFuture<'a> {
+    fn provider_with_kind<'a>(
+        &'a self,
+        t: &'a TenantId,
+        name: &'a str,
+    ) -> ProviderWithKindFuture<'a> {
         Box::pin(async move {
             Ok(self
                 .providers
                 .iter()
                 .find(|p| p.tenant == *t && &*p.name == name)
-                .map(|p| p.provider.clone()))
+                .map(|p| {
+                    let kind = crate::authn::factor::FederatedProvider::Custom(name.to_string());
+                    (p.provider.clone(), kind)
+                }))
         })
     }
 
@@ -167,7 +174,10 @@ async fn login(
 ) -> (crate::authn::ids::UserId, SessionKey) {
     let user = axess_identity::testing::user(user);
     let session = SessionKey::of(&SessionId::new(rng));
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     sid_map.insert_displacing(
         (iss.to_string(), sid.to_string()),
         "idp-sub",
@@ -527,7 +537,10 @@ async fn login_with_subject(
 ) -> (crate::authn::ids::UserId, SessionKey) {
     let user = axess_identity::testing::user(user);
     let session = SessionKey::of(&SessionId::new(rng));
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     let tenant = Some(tenant(tenant_label));
     sid_map.register_subject_session(ISS_A, "idp-sub", tenant, user, session);
     sid_map.insert_displacing(
@@ -614,7 +627,7 @@ impl TenantOAuthProviders for Counting {
         Vec::new()
     }
 
-    fn provider<'a>(&'a self, _: &'a TenantId, _: &'a str) -> ProviderFuture<'a> {
+    fn provider_with_kind<'a>(&'a self, _: &'a TenantId, _: &'a str) -> ProviderWithKindFuture<'a> {
         Box::pin(async { Ok(None) })
     }
 

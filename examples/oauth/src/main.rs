@@ -35,12 +35,14 @@
 //!   back-channel logout)
 
 use axess_example_oauth::app::{self, ClientAuth, Config, ProviderSettings};
-use axess_example_oauth::provisioning::Provisioning;
+use axess_example_oauth::provisioning::{EmailVerification, Provisioning};
 use tracing::info;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 const DEFAULT_BASE_URL: &str = "http://localhost:3000";
 const DEFAULT_LISTEN: &str = "127.0.0.1:3000";
+/// How often the refresh tokens of ended sessions are swept.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -50,6 +52,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )))
         .with(tracing_subscriber::fmt::layer())
         .try_init()?;
+
+    // Every HTTP client axess builds runs on the process's rustls crypto
+    // provider and is refused while there is none: install aws-lc-rs at
+    // start, before discovery builds the first one, and stop if the process
+    // runs on another provider already.
+    axess::tls::install_default_provider()?;
 
     // `OAUTH_BASE_URL` is the origin the browser reaches this application on
     // (it is what the redirect URI registered at the IdP is built from), and
@@ -66,9 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client_auth: client_auth(),
         post_logout_redirect: format!("{base_url}/"),
         base_url,
-        id_token_algs: app::id_token_algs_from_setting(
+        id_token_policy: app::id_token_policy_from_setting(
             std::env::var("OAUTH_ID_TOKEN_ALGS").ok().as_deref(),
-        ),
+        )?,
     };
     // `OAUTH_PROVISIONING=linked-only` turns just-in-time creation off: only
     // identities linked beforehand sign in.
@@ -83,28 +91,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // typed, including another user's, so it must not create or match an
         // account. A provider that never sets the claim cannot provision
         // users under this setting, which is the intended refusal.
-        require_verified_email: true,
-        secure_cookies: secure_cookies(),
+        email_verification: EmailVerification::Required,
+        // `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` in a debug build.
+        secure_cookies: axess_example_dev_env::secure_cookies(),
     })
     .await?;
     info!("OIDC discovery complete");
 
-    // Resolve the client address once, outside everything that reads one.
-    // Without it the audit rows carry no address and say so
-    // (`ip_source = 'unknown'`). `loopback_only` suits a dev server bound
-    // to 127.0.0.1; name the proxy's ranges in a real deployment.
-    let router = axess::client_ip::layer(
-        app.router,
-        axess::client_ip::TrustedProxies::loopback_only(),
-    );
+    // The refresh token of a session that ended where no handler saw it (its
+    // idle timeout, its cap, a back-channel logout) is dropped and revoked
+    // by a sweep every minute.
+    let sweep = tokio::spawn(app.refresh_token_sweep().run(SWEEP_EVERY));
+    let served = app.served();
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     info!("Listening on http://{listen}");
-    // `with_connect_info` is what puts the peer address where the
-    // client-IP layer can read it.
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    // The served stack's make service hands the edge the peer address of
+    // every connection. Served beside the sweep: a sweep that ends (a panic)
+    // stops the process, with the reason.
+    axess_example_dev_env::serve_beside(
+        axum::serve(listener, served.into_make_service()),
+        "refresh token sweep",
+        sweep,
     )
     .await?;
 
@@ -114,11 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// The client authentication method. `OAUTH_PRIVATE_KEY_FILE` names a PEM
 /// private key and selects `private_key_jwt` (the algorithm is
 /// `OAUTH_PRIVATE_KEY_ALG`, default `ES256`, and `OAUTH_PRIVATE_KEY_KID` sets
-/// the assertion's `kid`); otherwise `OAUTH_CLIENT_SECRET` is the secret. An
-/// RSA key (`RS256`, `PS256`) is refused when the signer is built, because
-/// this example signs on `jwt-rust-crypto`, where an RSA signature runs in
-/// rsa 0.9 (RUSTSEC-2023-0071); the `client-assertion-rsa` feature of
-/// `axess` is how a build chooses it.
+/// the assertion's `kid`); otherwise `OAUTH_CLIENT_SECRET` is the secret.
 fn client_auth() -> ClientAuth {
     let Ok(path) = std::env::var("OAUTH_PRIVATE_KEY_FILE") else {
         return ClientAuth::Secret(
@@ -156,14 +160,4 @@ fn missing_creds() -> ! {
          the no-credentials path is the test in examples/oauth/tests/."
     );
     std::process::exit(2);
-}
-
-/// Cookies are `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` is set, for a
-/// browser that refuses `Secure` cookies over plain HTTP. Local use only.
-fn secure_cookies() -> bool {
-    let insecure = std::env::var("AXESS_DEV_INSECURE_COOKIES").is_ok_and(|v| v == "1");
-    if insecure {
-        eprintln!("WARNING: AXESS_DEV_INSECURE_COOKIES=1, cookies are sent without Secure");
-    }
-    !insecure
 }

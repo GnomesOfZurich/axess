@@ -1,11 +1,11 @@
-//! Session validity check and the axum middleware that enforces it.
+//! Session validity check, which `AuthGate::live` and the authorization
+//! gates make, and handlers may make themselves.
 
 use crate::authn::ids::{TenantId, UserId};
 use crate::authn::store::IdentityLookup;
-use crate::session::extractor::AuthSession;
+use crate::session::extractor::{AuthSession, ReadOnlySession};
 use crate::session::layer::{SessionEndAudit, SessionEndReason};
 use crate::session::store::SessionRegistryHandle;
-use axum::response::IntoResponse;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -30,8 +30,10 @@ pub enum ActiveSessionsError {
     Registry(crate::session::store::RevocationError),
 }
 
-/// Cloneable, non-generic handle used by [`require_valid_session`] to check
-/// authentication state and (when wired) tenant identity against the registry.
+/// Cloneable, non-generic handle that checks a session's authentication
+/// state and (when wired) its registry entry and tenant: what
+/// [`AuthGate::live`](crate::stack::AuthGate::live) and the authorization
+/// gates ask before they admit a request.
 #[derive(Clone)]
 pub struct SessionValidator {
     pub(super) registry: Option<Arc<dyn SessionRegistryHandle>>,
@@ -57,16 +59,18 @@ enum Verdict {
 impl SessionValidator {
     /// Returns `true` when the session is authenticated, present in the
     /// registry (if configured) under the key the registry holds it under
-    /// ([`AuthSession::registered_key`]), and (if configured) carries the
-    /// user's current `tenant_id`.
+    /// ([`ReadOnlySession::registered_key`]), and (if configured) carries the
+    /// user's current `tenant_id`. It reads the session only, so a gate
+    /// before CSRF asks it with its `ReadOnlySession`, and a handler with
+    /// `&session` of its `AuthSession`.
     #[tracing::instrument(skip(self, session))]
-    pub async fn is_valid(&self, session: &AuthSession) -> bool {
+    pub async fn is_valid(&self, session: &ReadOnlySession) -> bool {
         matches!(self.verdict(session).await, Verdict::Valid)
     }
 
     /// The one judgement [`is_valid`](Self::is_valid) and
     /// [`enforce`](Self::enforce) read.
-    async fn verdict(&self, session: &AuthSession) -> Verdict {
+    async fn verdict(&self, session: &ReadOnlySession) -> Verdict {
         if !session.is_authenticated().await {
             return Verdict::NotSignedIn;
         }
@@ -133,10 +137,21 @@ impl SessionValidator {
     /// A session that is not authenticated (a guest, a login in progress, a
     /// step-up that has not completed) is refused and ends nothing.
     ///
-    /// This is what [`require_valid_session`] and the validator form of
-    /// `require_authn!` run; call it from a hand-written guard that needs the
-    /// same behaviour.
+    /// [`AuthGate::live`](crate::stack::AuthGate::live) and the
+    /// authorization gates make the same judgement and end the same
+    /// sessions, reading the session read only, so they stand before CSRF
+    /// as well; call this from a handler, or a gate inside CSRF, that needs
+    /// the same behaviour.
     pub async fn enforce(&self, session: &AuthSession) -> bool {
+        self.enforce_read_only(session).await
+    }
+
+    /// [`enforce`](Self::enforce) for axess's gates, which may stand before
+    /// CSRF and hold the session read-only. The one write it makes ends a
+    /// session that no longer authenticates anyone, through the session
+    /// layer's ending protocol, so a cross-site request cannot turn it to
+    /// its own use.
+    pub(crate) async fn enforce_read_only(&self, session: &ReadOnlySession) -> bool {
         let reason = match self.verdict(session).await {
             Verdict::Valid => return true,
             Verdict::NotSignedIn => return false,
@@ -155,44 +170,6 @@ impl SessionValidator {
         }
         false
     }
-}
-
-/// Axum middleware that returns 401 when the session is unauthenticated
-/// or no longer valid in the registry.
-///
-/// When the session claims to be authenticated but the check fails (revoked
-/// in the registry, or a tenant the identity store does not confirm), the
-/// session is ended through the ending protocol with its audit record
-/// ([`SessionValidator::enforce`]): the 401 replaces the cookie, and the
-/// stored row is claimed, recorded and removed.
-pub fn require_valid_session(
-    validator: SessionValidator,
-) -> impl tower::Layer<
-    axum::routing::Route,
-    Service = impl tower::Service<
-        axum::http::Request<axum::body::Body>,
-        Response = axum::response::Response,
-        Error = std::convert::Infallible,
-        Future = impl Send,
-    > + Clone
-              + Send,
-> + Clone
-+ Send
-+ 'static {
-    axum::middleware::from_fn(
-        move |session: AuthSession,
-              req: axum::http::Request<axum::body::Body>,
-              next: axum::middleware::Next| {
-            let v = validator.clone();
-            async move {
-                if v.enforce(&session).await {
-                    next.run(req).await
-                } else {
-                    axum::http::StatusCode::UNAUTHORIZED.into_response()
-                }
-            }
-        },
-    )
 }
 
 pub(super) trait IdentityHandle: Send + Sync + 'static {

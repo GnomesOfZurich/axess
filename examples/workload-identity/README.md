@@ -1,54 +1,53 @@
 # Axess Example: Machine Callers
 
 Recipes for machine callers. Three wire JWT-bearer workload-identity flows
-into axess's generic `WorkloadResolver` for common issuer schemas:
+into axess's generic `WorkloadResolver`:
 
-- **GitHub Actions OIDC**; tokens from `https://token.actions.githubusercontent.com`.
-- **GitLab CI ID tokens**; `src/gitlab.rs`, keyed on `project_id` and `namespace_id` with `ref_protected` and `environment` allowlists.
-- **Kubernetes service-account projected tokens**; `kubernetes.io.{namespace,serviceaccount.name}` claims. OpenShift and EKS use the same recipe; `src/openshift.rs` and `src/eks.rs` hold each platform's issuer and audience.
+- **GitHub Actions OIDC** (`src/github_actions.rs`): tokens from
+  `https://token.actions.githubusercontent.com`.
+- **GitLab CI ID tokens** (`src/gitlab.rs`): keyed on `project_id` and
+  `namespace_id`, with `ref_protected` and `environment` allowlists.
+- **Kubernetes service-account projected tokens** (`src/kubernetes.rs`): the
+  `kubernetes.io.{namespace,serviceaccount.name}` claims. OpenShift and EKS
+  use the same recipe; `src/openshift.rs` and `src/eks.rs` hold each
+  platform's issuer and audience.
 
-The third is the last resort, for a caller no identity provider vouches
-for (an intake worker, a relay, a cron job):
+A fourth is the last resort, for a caller no identity provider vouches for
+(an intake worker, a relay, a cron job):
 
-- **Shared secret** (`src/shared_secret.rs`); the caller signs each request
-  with a secret both ends hold, through the `service-secret` feature, and
-  the route verifies it and refuses altered, stale and replayed requests. Replay memory is per process: with several replicas keep the handler idempotent (for example dedupe on the report's contents) or route the webhook to a single instance, or a signed request can be replayed to another replica within its five-minute window.
-  This is the weakest machine credential axess offers: prefer the
-  recipes above whenever the caller can use them. The book chapter
-  *Shared secrets: the last resort* sets the options side by side.
+- **Shared secret** (`src/shared_secret.rs`, feature `service-secret`): the
+  caller signs each request with a secret both ends hold, and the route
+  refuses altered, stale and replayed requests. It is the weakest machine
+  credential axess offers; prefer the recipes above. Replay memory is per
+  process, so with several replicas keep the handler idempotent (for example,
+  dedupe on the report's contents) or route the webhook to one instance;
+  otherwise a signed request can be replayed to another replica within its
+  five-minute window. The book chapter *Shared secrets: the last resort*
+  compares the options.
 
-To try the JWT recipes without a real IdP, the crate also runs one:
-`cargo run -p axess-example-workload-identity --bin local-idp` starts an
-in-process IdP that mints workload JWTs from a file-backed, rotating key
-store ([below](#a-local-idp---bin-local-idp)).
+`--bin local-idp` runs an in-process IdP that mints workload JWTs from a
+file-backed, rotating key store, for trying the JWT recipes without a real
+IdP ([below](#a-local-idp---bin-local-idp)).
 
-## Why a recipes crate and not a library feature?
+## Why a recipes crate, not a library feature
 
-axess deliberately ships no per-issuer adapter features (no `wif-github`, no
-`wif-k8s`, no `wif-gitlab`, etc.). Each IdP's JWT claim shape is small (~20
-lines for the struct, ~30 for the mapping closure) and adopters care about
-*their* IdP's exact claim semantics, not a generic average. Hard-coding
-per-company features in the library would invite endless additions without
-reuse benefit.
-
-Instead: one generic [`WorkloadResolver<C, F, R>`][resolver] in the library
-handles JWT verification + trust-domain pinning + `Principal` construction.
-This crate provides ready-made `C` (claim struct) + `F` (mapper closure)
-implementations for common IdPs as **copy-paste starting points**.
+axess ships no per-issuer features (no `wif-github`, `wif-k8s` or
+`wif-gitlab`). Each IdP's claim shape is small, and an application cares
+about its own IdP's exact claims. The library's generic
+[`WorkloadResolver<C, F, R>`][resolver] does JWT verification, trust-domain
+pinning and `Principal` construction; this crate supplies the claim struct
+`C` and the mapper `F` for common IdPs, as starting points to copy.
 
 ## Using a recipe
 
-Three options:
-
-1. **Copy the source** into your own codebase, adjust SPIFFE path layout /
-   attribute set to fit your conventions. Recommended for production use.
-2. **Depend on the crate** and use the public functions directly. Useful
-   for prototypes and tests.
-3. **Read the source** as documentation for how to write your own recipe
-   (CircleCI OIDC, Buildkite OIDC, custom internal JWT
-   format, …). Each recipe is ~100 lines and follows the same pattern:
-   `#[derive(Deserialize)] struct Claims { ... }` plus a mapper function
-   that turns verified claims into a `WorkloadMapping`.
+1. **Copy the source** and adjust the SPIFFE path layout and attributes.
+   Recommended for production.
+2. **Depend on the crate** and call its public functions, for prototypes
+   and tests.
+3. **Read the source** to write a recipe for another IdP (CircleCI or
+   Buildkite OIDC, an internal JWT format). Each recipe is a
+   `#[derive(Deserialize)] struct Claims { ... }` and a mapper that turns
+   verified claims into a `WorkloadMapping`.
 
 ## Example: GitHub Actions
 
@@ -56,16 +55,20 @@ Three options:
 use axess_example_workload_identity::github_actions::{
     github_actions_mapper, GitHubActionsClaims, GitHubAllowlist,
 };
+use axess::profile::SecurityProfile;
 use axess_factors::federation::workload::WorkloadResolver;
 use axess_factors::jwt::verifier::JwtVerifier;
 use axess_identity::{Issuer, TrustDomain};
 use std::sync::Arc;
 
-// At process startup; cache and reuse:
+// At process startup; cache and reuse. The strict profile's clock-skew
+// tolerance, with no `at+jwt` check: these are not access tokens.
 let verifier = Arc::new(
-    JwtVerifier::new(github_jwks_handle)
-        .with_issuer("https://token.actions.githubusercontent.com")
-        .with_audience("axess-platform"),
+    SecurityProfile::Strict.values().jwt_leeway_only(
+        JwtVerifier::new(github_jwks_handle)
+            .with_issuer("https://token.actions.githubusercontent.com")
+            .with_audience("axess-platform"),
+    ),
 );
 let trust_domain = TrustDomain::new("github.actions").unwrap();
 
@@ -90,36 +93,35 @@ let principal = resolver.resolve().await?;
 ```
 
 The mapper requires the `repository_id` and `repository_owner_id` claims and
-refuses a token without them or with an owner id that is not on the allowlist.
-The names (`repository`, `repository_owner`) are kept as attributes for audit.
+refuses a token without them, or with an owner id not on the allowlist. The
+names (`repository`, `repository_owner`) are kept as attributes for audit.
 
-The allowlist also restricts the run and fails closed: the token's `ref` or
-`environment` must be one you listed with `git_ref` or `environment`, and its
-`event_name` one you listed with `event`. A token without the claim, or an
-allowlist with nothing listed, admits nothing.
+The allowlist fails closed: the token's `ref` or `environment` must be listed
+with `git_ref` or `environment`, and its `event_name` with `event`. A token
+without the claim, or an empty allowlist, admits nothing.
 
 For Kubernetes, `k8s_sa_mapper_pinned` with `SaUidPins` refuses a service
-account whose UID is not the one registered for its namespace and name, which
-is what stops a deleted and recreated account from inheriting the old name.
+account whose UID is not the one registered for its namespace and name, so a
+deleted and recreated account does not inherit the old name.
 
 ## Writing your own recipe
 
-For a new IdP (e.g. CircleCI):
+For a new IdP, such as CircleCI:
 
-1. Decode a sample JWT from your IdP, identify which claims carry the
-   workload identity (a project id? a tenant id? a user login?).
-2. Define a `#[derive(Deserialize)] struct YourClaims { ... }` with only
-   the fields you care about (axess's `JwtVerifier` ignores unknown claims).
-3. Write a mapper closure: `Fn(&VerifiedClaims<YourClaims>) ->
-   Result<WorkloadMapping, IdentityError>` that produces the
-   `(service_name, tenant_slug, attributes)` shape; the resolver builds the
+1. Decode a sample JWT and find the claims that carry the workload identity
+   (a project id, a tenant id, a user login).
+2. Define a `#[derive(Deserialize)] struct YourClaims { ... }` with only the
+   fields needed; `JwtVerifier` ignores unknown claims.
+3. Write a mapper, `Fn(&VerifiedClaims<YourClaims>) ->
+   Result<WorkloadMapping, IdentityError>`, that produces
+   `(service_name, tenant_slug, attributes)`. The resolver builds the
    workload id from them under its own trust domain.
-4. Wire as in the example above, with
-   `Issuer::custom("your_idp_label").unwrap()` for audit-log attribution.
+4. Wire it as above, with `Issuer::custom("your_idp_label").unwrap()` for
+   audit-log attribution.
 
-The library handles signature verification, `iss`/`aud`/`exp`/`nbf`/`alg`
-checks, JWKS rotation, the workload id and the tenant lookup. Your recipe handles only
-the claim-shape translation.
+The library does signature verification, the `iss`, `aud`, `exp`, `nbf` and
+`alg` checks, JWKS rotation, the workload id and the tenant lookup. The
+recipe only translates the claim shape.
 
 ## See also
 
@@ -129,33 +131,33 @@ the claim-shape translation.
   [`tests/cloud_aws.rs`](tests/cloud_aws.rs), explained in
   [`docs/workload-identity/azure.md`](../../docs/workload-identity/azure.md) and
   [`docs/workload-identity/aws.md`](../../docs/workload-identity/aws.md).
-- [`axess_factors::federation::workload`][resolver]; the generic resolver this crate's recipes plug into.
-- [`axess_factors::jwt::svid::JwtSvidResolver`][svid]; the one *exception* to the
-  "no per-IdP adapter" rule: SPIFFE JWT-SVID is a spec (mandatory `spiffe://` URI
-  in `sub`, trust-domain extracted from the URI), not just a claim shape, so it
-  earns its own type. Use it when your IdP advertises SPIFFE compliance.
+- [`axess_factors::federation::workload`][resolver]: the generic resolver
+  the recipes plug into.
+- [`axess_factors::jwt::svid::JwtSvidResolver`][svid]: the one per-IdP type
+  in the library. SPIFFE JWT-SVID is a specification (a mandatory `spiffe://`
+  URI in `sub`, the trust domain taken from it), not only a claim shape. Use
+  it when the IdP issues JWT-SVIDs.
 
 [resolver]: https://docs.rs/axess-factors/latest/axess_factors/federation/workload/struct.WorkloadResolver.html
 [svid]: https://docs.rs/axess-factors/latest/axess_factors/jwt/svid/struct.JwtSvidResolver.html
 
 ## A local IdP: `--bin local-idp`
 
-Production-pattern example for [`axess::local_idp::LocalIdp`]. Boots
-an in-process workload-identity IdP backed by a file system, serves
-RFC 8414 discovery + JWKS, and supports atomic key rotation.
+An in-process workload-identity IdP on [`axess::local_idp::LocalIdp`],
+backed by the file system. It serves RFC 8414 discovery and JWKS and rotates
+keys atomically.
 
-### What this shows
+### What it shows
 
-- A custom [`axess::local_idp::LocalIdpKeyStore`] implementation
-  (`FileLocalIdpKeyStore`) with directory layout, atomic rotation,
-  and `LocalIdpKeyError` propagation.
-- Mounting [`LocalIdp::router`](https://docs.rs/axess) for the two
-  standard discovery endpoints in one line.
-- A custom `POST /admin/rotate` endpoint that mints a new key,
-  persists it, and atomically swaps it via
-  [`LocalIdp::rotate_signing_key`](https://docs.rs/axess).
-- A `POST /issue` endpoint demonstrating mint via
-  [`LocalIdp::mint`](https://docs.rs/axess).
+- A [`axess::local_idp::LocalIdpKeyStore`] implementation,
+  `FileLocalIdpKeyStore`: directory layout, atomic rotation and
+  `LocalIdpKeyError` propagation.
+- `LocalIdp::router`, which mounts the two discovery endpoints.
+- `POST /admin/rotate`, which mints a key, persists it and swaps it in with
+  `LocalIdp::rotate_signing_key`.
+- `POST /issue`, which mints a token with `LocalIdp::mint`.
+- Serving through the stack's edge (`AuthStack::edge`, then `serve()`), which
+  resolves each request's client address. The routes are sessionless.
 
 ### Running
 
@@ -163,26 +165,24 @@ RFC 8414 discovery + JWKS, and supports atomic key rotation.
 cargo run -p axess-example-workload-identity --bin local-idp
 ```
 
-On first launch the example generates an RSA-2048 key and writes it
-to `./keys/historical/v1.pem`. The server binds to `127.0.0.1:3000`
-with issuer `http://localhost:3000`. Override the key directory with
-`LOCAL_IDP_KEY_DIR=…`.
+On first launch the example generates an RSA-2048 key in
+`./keys/historical/v1.pem`. The server binds to `127.0.0.1:3000` with issuer
+`http://localhost:3000`. `LOCAL_IDP_KEY_DIR` overrides the key directory.
 
-Two kinds of bearer token guard the mutating routes, and neither opens the
-other's:
+Two kinds of bearer token guard the mutating routes; neither opens the
+other's routes:
 
 - `/admin/rotate` and `/admin/retire` take the admin token. Set
-  `LOCAL_IDP_ADMIN_TOKEN` (16 or more characters) before starting, or read the
-  one the server generated from `keys/admin-token` (a file only its owner can
-  read; the log names the path and never shows the token).
+  `LOCAL_IDP_ADMIN_TOKEN` (16 or more characters), or read the generated one
+  from `keys/admin-token`, a file only its owner can read. The log names the
+  path, never the token.
 - `/issue` takes an issue token that belongs to one caller and names the
   subjects and audiences that caller may request. Set `LOCAL_IDP_ISSUE_CALLERS`
   to a JSON array, for example
   `[{"name":"ci","token":"<16+ characters>","subjects":["worker-1"],"audiences":["https://api"]}]`.
   Unset, the server generates one `demo` caller (`worker-1` at `https://api`)
-  and writes its token to `keys/issue-token`. A request for another subject or
-  audience is refused with 403, and every mint is logged with the caller's name,
-  the subject and the audience.
+  and writes its token to `keys/issue-token`. Another subject or audience is
+  refused with 403. Every mint is logged with the caller, subject and audience.
 
 ### File layout
 
@@ -199,17 +199,18 @@ keys/
     v0.pem             keys taken out of the JWKS, kept for audit
 ```
 
-Rotation flips `current.kid` atomically via temp-file + rename;
-historical PEMs are retained so tokens minted under prior keys keep
-verifying through the JWKS until they are retired. `POST /admin/retire`
-refuses a key until one hour (the longest token lifetime) has passed since
-the rotation that replaced it, a kid that was ever used is refused for a new
-key, and a rotation that fails removes the key file it wrote. A new key is
-staged as `{kid}.pem.new` and renamed to `.pem` inside the rotation, so a
-crash between minting and the pointer flip does not publish a key with no
-rotation record. A historical key left by a store that kept no `rotated_at`
-record is stamped the first time the store loads it, so it can be retired
-one hour after that first start, not at once.
+- Rotation flips `current.kid` atomically (temporary file and rename).
+  Historical keys stay in the JWKS, so tokens they signed verify until the
+  key is retired.
+- `POST /admin/retire` refuses a key until one hour (the longest token
+  lifetime) after the rotation that replaced it.
+- A kid that was ever used is refused for a new key, and a failed rotation
+  removes the key file it wrote.
+- A new key is staged as `{kid}.pem.new` and renamed to `.pem` inside the
+  rotation, so a crash before the pointer flip publishes no key without a
+  rotation record.
+- A historical key with no `rotated_at` record is stamped the first time the
+  store loads it, and can be retired one hour later.
 
 ### Curl walkthrough
 
@@ -245,53 +246,46 @@ curl -s http://localhost:3000/jwks.json | jq '.keys[].kid'
 #    verify (the kid -> JWK lookup hits the historical entry).
 ```
 
-### What's deliberately not in this example
+### Not included
 
-- **Production HTTPS.** Real deployments terminate TLS upstream or
-  use `axum-server` with a `RustlsConfig`. Either is purely an axum
-  concern.
-- **Per-operator authorization on `/admin/*`.** One shared bearer
-  token guards both admin routes here, and the issue callers are a static
-  list. A real deployment gates the routes to named operators (see
-  `require_authz!` in `axess-macros`) and takes callers from its own
-  directory.
-- **`tokio::fs` for non-blocking I/O.** The example uses `std::fs`
-  for clarity. The key-store operations are small and infrequent
-  enough that the blocking cost is invisible at the example's
-  scale, but a real production impl should use `tokio::fs`.
-- **Out-of-band key generation.** The `/admin/rotate` handler
-  generates a fresh RSA key for demonstration. Real ops generate
-  keys with `openssl genrsa` (or out of an HSM / KMS), copy the
-  PEM into `historical/` as `{kid}.pem.new`, and then call rotate.
+- **HTTPS.** Terminate TLS upstream, or serve with `axum-server` and a
+  `RustlsConfig`.
+- **Per-operator authorization on `/admin/*`.** One shared bearer token
+  guards both admin routes, and the issue callers are a static list. A real
+  deployment gates the routes to named operators (see `axess::require_authz!`)
+  and takes callers from its own directory.
+- **Non-blocking file I/O.** The example uses `std::fs` for clarity; a
+  production store uses `tokio::fs`.
+- **Out-of-band key generation.** `/admin/rotate` generates the RSA key
+  itself. In operation, generate keys with `openssl genrsa` or in an HSM or
+  KMS, copy the PEM into `historical/` as `{kid}.pem.new`, then call rotate.
 
-### Adapting to your file layout
+### Other file layouts
 
-`FileLocalIdpKeyStore` is intentionally simple. Common adopter
-extensions:
+`FileLocalIdpKeyStore` is simple on purpose. Common changes:
 
-- **Single-file PEM bundle.** Replace `read_dir(historical/)` with
-  a multi-PEM parse over one file.
-- **kid in metadata header.** Read `kid` from each PEM's leading
-  comment rather than from its filename stem.
-- **Read-only mode.** Implement `rotate` as `Err(ReadOnly)` and
-  rely on operator-driven file swaps + process restart.
-- **Filesystem watch.** Wire `notify` to invalidate the store on
-  out-of-band file edits.
-- **Object-store backend.** Replace `std::fs::*` with `aws-sdk-s3`
-  / `google-cloud-storage` / etc.; the trait shape stays the same.
+- **One PEM bundle.** Replace `read_dir(historical/)` with a multi-PEM parse
+  over one file.
+- **kid in a header.** Read `kid` from each PEM's leading comment instead of
+  its file name.
+- **Read-only.** Make `rotate` return an error and rotate by swapping files
+  and restarting.
+- **File watch.** Use `notify` to reload the store on out-of-band edits.
+- **Object store.** Replace `std::fs::*` with `aws-sdk-s3`,
+  `google-cloud-storage` or similar; the trait stays the same.
 
-### Adapting to KMS / Vault / HSM
+### KMS, Vault or HSM
 
-See [`docs/factors/local-idp.md`](../../docs/factors/local-idp.md) §"KMS-backed key
-storage" for the envelope-encryption pattern and what stays the same
-vs what changes.
+[`docs/factors/local-idp.md`](../../docs/factors/local-idp.md), section
+"The `LocalIdpKeyStore` trait", shows where a KMS-, Vault- or HSM-backed
+store plugs in.
 
 ## A workload on a SPIRE node: `--bin spire`
 
-[`src/bin/spire.rs`](src/bin/spire.rs) is a workload that has no credential
-of its own: it asks the SPIRE agent on its node, through
-`axess::workload::spire::SpireClient` (feature `spire`), and follows the
-agent as it rotates what it issued.
+[`src/bin/spire.rs`](src/bin/spire.rs) is a workload with no credential of
+its own. It asks the SPIRE agent on its node through
+`axess::workload::spire::SpireClient` (feature `spire`) and follows the
+agent's rotations.
 
 ```sh
 export SPIFFE_ENDPOINT_SOCKET=unix:///run/spire/sockets/agent.sock
@@ -300,14 +294,15 @@ export SPIFFE_JWT_AUDIENCE=https://api.example.org   # optional
 cargo run -p axess-example-workload-identity --bin spire
 ```
 
-It prints the X.509 SVID and the trust domains it holds bundles for, a JWT
-SVID for the audience when one is named, and then each rotation, each failed
+It prints the X.509 SVID, the trust domains it holds bundles for and, when
+an audience is named, a JWT SVID. Then it prints each rotation, each failed
 refresh with the wait before the next attempt, and an expiry if the agent
 stays away that long. It needs a running SPIRE agent and a registration entry
-for the process; with no agent it keeps retrying and says so.
+for the process. With no agent it reports each failed attempt for up to 30
+seconds (`START_WAIT`), then exits with the error.
 
-The parts to copy are in `main`: one client for the process, one source per
-credential, and a read of the source wherever the credential is used. The
-book chapter [*SPIRE Workload API client*](../../docs/workload-identity/spire.md)
-covers where the credentials go from there (outbound mTLS, the cloud STS
-exchanges, the verifiers) and how to test the wiring with no SPIRE installed.
+Copy from `main`: one client for the process, one source per credential, and
+a read of the source wherever the credential is used. The book chapter
+[*SPIRE Workload API client*](../../docs/workload-identity/spire.md) covers
+where the credentials go next (outbound mTLS, the cloud STS exchanges, the
+verifiers) and how to test without SPIRE.

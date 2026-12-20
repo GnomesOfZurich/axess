@@ -1,6 +1,6 @@
 //! Passkey deletion.
 
-use super::{CredentialChange, RequestAuthnService};
+use super::RequestAuthnService;
 use crate::authn::{
     error::AuthnError,
     event::{AuthEventBuilder, AuthEventType},
@@ -39,13 +39,8 @@ where
         credential_id: &webauthn_rs::prelude::CredentialID,
         min_remaining: usize,
     ) -> Result<bool, AuthnError<I::Error>> {
-        self.require_enrolment_context(
-            user,
-            session,
-            AuthEventType::FactorDisabled,
-            CredentialChange::Removal,
-        )
-        .await?;
+        self.require_enrolment_context(user, session, AuthEventType::FactorDisabled)
+            .await?;
         let status = self.current_account_status(&user.id).await?;
         if !status.allows_login() {
             return Err(self

@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_core::authn::Actor;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{FactorCredential, ZeroizedString},
     service::AuthnService,
@@ -22,8 +23,9 @@ use common::{password_config, password_method, test_tenant, test_user, uid, user
 
 /// Verify that the session id rotates synchronously as part of the auth-state
 /// transition (session-fixation prevention). Handler-side code that calls
-/// `reg.register(user, &session.session_key().await)` must key the registry
-/// against the key of the id the cookie will carry on the next request.
+/// `reg.register(user, &session.session_key().await, admission)` must key the
+/// registry against the key of the id the cookie will carry on the next
+/// request.
 #[tokio::test]
 async fn session_id_changes_after_authentication() {
     let service = make_password_service_on(
@@ -50,7 +52,7 @@ async fn session_id_changes_after_authentication() {
     assert_ne!(
         id_before, id_after,
         "session id MUST rotate synchronously on auth completion \
-         so handler-side `reg.register(user, &session_key())` keys the \
+         so handler-side `reg.register(user, &session_key(), admission)` keys the \
          registry against the key of the id the cookie carries"
     );
 }
@@ -115,7 +117,7 @@ async fn suspend_invalidates_registry_sessions() {
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -167,7 +169,6 @@ async fn refresh_token_reuse_after_rotation_rejected() {
             user_id: &user,
             tenant_id: &tenant,
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,

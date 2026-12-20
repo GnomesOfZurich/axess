@@ -24,6 +24,7 @@ import workflow_downloads as downloads
 import workflow_expressions as expressions
 import workflow_installs as installs
 import workflow_jobs
+import workflow_release
 import workflow_yaml as yaml
 
 SHA_PIN = re.compile(r"[A-Za-z0-9._/-]+@[0-9a-f]{40}")
@@ -31,10 +32,15 @@ VERSION_COMMENT = re.compile(r"(v?[0-9]|(master|main)\s*$)")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 EXACT_TOOLCHAIN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+|(stable|beta|nightly)-[0-9]{4}-[0-9]{2}-[0-9]{2}")
 RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-# A channel that moves under a workflow that did not change: `stable`, `beta`
-# and a two-part version, with or without a host. A dated channel does not
-# move; nightly is left to the jobs that need it.
-FLOATING = re.compile(r"(stable|beta|[0-9]+\.[0-9]+)(-[A-Za-z0-9_]+(-[A-Za-z0-9_]+)*)?")
+# The release a run resolved: the output of a job the held job needs, which
+# that job declares as the output of one of its run steps
+# (`${{ steps.S.outputs.N }}`, nothing beside it) whose script tests the
+# value as a release, RELEASE_TEST, before it writes $GITHUB_OUTPUT. A value
+# written out, one from the event or from an action, and one no test holds
+# could be a channel that moves.
+NEEDS_OUTPUT = re.compile(r"\$\{\{\s*needs\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
+STEP_OUTPUT = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.[A-Za-z_][A-Za-z0-9_-]*\s*\}\}")
+RELEASE_TEST = "^[0-9]+[.][0-9]+[.][0-9]+$"
 # The dated nightly of the jobs that need what only a nightly has, written
 # in one place; a nightly that is not dated moves under a workflow that did
 # not change, as `stable` does.
@@ -55,7 +61,6 @@ class Check(workflow_jobs.Jobs):
         self.actions = {}
         self.used = set()
         self.actions_list, self.list_problems = workflow_jobs.load_actions()
-        self.called = False
 
     def display(self, path):
         """A file under the root by its path from the root; anything else as given."""
@@ -87,7 +92,6 @@ class Check(workflow_jobs.Jobs):
         self.pins(path, doc, lines)
         self.envs(path, doc)
         jobs = doc.get("jobs")
-        self.called = self.is_called(doc)
         shared = self.names_secret(path, [v for k, v in doc.pairs if k.value != "jobs"] + [k for k, _ in doc.pairs])
         workflow_permissions = doc.get("permissions")
         self.workflow_oidc(path, workflow_permissions)
@@ -96,31 +100,38 @@ class Check(workflow_jobs.Jobs):
                 self.refuse(path, "line %d: jobs that is not a mapping" % doc.key("jobs").line)
             return
         self.installs.toolchains = []
-        holds = False
+        read = {}
+        held = []
         for key, job in jobs.pairs:
             if not isinstance(job, yaml.Mapping):
                 self.refuse(path, "line %d: the job %s is not a mapping" % (key.line, key.value))
                 continue
             self.local_files(path, key, job)
+            self.call_inputs(path, key, job)
+            workflow_release.judge(path, doc, key, job, self.refuse)
             mark = self.installs.mark()
             found = self.job_installs(path, doc, job)
             self.workflow_notes(path, doc, job)
             notes = self.installs.notes[mark[1]:]
             del self.installs.notes[mark[1]:]
+            selected = self.installs.toolchains[mark[0]:]
+            read[key.value] = (key, job, selected, notes)
             self.download_rules(path, doc, job, notes)
             secret = shared or self.names_secret(path, [job]) or self.composite_secret(path, job) or job.key("secrets") is not None
             permissions = job.get("permissions") if job.key("permissions") is not None else workflow_permissions
             state = self.permission_state(path, permissions)
-            holds = holds or secret or state == "oidc"
             self.subcommands(path, key, found, notes)
             holding = self.holding(secret, state)
-            if holding is None:
-                continue
-            if found:
-                self.refuse(path, "%s installs a tool on the same runner: job %s, %s%s" % (holding[0], key.value, found[0].describe(), holding[1]))
-            self.held(path, key, holding, notes)
-        if holds:
-            self.toolchains(path, doc, jobs)
+            if holding is not None:
+                if found:
+                    self.refuse(path, "%s installs a tool on the same runner: job %s, %s%s" % (holding[0], key.value, found[0].describe(), holding[1]))
+                self.held(path, key, holding, notes)
+            if secret or state == "oidc":
+                held.append(key.value)
+                self.job_toolchains(path, doc, jobs, key, job, selected, notes, "job %s, which holds a secret or an OIDC permission" % key.value)
+        for name, by in self.needed(jobs, held, read):
+            key, job, selected, notes = read[name]
+            self.job_toolchains(path, doc, jobs, key, job, selected, notes, "job %s, which job %s needs, a job that holds a secret or an OIDC permission" % (name, by))
         self.pinned_toolchains(path, doc, jobs)
 
     def download_rules(self, path, doc, job, notes):
@@ -184,22 +195,10 @@ class Check(workflow_jobs.Jobs):
 
     # Secrets and permissions.
 
-    @staticmethod
-    def is_called(doc):
-        """Whether another workflow may call this one (`on: workflow_call`):
-        its caller may hand it a secret as an input."""
-        on = doc.get("on")
-        if isinstance(on, yaml.Scalar):
-            return on.value == "workflow_call"
-        if isinstance(on, yaml.Sequence):
-            return any(isinstance(i, yaml.Scalar) and i.value == "workflow_call" for i in on.items)
-        return isinstance(on, yaml.Mapping) and on.key("workflow_call") is not None
-
-    def names_secret(self, path, nodes, called=None):
+    def names_secret(self, path, nodes):
         """Whether an expression in `nodes` names a secret or hands on the job's
-        token; in a called workflow, `inputs` counts as one. A local action's
-        inputs come from the step that uses it, which the job's own reading holds."""
-        called = self.called if called is None else called
+        token. A local action's inputs come from the step that uses it, which
+        the job's own reading holds."""
         named = False
         for top in nodes:
             ifs = set()
@@ -218,12 +217,26 @@ class Check(workflow_jobs.Jobs):
                     texts = [inner for _, inner in found]
                     if not found and id(node) in ifs:
                         texts = [node.value]
-                    if any(expressions.names_secret(t, called) for t in texts):
+                    if any(expressions.names_secret(t) for t in texts):
                         named = True
                 except expressions.Unreadable as e:
                     self.refuse(path, "line %d: an expression the check cannot read: %s" % (node.line, e))
                     named = True
         return named
+
+    def call_inputs(self, path, key, job):
+        """A job that calls a workflow hands it no secret as an input. The
+        called workflow's inputs name nothing, and the runner refuses the
+        `secrets` context in a call's `with:` but not `github`, whose token
+        an input could carry to a job that installs a tool beside it. The
+        call's `secrets:` hands a secret on where the called workflow reads
+        it as one."""
+        given = job.get("with")
+        if job.key("uses") is None or not isinstance(given, yaml.Mapping):
+            return
+        for name, value in given.pairs:
+            if self.names_secret(path, [value]):
+                self.refuse(path, "line %d: job %s hands the job's token or a secret to the workflow it calls as its input %s, which the called workflow reads as naming nothing: hand it on through secrets:" % (name.line, key.value, name.value))
 
     def permission_state(self, path, permissions):
         """undeclared, read, write or oidc, for a permissions value."""
@@ -384,7 +397,7 @@ class Check(workflow_jobs.Jobs):
             return [installs.Install(1, "a local action it cannot read")], True
         steps = runs.get("steps")
         found = []
-        secret = self.names_secret(path, [doc], called=False)
+        secret = self.names_secret(path, [doc])
         for step in steps.items if isinstance(steps, yaml.Sequence) else []:
             if not isinstance(step, yaml.Mapping):
                 self.refuse(path, "line %d: a step that is not a mapping" % step.line)
@@ -460,12 +473,13 @@ class Check(workflow_jobs.Jobs):
 
     def pinned_toolchains(self, path, doc, jobs):
         """In every workflow, a release written out as a toolchain is the one
-        the repository's toolchain file pins, and in a workflow that runs on
-        a push, a pull request or a release, no toolchain is `stable` or
-        `beta`: what CI builds with is what a checkout builds with, and the
-        next move of the pin is the file's one line, which this holds every
-        literal to. Nightly stays open, for the jobs that need what only a
-        nightly has (cargo-fuzz, Miri), and those hold to the one nightly
+        the repository's toolchain file pins, where the file pins one: a
+        literal that lags the file builds with another compiler than a
+        checkout does. Where the file names a channel (`stable`), no release
+        is compared, and a job builds on any channel it names, `stable` and
+        `beta` among them; what may not move is held per job, beside a
+        secret or an OIDC permission (job_toolchains). The jobs that need
+        what only a nightly has (cargo-fuzz, Miri) hold to the one nightly
         the repository's nightly file names: a dated nightly anywhere, in a
         step, an env, a script's `+toolchain` or what it writes to
         $GITHUB_ENV, is that one, and in a workflow that runs on a change
@@ -478,8 +492,6 @@ class Check(workflow_jobs.Jobs):
             for line, value in self.named_toolchains(document):
                 if pinned is not None and RELEASE.fullmatch(value) and value != pinned[1]:
                     self.refuse(path, "%sline %d: the toolchain %s is not the release %s pins (%s): read the channel from that file, or write the same release" % (at, line, value, pinned[0], pinned[1]))
-                if changes and FLOATING.fullmatch(value) and not EXACT_TOOLCHAIN.fullmatch(value):
-                    self.refuse(path, "%sline %d: a floating toolchain (%s) in a workflow that runs on a push, a pull request or a release: install the release rust-toolchain.toml pins" % (at, line, value))
                 self.held_nightly(path, at, line, value, nightly, changes)
         seen = set()
         for where, line, value in self.installs.toolchains:
@@ -572,53 +584,167 @@ class Check(workflow_jobs.Jobs):
                 if isinstance(toolchain, yaml.Scalar):
                     yield toolchain.line, toolchain.value
 
-    def toolchains(self, path, doc, jobs):
-        """In a workflow with a job that holds a secret or an OIDC permission,
-        every toolchain is exact: those of its steps and of the local actions
-        they use, a RUSTUP_TOOLCHAIN in an env, the toolchains its scripts
-        select, and the repository's toolchain file."""
-        for where, document in self.documents(path, doc, jobs):
-            self.document_toolchains(path, where, document)
+    def job_toolchains(self, path, doc, jobs, key, job, selected, notes, who):
+        """In a job that names a secret or may ask for an OIDC token, and in
+        a job such a job needs (needed), every toolchain is an exact release
+        or the release the run resolved: the rust-toolchain steps and
+        RUSTUP_TOOLCHAIN values of the job, of the local actions it uses and
+        of the workflow's env, the toolchains its scripts select, and, where
+        the repository's toolchain file names a channel, the toolchain of
+        every program of the toolchain it runs. `who` names the job and why
+        it is held, for the refusals."""
+        needs = self.needs(job)
+        env = doc.get("env")
+        if isinstance(env, yaml.Mapping) and env.key("RUSTUP_TOOLCHAIN") is not None:
+            self.held_toolchain(path, "", env.key("RUSTUP_TOOLCHAIN").line, env.get("RUSTUP_TOOLCHAIN"), who, (), jobs)
+        self.document_toolchains(path, "", job, who, needs, jobs)
+        for where, document in self.job_actions(job):
+            self.document_toolchains(path, "%s, " % self.display(where), document, who, (), jobs)
         seen = set()
-        for where, line, name in self.installs.toolchains:
+        for where, line, name in selected:
             if not EXACT_TOOLCHAIN.fullmatch(name) and (where, line, name) not in seen:
                 seen.add((where, line, name))
-                at = "line %d" % line if where == path else "%s, line %d" % (self.display(where), line)
-                self.refuse(path, "%s: a toolchain that is not an exact version (%s) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z" % (at, name))
-        self.toolchain_file(path)
+                at = "" if where == path else "%s, " % self.display(where)
+                self.refuse(path, "%sline %d: %s" % (at, line, self.held_message(name, who)))
+        self.toolchain_file(path, doc, who, job, notes)
 
-    def toolchain_file(self, path):
-        """The repository's rust-toolchain.toml (or rust-toolchain) names an
-        exact channel: rustup takes the file over its default toolchain, so
-        the file decides wherever no RUSTUP_TOOLCHAIN or `+toolchain` does,
-        and those are held to an exact release here as well."""
+    def needed(self, jobs, held, read):
+        """(job, the held job that needs it) for each job a held job needs,
+        directly or through other jobs, in the workflow's order, that is not
+        held itself: what such a job builds may be what the held job signs
+        or publishes, as release.yml's attest signs and its publish uploads
+        what its package job built. A job that resolves the release another
+        job takes (resolvers) is passed through but not held: what it hands
+        on is a release its script tests."""
+        resolvers = self.resolvers(jobs)
+        found = {}
+        visited = set(held)
+        for name in held:
+            todo = list(self.needs(read[name][1]))
+            while todo:
+                need = todo.pop(0)
+                if need in visited or need not in read:
+                    continue
+                visited.add(need)
+                todo.extend(self.needs(read[need][1]))
+                if need not in resolvers:
+                    found[need] = name
+        return [(n, found[n]) for n in read if n in found]
+
+    def resolvers(self, jobs):
+        """The jobs whose output a job of the workflow takes as its toolchain
+        and that resolve it as a release (resolves)."""
+        found = set()
+        for _, job in jobs.pairs:
+            for _, value in self.named_toolchains(job) if isinstance(job, yaml.Mapping) else ():
+                m = NEEDS_OUTPUT.fullmatch(value.strip())
+                producer = jobs.get(m.group(1)) if m else None
+                outputs = producer.get("outputs") if isinstance(producer, yaml.Mapping) else None
+                if isinstance(outputs, yaml.Mapping) and self.resolves(producer, outputs.get(m.group(2))):
+                    found.add(m.group(1))
+        return found
+
+    def toolchain_file(self, path, doc, who, job, notes):
+        """rustup takes the repository's toolchain file over its default
+        toolchain, so where the file names a channel that is not an exact
+        release, a held job that runs a program of the toolchain names its
+        release in a RUSTUP_TOOLCHAIN of its own env or the workflow's,
+        which rustup takes over the file and which job_toolchains holds. A
+        RUSTUP_TOOLCHAIN on one step or a `+toolchain` of one command is
+        not read as covering the job."""
         found = self.toolchain_channel()
-        if found is not None and not EXACT_TOOLCHAIN.fullmatch(found[1]):
-            self.refuse(path, "%s names a toolchain that is not an exact version (%s), in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z" % (found[0], found[1] or "none named"))
+        if found is None or EXACT_TOOLCHAIN.fullmatch(found[1]):
+            return
+        for owner in (job, doc):
+            env = owner.get("env")
+            if isinstance(env, yaml.Mapping) and env.key("RUSTUP_TOOLCHAIN") is not None:
+                return
+        runs = [n for n in notes if n[0] == "toolchain"]
+        if runs:
+            _, where, line, program = runs[0]
+            at = "" if where == path else "%s, " % self.display(where)
+            self.refuse(path, "%sline %d: a program of the toolchain (%s) runs with the channel %s names (%s), which is not an exact release, in %s: set RUSTUP_TOOLCHAIN in the job's env to the release, X.Y.Z, or to the output of a job it needs" % (
+                at, line, program, found[0], found[1] or "none named", who))
 
-    def document_toolchains(self, path, where, document):
-        """The rust-toolchain steps and RUSTUP_TOOLCHAIN values of a workflow or a local action."""
-        at = "" if where == path else "%s, " % self.display(where)
+    @staticmethod
+    def needs(job):
+        """The jobs a job needs, by id."""
+        needs = job.get("needs")
+        if isinstance(needs, yaml.Scalar):
+            return (needs.value,)
+        if isinstance(needs, yaml.Sequence):
+            return tuple(i.value for i in needs.items if isinstance(i, yaml.Scalar))
+        return ()
+
+    def job_actions(self, job):
+        """The local actions a job's steps use, each once."""
+        found = []
+        for node in yaml.walk(job):
+            uses = node.get("uses") if isinstance(node, yaml.Mapping) else None
+            action = self.local_action(uses) if isinstance(uses, yaml.Scalar) and uses.value.startswith("./") else None
+            if action is not None and action[2] is not None and all(action[0] != p for p, _ in found):
+                found.append((action[0], action[2]))
+        return found
+
+    @staticmethod
+    def held_message(value, who):
+        return "a toolchain that is not an exact version (%s) in %s: name the release, X.Y.Z, or the output of a job it needs" % (
+            value or "none named", who)
+
+    def held_toolchain(self, path, at, line, node, who, needs, jobs):
+        """A toolchain written in a held job: an exact release, or the output
+        of a job it needs that the job declares and resolves as a release."""
+        value = node.value if isinstance(node, yaml.Scalar) else ""
+        if EXACT_TOOLCHAIN.fullmatch(value):
+            return
+        m = NEEDS_OUTPUT.fullmatch(value.strip())
+        if m and m.group(1) in needs:
+            producer = jobs.get(m.group(1))
+            outputs = producer.get("outputs") if isinstance(producer, yaml.Mapping) else None
+            if isinstance(outputs, yaml.Mapping) and outputs.key(m.group(2)) is not None:
+                if self.resolves(producer, outputs.get(m.group(2))):
+                    return
+                self.refuse(path, "%sline %d: a toolchain from job %s (%s) in %s, that is not the output of a run step of job %s whose script tests it as a release (%s) before it writes $GITHUB_OUTPUT: resolve the release in such a step, or name it, X.Y.Z" % (
+                    at, line, m.group(1), value, who, m.group(1), RELEASE_TEST))
+                return
+        self.refuse(path, "%sline %d: %s" % (at, line, self.held_message(value, who)))
+
+    @staticmethod
+    def resolves(producer, output):
+        """Whether a job's output is the output of one of its run steps,
+        nothing beside it, whose script tests the value as a release
+        (RELEASE_TEST) before it first writes $GITHUB_OUTPUT. The script is
+        the job's own, read with the workflow; a step that uses an action
+        writes what the action writes."""
+        m = STEP_OUTPUT.fullmatch(output.value.strip()) if isinstance(output, yaml.Scalar) else None
+        steps = producer.get("steps") if m else None
+        for step in steps.items if isinstance(steps, yaml.Sequence) else []:
+            name = step.get("id") if isinstance(step, yaml.Mapping) else None
+            if not (isinstance(name, yaml.Scalar) and name.value == m.group(1)):
+                continue
+            run = step.get("run")
+            if step.key("uses") is not None or not isinstance(run, yaml.Scalar):
+                return False
+            test, write = run.value.find(RELEASE_TEST), run.value.find("GITHUB_OUTPUT")
+            return 0 <= test < write
+        return False
+
+    def document_toolchains(self, path, at, document, who, needs, jobs):
+        """The rust-toolchain steps and RUSTUP_TOOLCHAIN values of a held job or a local action it uses."""
         for node in yaml.walk(document):
             if not isinstance(node, yaml.Mapping):
                 continue
             env = node.get("env")
-            value = env.get("RUSTUP_TOOLCHAIN") if isinstance(env, yaml.Mapping) else None
-            if value is not None:
-                text = value.value if isinstance(value, yaml.Scalar) else ""
-                if not EXACT_TOOLCHAIN.fullmatch(text):
-                    self.refuse(path, "%sline %d: a toolchain that is not an exact version (%s) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z" % (at, env.key("RUSTUP_TOOLCHAIN").line, text or "none named"))
+            if isinstance(env, yaml.Mapping) and env.key("RUSTUP_TOOLCHAIN") is not None:
+                self.held_toolchain(path, at, env.key("RUSTUP_TOOLCHAIN").line, env.get("RUSTUP_TOOLCHAIN"), who, needs, jobs)
             given = node.get("with")
             uses = node.get("uses")
             names_toolchain = isinstance(uses, yaml.Scalar) and "rust-toolchain" in uses.value.split("@")[0].lower()
             toolchain = given.get("toolchain") if isinstance(given, yaml.Mapping) else None
             if toolchain is None and not names_toolchain:
                 continue
-            value = toolchain.value if isinstance(toolchain, yaml.Scalar) else ""
-            if not EXACT_TOOLCHAIN.fullmatch(value):
-                line = toolchain.line if isinstance(toolchain, yaml.Scalar) else node.line
-                self.refuse(path, "%sline %d: a toolchain that is not an exact version (%s) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z" % (at, line, value or "none named"))
-
+            line = toolchain.line if isinstance(toolchain, yaml.Scalar) else node.line
+            self.held_toolchain(path, at, line, toolchain, who, needs, jobs)
 
 def main(argv):
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

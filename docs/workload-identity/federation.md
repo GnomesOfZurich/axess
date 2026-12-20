@@ -1,16 +1,11 @@
 # Inbound: federation
 
 In federation, workloads authenticate to your application with
-credentials issued by a third party your deployment trusts. The federating issuer typically lives outside
-the trust domain your own services use: Kubernetes issues
-service-account tokens for pods, GitHub issues OIDC tokens for
-Actions runs, an enterprise IdP issues tokens for cross-organisation
-service calls. None of these are SPIFFE issuers, but axess provides
-a generic resolver that bridges any JWT-bearer issuer into the
-unified workload-principal shape.
-
-This chapter covers `WorkloadResolver`, the single resolver that
-handles every non-SPIFFE federation. It is gated on the `jwt` feature,
+credentials issued by a third party your deployment trusts: Kubernetes
+service-account tokens for pods, GitHub OIDC tokens for Actions runs, an
+enterprise IdP's tokens for cross-organisation calls. None of these is a
+SPIFFE issuer. `WorkloadResolver` turns any JWT-bearer issuer's token into
+a workload principal. It is gated on the `jwt` feature,
 which `jwt-svid` and the rest of the workload-identity bundle pull in.
 It needs neither the `federation` nor the `oauth` feature, so
 `features = ["jwt-svid"]` reaches the resolver with no OAuth in the build.
@@ -25,22 +20,16 @@ issuer field on the principal records which federation produced it
 `Issuer::custom("github_actions")` / `Issuer::custom("kubernetes")` /
 `Issuer::custom("gitlab_ci")` when audit logs need finer granularity).
 
-The synthesis keeps the rest of the system uniform. A Cedar policy that says "any workload in the finance
-tenant may read this resource" works for a SPIFFE-identified
-service, a Kubernetes pod and a GitHub Actions run without branching. The audit pipeline logs the same principal
-shape for all three. The application's code does not need to know
-which federation produced the request.
+A Cedar policy that says "any workload in the finance tenant may read
+this resource" then works for a SPIFFE-identified service, a Kubernetes
+pod and a GitHub Actions run alike.
 
 ## One resolver, many issuers
 
-axess deliberately ships **no per-issuer adapters**. Each IdP's
-JWT claim shape is small (~20 lines for a `#[derive(Deserialize)]`
-struct, ~30 lines for a mapping closure) and adopters care about
-their *specific* IdP's exact claim semantics, not a generic
-average. Features such as `wif-github`, `wif-k8s` and `wif-gitlab` would
-invite endless additions with no reuse.
-
-Instead, one `WorkloadResolver<C, F, R>` is generic over:
+Axess ships no per-issuer adapters: an issuer's claim shape is a small
+`#[derive(Deserialize)]` struct and a mapping closure, which you write
+for your issuer's exact semantics. One `WorkloadResolver<C, F, R>` is
+generic over:
 
 - `C`: the adopter's `#[derive(Deserialize)]` claim struct
 - `F`: the closure mapping verified claims to `WorkloadMapping`
@@ -56,8 +45,8 @@ tenant slug, attributes); it cannot name the trust domain or the tenant.
 
 `examples/workload-identity/` ships claim parsers and mappers for three
 common issuers: GitHub Actions, GitLab CI and Kubernetes service accounts.
-Copy the recipe that matches your IdP into your codebase for production, or
-depend on the crate directly for prototypes and tests.
+The example crate is not published: copy the recipe that matches your IdP
+into your codebase.
 
 ### Kubernetes service accounts
 
@@ -291,30 +280,24 @@ non-empty, with the whole URI capped at 2048 characters. A path-shaped claim suc
 fails on the first slash, so decide what the segments mean for your issuer and build them
 rather than forwarding a claim verbatim.
 
-The shipped recipes are the templates: read their source and
-adapt it.
+The shipped recipes are the templates.
 
 ## Where federation fits
 
-Federation is the right answer when the deployment cannot or does
-not want to issue its own workload identities: a Kubernetes-based
+Federation fits a deployment that does not issue its own workload
+identities: a Kubernetes-based
 deployment that uses its pods' service-account tokens directly, an
 open-source CI integration that accepts tokens from any GitHub Actions
 run, or an enterprise deployment that integrates with a partner's Okta
 tenant.
 
-Federation is the wrong answer when the deployment runs SPIRE (or
-another SPIFFE issuer) and can mint its own SVIDs. In that case
-the SPIFFE-native resolvers (*Inbound: JWT-SVID*, *Inbound:
-mTLS-SVID*) are simpler, the trust model is tighter, and the
-federation indirection adds nothing.
+A deployment that runs SPIRE (or another SPIFFE issuer) and mints its own
+SVIDs uses the SPIFFE-native resolvers instead (*Inbound: JWT-SVID*,
+*Inbound: mTLS-SVID*): simpler, with a tighter trust model.
 
-Multi-resolver deployments are common. The same application
-typically accepts SPIFFE-native traffic from its own services and
-federated traffic from external collaborators; the resolvers wire
-side by side, each with its own router or middleware path, and the
-unified principal shape lets the policies stay the same across
-the sources.
+One application can accept both: SPIFFE-native traffic from its own
+services and federated traffic from partners, each resolver on its own
+routes, under the same policies.
 
 ## Threat model
 
@@ -322,10 +305,9 @@ A federated token is as secure as its issuer: a Kubernetes token as
 the cluster's OIDC issuer, a GitHub Actions token as GitHub's issuance
 pipeline and an OIDC IdP's token as the IdP.
 
-The defences axess adds are the standard ones: signature
-verification against the issuer's JWKS, `iss` match, `aud` match,
-expiry check, optional clock-skew and max-age bounds, trust-domain
-pinning at the resolver layer, and the adopter's claim-mapper
+The defences axess adds: signature verification against the issuer's
+JWKS, `iss` match, `aud` match, expiry check, optional clock-skew and
+maximum-lifetime bounds, trust-domain pinning at the resolver, and the adopter's claim-mapper
 closure (which decides which subject paths the application admits).
 
 The remaining attack surfaces are the issuer-specific ones. A

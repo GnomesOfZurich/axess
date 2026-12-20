@@ -12,6 +12,7 @@
 //! attacker cycling addresses still meets it.
 
 use crate::authn::ids::{TenantId, UserId};
+use crate::client_address::Ipv6Grouping;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -52,8 +53,7 @@ pub enum ThrottleKey {
     /// The tenant, the user and the client address the request resolved,
     /// so one address's failures delay that address only. A request with no
     /// resolved address is keyed on the account alone, and the pipeline
-    /// logs an error once when the address is unknown because
-    /// `client_ip::layer` is not installed. The default.
+    /// logs an error once for a flow that attributes no client. The default.
     #[default]
     AccountAndAddress,
     /// The tenant and the user: every address shares one delay. The
@@ -83,10 +83,12 @@ pub struct ThrottleSubject {
     /// The account.
     pub user_id: UserId,
     /// The client address, under [`ThrottleKey::AccountAndAddress`] when
-    /// the request resolved one: an IPv6 address as its /64 prefix, one that
-    /// carries an IPv4 client (IPv4-mapped, NAT64, IPv4-translated or
-    /// -compatible, 6to4, Teredo) as that IPv4 address. `None` under
-    /// [`ThrottleKey::Account`] and for a request with no resolved address.
+    /// the request resolved one, as [`Ipv6Grouping::network`] reads it: an
+    /// IPv6 address as its prefix under the edge's grouping (a /64 by
+    /// default), one that carries an IPv4 client (IPv4-mapped, NAT64,
+    /// IPv4-translated or -compatible, 6to4, Teredo) as that IPv4 address.
+    /// `None` under [`ThrottleKey::Account`] and for a request with no
+    /// resolved address.
     pub address: Option<IpAddr>,
 }
 
@@ -160,23 +162,25 @@ impl Throttle {
 
     /// The key a request for `user_id` of `tenant_id` from `address` is
     /// throttled under: the address is kept only under
-    /// [`ThrottleKey::AccountAndAddress`], and then as its network (an IPv6
-    /// address as its /64 prefix, one that carries an IPv4 client as that
-    /// client), so rotating inside one /64 is one guesser and the clients of
-    /// one NAT64 gateway are as many guessers as they are clients.
+    /// [`ThrottleKey::AccountAndAddress`], and then as its network under
+    /// `grouping`, the one the request's edge was built with (an IPv6
+    /// address as its prefix, one that carries an IPv4 client as that
+    /// client), so rotating inside one prefix is one guesser and the clients
+    /// of one NAT64 gateway are as many guessers as they are clients. The
+    /// rate limiter and the default device fingerprint key the address on
+    /// the same network.
     pub fn subject(
         &self,
         tenant_id: &TenantId,
         user_id: &UserId,
         address: Option<IpAddr>,
+        grouping: Ipv6Grouping,
     ) -> ThrottleSubject {
         ThrottleSubject {
             tenant_id: *tenant_id,
             user_id: *user_id,
             address: match self.key {
-                ThrottleKey::AccountAndAddress => {
-                    address.map(|a| crate::client_ip::network::ClientNetwork::of(a).address())
-                }
+                ThrottleKey::AccountAndAddress => address.map(|a| grouping.network(a)),
                 ThrottleKey::Account => None,
             },
         }

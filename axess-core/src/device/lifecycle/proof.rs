@@ -5,7 +5,7 @@
 //! else, and a request without one is given no new row.
 
 use super::*;
-use crate::device::proof::{DeviceToken, PresentedDevice, ProvenDevice};
+use crate::device::proof::{DeviceToken, MAX_DEVICE_COOKIE_ENTRIES, PresentedDevice, ProvenDevice};
 use axess_rng::SecureRng;
 
 /// What a request is, and what it offers to be recognised by.
@@ -24,6 +24,11 @@ pub struct DeviceRequest<'a> {
     /// The devices and tokens the request's cookie presents, newest first,
     /// unverified: one entry per device of the browser profile, so a
     /// profile that several accounts sign in on presents one per account.
+    /// Read as the cookie reader reads a cookie
+    /// ([`PresentedDevice::parse_all`]): the first
+    /// [`MAX_DEVICE_COOKIE_ENTRIES`] entries, an entry for a device an
+    /// earlier one named left out, so a list of any length costs at most
+    /// that many store loads.
     pub presented: &'a [PresentedDevice],
     /// The device an authenticated session was last bound to. Kept when the
     /// request presents no token (a cross-site navigation does not send the
@@ -32,8 +37,8 @@ pub struct DeviceRequest<'a> {
     /// [`ResolvedOrKept::Kept`].
     pub session_device: Option<&'a DeviceId>,
     /// Whether device keys are enforced for the request and what it proved,
-    /// read from the request itself
-    /// ([`KeyEnforcement::of`](crate::device_key::KeyEnforcement::of)).
+    /// as the session layer verified them
+    /// ([`ResolveContext::keys`](crate::device::ResolveContext::keys)).
     /// Under enforcement a device that has a key is proven only by it.
     pub keys: crate::device_key::KeyEnforcement<'a>,
 }
@@ -111,21 +116,34 @@ impl ResolvedOrKept {
     }
 }
 
+/// The entries of `presented` that are read: the first
+/// [`MAX_DEVICE_COOKIE_ENTRIES`], an entry for a device an earlier one named
+/// left out, as [`PresentedDevice::parse_all`] reads a cookie.
+fn entries_read(presented: &[PresentedDevice]) -> Vec<PresentedDevice> {
+    let mut read: Vec<PresentedDevice> = Vec::new();
+    for entry in presented.iter().take(MAX_DEVICE_COOKIE_ENTRIES) {
+        if !read.iter().any(|kept| kept.id == entry.id) {
+            read.push(entry.clone());
+        }
+    }
+    read
+}
+
 /// How a request that presented `device`'s token proved the device, `None`
 /// when it did not: the device has a key, keys are enforced, and the request
 /// did not prove that key.
 fn proof_of(
     device: &Device,
-    keys: Option<&crate::device_key::KeyCheck>,
+    keys: crate::device_key::KeyEnforcement<'_>,
 ) -> Option<crate::device_key::DeviceProof> {
     use crate::device_key::DeviceProof;
     let key = device.bindings.iter().find_map(|binding| match binding {
         crate::device::types::DeviceBinding::Key { thumbprint, .. } => Some(*thumbprint),
         _ => None,
     });
-    match (key, keys) {
+    match (key, keys.proven()) {
         (None, _) | (Some(_), None) => Some(DeviceProof::Token),
-        (Some(key), Some(keys)) => keys
+        (Some(key), Some(_)) => keys
             .for_device(&device.tenant_id, &device.id)
             .filter(|proven| proven.thumbprint.matches(&key))
             .map(|_| DeviceProof::Key(key)),
@@ -136,31 +154,45 @@ impl<S> DeviceLifecycleService<S>
 where
     S: DeviceStore,
 {
-    /// Delete the least recently seen `Unknown` devices of `user` so that,
-    /// with one more written, they hold at most `max`. Looks at the user's
-    /// most recently seen devices only (a window of four times `max` and a
-    /// hundred more), which holds every `Unknown` device of a user who is
-    /// not hoarding `Seen` ones. An `Unknown` device beyond the window is
-    /// not counted and not deleted here, and the retention sweep leaves
-    /// `Unknown` rows alone, so it stays until it enters the window.
-    async fn make_room_for_unknown(
+    /// Delete the least recently seen `Unknown` devices of `user` beyond
+    /// `max`, counting `created`, the device the caller has just written,
+    /// and never deleting it.
+    ///
+    /// It runs after the write. Of several requests that write a device for
+    /// one user at once, the one that reads last reads every device the
+    /// others wrote, so once they have all finished the user holds at most
+    /// `max`; while they run the user may hold more, by at most one device
+    /// per request in flight. With fewer such requests than `max`, none of
+    /// them loses the device it wrote.
+    ///
+    /// The devices are ordered here, by last sighting and then by id, so
+    /// which of them go does not rest on the order the store answers in.
+    /// Looks at the user's most recently seen devices only (a window of four
+    /// times `max` and a hundred more), which holds every `Unknown` device of
+    /// a user who is not hoarding `Seen` ones. An `Unknown` device beyond the
+    /// window is not counted and not deleted here, and the retention sweep
+    /// leaves `Unknown` rows alone, so it stays until it enters the window.
+    async fn make_room_beside(
         &self,
         tenant: &TenantId,
         user: &UserId,
+        created: &DeviceId,
         max: usize,
     ) -> Result<(), S::Error> {
         let window = max.saturating_mul(4).saturating_add(100);
-        let rows = self.store.find_for_user(tenant, user, window).await?;
-        let unknown: Vec<&Device> = rows
-            .iter()
-            .filter(|d| d.trust_level == DeviceTrustLevel::Unknown)
+        let mut others: Vec<Device> = self
+            .store
+            .find_for_user(tenant, user, window)
+            .await?
+            .into_iter()
+            .filter(|d| d.trust_level == DeviceTrustLevel::Unknown && d.id != *created)
             .collect();
-        let surplus = (unknown.len() + 1).saturating_sub(max);
-        if surplus == 0 {
-            return Ok(());
-        }
-        // Newest-sighted first: the oldest are at the end.
-        for device in unknown.iter().rev().take(surplus) {
+        others.sort_by(|a, b| {
+            b.last_seen_at
+                .cmp(&a.last_seen_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for device in others.iter().skip(max.saturating_sub(1)) {
             self.store.delete(tenant, &device.id).await?;
         }
         Ok(())
@@ -211,13 +243,16 @@ where
     ///   [`Kept`](ResolvedOrKept::Kept), recognised and not proven, because
     ///   the request presented no token for it.
     /// - Otherwise, for a request with a fingerprint, a new `Unknown` device
-    ///   owned by `user` is created, after the user's least recently seen
-    ///   `Unknown` devices beyond [`DEFAULT_MAX_UNKNOWN_DEVICES_PER_USER`]
-    ///   (or the service's own bound) are deleted, with a
-    ///   fresh token whose digest is on the row and whose value is returned in
-    ///   [`ResolvedDevice::issued`] for the cookie. It is
-    ///   [`Proven`](ResolvedOrKept::Proven): the request holds the token it
-    ///   was just issued. A request with no fingerprint
+    ///   owned by `user` is created, with a fresh token whose digest is on
+    ///   the row and whose value is returned in [`ResolvedDevice::issued`]
+    ///   for the cookie, and then the user's least recently seen `Unknown`
+    ///   devices beyond [`DEFAULT_MAX_UNKNOWN_DEVICES_PER_USER`] (or the
+    ///   service's own bound) are deleted, never the new one. A failure to
+    ///   delete them does not fail the request: it is logged at `warn`, the
+    ///   new device is still returned, since its row is written and its
+    ///   token must reach the browser, and the user's next new device
+    ///   deletes them. It is [`Proven`](ResolvedOrKept::Proven): the request
+    ///   holds the token it was just issued. A request with no fingerprint
     ///   ([`DeviceRequest::fingerprint`]) has no device, and nothing is
     ///   deleted or written for it.
     ///
@@ -244,11 +279,12 @@ where
         rng: &dyn SecureRng,
         new_id_fn: impl FnOnce() -> DeviceId + Send,
     ) -> impl Future<Output = Result<Option<ResolvedOrKept>, S::Error>> + Send {
-        let keys = request.keys.check().cloned();
+        let keys: Option<Vec<crate::device_key::ProvenKey>> =
+            request.keys.proven().map(<[_]>::to_vec);
         let tenant = *request.tenant;
         let user = request.user.cloned();
         let fingerprint = request.fingerprint;
-        let presented = request.presented.to_vec();
+        let presented = entries_read(request.presented);
         let session_device = request.session_device.copied();
         let max_unknown = self.max_unknown_per_user;
         async move {
@@ -266,7 +302,8 @@ where
                 {
                     continue;
                 }
-                let Some(proof) = proof_of(&device, keys.as_ref()) else {
+                let enforced = crate::device_key::KeyEnforcement::from_proven(keys.as_deref());
+                let Some(proof) = proof_of(&device, enforced) else {
                     continue;
                 };
                 let Some(user) = user.as_ref() else {
@@ -318,8 +355,6 @@ where
             let Some(fingerprint) = fingerprint else {
                 return Ok(None);
             };
-            self.make_room_for_unknown(&tenant, &user, max_unknown)
-                .await?;
             let token = DeviceToken::mint(rng);
             let id = new_id_fn();
             let device = Device {
@@ -335,6 +370,18 @@ where
                 bindings: vec![token.binding(now)],
             };
             self.store.save(&device, now).await?;
+            // The device is written and its token must reach the browser: a
+            // failure to make room is the next new device's to repeat.
+            if let Err(error) = self
+                .make_room_beside(&tenant, &user, &id, max_unknown)
+                .await
+            {
+                tracing::warn!(
+                    %error,
+                    device_id = %id,
+                    "the least recently seen Unknown devices of the user could not be deleted"
+                );
+            }
             let event = AuthEventBuilder::success(AuthEventType::DeviceFirstSeen)
                 .maybe_attributed_to(device.user_id.as_ref(), Some(&tenant))
                 .with_device(id)

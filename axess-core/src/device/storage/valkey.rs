@@ -298,6 +298,9 @@ pub struct ValkeyDeviceStore {
     /// store left on the default prefix: a prefix that is given is refused
     /// where it is given. Such a store refuses every write by name.
     keys_apart: bool,
+    /// Set once this store, its clones included, has said that it refuses
+    /// every write.
+    refusal_said: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ValkeyDeviceStore {
@@ -313,6 +316,7 @@ impl ValkeyDeviceStore {
             sweep_config: SweepConfig::default(),
             legacy_fingerprint_keys: false,
             keys_apart,
+            refusal_said: Arc::default(),
         }
     }
 

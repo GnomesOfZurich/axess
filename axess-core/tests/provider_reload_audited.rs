@@ -14,6 +14,7 @@ use axess_core::testing::fixtures as common;
 use axess_clock::testing::MockClock;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEvent, AuthEventStatus, AuthEventType};
 use axess_core::authn::factor::{FactorKind, FederatedProvider};
 use axess_core::authn::service::{AuthnService, ProviderChangeError, ProviderChangeKind};
@@ -44,6 +45,7 @@ async fn candidate(
     clock: &MockClock,
     server: &MockServer,
 ) -> Result<OAuthProviderConfig, axess_factors::oauth::OAuthError> {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     OAuthProviderConfig::discover_screened(
         "sso",
         &server.uri(),
@@ -69,7 +71,7 @@ async fn a_global_oauth_provider_change_writes_one_row_per_change_naming_the_adm
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let admin = uid("admin-1");
 
     let added = request
@@ -108,7 +110,7 @@ async fn a_global_oauth_provider_change_whose_row_cannot_be_written_is_undone() 
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     identity.arm_record_event_failure();
 
     let refused = request
@@ -138,7 +140,7 @@ async fn a_fido2_change_writes_one_row_per_change_and_an_unwritten_one_is_undone
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let admin = uid("admin-1");
 
     let added = request
@@ -178,7 +180,7 @@ async fn an_ldap_change_writes_one_row_per_change_and_an_unwritten_one_is_undone
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let admin = uid("admin-1");
 
     let added = request
@@ -216,7 +218,7 @@ async fn an_ldap_change_writes_one_row_per_change_and_an_unwritten_one_is_undone
 #[cfg(feature = "fido2")]
 mod follower {
     use super::*;
-    use axess_core::authn::event::AuthFailureReason;
+    use axess_core::authn::event::{AuthFailureReason, IpSource};
     use axess_core::authn::service::{
         BuiltProvider, PROVIDER_SOURCE_REASON, ProviderEntry, ProviderKey, ProviderSource,
         ProviderSourceError,
@@ -290,7 +292,7 @@ mod follower {
     }
 
     /// A change the follower applies is recorded as the source's: one row
-    /// per change, no administrator, the reason naming the source.
+    /// per change, no administrator, no client, the reason naming the source.
     #[tokio::test]
     async fn a_change_the_follower_applies_writes_a_row_attributed_to_the_source() {
         let clock = common::test_clock();
@@ -328,6 +330,8 @@ mod follower {
                 Some(AuthFailureReason::from(PROVIDER_SOURCE_REASON)),
                 "the row names the source as the cause"
             );
+            assert_eq!(row.ip_source, IpSource::Unknown, "no client made it");
+            assert_eq!(row.ip_address, None);
         }
         drop(follower);
     }

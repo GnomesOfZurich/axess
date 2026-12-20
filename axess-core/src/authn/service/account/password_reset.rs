@@ -403,12 +403,12 @@ where
     /// account is still active and the reset is how its owner recovers);
     /// the counter is cleared when the reset succeeds.
     ///
-    /// On success the password is replaced, every registered session of the
-    /// user is invalidated and, when the service was given a refresh token
-    /// store with
+    /// On success the password is replaced, every refresh token of the user
+    /// is revoked when the service was given a refresh token store with
     /// [`with_refresh_store`](crate::authn::service::AuthnServiceBuilder::with_refresh_store),
-    /// every refresh token of the user is revoked, so a stolen refresh token
-    /// does not outlive the reset.
+    /// so a stolen refresh token does not outlive the reset, and then every
+    /// registered session of the user is invalidated, with no token left to
+    /// refresh into a session once they are.
     ///
     /// # Arguments
     ///
@@ -710,8 +710,8 @@ where
         }
     }
 
-    /// Everything after the new password is installed: sessions,
-    /// counter, refresh tokens, audit.
+    /// Everything after the new password is installed: refresh tokens,
+    /// sessions, counter, audit.
     async fn finish_password_reset(
         &self,
         user: &crate::authn::types::User,
@@ -720,12 +720,18 @@ where
         // Everything below runs because the password is already replaced:
         // each step is attempted, in order of how much a skipped one costs.
         //
-        // Invalidate all live sessions for this user FIRST. A stolen session
-        // cookie must not survive a password change, and the longer the
-        // window between the install and this call (a failing store write
-        // below, a cancelled request) the longer it does.
-        // A registry that fails is returned after the audit row below, like
-        // a refresh-token revocation that fails.
+        // Refresh tokens first: they are not sessions, and `invalidate_user`
+        // does not reach them. Revoked before the sessions are ended, none is
+        // left to refresh into a session once they are, and a refresh whose
+        // checks ran earlier cannot register its session after the ending.
+        // A failure is returned to the caller after the audit row is written.
+        let revoked = self.revoke_refresh_tokens(user_id).await;
+
+        // Then every live session of the user. A stolen session cookie must
+        // not survive a password change, and the longer the window between
+        // the install and this call (a failing store write, a cancelled
+        // request) the longer it does. A registry that fails is returned
+        // after the audit row below, like a refresh-token revocation.
         let sessions_ended = self.end_user_sessions(user_id).await;
         if sessions_ended.is_ok() && self.inner.registry.is_some() {
             tracing::info!(
@@ -745,11 +751,6 @@ where
                  it clears on the next successful login"
             );
         }
-
-        // Revoke refresh tokens: they are not sessions, and `invalidate_user`
-        // does not reach them. A failure is returned to the caller, but only
-        // after the audit row is written.
-        let revoked = self.revoke_refresh_tokens(user_id).await;
 
         let audited = self
             .emit_audit(

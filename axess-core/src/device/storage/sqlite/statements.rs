@@ -16,6 +16,15 @@ pub(super) struct SqliteSql;
 impl DeviceSql for SqliteSql {
     type Db = Sqlite;
 
+    /// One run: every transaction of the operations writes in its first
+    /// statement, which takes the database's single write lock, so no
+    /// write meets another write's change part-way.
+    const SERIALIZATION_ATTEMPTS: u32 = 1;
+
+    async fn begin_write(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+        pool.begin().await
+    }
+
     async fn begin_create<'c>(
         conn: &'c mut SqliteConnection,
         _: &Device,

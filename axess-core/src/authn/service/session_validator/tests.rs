@@ -15,7 +15,6 @@ use crate::session::store::{
     MemorySessionRegistry, SessionRegistry, SessionRegistryAdapter, SessionRegistryHandle,
 };
 use crate::testing::mock_authn::MockIdentityStore;
-use tokio::sync::RwLock;
 
 fn fixture_user_id() -> crate::authn::ids::UserId {
     axess_identity::testing::user("u-validator")
@@ -27,7 +26,7 @@ fn fixture_tenant_id() -> crate::authn::ids::TenantId {
 
 fn make_session() -> AuthSession {
     let inner = SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng));
-    AuthSession(SessionHandle(Arc::new(RwLock::new(inner))))
+    AuthSession::from_handle(SessionHandle::new(inner))
 }
 
 async fn authenticated_session() -> AuthSession {
@@ -90,7 +89,7 @@ async fn unauthenticated_session_returns_false() {
     let validator = SessionValidator {
         registry: None,
         identity: None,
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     let session = make_session();
     assert!(
@@ -106,7 +105,7 @@ async fn authenticated_session_no_registry_no_identity_returns_true() {
     let validator = SessionValidator {
         registry: None,
         identity: None,
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     let session = authenticated_session().await;
     assert!(
@@ -122,7 +121,7 @@ async fn registry_rejection_returns_false() {
     let validator = SessionValidator {
         registry: Some(registry_handle(registry)),
         identity: None,
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     let session = authenticated_session().await;
     assert!(
@@ -138,12 +137,15 @@ async fn registry_acceptance_returns_true() {
     let registry = MemorySessionRegistry::new();
     let session = authenticated_session().await;
     let sid = session.session_key().await;
-    registry.register(&fixture_user_id(), &sid).await.unwrap();
+    registry
+        .register(&fixture_user_id(), &sid, crate::Admission::immediate())
+        .await
+        .unwrap();
 
     let validator = SessionValidator {
         registry: Some(registry_handle(registry)),
         identity: None,
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     assert!(
         validator.is_valid(&session).await,
@@ -164,7 +166,7 @@ async fn identity_check_tenant_matches_returns_true() {
     let validator = SessionValidator {
         registry: None,
         identity: Some(identity_handle(identity)),
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     let session = authenticated_session().await;
     assert!(
@@ -188,7 +190,7 @@ async fn identity_check_tenant_mismatch_returns_false() {
     let validator = SessionValidator {
         registry: None,
         identity: Some(identity_handle(identity)),
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     let session = make_session();
     session
@@ -213,7 +215,7 @@ async fn identity_check_user_not_found_returns_false() {
     let validator = SessionValidator {
         registry: None,
         identity: Some(identity_handle(identity)),
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     let session = authenticated_session().await;
     assert!(
@@ -290,12 +292,16 @@ async fn the_registry_and_identity_checks_overlap() {
     let validator = |registry: RegistryDouble| SessionValidator {
         registry: Some(registry.handle()),
         identity: Some(Arc::new(SlowIdentity)),
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     let holding = slow();
     holding
         .inner()
-        .register(&fixture_user_id(), &session.session_key().await)
+        .register(
+            &fixture_user_id(),
+            &session.session_key().await,
+            crate::Admission::immediate(),
+        )
         .await
         .unwrap();
 
@@ -304,34 +310,4 @@ async fn the_registry_and_identity_checks_overlap() {
     assert_eq!(started.elapsed(), Duration::from_millis(100));
 
     assert!(!validator(slow()).is_valid(&session).await);
-}
-
-/// The middleware that refuses a revoked session also ends it: the session
-/// is cleared and its id rotated, so the stored row stops saying
-/// `Authenticated` and the cookie stops matching it.
-#[tokio::test]
-async fn require_valid_session_clears_and_rotates_a_revoked_session() {
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use tower::ServiceExt;
-
-    let registry = MemorySessionRegistry::new();
-    let session = authenticated_session().await;
-    let old = session.session_key().await;
-    // Registered nowhere: the registry does not hold the session.
-    let validator = SessionValidator {
-        registry: Some(registry_handle(registry)),
-        identity: None,
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
-    };
-    let app = axum::Router::new()
-        .route("/", axum::routing::get(|| async { "ok" }))
-        .layer(require_valid_session(validator));
-    let mut req = Request::get("/").body(Body::empty()).unwrap();
-    req.extensions_mut().insert(session.0.clone());
-    let resp = app.oneshot(req).await.unwrap();
-
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert!(!session.is_authenticated().await, "the session is cleared");
-    assert_ne!(session.session_key().await, old, "the id is rotated");
 }

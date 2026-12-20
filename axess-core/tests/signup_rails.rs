@@ -2,14 +2,16 @@
 //! The rails of a signup: the input `begin_signup` refuses before it reads
 //! the store, a tenant that exists but is not active, a pending workflow of
 //! another kind handed to `complete_signup`, and a completion stopped by a
-//! registry that cannot register its session or a store that cannot activate
-//! the account: nothing is done, and the same secret completes it later.
+//! registry that cannot register its session or a store that cannot create
+//! (or, for a signup an earlier release began, activate) the account:
+//! nothing is done, and the same secret completes it later.
 
 use axess_clock::testing::Shift;
 use axess_core::session::SessionKey;
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{
@@ -44,7 +46,7 @@ fn rig(tenant: Tenant) -> (Service, MockIdentityStore) {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (service, identity)
 }
 
@@ -88,7 +90,7 @@ async fn assert_refused_as_invalid_input(user: User, tenant_identifier: &str) {
     let user_id = user.id;
 
     let result = service
-        .begin_signup(user, tenant_identifier, &session)
+        .begin_signup(user, None, tenant_identifier, &session)
         .await;
 
     assert!(
@@ -104,23 +106,28 @@ async fn assert_refused_as_invalid_input(user: User, tenant_identifier: &str) {
 }
 
 /// `begin_signup` takes `user` into `tenant`: a verification secret comes
-/// back and the user is stored.
+/// back, nothing is stored yet, and the secret creates the user.
 async fn assert_started(user: User, tenant: Tenant) {
     let tenant_identifier = tenant.identifier.to_string();
     let (service, identity) = rig(tenant);
     let user_id = user.id;
+    let session = test_session();
 
     let outcome = service
-        .begin_signup(user, &tenant_identifier, &test_session())
+        .begin_signup(user, None, &tenant_identifier, &session)
         .await
         .unwrap();
 
-    assert!(
-        matches!(outcome, SignupOutcome::Started(Some(_))),
-        "{outcome:?}"
-    );
-    assert!(identity.get_user(&user_id).await.unwrap().is_some());
+    let SignupOutcome::Started(Some(verification)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(identity.get_user(&user_id).await.unwrap().is_none());
     assert!(refusals(&identity).is_empty());
+    service
+        .complete_signup(&session, verification.secret())
+        .await
+        .unwrap();
+    assert!(identity.get_user(&user_id).await.unwrap().is_some());
 }
 
 // ── Input rails ──────────────────────────────────────────────────────────────
@@ -198,7 +205,12 @@ async fn a_suspended_tenant_takes_no_signup() {
     let session = test_session();
 
     let outcome = service
-        .begin_signup(newcomer("alice@example.com", "Alice"), "default", &session)
+        .begin_signup(
+            newcomer("alice@example.com", "Alice"),
+            None,
+            "default",
+            &session,
+        )
         .await
         .unwrap();
 
@@ -339,12 +351,12 @@ impl SignupBegun {
             .with_clock(clock.clone())
             .with_registry(registry.clone())
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let session = test_session();
         let user = newcomer("alice@example.com", "Alice");
         let user_id = user.id;
         let secret = match service
-            .begin_signup(user, "default", &session)
+            .begin_signup(user, None, "default", &session)
             .await
             .unwrap()
         {
@@ -363,14 +375,18 @@ impl SignupBegun {
     }
 
     /// The status and reason of every `SignupCompleted` row, in order, each
-    /// checked to name Alice.
+    /// checked to name Alice once she is stored, and nobody before.
     fn completions(&self) -> Vec<(AuthEventStatus, Option<String>)> {
         self.identity
             .events()
             .iter()
             .filter(|e| e.event_type == AuthEventType::SignupCompleted)
             .map(|e| {
-                assert_eq!(e.user_id, Some(self.user_id), "the row names the user");
+                let named = (e.event_status == AuthEventStatus::Success).then_some(self.user_id);
+                assert_eq!(
+                    e.user_id, named,
+                    "the row names the user once she is stored"
+                );
                 (
                     e.event_status.clone(),
                     e.error.as_ref().map(|reason| reason.as_str().to_owned()),
@@ -388,11 +404,17 @@ impl SignupBegun {
             .unwrap()
     }
 
-    /// Nothing was done: Alice is still a candidate, the session is still
-    /// pending her signup and the registry holds no session of hers.
+    /// Nothing was done: Alice is not stored, the session is still pending
+    /// her signup and the registry holds no session of hers.
     async fn assert_nothing_done(&self) {
-        let status = self.identity.account_status(&self.user_id).await.unwrap();
-        assert!(matches!(status, EntityState::Candidate), "{status:?}");
+        assert!(
+            self.identity
+                .get_user(&self.user_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "no account is stored"
+        );
         let state = self.session.auth_state().await;
         assert!(
             matches!(
@@ -422,12 +444,12 @@ impl SignupBegun {
     }
 }
 
-/// A signup whose session the registry cannot register activates nothing:
-/// the account is still a candidate, the session still pending the signup,
-/// and a failed completion row says why. The same secret completes the
+/// A signup whose session the registry cannot register creates nothing: no
+/// account is stored, the session is still pending the signup, and a failed
+/// completion row says why. The same secret completes the
 /// signup once the registry answers.
 #[tokio::test]
-async fn a_signup_whose_session_cannot_be_registered_activates_nothing() {
+async fn a_signup_whose_session_cannot_be_registered_creates_nothing() {
     let w = SignupBegun::new().await;
     w.refusing.store(true, Ordering::SeqCst);
 
@@ -452,14 +474,14 @@ async fn a_signup_whose_session_cannot_be_registered_activates_nothing() {
     );
 }
 
-/// A signup whose account the store cannot activate undoes the registration
-/// it had made: the registry holds no session of the user, the account is
-/// still a candidate, the signup still pending, and no completion is
-/// recorded. The same secret completes it once the store answers.
+/// A signup whose account the store cannot create undoes the registration
+/// it had made: the registry holds no session of the user, no account is
+/// stored, the signup is still pending, and no completion is recorded. The
+/// same secret completes it once the store answers.
 #[tokio::test]
-async fn a_signup_whose_account_cannot_be_activated_undoes_the_registration() {
+async fn a_signup_whose_account_cannot_be_created_undoes_the_registration() {
     let w = SignupBegun::new().await;
-    w.identity.arm_activate_user_failure();
+    w.identity.arm_create_user_failure();
 
     let result = w.service.complete_signup(&w.session, &w.secret).await;
 
@@ -467,7 +489,43 @@ async fn a_signup_whose_account_cannot_be_activated_undoes_the_registration() {
     w.assert_nothing_done().await;
     assert!(w.completions().is_empty());
 
-    w.identity.disarm_activate_user_failure();
+    w.identity.disarm_create_user_failure();
     w.assert_completes().await;
     assert_eq!(w.completions(), vec![(AuthEventStatus::Success, None)]);
+}
+
+/// A signup an earlier release began, whose candidate account the store
+/// cannot activate, undoes the registration it had made and stays pending;
+/// the same secret activates the account once the store answers.
+#[tokio::test]
+async fn a_candidate_that_cannot_be_activated_undoes_the_registration() {
+    let user = newcomer("alice@example.com", "Alice");
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant())
+        .with_user(user.clone());
+    let registry = MemorySessionRegistry::new().with_clock(Arc::new(clock.clone()));
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock.clone())
+        .with_registry(registry.clone())
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let session = pending(WorkflowKind::Signup, &user, "the-secret").await;
+    identity.arm_activate_user_failure();
+
+    let result = service.complete_signup(&session, "the-secret").await;
+
+    assert!(matches!(result, Err(AuthnError::Store(_))), "{result:?}");
+    let status = identity.account_status(&user.id).await.unwrap();
+    assert!(matches!(status, EntityState::Candidate), "{status:?}");
+    assert!(registry.active_sessions(&user.id).await.unwrap().is_empty());
+    assert!(!session.is_authenticated().await);
+
+    identity.disarm_activate_user_failure();
+    service
+        .complete_signup(&session, "the-secret")
+        .await
+        .unwrap();
+    assert!(identity.account_status(&user.id).await.unwrap().is_active());
 }

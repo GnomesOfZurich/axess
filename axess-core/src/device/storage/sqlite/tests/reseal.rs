@@ -43,7 +43,7 @@ fn unbound_blob(bindings: &[DeviceBinding]) -> String {
 /// A bindings blob in the 0.11.0 format.
 fn v1_blob(tenant: &str, device: &str, bindings: &[DeviceBinding]) -> String {
     let body = SessionCrypto::new(KEY)
-        .encrypt_with_aad(
+        .seal_as_earlier_release(
             &BoundFormat::DEVICE_BINDINGS_V1.aad(&device_row_id_v1(tenant, device)),
             &rmp_serde::to_vec_named(bindings).unwrap(),
         )
@@ -71,7 +71,7 @@ async fn overwrite_blob(store: &SqliteDeviceStore, device: &DeviceId, blob: &str
 }
 
 fn is_current_format(stored: &str) -> bool {
-    BASE64.decode(stored).unwrap().starts_with(b"AXD\x82")
+    BASE64.decode(stored).unwrap().starts_with(b"AXD\xc2")
 }
 
 /// Save a device, then replace its stored blob with `old(tenant, device)`.

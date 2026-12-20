@@ -11,12 +11,23 @@
 //! waived setting that is below its floor is a deviation: it is logged once
 //! when the service is built and read back from it with
 //! [`AuthnService::profile_deviations`](crate::authn::service::AuthnService::profile_deviations).
+//!
+//! The lockout settings are held at run time instead, on the policy each
+//! tenant's store gives the service: a looser value is served at the floor
+//! and the fault is logged once per service. The floor is the profile's
+//! value, or a tighter one assigned on the values the builder was put
+//! under; a looser one assigned there does not lower it, as at build. A
+//! waived lockout setting is left as each store gives it, so it is a
+//! deviation from the start.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::AuthnServiceBuilder;
+use crate::authn::ids::TenantId;
 use crate::authn::store::{FactorStore, IdentityStore};
-use crate::profile::SecurityProfile;
+use crate::authn::types::LockoutPolicy;
+use crate::profile::{LockoutFloor, SecurityProfile};
 
 /// A setting of the authentication service that a security profile governs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,18 +48,49 @@ pub enum ProfileSetting {
     /// How recently a session must have authenticated to change a passkey
     /// (`Fido2Options::max_authn_age`): a limit, at most the profile's.
     Fido2MaxAuthnAge,
+    /// The failed attempts before the lockout
+    /// ([`LockoutPolicy::max_attempts`]): at most the profile's, held at run
+    /// time on every tenant's policy. The failure counter is handed the same
+    /// held policy, so a lockout at the held count stays in force however
+    /// many attempts the store's own policy allows.
+    LockoutMaxAttempts,
+    /// The throttle's delay after the first consecutive wrong guess
+    /// ([`Throttle::first_delay`](crate::authn::types::Throttle::first_delay)):
+    /// at least the profile's, held at run time on every tenant's policy; a
+    /// policy with no throttle is given the profile's.
+    LockoutThrottleFirstDelay,
+    /// The delay the throttle's doubling stops at
+    /// ([`Throttle::max_delay`](crate::authn::types::Throttle::max_delay)):
+    /// at least the profile's, held at run time on every tenant's policy.
+    LockoutThrottleMaxDelay,
 }
 
 impl ProfileSetting {
-    /// Every setting the service holds for a profile, in the order
-    /// [`AuthnServiceBuilder::validate`] checks them.
-    pub const ALL: [Self; 5] = [
+    /// Every setting the service holds for a profile: first the ones held
+    /// when it is built, in the order [`AuthnServiceBuilder::validate`]
+    /// checks them, then the ones held at run time.
+    pub const ALL: [Self; 8] = [
         Self::Argon2Cost,
         Self::MaxPasswordResetTtl,
         Self::PasswordResetTtl,
         Self::ImpersonationMaxAuthnAge,
         Self::Fido2MaxAuthnAge,
+        Self::LockoutMaxAttempts,
+        Self::LockoutThrottleFirstDelay,
+        Self::LockoutThrottleMaxDelay,
     ];
+
+    /// Whether the service holds this setting at run time, on the lockout
+    /// policy each tenant's store gives it, rather than when it is built.
+    #[must_use]
+    pub const fn held_at_run_time(self) -> bool {
+        matches!(
+            self,
+            Self::LockoutMaxAttempts
+                | Self::LockoutThrottleFirstDelay
+                | Self::LockoutThrottleMaxDelay
+        )
+    }
 
     /// The name of the `ProfileValues` field that holds the profile's value.
     #[must_use]
@@ -59,6 +101,9 @@ impl ProfileSetting {
             Self::PasswordResetTtl => "password_reset_ttl",
             Self::ImpersonationMaxAuthnAge => "impersonation_max_authn_age",
             Self::Fido2MaxAuthnAge => "fido2_max_authn_age",
+            Self::LockoutMaxAttempts => "lockout_max_attempts",
+            Self::LockoutThrottleFirstDelay => "lockout_throttle_first_delay",
+            Self::LockoutThrottleMaxDelay => "lockout_throttle_max_delay",
         }
     }
 }
@@ -112,10 +157,35 @@ pub enum AuthnBuildError {
 pub(crate) struct ProfileRecord {
     /// The profile applied, the stricter one when several were.
     applied: Option<SecurityProfile>,
+    /// The lockout values held at run time: the applied profile's, each
+    /// tightened by a value assigned on the profile values applied.
+    lockout: Option<LockoutFloor>,
     /// The settings the caller waived by name.
     waived: Vec<ProfileSetting>,
-    /// The waived settings that are below their floor, settled at build.
+    /// The waived settings that are below their floor, settled at build,
+    /// and the waived settings held at run time.
     deviations: Vec<ProfileSetting>,
+    /// Whether a tenant's lockout policy looser than the profile has been
+    /// reported.
+    lockout_fault_reported: ReportedOnce,
+}
+
+/// A flag set once, by the first report of a fault, so the log names the
+/// fault without repeating it on every request. A copy starts unset.
+#[derive(Debug, Default)]
+struct ReportedOnce(AtomicBool);
+
+impl Clone for ReportedOnce {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl ReportedOnce {
+    /// Whether this is the first report: `true` once, then `false`.
+    fn first(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
 }
 
 /// A limit as an error message carries it.
@@ -136,8 +206,14 @@ where
     /// Put the builder under `profile`: every setting the profile governs
     /// must hold the profile's value or a tighter one when the service is
     /// built. A builder already under a profile keeps the stricter of the
-    /// two.
-    pub(crate) fn under_profile(mut self, profile: SecurityProfile) -> Self {
+    /// two. `assigned` is the lockout floor of the values applied: the
+    /// service holds each lockout setting at the tighter of it and the
+    /// profile's, and of any floor recorded before.
+    pub(crate) fn under_profile(
+        mut self,
+        profile: SecurityProfile,
+        assigned: LockoutFloor,
+    ) -> Self {
         let stricter = match (self.profile.applied, profile) {
             (Some(SecurityProfile::Strict), _) | (_, SecurityProfile::Strict) => {
                 SecurityProfile::Strict
@@ -145,6 +221,12 @@ where
             (_, SecurityProfile::Standard) => SecurityProfile::Standard,
         };
         self.profile.applied = Some(stricter);
+        let floor = stricter.values().lockout_floor().tighter(assigned);
+        self.profile.lockout = Some(
+            self.profile
+                .lockout
+                .map_or(floor, |recorded| recorded.tighter(floor)),
+        );
         self
     }
 
@@ -167,6 +249,12 @@ where
     /// A waiver for a setting that holds its floor changes nothing, and so
     /// does one on a builder under no profile. It can be written before or
     /// after the profile is applied.
+    ///
+    /// A setting held at run time
+    /// ([`ProfileSetting::held_at_run_time`]) is not raised on any tenant's
+    /// lockout policy once waived. Which tenants hold it looser is not known
+    /// when the service is built, so the waiver is said at `warn` and listed
+    /// as a deviation whenever the builder is under a profile.
     #[must_use]
     pub fn waive_profile_floor(mut self, setting: ProfileSetting) -> Self {
         if !self.profile.waived.contains(&setting) {
@@ -227,6 +315,17 @@ where
             );
         }
         self.profile.deviations = below.iter().map(|below| below.setting).collect();
+        for setting in ProfileSetting::ALL {
+            if setting.held_at_run_time() && self.profile.waived.contains(&setting) {
+                tracing::warn!(
+                    profile = ?profile,
+                    setting = %setting,
+                    "AuthnService leaves a lockout setting as each tenant's store gives it, \
+                     below its security profile where the store's is looser, by a named waiver"
+                );
+                self.profile.deviations.push(setting);
+            }
+        }
         tracing::info!(
             profile = ?profile,
             deviations = self.profile.deviations.len(),
@@ -235,9 +334,49 @@ where
         Ok(())
     }
 
-    /// Every governed setting that is looser than the applied profile's
-    /// value, waived or not, in the order of [`ProfileSetting::ALL`]. Empty
-    /// under no profile.
+    /// `policy`, a tenant's lockout policy, with every lockout setting the
+    /// service's profile names held at the recorded floor or tighter,
+    /// except the ones waived by name. Unchanged under no profile.
+    ///
+    /// A policy looser than the floor is served at the floor's value,
+    /// which locks and delays at least as much as the one asked for, and
+    /// the fault is reported once per service at error level, in one line
+    /// naming each setting with both values, so the operator sees what the
+    /// store holds.
+    pub(crate) fn held_lockout_policy(
+        &self,
+        policy: LockoutPolicy,
+        tenant_id: &TenantId,
+    ) -> LockoutPolicy {
+        let (Some(profile), Some(floor)) = (self.profile.applied, self.profile.lockout) else {
+            return policy;
+        };
+        let (held, short) = floor.hold(policy, &self.profile.waived);
+        if !short.is_empty() && self.profile.lockout_fault_reported.first() {
+            let settings = short
+                .iter()
+                .map(|short| {
+                    format!(
+                        "{} is {}, the profile's is {}",
+                        short.setting, short.found, short.floor
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::error!(
+                tenant_id = %tenant_id,
+                profile = ?profile,
+                %settings,
+                "the tenant's lockout policy is looser than the service's security profile; \
+                 the profile's values are applied (reported once per service)"
+            );
+        }
+        held
+    }
+
+    /// Every setting held at build that is looser than the applied
+    /// profile's value, waived or not, in the order of
+    /// [`ProfileSetting::ALL`]. Empty under no profile.
     fn below_floor(&self) -> Vec<BelowFloor> {
         let Some(profile) = self.profile.applied else {
             return Vec::new();

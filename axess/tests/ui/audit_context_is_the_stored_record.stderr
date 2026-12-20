@@ -1,0 +1,44 @@
+error[E0308]: mismatched types
+  --> tests/ui/audit_context_is_the_stored_record.rs:19:40
+   |
+19 |     let _ = service.with_audit_context(AuditContext::default());
+   |                     ------------------ ^^^^^^^^^^^^^^^^^^^^^^^ expected `RequestAudit`, found `AuditContext`
+   |                     |
+   |                     arguments to this method are incorrect
+   |
+note: method defined here
+  --> $WORKSPACE/axess-core/src/authn/service.rs
+   |
+   |     pub fn with_audit_context(
+   |            ^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `with_audit_context` found for struct `AuthEventBuilder` in the current scope
+  --> tests/ui/audit_context_is_the_stored_record.rs:23:69
+   |
+23 |     let _ = AuthEventBuilder::success(AuthEventType::Authenticated).with_audit_context(context);
+   |                                                                     ^^^^^^^^^^^^^^^^^^
+   |
+help: there is a method `with_recorded_context` with a similar name
+   |
+23 -     let _ = AuthEventBuilder::success(AuthEventType::Authenticated).with_audit_context(context);
+23 +     let _ = AuthEventBuilder::success(AuthEventType::Authenticated).with_recorded_context(context);
+   |
+
+error[E0277]: the trait bound `fn(AuditContext) -> impl Future<Output = String> {audited}: Handler<_, _>` is not satisfied
+  --> tests/ui/audit_context_is_the_stored_record.rs:31:67
+   |
+31 |     let _ = Router::<Stacked<Sessionless>>::new().route("/a", get(audited));
+   |                                                               --- ^^^^^^^ the trait `Handler<_, _>` is not implemented for fn item `fn(AuditContext) -> impl Future<Output = String> {audited}`
+   |                                                               |
+   |                                                               required by a bound introduced by this call
+   |
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -17,13 +17,13 @@ use std::sync::Arc;
 /// ([`SessionMetrics::session_row_refused`](crate::metrics::SessionMetrics::session_row_refused))
 /// and logs it, and leaves it to expire.
 ///
-/// # History
+/// # Versions
 ///
-/// - `v1`: initial schema (`auth_state`, `fingerprint`, `custom`).
-/// - `v2`: added `device_id: Option<DeviceId>`.
-/// - `v3`: `Authenticating` gained `flow` and `Authenticated` gained
-///   `signed_in_at`; the same version added `key_binding`, the device key
-///   a session is bound to.
+/// - `v1`: `auth_state`, `fingerprint`, `custom`.
+/// - `v2`: adds `device_id: Option<DeviceId>`.
+/// - `v3`: adds `flow` to `Authenticating`, `signed_in_at` to
+///   `Authenticated`, and `key_binding`, the device key a session is bound
+///   to.
 pub const SESSION_DATA_VERSION: u8 = 3;
 
 /// The complete session payload stored in the session store.
@@ -64,16 +64,19 @@ pub struct SessionData {
     /// browser or, with nobody signed in, is the one a login in progress
     /// names; or for nobody, for a guest's request and one inside a login,
     /// whose device holds for whoever signs in. When another person signs in on the session within a request,
-    /// this field, as [`AuthSession::data`](super::extractor::AuthSession::data)
+    /// this field, as [`ReadOnlySession::data`](super::extractor::ReadOnlySession::data)
     /// shows it, still names the first person's device for the rest of that
     /// request;
-    /// [`AuthSession::device_id`](super::extractor::AuthSession::device_id)
+    /// [`ReadOnlySession::device_id`](super::extractor::ReadOnlySession::device_id)
     /// answers `None`, and the row is written without it.
     ///
     /// `None` when the device subsystem is disabled (the `device` feature is
     /// off) or when the request was handled before the device resolver had
     /// a chance to stamp it (the very first request on a brand-new browser,
-    /// before any [`Device`](crate::device::Device) row exists).
+    /// before any
+    #[cfg_attr(feature = "device", doc = "[`Device`](crate::device::Device)")]
+    #[cfg_attr(not(feature = "device"), doc = "`Device`")]
+    /// row exists).
     ///
     /// Independent of [`fingerprint`](Self::fingerprint): fingerprint is a
     /// short-lived hijack guard recomputed on every request, whereas
@@ -87,7 +90,12 @@ pub struct SessionData {
     pub device_id: Option<DeviceId>,
     /// Whether the request this session is serving proved `device_id`: its
     /// device resolver answered
-    /// [`BoundDevice::Proven`](crate::device::BoundDevice::Proven), which the
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`BoundDevice::Proven`](crate::device::BoundDevice::Proven),"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`BoundDevice::Proven`,")]
+    /// which the
     /// library's resolver does for a request that presents the device's
     /// secret cookie token and for the device it creates on that request,
     /// and not for a device found by other means or kept from an earlier
@@ -98,7 +106,11 @@ pub struct SessionData {
     /// every row it loads (a store that keeps the value as it was handed
     /// over may return it), and sets it on every request from what the
     /// resolver reports. A lockout exemption reads the device through
-    /// [`AuthSession::proven_device`](super::extractor::AuthSession::proven_device),
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`ReadOnlySession::proven_device`](super::extractor::ReadOnlySession::proven_device),"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`ReadOnlySession::proven_device`,")]
     /// which answers only when this is `true`.
     #[serde(skip)]
     pub device_proven: bool,
@@ -115,7 +127,7 @@ pub struct SessionData {
     /// session layer's own verdict, from a proof cookie or a request proof,
     /// whether or not the request also presented the device's token. The
     /// request's own answer, never stored, like `device_proven`. What
-    /// [`AuthSession::key_bound`](super::extractor::AuthSession::key_bound)
+    /// [`ReadOnlySession::key_bound`](super::extractor::ReadOnlySession::key_bound)
     /// answers.
     #[serde(skip)]
     pub key_proven: bool,
@@ -163,14 +175,16 @@ pub struct SessionData {
     /// The layer ends a session it finds past an age cap, or gone from the
     /// registry, in three steps: it writes this claim as a compare-and-swap
     /// on the revision (which exactly one of several requests carrying the
-    /// same cookie wins), writes the audit row, and deletes the row. The
-    /// claim is the decision to end the session. A request that loads a row
+    /// same cookie wins), writes the audit row and marks the claim
+    /// [`recorded`](EndingClaim::recorded), and deletes the row. The claim
+    /// is the decision to end the session. A request that loads a row
     /// claimed less than [`ENDING_CLAIM_LEASE`] ago is refused the session
     /// and ends nothing, so one ending leaves one audit row. A request that
     /// loads an older claim, left by a request that did not finish,
-    /// finishes the ending for the reason the claim holds: a claimed
-    /// session is never served again. Only the request that made a claim
-    /// takes it back, and only when the audit row could not be written.
+    /// finishes the ending for the reason the claim holds, and writes no
+    /// audit row when the claim is marked recorded: a claimed session is
+    /// never served again. Only the request that made a claim takes it
+    /// back, and only when the audit row could not be written.
     ///
     /// A request that was already running when the claim was made, and
     /// writes the session afterwards, writes onto the claimed row and
@@ -307,7 +321,7 @@ pub enum AuthState {
         /// When the person last proved presence (from the injectable
         /// Clock): the moment the most recent factor completed, the login's
         /// or a later step-up's. Recency checks read it
-        /// (`AuthSession::authenticated_within`, a FIDO2 `max_authn_age`).
+        /// (`ReadOnlySession::authenticated_within`, a FIDO2 `max_authn_age`).
         /// The factors of the original login keep their own times in
         /// `factors_completed`.
         authn_time: Timestamp,
@@ -338,7 +352,7 @@ pub enum AuthState {
         /// authenticated state for the same reasons as `impersonator`: a
         /// handler cannot overwrite them, the custom-data cap cannot drop
         /// them, and they end with the state. Read with
-        /// `AuthSession::ldap_groups`.
+        /// `ReadOnlySession::ldap_groups`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ldap_groups: Option<Vec<String>>,
         /// What each verified factor proved, and when: the most recent
@@ -470,7 +484,7 @@ impl AuthState {
     // orchestration (RwLock, dirty flag, id rotation, fingerprint
     // binding); those concerns stay on `AuthSession` which delegates
     // here. Visibility is `pub(crate)` because external callers receive
-    // `&AuthState` (read-only) via `AuthSession::auth_state` and cannot
+    // `&AuthState` (read-only) via `ReadOnlySession::auth_state` and cannot
     // construct a `&mut AuthState`; the session is the only mutation
     // path and that's enforced at the type level.
 
@@ -696,11 +710,8 @@ impl AuthState {
     /// Record a failed factor attempt against the `Authenticating`
     /// state: increment counter, capture timestamp.
     ///
-    /// No-op on any other variant. **The session-level dirty flag is
-    /// not the caller's concern here**: we deliberately do NOT
-    /// persist on every wrong attempt because that scales DB writes
-    /// with brute-force traffic. `AuthSession::record_attempt_at`
-    /// preserves that property by not setting `modified = true`.
+    /// No-op on any other variant. It does not mark the session for a
+    /// write, so wrong guesses do not each cost a store write.
     pub(crate) fn record_attempt_at(&mut self, now: Timestamp) {
         if let AuthState::Authenticating {
             attempt_count,
@@ -739,6 +750,7 @@ mod device;
 mod impersonation;
 pub use impersonation::Impersonation;
 mod workflow;
+pub(crate) use workflow::{PendingPassword, PendingSignup};
 pub use workflow::{WorkflowKind, WorkflowState};
 mod version;
 #[cfg(any(
@@ -755,7 +767,8 @@ mod claim;
 pub use claim::{ENDING_CLAIM_LEASE, EndingClaim};
 mod custom;
 pub(crate) use custom::{
-    LOGIN_FLOW_KEY, STEP_UP_CEREMONY_KEY, cap_custom, json_byte_len, retain_across_login,
+    CHOSEN_FACTOR_KEY, LOGIN_FLOW_KEY, STEP_UP_CEREMONY_KEY, cap_custom, json_byte_len,
+    retain_across_login,
 };
 
 #[cfg(test)]

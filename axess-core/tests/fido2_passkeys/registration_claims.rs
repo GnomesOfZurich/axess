@@ -76,7 +76,7 @@ async fn a_deletion_whose_row_fails_still_releases_the_claim_and_says_so() {
     assert_eq!(stored_ids(&f).await, Vec::<CredentialID>::new());
     assert_eq!(
         released(&f),
-        vec![cred_id(AAAA).as_slice().to_vec()],
+        vec![cred_id(AAAA).to_vec()],
         "the claim of the removed passkey is given back"
     );
     assert!(
@@ -169,11 +169,14 @@ async fn a_refused_claim_with_no_holder_is_audited_as_claim_refused() {
 
 /// A claim the store refuses while the id it names is the registering
 /// user's own is refused as `credential_id_claim_refused`: the row names
-/// another holder only when another user holds the id.
+/// another holder only when another user holds the id. The store's
+/// contract answers the holder's own claim `Claimed`, so the answer is
+/// also logged at error level as a breach of it.
 #[tokio::test]
-async fn a_refused_claim_held_by_the_same_user_is_audited_as_claim_refused() {
+async fn a_claim_held_by_the_claimant_is_audited_as_claim_refused_and_logged_as_a_breach() {
     use axess_core::authn::error::AuthnError;
     use axess_core::authn::event::{AuthEventStatus, AuthEventType};
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
     let f = fixture();
     let user = test_user("u1", "alice");
     f.factors
@@ -202,6 +205,11 @@ async fn a_refused_claim_held_by_the_same_user_is_audited_as_claim_refused() {
         .filter_map(|e| e.error.map(|r| r.to_string()))
         .collect();
     assert_eq!(reasons, vec!["credential_id_claim_refused".to_owned()]);
+    assert!(
+        capture.contains_at_level(tracing::Level::ERROR, "against its contract"),
+        "{:?}",
+        capture.events()
+    );
 }
 
 /// The reason on the row of a refused claim is the holder the claim itself

@@ -36,7 +36,7 @@ fn layer(
     if !origins.is_empty() {
         config = config.require_origin(origins);
     }
-    CsrfLayer::new(config).layer(ok())
+    CsrfConfig::into_layer(config).layer(ok())
 }
 
 /// A cross-site page can open a WebSocket with the user's cookies. With an
@@ -118,7 +118,7 @@ async fn an_upgrade_without_an_allow_list_must_come_from_the_requests_own_host()
         .unwrap();
     assert_eq!(no_origin.status(), StatusCode::OK, "not a browser");
 
-    let plain_http = CsrfLayer::new(CsrfConfig::new([3u8; 32]).secure(false)).layer(ok());
+    let plain_http = CsrfConfig::into_layer(CsrfConfig::new([3u8; 32]).secure(false)).layer(ok());
     let own_http = plain_http
         .oneshot(upgrade_to("localhost:3000", Some("http://localhost:3000")))
         .await
@@ -130,7 +130,8 @@ async fn an_upgrade_without_an_allow_list_must_come_from_the_requests_own_host()
     );
 
     let opted_out =
-        CsrfLayer::new(CsrfConfig::new([3u8; 32]).websocket_origin_check(false)).layer(ok());
+        CsrfConfig::into_layer(CsrfConfig::new([3u8; 32]).websocket_origin_check(false))
+            .layer(ok());
     let res = opted_out
         .oneshot(upgrade_to(
             "app.example.com",
@@ -139,6 +140,44 @@ async fn an_upgrade_without_an_allow_list_must_come_from_the_requests_own_host()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK, "the opt-out");
+}
+
+/// An upgrade whose `Origin` is an allowed origin inside 10,000 `blob:`
+/// prefixes is refused, with an allow-list and without one, on a stack the
+/// size of a Tokio worker's.
+#[test]
+fn an_upgrade_from_an_origin_of_nested_blob_urls_is_refused() {
+    use super::tests::blob_origin::{LEVELS, nested_blob, served_on_a_small_stack};
+    let (listed, own_host) = served_on_a_small_stack(async {
+        let origin = nested_blob(LEVELS, "https://app.example.com/");
+        let listed = layer(&["https://app.example.com"])
+            .oneshot(upgrade(Some(&origin)))
+            .await
+            .unwrap()
+            .status();
+        let own_host = layer(&[]).oneshot(upgrade(Some(&origin))).await.unwrap();
+        (listed, own_host.status())
+    });
+    assert_eq!(listed, StatusCode::FORBIDDEN, "with an allow-list");
+    assert_eq!(own_host, StatusCode::FORBIDDEN, "without one");
+}
+
+/// A `wss://` entry is no origin a browser sends, so it is dropped from the
+/// allow-list, and an upgrade presenting it is refused.
+#[tokio::test]
+async fn an_upgrade_whose_origin_is_not_http_or_https_is_refused() {
+    let service = layer(&["https://app.example.com", "wss://app.example.com"]);
+    let socket_url = service
+        .clone()
+        .oneshot(upgrade(Some("wss://app.example.com")))
+        .await
+        .unwrap();
+    assert_eq!(socket_url.status(), StatusCode::FORBIDDEN);
+    let page = service
+        .oneshot(upgrade(Some("https://app.example.com")))
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK, "the page's origin");
 }
 
 /// A plain GET is never an upgrade.
@@ -172,55 +211,90 @@ fn only_a_complete_upgrade_request_counts() {
 }
 
 #[test]
-#[should_panic(expected = "requires `secure = true`")]
 fn a_host_prefix_without_secure_is_refused() {
     let config = CsrfConfig::new([3u8; 32])
         .cookie_name("__Host-csrf")
         .secure(false);
-    let _ = CsrfLayer::new(config);
+    assert_refused(&config, "requires `secure = true`");
 }
 
 #[test]
-#[should_panic(expected = "requires `secure = true`")]
 fn a_secure_prefix_without_secure_is_refused() {
     let config = CsrfConfig::new([3u8; 32])
         .cookie_name("__Secure-csrf")
         .secure(false);
-    let _ = CsrfLayer::new(config);
+    assert_refused(&config, "requires `secure = true`");
 }
 
 #[test]
-#[should_panic(expected = "requires `secure = true`")]
 fn a_host_prefix_in_another_case_without_secure_is_refused() {
     let config = CsrfConfig::new([3u8; 32])
         .cookie_name("__HOST-csrf")
         .secure(false);
-    let _ = CsrfLayer::new(config);
+    assert_refused(&config, "requires `secure = true`");
 }
 
 #[test]
-#[should_panic(expected = "requires `secure = true`")]
 fn a_secure_prefix_in_another_case_without_secure_is_refused() {
     let config = CsrfConfig::new([3u8; 32])
         .cookie_name("__secure-csrf")
         .secure(false);
-    let _ = CsrfLayer::new(config);
+    assert_refused(&config, "requires `secure = true`");
+}
+
+/// `config` is refused, with a message that holds `named`.
+fn assert_refused(config: &CsrfConfig, named: &str) {
+    match config.refused_settings() {
+        Some(crate::stack::StackError::CsrfSettings(message)) => {
+            assert!(
+                message.contains(named),
+                "{message:?} does not name {named:?}"
+            )
+        }
+        other => panic!("not refused for {named:?}: {other:?}"),
+    }
 }
 
 #[test]
 fn prefixed_names_with_secure_and_plain_names_are_accepted() {
-    let _ = CsrfLayer::new(CsrfConfig::new([3u8; 32]).cookie_name("__Host-csrf"));
-    let _ = CsrfLayer::new(CsrfConfig::new([3u8; 32]).cookie_name("__Secure-csrf"));
-    let _ = CsrfLayer::new(CsrfConfig::new([3u8; 32]).cookie_name("csrf").secure(false));
+    for config in [
+        CsrfConfig::new([3u8; 32]).cookie_name("__Host-csrf"),
+        CsrfConfig::new([3u8; 32]).cookie_name("__Secure-csrf"),
+        CsrfConfig::new([3u8; 32]).cookie_name("csrf").secure(false),
+    ] {
+        assert!(config.refused_settings().is_none());
+    }
 }
 
 #[test]
 fn a_cookie_path_that_could_inject_attributes_is_refused() {
     for bad in ["/; Domain=example.com", "app", "/a\r\nX: y", ""] {
-        let refused = std::panic::catch_unwind(|| {
-            check_cookie_rules("csrf", true, bad, cookie::SameSite::Lax)
-        });
-        assert!(refused.is_err(), "path {bad:?} was accepted");
+        let refused = guards::cookie_rules_refusal("csrf", true, bad, cookie::SameSite::Lax);
+        assert!(refused.is_some(), "path {bad:?} was accepted");
     }
-    check_cookie_rules("csrf", true, "/app", cookie::SameSite::Lax);
+    assert!(guards::cookie_rules_refusal("csrf", true, "/app", cookie::SameSite::Lax).is_none());
+}
+
+/// The request's own host is the one host its target and its `Host` header
+/// agree on: an upgrade whose two name different hosts, or that carries two
+/// `Host` values, names no host and is refused, whichever one its `Origin`
+/// matches.
+#[tokio::test]
+async fn an_upgrade_that_names_two_hosts_is_refused() {
+    let open = layer(&[]);
+    let mut disagreeing = upgrade_to("app.example.com", Some("https://app.example.com"));
+    *disagreeing.uri_mut() = "https://evil.example.net/ws".parse().unwrap();
+    let res = open.clone().oneshot(disagreeing).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "a Host that disagrees with the target's authority"
+    );
+
+    let mut two_hosts = upgrade_to("app.example.com", Some("https://app.example.com"));
+    two_hosts
+        .headers_mut()
+        .append(header::HOST, HeaderValue::from_static("evil.example.net"));
+    let res = open.oneshot(two_hosts).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "two Host values");
 }

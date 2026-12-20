@@ -56,6 +56,7 @@ fn id_token(
 /// carries [`ISSUED_ACCESS_TOKEN`] and an ID token whose `at_hash` is
 /// `hashed`'s, or none.
 async fn exchange(hashed: Option<&str>) -> Result<(), OAuthError> {
+    install_provider();
     let server = MockServer::start().await;
     let issuer = server.uri();
     let (private_der, jwk, kid) = oauth_generate_rsa_keypair();
@@ -124,4 +125,10 @@ async fn an_id_token_without_at_hash_is_not_held_to_one() {
     exchange(None)
         .await
         .expect("no at_hash: the response is read as before");
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

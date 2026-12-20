@@ -1,0 +1,125 @@
+error[E0277]: the trait bound `fn(axess::service_secret::ServiceSecretCaller) -> impl Future<Output = ()> {caller}: Handler<(axum_core::extract::private::ViaParts, axess::service_secret::ServiceSecretCaller), Stacked<Sessionless>>` is not satisfied
+  --> tests/ui/sealed_values_outside_their_levels.rs:21:66
+   |
+21 |     let _ = Router::<Stacked<Sessionless>>::new().route("/", get(caller));
+   |                                                                  ^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, axess::service_secret::ServiceSecretCaller), Stacked<Sessionless>>` is not implemented for fn item `fn(axess::service_secret::ServiceSecretCaller) -> impl Future<Output = ()> {caller}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(axess::service_secret::ServiceSecretCaller) -> impl Future<Output = ()> {caller}: Handler<(axum_core::extract::private::ViaParts, axess::service_secret::ServiceSecretCaller), Stacked<Guarded>>` is not satisfied
+  --> tests/ui/sealed_values_outside_their_levels.rs:22:62
+   |
+22 |     let _ = Router::<Stacked<Guarded>>::new().route("/", get(caller));
+   |                                                              ^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, axess::service_secret::ServiceSecretCaller), Stacked<Guarded>>` is not implemented for fn item `fn(axess::service_secret::ServiceSecretCaller) -> impl Future<Output = ()> {caller}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(axess::service_secret::ServiceSecretCaller) -> impl Future<Output = ()> {caller}: Handler<(axum_core::extract::private::ViaParts, axess::service_secret::ServiceSecretCaller), Stacked<Bearer>>` is not satisfied
+  --> tests/ui/sealed_values_outside_their_levels.rs:23:68
+   |
+23 |     let _ = Router::<Stacked<level::Bearer>>::new().route("/", get(caller));
+   |                                                                    ^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, axess::service_secret::ServiceSecretCaller), Stacked<Bearer>>` is not implemented for fn item `fn(axess::service_secret::ServiceSecretCaller) -> impl Future<Output = ()> {caller}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(axess::bearer::BearerWorkload) -> impl Future<Output = ()> {bearer}: Handler<(axum_core::extract::private::ViaParts, axess::bearer::BearerWorkload), Stacked<Sessionless>>` is not satisfied
+  --> tests/ui/sealed_values_outside_their_levels.rs:24:66
+   |
+24 |     let _ = Router::<Stacked<Sessionless>>::new().route("/", get(bearer));
+   |                                                                  ^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, axess::bearer::BearerWorkload), Stacked<Sessionless>>` is not implemented for fn item `fn(axess::bearer::BearerWorkload) -> impl Future<Output = ()> {bearer}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(axess::bearer::BearerWorkload) -> impl Future<Output = ()> {bearer}: Handler<(axum_core::extract::private::ViaParts, axess::bearer::BearerWorkload), Stacked<axess::level::ServiceSecret>>` is not satisfied
+  --> tests/ui/sealed_values_outside_their_levels.rs:25:75
+   |
+25 |     let _ = Router::<Stacked<level::ServiceSecret>>::new().route("/", get(bearer));
+   |                                                                           ^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, axess::bearer::BearerWorkload), Stacked<axess::level::ServiceSecret>>` is not implemented for fn item `fn(axess::bearer::BearerWorkload) -> impl Future<Output = ()> {bearer}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<axess::bearer::BearerWorkload>) -> impl Future<Output = ()> {maybe_bearer}: Handler<(axum_core::extract::private::ViaParts, Option<axess::bearer::BearerWorkload>), Stacked<axess::level::Workload>>` is not satisfied
+  --> tests/ui/sealed_values_outside_their_levels.rs:26:70
+   |
+26 |     let _ = Router::<Stacked<level::Workload>>::new().route("/", get(maybe_bearer));
+   |                                                                      ^^^^^^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, Option<axess::bearer::BearerWorkload>), Stacked<axess::level::Workload>>` is not implemented for fn item `fn(Option<axess::bearer::BearerWorkload>) -> impl Future<Output = ()> {maybe_bearer}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(AuthHumanPrincipal) -> impl Future<Output = ()> {person}: Handler<(axum_core::extract::private::ViaParts, AuthHumanPrincipal), Stacked<axess::level::Workload>>` is not satisfied
+  --> tests/ui/sealed_values_outside_their_levels.rs:27:70
+   |
+27 |     let _ = Router::<Stacked<level::Workload>>::new().route("/", get(person));
+   |                                                                      ^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, AuthHumanPrincipal), Stacked<axess::level::Workload>>` is not implemented for fn item `fn(AuthHumanPrincipal) -> impl Future<Output = ()> {person}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -34,6 +34,7 @@ async fn discovered(
     idp: &MockServer,
     policy: EgressPolicy,
 ) -> OAuthProviderBuilder {
+    install_provider();
     OAuthProviderConfig::discover_screened(
         "idp",
         &idp.uri(),
@@ -129,4 +130,10 @@ async fn a_name_passes_and_an_unscreened_provider_takes_a_reserved_address() {
                 .unwrap_or_else(|e| panic!("{what} {url}: unscreened takes it: {e}"));
         }
     }
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

@@ -156,6 +156,9 @@ case_ "a feature with no row is refused" 1 \
 case_ "a feature named only in the prose of the section has no row" 1 \
   'axess-core: src/lib.rs: the feature `sqlite-unbundled` of the crate has no row in the feature table' -- "${ALL[@]}" \
   axess-core/src/lib.rs "$(lib_rs '| `authz` | Policies. |' '| `sqlite` | A store. |' '' 'Internal features: `sqlite-unbundled`.')"
+case_ "a feature named in two rows is refused" 1 \
+  'axess-core: src/lib.rs: the feature table names `sqlite` in more than one row' -- "${ALL[@]}" \
+  axess-core/src/lib.rs "$(lib_rs '| `authz` | Policies. |' '| `sqlite` | A store. |' '| `sqlite` / `sqlite-unbundled` | The stores. |')"
 case_ "a row that does not start with a feature in backticks is refused" 1 \
   'axess-core: src/lib.rs: a row of the feature table does not start with feature names in backticks' -- "${ALL[@]}" \
   axess-core/src/lib.rs "$(lib_rs '| `authz` | Policies. |' '| sqlite and `sqlite-unbundled` | The stores. |')"
@@ -179,6 +182,69 @@ case_ "a heading inside a fenced block does not end the section" 1 \
 //! | `authz` | Policies. |
 //! | `sqlite` / `sqlite-unbundled` | The stores. |
 //! | `full` | Everything. |
+pub fn f() {}'
+case_ "a row written as a cfg_attr pair is read once in each build" 0 \
+  "1 documented feature table(s) name exactly the features of their crates" -- "${ALL[@]}" \
+  axess-core/src/lib.rs '//! # Feature flags
+//!
+//! | Feature | What it enables |
+//! |---------|-----------------|
+#![cfg_attr(feature = "authz", doc = "| `authz` | Policies: [`Policy`]. |")]
+#![cfg_attr(
+    not(feature = "authz"),
+    doc = "| `authz` | Policies: `Policy`. |"
+)]
+//! | `sqlite` / `sqlite-unbundled` | The stores. |
+pub fn f() {}'
+case_ "the row of a cfg_attr pair for the feature off is held to the crate" 1 \
+  'axess-core: src/lib.rs: the feature table names `full`, which is not a feature of the crate' -- "${ALL[@]}" \
+  axess-core/src/lib.rs '//! # Feature flags
+//!
+//! | Feature | What it enables |
+//! |---------|-----------------|
+#![cfg_attr(feature = "authz", doc = "| `authz` | Policies. |")]
+#![cfg_attr(not(feature = "authz"), doc = "| `full` | Policies. |")]
+//! | `sqlite` / `sqlite-unbundled` | The stores. |
+pub fn f() {}'
+case_ "the row of a cfg_attr pair that docs.rs shows is held to the crate" 1 \
+  'axess-core: src/lib.rs: the feature table names `full`, which is not a feature of the crate' -- "${ALL[@]}" \
+  axess-core/src/lib.rs '//! # Feature flags
+//!
+//! | Feature | What it enables |
+//! |---------|-----------------|
+#![cfg_attr(feature = "authz", doc = "| `full` | Policies: [`Policy`]. |")]
+#![cfg_attr(not(feature = "authz"), doc = "| `authz` | Policies: `Policy`. |")]
+//! | `sqlite` / `sqlite-unbundled` | The stores. |
+pub fn f() {}'
+case_ "a cfg_attr pair whose two rows name different features is refused" 1 \
+  'axess-core: src/lib.rs: the feature `authz` of the crate has no row in the feature table, in the build docs.rs makes' -- "${ALL[@]}" \
+  axess-core/src/lib.rs '//! # Feature flags
+//!
+//! | Feature | What it enables |
+//! |---------|-----------------|
+#![cfg_attr(feature = "authz", doc = "| `sqlite` | Policies: [`Policy`]. |")]
+#![cfg_attr(not(feature = "authz"), doc = "| `authz` | Policies: `Policy`. |")]
+//! | `sqlite` / `sqlite-unbundled` | The stores. |
+pub fn f() {}'
+case_ "the row of a cfg_attr pair for a feature docs.rs leaves out is held with every feature on" 1 \
+  'axess-core: src/lib.rs: the feature table names `full`, which is not a feature of the crate, in the build with every feature on' -- "${ALL[@]}" \
+  axess-core/src/lib.rs '//! # Feature flags
+//!
+//! | Feature | What it enables |
+//! |---------|-----------------|
+//! | `authz` | Policies. |
+//! | `sqlite` | A store. |
+#![cfg_attr(feature = "sqlite-unbundled", doc = "| `full` | The same: [`Linked`]. |")]
+#![cfg_attr(not(feature = "sqlite-unbundled"), doc = "| `sqlite-unbundled` | The same: `Linked`. |")]
+pub fn f() {}'
+case_ "a doc attribute whose condition the check cannot read is refused" 1 \
+  'axess-core: src/lib.rs: a doc attribute is compiled on a condition the check cannot read: docsrs' -- "${ALL[@]}" \
+  axess-core/src/lib.rs '//! # Feature flags
+//!
+//! | Feature | What it enables |
+//! |---------|-----------------|
+#![cfg_attr(docsrs, doc = "| `authz` | Policies. |")]
+//! | `sqlite` / `sqlite-unbundled` | The stores. |
 pub fn f() {}'
 
 # A document is put together from parts, each in single quotes: a backtick

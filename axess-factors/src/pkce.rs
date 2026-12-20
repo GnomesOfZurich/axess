@@ -1,4 +1,5 @@
-//! PKCE utilities exposed for application-side validation.
+//! The PKCE (RFC 7636) `code_verifier` predicate, exposed for
+//! application-side validation.
 //!
 //! The library validates `code_verifier`s internally before sending
 //! them to the authorization server (see

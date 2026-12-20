@@ -1,0 +1,11 @@
+error[E0599]: no variant, associated function, or constant named `Unknown` found for enum `axess::client_address::Source` in the current scope
+ --> tests/ui/the_live_source_has_no_unknown.rs:7:21
+  |
+7 |     let _ = Source::Unknown;
+  |                     ^^^^^^^ variant, associated function, or constant not found in `axess::client_address::Source`
+
+error[E0599]: no method named `client_ip` found for struct `TrustedProxies` in the current scope
+ --> tests/ui/the_live_source_has_no_unknown.rs:8:39
+  |
+8 |     let _ = TrustedProxies::default().client_ip(&axum::http::HeaderMap::new(), None);
+  |                                       ^^^^^^^^^ method not found in `TrustedProxies`

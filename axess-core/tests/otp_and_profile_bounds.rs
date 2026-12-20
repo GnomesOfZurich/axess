@@ -11,6 +11,7 @@ use hotp_code::generate_hotp_code;
 
 use axess_core::Clock as _;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{
     FactorConfig, FactorCredential, FactorKind, HotpConfig, ZeroizedString,
 };
@@ -63,7 +64,7 @@ fn hotp_rig(hotp: HotpConfig) -> Rig {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Rig {
         svc,
         factors,
@@ -172,7 +173,7 @@ async fn an_hotp_look_ahead_past_its_bound_verifies_nothing() {
 async fn the_strict_profiles_argon2_cost_is_the_cost_the_service_hashes_under() {
     let clock = common::test_clock();
     use axess_core::profile::SecurityProfile;
-    use axess_factors::password::recording::take_runs;
+    use axess_factors::password::recording;
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
         .with_tenant(test_tenant())
@@ -190,8 +191,8 @@ async fn the_strict_profiles_argon2_cost_is_the_cost_the_service_hashes_under() 
         .values()
         .authn_service_builder(builder)
         .build()
-        .with_audit_context(AuditContext::default());
-    take_runs();
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let recording = recording::start();
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
     let outcome = svc
@@ -208,7 +209,7 @@ async fn the_strict_profiles_argon2_cost_is_the_cost_the_service_hashes_under() 
     let strict = SecurityProfile::Strict.values().argon2_cost;
     let strict = (strict.m_cost_kib(), strict.t_cost(), strict.p_cost());
     assert!(
-        take_runs().contains(&strict),
+        recording.take().contains(&strict),
         "no hash ran at the strict cost {strict:?}"
     );
 }

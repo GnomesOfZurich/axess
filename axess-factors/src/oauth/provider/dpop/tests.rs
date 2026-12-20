@@ -3,20 +3,48 @@
 
 use super::*;
 
-/// DPoP counts as advertised only when the list names the algorithm the
-/// proofs are signed with; an absent member, an empty list and a list of
-/// other algorithms leave it off.
+/// DPoP counts as advertised only when the list names an algorithm the
+/// proofs can be signed with, and the set holds those it names; an absent
+/// member, an empty list and a list of other algorithms leave it off.
 #[test]
-fn dpop_is_advertised_only_with_the_proofs_algorithm() {
+fn dpop_is_advertised_only_with_the_proofs_algorithms() {
+    use DpopAlgorithm::{Es256, Es384};
     let doc = |v: serde_json::Value| serde_json::json!({ "dpop_signing_alg_values_supported": v });
-    assert!(advertised_in(&doc(serde_json::json!(["ES256"]))));
-    assert!(advertised_in(&doc(serde_json::json!(["PS256", "ES256"]))));
-    assert!(!advertised_in(&serde_json::json!({})));
-    assert!(!advertised_in(&doc(serde_json::json!([]))));
-    assert!(!advertised_in(&doc(serde_json::json!([
-        "PS256", "EdDSA", "es256"
-    ]))));
-    assert!(!advertised_in(&doc(serde_json::json!("ES256"))));
+    let es256 = Some(DpopAlgorithms::only(Es256));
+    let es384 = Some(DpopAlgorithms::only(Es384));
+    let both = Some(DpopAlgorithms::only(Es256).with(Es384));
+    assert_eq!(advertised_in(&doc(serde_json::json!(["ES256"]))), es256);
+    assert_eq!(
+        advertised_in(&doc(serde_json::json!(["PS256", "ES256"]))),
+        es256
+    );
+    assert_eq!(advertised_in(&doc(serde_json::json!(["ES384"]))), es384);
+    assert_eq!(
+        advertised_in(&doc(serde_json::json!(["ES384", "PS256", "ES256"]))),
+        both
+    );
+    assert_eq!(advertised_in(&serde_json::json!({})), None);
+    assert_eq!(advertised_in(&doc(serde_json::json!([]))), None);
+    assert_eq!(
+        advertised_in(&doc(serde_json::json!([
+            "PS256", "EdDSA", "es256", "ES512"
+        ]))),
+        None
+    );
+    assert_eq!(advertised_in(&doc(serde_json::json!("ES256"))), None);
+}
+
+/// Outside the profile the client signs `ES384` wherever it is advertised,
+/// `ES256` where only that is.
+#[test]
+fn the_client_signs_the_stronger_advertised_algorithm() {
+    use DpopAlgorithm::{Es256, Es384};
+    assert_eq!(client_algorithm(DpopAlgorithms::only(Es384)), Es384);
+    assert_eq!(
+        client_algorithm(DpopAlgorithms::only(Es256).with(Es384)),
+        Es384
+    );
+    assert_eq!(client_algorithm(DpopAlgorithms::only(Es256)), Es256);
 }
 
 const IAT: i64 = 1_767_225_600;
@@ -203,6 +231,7 @@ fn a_generated_proof_verifies_and_reports_the_keys_thumbprint() {
             access_token: Some("tok"),
             max_iat_skew: std::time::Duration::from_secs(60),
             jti_cache: &MemoryJtiCache::new(),
+            algorithms: crate::oauth::DpopAlgorithms::default(),
         },
         now,
     )
@@ -259,6 +288,7 @@ fn verifies(proof: &str) {
             access_token: Some("tok"),
             max_iat_skew: std::time::Duration::from_secs(60),
             jti_cache: &MemoryJtiCache::new(),
+            algorithms: crate::oauth::DpopAlgorithms::default(),
         },
         axess_clock::Timestamp::from_unix_seconds(IAT).unwrap(),
     )

@@ -16,7 +16,6 @@ fn workspace_crates_have_same_version() {
         "axess/Cargo.toml",
         "axess-core/Cargo.toml",
         "axess-factors/Cargo.toml",
-        "axess-macros/Cargo.toml",
         "examples/sqlite/Cargo.toml",
         "examples/oauth/Cargo.toml",
         "examples/authz/Cargo.toml",

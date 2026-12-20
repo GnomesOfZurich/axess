@@ -1,0 +1,396 @@
+error[E0308]: mismatched types
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:68:69
+   |
+68 |     let _: Router<Stacked<Guarded>> = Router::new().route("/login", post(login));
+   |                                                     -----           ^^^^^^^^^^^ expected `MethodRouter<Stacked<Guarded>>`, found `MethodRouter<LoginCtx<_, _, _>>`
+   |                                                     |
+   |                                                     arguments to this method are incorrect
+   |
+   = note: expected struct `MethodRouter<Stacked<Guarded>>`
+              found struct `MethodRouter<axess_core::middleware::ratelimit::login::LoginCtx<_, _, _>>`
+note: method defined here
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   |     pub fn route(self, path: &str, method_router: MethodRouter<S>) -> Self {
+   |            ^^^^^
+
+error[E0277]: `GateFn<fn(LimitedLogin<Json<LoginForm>>, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {in_gate}, ()>` is not a gate of the level and edge it is attached at
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:71:15
+   |
+71 |         .gate(gate_fn(in_gate));
+   |          ---- ^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = help: the trait `IntoGate<_, _, _>` is not implemented for `GateFn<fn(LimitedLogin<Json<LoginForm>>, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {in_gate}, ()>`
+   = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
+   = help: `GateFn<F, T>` implements trait `IntoGate<L, E, M>`:
+             IntoGate<L, E, (T1, T2)>
+             IntoGate<L, E, (T1, T2, T3)>
+             IntoGate<L, E, (T1, T2, T3, T4)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16)>
+             IntoGate<L, E, (T1,)>
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+error[E0599]: the method `limit_logins` exists for fn item `fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}`, but its trait bounds were not satisfied
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:73:50
+   |
+73 |         Router::new().route("/login", post(plain.limit_logins(per_login(&clock))));
+   |                                                  ^^^^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}: FnOnce<(LimitedLogin<_>,)>`
+           which is required by `fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}: LoginHandlers<(axum_core::extract::private::ViaRequest, LimitedLogin<_>), _, _, _>`
+           `fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}: Fn<(LimitedLogin<_>,)>`
+           which is required by `&fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}: LoginHandlers<(axum_core::extract::private::ViaRequest, LimitedLogin<_>), _, _, _>`
+           `fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}: FnOnce<(LimitedLogin<_>,)>`
+           which is required by `&fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}: LoginHandlers<(axum_core::extract::private::ViaRequest, LimitedLogin<_>), _, _, _>`
+           `&mut fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}: Handler<_, axess_core::middleware::ratelimit::login::LoginCtx<_, _, _>>`
+           which is required by `&mut fn(Json<LoginForm>) -> impl Future<Output = &'static str> {plain}: LoginHandlers<_, _, _, _>`
+
+error[E0599]: the method `limit_logins` exists for fn item `fn(std::option::Option<LimitedLogin<Json<LoginForm>>>) -> impl Future<Output = &'static str> {optional}`, but its trait bounds were not satisfied
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:75:53
+   |
+75 |         Router::new().route("/login", post(optional.limit_logins(per_login(&clock))));
+   |                                                     ^^^^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `fn(std::option::Option<LimitedLogin<Json<LoginForm>>>) -> impl Future<Output = &'static str> {optional}: Handler<_, axess_core::middleware::ratelimit::login::LoginCtx<_, _, _>>`
+           which is required by `fn(std::option::Option<LimitedLogin<Json<LoginForm>>>) -> impl Future<Output = &'static str> {optional}: LoginHandlers<_, _, _, _>`
+           `&fn(std::option::Option<LimitedLogin<Json<LoginForm>>>) -> impl Future<Output = &'static str> {optional}: Handler<_, axess_core::middleware::ratelimit::login::LoginCtx<_, _, _>>`
+           which is required by `&fn(std::option::Option<LimitedLogin<Json<LoginForm>>>) -> impl Future<Output = &'static str> {optional}: LoginHandlers<_, _, _, _>`
+           `&mut fn(std::option::Option<LimitedLogin<Json<LoginForm>>>) -> impl Future<Output = &'static str> {optional}: Handler<_, axess_core::middleware::ratelimit::login::LoginCtx<_, _, _>>`
+           which is required by `&mut fn(std::option::Option<LimitedLogin<Json<LoginForm>>>) -> impl Future<Output = &'static str> {optional}: LoginHandlers<_, _, _, _>`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+
+error[E0599]: the method `limit_logins` exists for fn item `fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}`, but its trait bounds were not satisfied
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:77:51
+   |
+77 |         Router::new().route("/login", post(result.limit_logins(per_login(&clock))));
+   |                                                   ^^^^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}: FnOnce<(LimitedLogin<_>,)>`
+           which is required by `fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}: LoginHandlers<(axum_core::extract::private::ViaRequest, LimitedLogin<_>), _, _, _>`
+           `fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}: Fn<(LimitedLogin<_>,)>`
+           which is required by `&fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}: LoginHandlers<(axum_core::extract::private::ViaRequest, LimitedLogin<_>), _, _, _>`
+           `fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}: FnOnce<(LimitedLogin<_>,)>`
+           which is required by `&fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}: LoginHandlers<(axum_core::extract::private::ViaRequest, LimitedLogin<_>), _, _, _>`
+           `&mut fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}: Handler<_, axess_core::middleware::ratelimit::login::LoginCtx<_, _, _>>`
+           which is required by `&mut fn(Result<LimitedLogin<Json<LoginForm>>, LimitedLoginRejection<JsonRejection>>) -> impl Future<Output = &'static str> {result}: LoginHandlers<_, _, _, _>`
+
+error[E0599]: the method `gate` exists for fn item `fn(LimitedLogin<Json<LoginForm>>) -> impl Future<Output = &'static str> {login}`, but its trait bounds were not satisfied
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:79:37
+   |
+79 |         .route("/login", post(login.gate(gate_fn(pass)).limit_logins(per_login(&clock))));
+   |                                     ^^^^ method cannot be called due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `fn(LimitedLogin<Json<LoginForm>>) -> impl Future<Output = &'static str> {login}: Handler<_, Stacked<_, _, _>>`
+           which is required by `fn(LimitedLogin<Json<LoginForm>>) -> impl Future<Output = &'static str> {login}: HandlerGates<_, _, _, _>`
+           `&fn(LimitedLogin<Json<LoginForm>>) -> impl Future<Output = &'static str> {login}: Handler<_, Stacked<_, _, _>>`
+           which is required by `&fn(LimitedLogin<Json<LoginForm>>) -> impl Future<Output = &'static str> {login}: HandlerGates<_, _, _, _>`
+           `&mut fn(LimitedLogin<Json<LoginForm>>) -> impl Future<Output = &'static str> {login}: Handler<_, Stacked<_, _, _>>`
+           which is required by `&mut fn(LimitedLogin<Json<LoginForm>>) -> impl Future<Output = &'static str> {login}: HandlerGates<_, _, _, _>`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+
+error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge it is attached at
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:80:95
+   |
+80 |     let _: Router<Stacked<Guarded>> = Router::new().route("/", get(|| async { "page" })).gate(per_login(&clock));
+   |                                                                                          ---- ^^^^^^^^^^^^^^^^^ the trait `IntoGate<_, _, _>` is not implemented for `RateLimiter<LoginIdentifier>`
+   |                                                                                          |
+   |                                                                                          required by a bound introduced by this call
+   |
+   = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
+   = help: the following other types implement trait `IntoGate<L, E, M>`:
+             RateLimiter<WorkloadPrincipal>
+             RateLimiter<axess::limit_key::BearerWorkload>
+             RateLimiter<axess::limit_key::ClientAddress>
+             RateLimiter<axess::limit_key::Custom<L>>
+             RateLimiter<axess::limit_key::Header>
+             RateLimiter<axess::limit_key::Peer>
+             RateLimiter<axess::limit_key::ServiceSecretCaller>
+             RateLimiter<axess::limit_key::Tenant>
+             RateLimiter<axess::limit_key::User>
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole router
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:80:95
+   |
+80 |     let _: Router<Stacked<Guarded>> = Router::new().route("/", get(|| async { "page" })).gate(per_login(&clock));
+   |                                                                                          ---- ^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `RateLimiter<LoginIdentifier>`
+   |                                                                                          |
+   |                                                                                          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+   = help: the following other types implement trait `RouterWide`:
+             RateLimiter<WorkloadPrincipal>
+             RateLimiter<axess::limit_key::BearerWorkload>
+             RateLimiter<axess::limit_key::ClientAddress>
+             RateLimiter<axess::limit_key::Custom<L>>
+             RateLimiter<axess::limit_key::Header>
+             RateLimiter<axess::limit_key::Peer>
+             RateLimiter<axess::limit_key::ServiceSecretCaller>
+             RateLimiter<axess::limit_key::Tenant>
+             RateLimiter<axess::limit_key::User>
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |                                ^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge it is attached at
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:82:64
+   |
+82 |         Router::new().route("/", get(|| async { "page" }).gate(per_login(&clock)));
+   |                                                           ---- ^^^^^^^^^^^^^^^^^ the trait `IntoGate<_, _, _>` is not implemented for `RateLimiter<LoginIdentifier>`
+   |                                                           |
+   |                                                           required by a bound introduced by this call
+   |
+   = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
+   = help: the following other types implement trait `IntoGate<L, E, M>`:
+             RateLimiter<WorkloadPrincipal>
+             RateLimiter<axess::limit_key::BearerWorkload>
+             RateLimiter<axess::limit_key::ClientAddress>
+             RateLimiter<axess::limit_key::Custom<L>>
+             RateLimiter<axess::limit_key::Header>
+             RateLimiter<axess::limit_key::Peer>
+             RateLimiter<axess::limit_key::ServiceSecretCaller>
+             RateLimiter<axess::limit_key::Tenant>
+             RateLimiter<axess::limit_key::User>
+note: required by a bound in `axess::MethodGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait MethodGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `MethodGates::gate`
+
+error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole router
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:82:64
+   |
+82 |         Router::new().route("/", get(|| async { "page" }).gate(per_login(&clock)));
+   |                                                           ---- ^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `RateLimiter<LoginIdentifier>`
+   |                                                           |
+   |                                                           required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+   = help: the following other types implement trait `RouterWide`:
+             RateLimiter<WorkloadPrincipal>
+             RateLimiter<axess::limit_key::BearerWorkload>
+             RateLimiter<axess::limit_key::ClientAddress>
+             RateLimiter<axess::limit_key::Custom<L>>
+             RateLimiter<axess::limit_key::Header>
+             RateLimiter<axess::limit_key::Peer>
+             RateLimiter<axess::limit_key::ServiceSecretCaller>
+             RateLimiter<axess::limit_key::Tenant>
+             RateLimiter<axess::limit_key::User>
+note: required by a bound in `axess::MethodGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait MethodGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |                                ^^^^^^^^^^ required by this bound in `MethodGates::gate`
+
+error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge it is attached at
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:84:72
+   |
+84 |         Router::new().route("/", get(|| async { "page" })).gate_routes(per_login(&clock));
+   |                                                            ----------- ^^^^^^^^^^^^^^^^^ the trait `IntoGate<_, _, _>` is not implemented for `RateLimiter<LoginIdentifier>`
+   |                                                            |
+   |                                                            required by a bound introduced by this call
+   |
+   = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
+   = help: the following other types implement trait `IntoGate<L, E, M>`:
+             RateLimiter<WorkloadPrincipal>
+             RateLimiter<axess::limit_key::BearerWorkload>
+             RateLimiter<axess::limit_key::ClientAddress>
+             RateLimiter<axess::limit_key::Custom<L>>
+             RateLimiter<axess::limit_key::Header>
+             RateLimiter<axess::limit_key::Peer>
+             RateLimiter<axess::limit_key::ServiceSecretCaller>
+             RateLimiter<axess::limit_key::Tenant>
+             RateLimiter<axess::limit_key::User>
+note: required by a bound in `axess::RouterGates::gate_routes`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate_routes<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate_routes`
+
+error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole router
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:84:72
+   |
+84 |         Router::new().route("/", get(|| async { "page" })).gate_routes(per_login(&clock));
+   |                                                            ----------- ^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `RateLimiter<LoginIdentifier>`
+   |                                                            |
+   |                                                            required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+   = help: the following other types implement trait `RouterWide`:
+             RateLimiter<WorkloadPrincipal>
+             RateLimiter<axess::limit_key::BearerWorkload>
+             RateLimiter<axess::limit_key::ClientAddress>
+             RateLimiter<axess::limit_key::Custom<L>>
+             RateLimiter<axess::limit_key::Header>
+             RateLimiter<axess::limit_key::Peer>
+             RateLimiter<axess::limit_key::ServiceSecretCaller>
+             RateLimiter<axess::limit_key::Tenant>
+             RateLimiter<axess::limit_key::User>
+note: required by a bound in `axess::RouterGates::gate_routes`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate_routes<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |                                ^^^^^^^^^^ required by this bound in `RouterGates::gate_routes`
+
+warning: unreachable call
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:87:10
+   |
+87 |         .csrf(unimplemented!())
+   |          ^^^^ ---------------- any code following this expression is unreachable
+   |          |
+   |          unreachable call
+   |
+   = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge it is attached at
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:88:15
+   |
+88 |         .gate(per_login(&clock));
+   |          ---- ^^^^^^^^^^^^^^^^^ the trait `IntoGate<BeforeCsrf, Edge, _>` is not implemented for `RateLimiter<LoginIdentifier>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
+   = help: the following other types implement trait `IntoGate<L, E, M>`:
+             RateLimiter<WorkloadPrincipal>
+             RateLimiter<axess::limit_key::BearerWorkload>
+             RateLimiter<axess::limit_key::ClientAddress>
+             RateLimiter<axess::limit_key::Custom<L>>
+             RateLimiter<axess::limit_key::Header>
+             RateLimiter<axess::limit_key::Peer>
+             RateLimiter<axess::limit_key::ServiceSecretCaller>
+             RateLimiter<axess::limit_key::Tenant>
+             RateLimiter<axess::limit_key::User>
+note: required by a bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   | impl<A, E, K> GuardedAssembly<A, E, CsrfApplied, K>
+...
+   |     pub fn gate<G, M>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<BeforeCsrf, E, M> + RouterWide,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
+
+error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole router
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:88:15
+   |
+88 |         .gate(per_login(&clock));
+   |          ---- ^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `RateLimiter<LoginIdentifier>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+   = help: the following other types implement trait `RouterWide`:
+             RateLimiter<WorkloadPrincipal>
+             RateLimiter<axess::limit_key::BearerWorkload>
+             RateLimiter<axess::limit_key::ClientAddress>
+             RateLimiter<axess::limit_key::Custom<L>>
+             RateLimiter<axess::limit_key::Header>
+             RateLimiter<axess::limit_key::Peer>
+             RateLimiter<axess::limit_key::ServiceSecretCaller>
+             RateLimiter<axess::limit_key::Tenant>
+             RateLimiter<axess::limit_key::User>
+note: required by a bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   | impl<A, E, K> GuardedAssembly<A, E, CsrfApplied, K>
+...
+   |     pub fn gate<G, M>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<BeforeCsrf, E, M> + RouterWide,
+   |                                         ^^^^^^^^^^ required by this bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
+
+error[E0277]: `LoginIdentifier` is not a key a limiter may have inside a session gate
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:89:44
+   |
+89 |     let _ = AuthGate::authenticated().then(per_login(&clock));
+   |                                       ---- ^^^^^^^^^^^^^^^^^ the trait `InsideGate` is not implemented for `LoginIdentifier`
+   |                                       |
+   |                                       required by a bound introduced by this call
+   |
+   = note: `then` takes a limiter keyed on the client address, the peer, the user, the tenant, a header, or a custom key of a level inside the session; a login limit attaches with `limit_logins`
+   = help: the following other types implement trait `InsideGate`:
+             axess::limit_key::ClientAddress
+             axess::limit_key::Custom<L>
+             axess::limit_key::Header
+             axess::limit_key::Peer
+             axess::limit_key::Tenant
+             axess::limit_key::User
+note: required by a bound in `AuthGate::<PATH>::then`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<const PATH: bool> AuthGate<PATH, gate_kind::Authenticating> {
+...
+   |     pub fn then<Key: crate::middleware::ratelimit::limit_key::InsideGate>(
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `AuthGate::<PATH>::then`
+
+error[E0308]: mismatched types
+  --> tests/ui/login_limit_attaches_to_a_login_handler.rs:90:51
+   |
+90 |     let _: Router = Router::new().route("/login", post(login.limit_logins(per_login(&clock))));
+   |                                   -----           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `MethodRouter`, found `MethodRouter<Stacked<_, _, _>>`
+   |                                   |
+   |                                   arguments to this method are incorrect
+   |
+   = note: expected struct `MethodRouter<()>`
+              found struct `MethodRouter<Stacked<_, _, _>>`
+note: method defined here
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   |     pub fn route(self, path: &str, method_router: MethodRouter<S>) -> Self {
+   |            ^^^^^

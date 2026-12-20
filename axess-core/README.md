@@ -6,21 +6,26 @@
 
 [crates.io](https://crates.io/crates/axess-core) · [docs.rs](https://docs.rs/axess-core) · [Book](https://gnomesofzurich.github.io/axess/) · [GitHub](https://github.com/GnomesOfZurich/axess)
 
-Core implementation for the [Axess](https://github.com/GnomesOfZurich/axess authentication and authorization library: session state machine, multi-factor authentication engine, Cedar Policy evaluation, and pluggable storage backends.
+Core of the [Axess](https://github.com/GnomesOfZurich/axess) authentication and authorization library: the session state machine, the multi-factor engine, Cedar Policy evaluation and the storage backends.
 
-**Most applications should depend on the [`axess`](https://crates.io/crates/axess)
-facade crate instead.** Use `axess-core` directly only if you're building a custom integration that needs internals the facade doesn't re-export.
+**Depend on the [`axess`](https://crates.io/crates/axess) facade instead**, unless you need an item it does not re-export.
 
 ## Module layout
 
 | Module | Contents |
 |---|---|
-| `authn/` | `IdentityStore` / `FactorStore`, `AuthnService`, factor pipeline, OAuth/OIDC, JWT, device identity, audit, federation resolvers |
+| `authn/` | `IdentityStore` / `FactorStore`, `AuthnService`, the factor pipeline, OAuth/OIDC login, audit |
+| `federation/` | LDAP and OAuth providers, per-tenant OAuth providers, back- and front-channel logout, the `sid` map and store |
+| `device/`, `device_key/` | Device identity and its stores; device keys (`device-keys`) |
+| `delegated/` | On-behalf-of access (`delegated-*`) |
+| `local_idp/` | The in-process IdP (`local-idp`) |
 | `authz/` | Cedar Policy evaluation, `AuthzStore`, `PolicyStore`, entity caches |
-| `session/` | `SessionLayer`, `AuthSession`, `SessionStore`, `SessionRegistry`, binding, crypto, refresh tokens, storage backends |
-| `middleware/` | `RateLimitLayer`, `RequestIdLayer`, `TraceContextLayer`, CSRF |
+| `session/` | `Sessions`, `SigningKey`, `AuthSession`, `ReadOnlySession`, `SessionStore`, `SessionRegistry`, binding, crypto, refresh tokens, storage backends |
+| `stack/` | `AuthStack`, `Edge`, `Stacked`, the levels, the session assemblies (`GuardedAssembly`, `SessionOnlyAssembly`), `gate_fn` and the gate traits |
+| `client_address/` | `ClientAddress`, `TrustedProxies`: the client address the edge resolves |
+| `middleware/` | `RateLimiter` and the login limit, `RequestIdConfig` and `AssignedRequestId`, `TraceContextConfig` and `Traceparent`, CSRF |
 | `principal/` | `Principal { Human, Workload }`, `PrincipalResolver`, Cedar entity bridge |
-| `store/` | Shared key/value-with-TTL store abstraction (`Store<K, V>`); per-backend value codecs live with each store impl |
+| `store/` | The key/value store with TTL (`Store<K, V>`); each backend holds its own value codec |
 | `workload/` | Inbound workload-identity hub, outbound mTLS / OAuth clients, SPIRE Workload API client (`spire`) |
 | `health/`, `metrics/` | `HealthCheck`, `CompositeHealthCheck`, `MetricSinks` and the metric traits |
 | `testing/` | `MockIdentityStore`, `MockFactorStore`, `MockClock`, `MockRng`, `LocalIdpFixture` (gated by `testing` feature) |
@@ -28,7 +33,7 @@ facade crate instead.** Use `axess-core` directly only if you're building a cust
 ## Usage
 
 ```rust,no_run
-use axess_core::{AuthnService, SessionLayer, InMemoryBackend};
+use axess_core::{AuthnService, SigningKey};
 use axess_core::backends::sqlite::SessionStore as SqliteSessionStore;
 use axess_core::session::SessionCrypto;
 use std::{sync::Arc, time::Duration};
@@ -45,24 +50,22 @@ let authn = Arc::new(
         .build(),
 );
 
-let signing_key: [u8; 32] = load_signing_key();
-// One registry for the layer and the service: the layer ends a revoked
-// session on every route, the service records each login in it. The
-// service's sink records each session the layer ends by itself.
-let session_layer = SessionLayer::new(
-    store,
-    signing_key,
-    session_registry_handle,
-    authn.session_end_audit(),
-)
-.with_ttl(Duration::from_secs(86400));
+// A wrong length or a constant key is refused.
+let signing_key = SigningKey::try_from(load_signing_key().as_slice())?;
+// Built from the service: the sessions end a session its registry revoked,
+// on every route, and its sink records each session they end by themselves.
+// A session assembly of the stack applies them (`stack.guarded(routes)
+// .csrf(csrf).sessions(sessions, SessionPrincipals::session())?`).
+let sessions = authn
+    .sessions(store, signing_key)?
+    .with_ttl(Duration::from_secs(86400));
 ```
 
-See the [workspace README](https://github.com/GnomesOfZurich/axess#readme) for the full integration walkthrough.
+The [workspace README](https://github.com/GnomesOfZurich/axess#readme) has the full integration.
 
 ## Feature flags
 
-`axess-core` exposes a fine-grained feature set so adopters opt into only what they need. See [`Cargo.toml`](Cargo.toml) for the authoritative list, or the [workspace README feature-flags table](https://github.com/GnomesOfZurich/axess#feature-flags) for the curated set of facade-relevant flags.
+The crate documentation on docs.rs has a row for every feature; [`Cargo.toml`](Cargo.toml) defines them. The facade's features are in the [workspace README](https://github.com/GnomesOfZurich/axess#feature-flags).
 
 ## Licence
 

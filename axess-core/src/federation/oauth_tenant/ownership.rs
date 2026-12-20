@@ -21,10 +21,12 @@
 //! - [`OperatorAttestation`]: an operator with the right to change providers
 //!   attests that the tenant owns the client, through
 //!   [`RequestAuthnService::attest_tenant_oauth_client_as`](crate::authn::service::RequestAuthnService::attest_tenant_oauth_client_as),
-//!   which writes an audit row naming the operator, the tenant, the pair and
-//!   the write it is for ([`OwnershipPurpose`]) and returns the
-//!   [`OwnershipAttestation`] that write carries. The only route for a
-//!   public client, which has no credential to prove with. The operator is
+//!   which writes an audit row naming the operator, the tenant, the pair,
+//!   the redirect URL and the write it is for ([`OwnershipPurpose`]) and
+//!   returns the [`OwnershipAttestation`] that write carries. It covers the
+//!   record's redirect URL and credential as well as its names, and holds
+//!   for fifteen minutes. The only route for a public client, which has no
+//!   credential to prove with. The operator is
 //!   a deployment operator who checks ownership out of band (with the
 //!   identity provider's administrator, in its console): a user the
 //!   identity store places in the operator tenant,
@@ -38,13 +40,20 @@ pub use probe::{DEFAULT_OWNERSHIP_PROBE_TIMEOUT, TokenEndpointProbe};
 
 use super::TenantOAuthProviderRecord;
 use crate::authn::ids::{TenantId, UserId};
-use axess_clock::Clock;
+use axess_clock::{Clock, Timestamp};
 use axess_factors::egress::EgressPolicy;
 use axess_rng::SecureRng;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+
+/// How long an [`OwnershipAttestation`] holds, either side of the moment it
+/// was made: an operator's word is for the write at hand.
+const ATTESTATION_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
 /// What a registration offers a [`ClientOwnershipProof`]: the record about
 /// to be stored, its credential opened, the write it is for, the operator's
@@ -174,8 +183,11 @@ pub enum OwnershipRefused {
     )]
     PublicClient,
     /// No attestation was offered, or the one offered names another tenant,
-    /// provider name, issuer or client id.
-    #[error("no operator attestation names this tenant, provider and client")]
+    /// provider name, issuer, client id, redirect URL or credential.
+    #[error(
+        "no operator attestation names this tenant, provider and client, with this redirect URL \
+         and credential"
+    )]
     NotAttested,
     /// The attestation offered names this record, but was made for another
     /// write: one for a registration does not hand a pair over, and one for
@@ -187,6 +199,15 @@ pub enum OwnershipRefused {
         /// The write it was offered for.
         write: OwnershipPurpose,
     },
+    /// The attestation offered names this record and write, but was made
+    /// more than fifteen minutes from the write by the directory's clock:
+    /// before it, or after it by a clock that disagrees with the one that
+    /// stamped it.
+    #[error(
+        "the operator's attestation has expired: it holds for fifteen minutes from when it was \
+         made; an operator must attest again"
+    )]
+    AttestationExpired,
     /// A proof of the deployment's own refused. Its text is both fields, as
     /// the proof wrote them: a proof that asks a party the tenant names keeps
     /// that party's answer out of `reason`.
@@ -229,8 +250,14 @@ pub trait ClientOwnershipProof: Send + Sync + 'static {
 }
 
 /// An operator's statement that a tenant owns a client: the operator, the
-/// tenant, the provider name, the `(issuer, client_id)` pair and the write it
-/// is for.
+/// tenant, the provider name, the `(issuer, client_id)` pair, the redirect
+/// URL, the credential, the write it is for and when it was made.
+///
+/// It covers the credential by the SHA-256 of its text, held in memory only:
+/// never on the audit row, in its `Debug` or anywhere else it could leave the
+/// process, since the digest of a secret that can be guessed can be searched.
+/// It holds for fifteen minutes either side of the moment it was made, by the
+/// clock of the service that made it and of the directory that takes it.
 ///
 /// Only
 /// [`RequestAuthnService::attest_tenant_oauth_client_as`](crate::authn::service::RequestAuthnService::attest_tenant_oauth_client_as)
@@ -254,32 +281,45 @@ pub trait ClientOwnershipProof: Send + Sync + 'static {
 ///     attestation.clone()
 /// }
 /// ```
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct OwnershipAttestation {
     operator: UserId,
     tenant: TenantId,
     name: String,
     issuer: String,
     client_id: String,
+    redirect_url: String,
+    /// The SHA-256 of the credential's text.
+    credential: [u8; 32],
     purpose: OwnershipPurpose,
+    made_at: Timestamp,
+}
+
+/// The SHA-256 of a credential's text: what an attestation keeps of it.
+fn credential_digest(credential: &str) -> [u8; 32] {
+    Sha256::digest(credential.as_bytes()).into()
 }
 
 impl OwnershipAttestation {
-    /// An attestation whose audit row has been written.
+    /// An attestation of `record`, whose credential's text is `credential`,
+    /// made at `made_at`, once its audit row has been written.
     pub(crate) fn recorded(
         operator: UserId,
-        tenant: TenantId,
-        pair: (&str, &str, &str),
+        record: &TenantOAuthProviderRecord,
+        credential: &str,
         purpose: OwnershipPurpose,
+        made_at: Timestamp,
     ) -> Self {
-        let (name, issuer, client_id) = pair;
         Self {
             operator,
-            tenant,
-            name: name.to_string(),
-            issuer: issuer.to_string(),
-            client_id: client_id.to_string(),
+            tenant: record.tenant_id,
+            name: record.name.clone(),
+            issuer: record.issuer.clone(),
+            client_id: record.client_id.clone(),
+            redirect_url: record.redirect_url.clone(),
+            credential: credential_digest(credential),
             purpose,
+            made_at,
         }
     }
 
@@ -313,34 +353,78 @@ impl OwnershipAttestation {
         &self.client_id
     }
 
+    /// The redirect URL.
+    #[must_use]
+    pub fn redirect_url(&self) -> &str {
+        &self.redirect_url
+    }
+
     /// The write it was made for.
     #[must_use]
     pub fn purpose(&self) -> OwnershipPurpose {
         self.purpose
     }
 
-    /// Whether this attests `record`: the same tenant, provider name,
-    /// issuer and client id.
+    /// When it was made, by the clock of the service that made it.
     #[must_use]
-    pub fn attests(&self, record: &TenantOAuthProviderRecord) -> bool {
+    pub fn made_at(&self) -> Timestamp {
+        self.made_at
+    }
+
+    /// Whether this attests `record` with `credential`, the text of its
+    /// credential opened: the same tenant, provider name, issuer, client id
+    /// and redirect URL, and a credential of the same SHA-256, compared in
+    /// constant time.
+    #[must_use]
+    pub fn attests(&self, record: &TenantOAuthProviderRecord, credential: &str) -> bool {
+        let same_credential: bool = self.credential[..]
+            .ct_eq(&credential_digest(credential)[..])
+            .into();
         self.tenant == record.tenant_id
             && self.name == record.name
             && self.issuer == record.issuer
             && self.client_id == record.client_id
+            && self.redirect_url == record.redirect_url
+            && same_credential
+    }
+
+    /// Whether it still holds at `now`: within fifteen minutes of when it
+    /// was made, either way.
+    fn holds_at(&self, now: Timestamp) -> bool {
+        now.since(self.made_at).unsigned_abs() <= ATTESTATION_LIFETIME
+    }
+}
+
+/// Every field but the credential's digest, which stays out of anything
+/// that could be logged.
+impl std::fmt::Debug for OwnershipAttestation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnershipAttestation")
+            .field("operator", &self.operator)
+            .field("tenant", &self.tenant)
+            .field("name", &self.name)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("redirect_url", &self.redirect_url)
+            .field("purpose", &self.purpose)
+            .field("made_at", &self.made_at)
+            .finish_non_exhaustive()
     }
 }
 
 /// The proof that holds when the registration carries an
 /// [`OwnershipAttestation`] naming the record's tenant, provider name,
-/// issuer and client id, made for the write it is offered to
-/// ([`OwnershipClaim::purpose`]).
+/// issuer, client id, redirect URL and credential
+/// ([`OwnershipClaim::credential`]), made for the write it is offered to
+/// ([`OwnershipClaim::purpose`]) no more than fifteen minutes from it by the
+/// directory's clock ([`OwnershipClaim::clock`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OperatorAttestation;
 
 impl ClientOwnershipProof for OperatorAttestation {
     fn prove<'a>(&'a self, claim: &'a OwnershipClaim<'a>) -> OwnershipFuture<'a> {
         let verdict = match claim.attestation {
-            Some(attestation) if !attestation.attests(claim.record) => {
+            Some(attestation) if !attestation.attests(claim.record, claim.credential) => {
                 Err(OwnershipRefused::NotAttested)
             }
             Some(attestation) if attestation.purpose != claim.purpose => {
@@ -348,6 +432,9 @@ impl ClientOwnershipProof for OperatorAttestation {
                     attested: attestation.purpose,
                     write: claim.purpose,
                 })
+            }
+            Some(attestation) if !attestation.holds_at(claim.clock.now()) => {
+                Err(OwnershipRefused::AttestationExpired)
             }
             Some(attestation) => Ok(OwnershipProven::Attested {
                 operator: attestation.operator,

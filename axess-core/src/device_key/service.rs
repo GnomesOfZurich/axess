@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use axess_clock::Timestamp;
 use axess_factors::key_proof::{
-    KeyProofError, P256Key, ParsedKeyProof, ProofKey, ProofTarget, parse_key_proof,
+    EcPublicKey, KeyProofError, ParsedKeyProof, ProofKey, ProofTarget, parse_key_proof,
 };
 use axess_rng::SecureRng;
 
-use super::{DeviceKeyConfig, KeyChallenge, KeyProofShape, KeyThumbprint, P256PublicKey};
+use super::{DeviceKeyConfig, DevicePublicKey, KeyChallenge, KeyProofShape, KeyThumbprint};
 use crate::authn::event::{AuthEventBuilder, AuthEventStatus, AuthEventType, AuthFailureReason};
 use crate::authn::ids::{DeviceId, TenantId, UserId};
 use crate::device::events::{DeviceEventSink, NoopDeviceEventSink};
@@ -115,10 +115,11 @@ enum Order {
 
 /// Registers device keys and proves them. Cheap to clone.
 ///
-/// The session layer drives it for the two key paths
-/// ([`SessionLayer::with_device_keys`](crate::session::SessionLayer::with_device_keys));
+/// A session assembly mounts its two key paths and holds its sessions to it
+/// ([`GuardedAssembly::device_keys`](crate::stack::GuardedAssembly::device_keys),
+/// [`SessionOnlyAssembly::device_keys`](crate::stack::SessionOnlyAssembly::device_keys));
 /// the methods are public for a deployment whose transport is not the
-/// layer's.
+/// session layer's.
 #[derive(Clone)]
 pub struct DeviceKeyService<S: DeviceStore> {
     store: S,
@@ -181,31 +182,6 @@ impl<S: DeviceStore> DeviceKeyService<S> {
     /// The device store.
     pub fn store(&self) -> &S {
         &self.store
-    }
-
-    /// The two routes a key is registered and proven at, on the configured
-    /// paths. Merge the router into the application's, inside a session
-    /// layer that was given this service
-    /// ([`SessionLayer::with_device_keys`](crate::session::SessionLayer::with_device_keys)):
-    /// the layer hands the routes what they need through the request, and a
-    /// route reached without it (no session layer, a layer with no key
-    /// service, or one whose policy is `Off`) answers 404, as a path this
-    /// deployment does not serve.
-    ///
-    /// ```text
-    /// let app = Router::new()
-    ///     .merge(application_routes)
-    ///     .merge(keys.router())
-    ///     .layer(SessionLayer::new(store, signing_key, registry, audit).with_device_keys(keys));
-    /// ```
-    pub fn router<St>(&self) -> axum::Router<St>
-    where
-        St: Clone + Send + Sync + 'static,
-    {
-        crate::session::layer::device_keys::routes(
-            self.config.registration_path(),
-            self.config.refresh_path(),
-        )
     }
 
     /// Verify a registration proof and add its key to a device that has
@@ -276,10 +252,7 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             let mut bindings = row.bindings.clone();
             bindings.push(DeviceBinding::Key {
                 thumbprint,
-                public_key: P256PublicKey {
-                    x: verified.key.x,
-                    y: verified.key.y,
-                },
+                public_key: verified.key.into(),
                 shape: proof.shape,
                 bound_at: now,
                 proven_at: now,
@@ -335,7 +308,37 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             Err(DeviceKeyError::Proof(
                 KeyProofError::Signature | KeyProofError::Target | KeyProofError::Key,
             )) => self.record_proof_refused(tenant, device, now).await,
-            Err(_) => {}
+            // Bytes that are no proof, in structure, algorithm or type: what
+            // anybody can post. A wrong challenge is `Stale`, the time and
+            // identifier checks are a request proof's, and a shape is
+            // refused only beside a secret.
+            Err(DeviceKeyError::Proof(
+                KeyProofError::TooLarge
+                | KeyProofError::Malformed
+                | KeyProofError::Algorithm
+                | KeyProofError::Type
+                | KeyProofError::Shape
+                | KeyProofError::Challenge
+                | KeyProofError::Time
+                | KeyProofError::Identifier,
+            )) => {}
+            // The device, not the proof: gone, keyless, or a row or store
+            // that did not let the proof be judged.
+            Err(
+                DeviceKeyError::Ended
+                | DeviceKeyError::Keyless
+                | DeviceKeyError::Contended
+                | DeviceKeyError::Store(_),
+            ) => {}
+            // A registration's and a request proof's refusals: proving a key
+            // makes none of them.
+            Err(
+                DeviceKeyError::Registered
+                | DeviceKeyError::NotOwner
+                | DeviceKeyError::Replayed
+                | DeviceKeyError::ReplayStore(_)
+                | DeviceKeyError::RequestProofsOff,
+            ) => {}
         }
         outcome
     }
@@ -356,6 +359,13 @@ impl<S: DeviceStore> DeviceKeyService<S> {
     /// the caller acts on it (a refresh revokes the token's family) and this
     /// records it as `Suspicious`. A sound signature over a stale challenge
     /// is [`DeviceKeyError::Stale`]: nothing happened, sign the current one.
+    ///
+    /// Only a proof in the [`App`](KeyProofShape::App) shape is taken. A
+    /// browser-shaped proof names no endpoint, so its challenge alone binds
+    /// it to one, and a browser's key signs only at the session layer's key
+    /// paths: one that comes with a secret was made for one of them. It is
+    /// refused as the wrong shape ([`KeyProofError::Shape`]), as a proof
+    /// that is not the key's.
     pub async fn prove_key_of_secret_holder(
         &self,
         tenant: &TenantId,
@@ -368,18 +378,40 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             return Err(DeviceKeyError::Keyless);
         }
         let outcome = match proof {
-            Some(proof) => {
+            Some(proof) if proof.shape == KeyProofShape::App => {
                 self.prove(tenant, device, &proof, now, Order::SignatureFirst)
                     .await
             }
+            // A browser's proof answers a challenge at the layer's key paths
+            // and nowhere else: one sent beside a secret is a proof made for
+            // another endpoint.
+            Some(_) => Err(DeviceKeyError::Proof(KeyProofError::Shape)),
             // No proof at all: the secret is held without the key.
             None => Err(DeviceKeyError::Proof(KeyProofError::Malformed)),
         };
         match &outcome {
             Ok(_) => self.metrics.key_proof_accepted(),
             Err(DeviceKeyError::Stale { .. }) => self.metrics.key_proof_challenged(),
+            // Whatever the proof's fault, the caller holds the secret and
+            // not the key.
             Err(DeviceKeyError::Proof(_)) => self.record_proof_refused(tenant, device, now).await,
-            Err(_) => {}
+            // The device, not the proof: gone, keyless, or a row or store
+            // that did not let the proof be judged.
+            Err(
+                DeviceKeyError::Ended
+                | DeviceKeyError::Keyless
+                | DeviceKeyError::Contended
+                | DeviceKeyError::Store(_),
+            ) => {}
+            // A registration's and a request proof's refusals: proving a key
+            // makes none of them.
+            Err(
+                DeviceKeyError::Registered
+                | DeviceKeyError::NotOwner
+                | DeviceKeyError::Replayed
+                | DeviceKeyError::ReplayStore(_)
+                | DeviceKeyError::RequestProofsOff,
+            ) => {}
         }
         outcome
     }
@@ -399,10 +431,7 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             let Some(key) = key_of(&row.bindings) else {
                 return Err(DeviceKeyError::Keyless);
             };
-            let stored = P256Key {
-                x: key.public_key.x,
-                y: key.public_key.y,
-            };
+            let stored = EcPublicKey::from(*key.public_key);
             let signed = || parsed.verify(target(proof), ProofKey::Stored(&stored));
             if order == Order::SignatureFirst {
                 signed().map_err(DeviceKeyError::Proof)?;
@@ -659,7 +688,7 @@ enum Swap {
 /// The fields of a device's key that proving reads.
 struct StoredKey<'a> {
     thumbprint: KeyThumbprint,
-    public_key: &'a P256PublicKey,
+    public_key: &'a DevicePublicKey,
     challenge: &'a KeyChallenge,
     challenge_issued_at: Timestamp,
 }

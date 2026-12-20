@@ -21,7 +21,7 @@ use super::generation::{Generation, Generations};
 
 use crate::authz::error::AuthzError;
 use crate::authz::provider::RequestEntityProvider;
-use crate::session::AuthSession;
+use crate::session::ReadOnlySession;
 
 /// Default capacity if the caller doesn't override it.
 const DEFAULT_CAPACITY: usize = 10_000;
@@ -32,7 +32,7 @@ const DEFAULT_TTL_SECS: u64 = 60;
 /// provider's cache discriminator and the invalidation generation the load
 /// started under.
 ///
-/// `tenant` is read from `AuthSession::tenant_id()` so cache entries for
+/// `tenant` is read from `ReadOnlySession::tenant_id()` so cache entries for
 /// the same physical user acting in different tenants stay distinct (a
 /// user with memberships in multiple tenants has different role sets
 /// per tenant).
@@ -64,7 +64,9 @@ struct CachedEntities {
 ///
 /// In-process LRU+TTL via [`axess_cache::ClockTtlCache`]. Sub-µs lookup,
 /// per-pod scope. Use as the L1 tier; combine with the cluster-tier
-/// [`super::ValkeyEntityCache`] (behind the `valkey-cache` feature) if
+#[cfg_attr(feature = "valkey-cache", doc = "[`super::ValkeyEntityCache`]")]
+#[cfg_attr(not(feature = "valkey-cache"), doc = "`super::ValkeyEntityCache`")]
+/// (behind the `valkey-cache` feature) if
 /// you need cross-pod sharing.
 ///
 /// # DST
@@ -366,14 +368,14 @@ where
 {
     fn cache_discriminator<'a>(
         &'a self,
-        session: &'a AuthSession,
+        session: &'a ReadOnlySession,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
         self.inner.cache_discriminator(session)
     }
 
     fn entities_for<'a>(
         &'a self,
-        session: &'a AuthSession,
+        session: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,
@@ -390,7 +392,7 @@ where
 
     fn shared_entities_for<'a>(
         &'a self,
-        session: &'a AuthSession,
+        session: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,

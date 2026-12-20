@@ -18,7 +18,7 @@ struct FolderedProvider {
 impl RequestEntityProvider for FolderedProvider {
     fn entities_for<'a>(
         &'a self,
-        _: &'a AuthSession,
+        _: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         _: &'a EntityUid,
@@ -90,6 +90,61 @@ async fn invalidating_a_folder_drops_the_entries_of_the_documents_in_it() {
     );
 }
 
+/// A prefix that holds a glob character is read literally by the
+/// invalidation: it drops this cache's entries, and none of a cache whose
+/// prefix the character would match as a glob.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn a_prefix_holding_a_glob_character_invalidates_its_own_entries_alone() {
+    let sweep = crate::testing::valkey_sweep::on_node("glob_prefix");
+    let folder = EntityUid::from_str("App::Folder::\"f1\"").unwrap();
+    let cache = |prefix: String, calls: &Arc<AtomicUsize>| {
+        let provider = FolderedProvider {
+            calls: Arc::clone(calls),
+            folder: folder.clone(),
+        };
+        async move {
+            ValkeyEntityCache::with_options(
+                provider,
+                live_client().await,
+                prefix,
+                Duration::from_secs(60),
+            )
+        }
+    };
+    let (ours_calls, theirs_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    // Unescaped, `[1]` is a class that matches the other cache's `1`.
+    let ours = cache(format!("{}[1]", sweep.prefix()), &ours_calls).await;
+    let theirs = cache(format!("{}1", sweep.prefix()), &theirs_calls).await;
+    let s = guest_session();
+    let p = EntityUid::from_str("App::User::\"alice\"").unwrap();
+    let a = EntityUid::from_str("App::Action::\"View\"").unwrap();
+    let r = EntityUid::from_str("App::Doc::\"d1\"").unwrap();
+    for _ in 0..2 {
+        ours.entities_for(&s, &p, &r, &a).await.unwrap();
+        theirs.entities_for(&s, &p, &r, &a).await.unwrap();
+    }
+    assert_eq!(
+        ours_calls.load(Ordering::SeqCst),
+        1,
+        "the second load is cached"
+    );
+
+    ours.invalidate_all().await.unwrap();
+    ours.entities_for(&s, &p, &r, &a).await.unwrap();
+    theirs.entities_for(&s, &p, &r, &a).await.unwrap();
+    assert_eq!(
+        ours_calls.load(Ordering::SeqCst),
+        2,
+        "the invalidation dropped the cache's own entry"
+    );
+    assert_eq!(
+        theirs_calls.load(Ordering::SeqCst),
+        1,
+        "the other cache's entry stays"
+    );
+}
+
 /// Load `docs` for `principal` through `cached`, then invalidate the
 /// principal and load them again: the number of provider builds.
 async fn builds_around_an_invalidation(
@@ -134,12 +189,12 @@ mod valkey_cluster {
     mod authz_cluster {
         use super::*;
 
-        /// On a cluster, a prefix without a hash tag spreads the entries over every
-        /// node, where one SCAN cannot find them all: no entry is kept, so an
-        /// invalidated principal is rebuilt everywhere.
+        /// On a cluster, a prefix without a hash tag of its own caches: the
+        /// cache puts it in one, so the entries share a slot, a second load is
+        /// served from the cache and an invalidation drops every entry.
         #[tokio::test]
         #[ignore = "requires a Valkey cluster (VALKEY_CLUSTER_URL)"]
-        async fn an_untagged_prefix_leaves_no_entry_an_invalidation_misses() {
+        async fn an_untagged_prefix_caches_and_invalidates_whole() {
             let counting = crate::testing::valkey_cluster::refused_scripts_ledger().await;
             let calls = Arc::new(AtomicUsize::new(0));
             let sweep = crate::testing::valkey_sweep::on_cluster("authz");
@@ -157,11 +212,57 @@ mod valkey_cluster {
             let (before, after) = builds_around_an_invalidation(&cached, &calls, &docs).await;
 
             assert_eq!(
-                after - before,
+                before,
                 docs.len(),
-                "an entry outlived the invalidation of its principal"
+                "the second load was served from the cache"
             );
+            assert_eq!(after - before, docs.len(), "every entry was dropped");
             counting.release().await;
+        }
+
+        /// On a cluster, a cache left on the default prefix caches: a second
+        /// load is served from the cache, and an invalidation finds the entry
+        /// it drops. Every key holds the sweep's prefix, in the entity names.
+        #[tokio::test]
+        #[ignore = "requires a Valkey cluster (VALKEY_CLUSTER_URL)"]
+        async fn the_default_prefix_caches() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let sweep = crate::testing::valkey_sweep::on_cluster("authz_default");
+            let run = sweep.prefix();
+            let uid = |text: String| EntityUid::from_str(&text).unwrap();
+            let cached = ValkeyEntityCache::new(
+                FolderedProvider {
+                    calls: calls.clone(),
+                    folder: uid(format!("App::Folder::\"{run}\"")),
+                },
+                crate::testing::valkey_cluster::cluster_client().await,
+            );
+            let s = guest_session();
+            let (p, r, a) = (
+                uid(format!("App::User::\"{run}\"")),
+                uid(format!("App::Doc::\"{run}\"")),
+                uid(format!("App::Action::\"{run}\"")),
+            );
+
+            for _ in 0..2 {
+                cached.entities_for(&s, &p, &r, &a).await.unwrap();
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "the second load was served from the cache"
+            );
+            cached
+                .invalidate_principal(&p)
+                .await
+                .expect("the invalidation");
+            cached.entities_for(&s, &p, &r, &a).await.unwrap();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "the invalidation dropped the entry"
+            );
+            drop(sweep);
         }
 
         /// On a cluster, a hash-tag prefix keeps every entry in one slot: the

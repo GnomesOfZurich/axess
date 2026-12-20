@@ -22,9 +22,11 @@ where
     /// the body is identical and the latency separates the two. This method
     /// closes that: on every path that does not reach a password check (an
     /// unknown identifier or tenant, a locked or non-active account, a
-    /// refused address, a method that does not begin with a password) it
-    /// runs exactly one Argon2id verification against a fixed dummy hash, on
-    /// the same executor, and answers [`FactorOutcome::InvalidCredential`].
+    /// refused address, a method that does not begin with a password, a
+    /// stored hash the service does not verify) it spends the Argon2id work
+    /// of a wrong password against a fixed dummy hash
+    /// ([`burn_password_check`](Self::burn_password_check)), on the same
+    /// executor, and answers [`FactorOutcome::InvalidCredential`].
     ///
     /// A locked account is answered `InvalidCredential` here, not `Locked`:
     /// telling a caller who has not yet proved anything that the account
@@ -37,8 +39,8 @@ where
     /// [`with_lockout_revealed_on_begin`](crate::authn::AuthnServiceBuilder::with_lockout_revealed_on_begin);
     /// use it and `verify_factor` directly when the lock should be shown.
     /// A throttled guess (see [`LockoutPolicy::throttle`](crate::authn::types::LockoutPolicy::throttle))
-    /// is answered `InvalidCredential` for the same reason, with the one
-    /// dummy hash, since only an identifier that exists can be throttled;
+    /// is answered `InvalidCredential` for the same reason, with the same
+    /// dummy work, since only an identifier that exists can be throttled;
     /// the audit row says `throttled`, and `verify_factor` answers
     /// [`Throttled`](FactorOutcome::Throttled) with the delay where the
     /// form may show it.
@@ -154,82 +156,52 @@ where
 
     /// Spend the Argon2id work of a password refusal on `password`: one
     /// verification against a fixed dummy hash at the configured
-    /// [`Argon2Cost`](axess_factors::Argon2Cost), and one at the previous
-    /// cost when the service has one (see
-    /// [`with_previous_argon2_cost`](crate::authn::AuthnServiceBuilder::with_previous_argon2_cost)),
+    /// [`Argon2Cost`](axess_factors::Argon2Cost), and one at each earlier
+    /// cost the service names (see
+    /// [`with_previous_argon2_costs`](crate::authn::AuthnServiceBuilder::with_previous_argon2_costs)),
     /// each its own job on the service's KDF executor; the results are
     /// discarded.
     ///
     /// What [`login_with_password`](Self::login_with_password) runs on the
-    /// paths that have no stored hash to check, so their cost matches the
-    /// path that has one. A password over
+    /// paths that have no stored hash to check, and on a stored hash the
+    /// service does not verify, so their cost matches the path that checks
+    /// one. A password over
     /// [`MAX_PASSWORD_BYTES`](crate::validation::MAX_PASSWORD_BYTES) runs no
     /// Argon2 in its jobs, as the stored-hash path refuses it before Argon2
     /// runs. Each dummy hash is made once per service, inside
     /// the first job that needs it, which is therefore still one job.
     pub async fn burn_password_check(&self, password: &str) -> Result<(), AuthnError<I::Error>> {
-        self.spend_dummy_check(password, false).await?;
-        if self.inner.hardening.previous_argon2_cost().is_some() {
-            self.spend_dummy_check(password, true).await?;
+        for cost in self.inner.hardening.refusal_costs() {
+            self.spend_dummy_check(password, cost).await?;
         }
         Ok(())
     }
 
-    /// After a wrong password was checked against `verified_hash`, spend
-    /// the rest of a refusal's work (see
-    /// [`burn_password_check`](Self::burn_password_check)): a run at each of
-    /// the current and the previous cost but the one the check itself ran
-    /// at. A hash under neither cost spends both, and is reported once.
+    /// After a wrong password was checked against a stored hash made under
+    /// `checked`, spend the rest of a refusal's work (see
+    /// [`burn_password_check`](Self::burn_password_check)): a run at each
+    /// cost a refusal spends but the one the check itself ran at.
     pub(crate) async fn burn_password_work_after(
         &self,
         password: &str,
-        verified_hash: &str,
+        checked: axess_factors::Argon2Cost,
     ) -> Result<(), AuthnError<I::Error>> {
-        let hardening = &self.inner.hardening;
-        let under = |cost| !axess_factors::password_needs_rehash_for(verified_hash, cost);
-        let current = under(hardening.argon2_cost);
-        let previous = hardening.previous_argon2_cost();
-        let at_previous = previous.is_some_and(under);
-        if !current
-            && !at_previous
-            && !hardening
-                .unknown_cost_reported
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            tracing::warn!(
-                "a wrong password was checked against a hash under an Argon2 cost that is \
-                 neither the current nor the previous one, so that refusal costs more than \
-                 the others; name the cost with AuthnServiceBuilder::with_previous_argon2_cost \
-                 (reported once per service)"
-            );
-        }
-        if !current {
-            self.spend_dummy_check(password, false).await?;
-        }
-        if previous.is_some() && !at_previous {
-            self.spend_dummy_check(password, true).await?;
+        for cost in self.inner.hardening.refusal_costs() {
+            if cost != checked {
+                self.spend_dummy_check(password, cost).await?;
+            }
         }
         Ok(())
     }
 
-    /// One verification of `password` against the dummy hash at the current
-    /// cost, or at the previous one, as one executor job.
+    /// One verification of `password` against the dummy hash at `cost`, as
+    /// one executor job.
     async fn spend_dummy_check(
         &self,
         password: &str,
-        previous: bool,
+        cost: axess_factors::Argon2Cost,
     ) -> Result<(), AuthnError<I::Error>> {
-        let hardening = &self.inner.hardening;
-        let (dummy_hash, cost) = match (previous, hardening.previous_argon2_cost()) {
-            (true, Some(cost)) => (
-                std::sync::Arc::clone(&hardening.previous_dummy_password_hash),
-                cost,
-            ),
-            _ => (
-                std::sync::Arc::clone(&hardening.dummy_password_hash),
-                hardening.argon2_cost,
-            ),
-        };
+        let dummy_hash = self.inner.hardening.dummy_password_hashes.under(cost);
         let salt = axess_factors::generate_password_salt(&self.inner.rng);
         let candidate = zeroize::Zeroizing::new(password.to_owned());
         self.inner

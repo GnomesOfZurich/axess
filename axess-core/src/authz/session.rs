@@ -35,15 +35,15 @@
 //!
 //! ```rust,ignore
 //! use axess_core::authz::context::StandardRequestContext;
-//! use axess_core::client_ip::ClientIp;   // handler argument,
-//!                                         // filled by `client_ip::layer`
+//! use axess_core::client_address::ClientAddress;   // handler argument,
+//!                                                   // the address the edge resolved
 //!
 //! // `mfa_complete` is the application's own fact, derived from what it
 //! // recorded when the user finished the factors its policy demands (the
 //! // session carries the authentication state, not an MFA flag).
 //! let ctx = StandardRequestContext::new(
 //!     mfa_complete,
-//!     client_ip.get(),
+//!     Some(client_address.ip()),
 //! );
 //! let authz = state.authz.for_user_id_with_context(&user_id, ctx)?;
 //! authz.require("PostJournalEntry", &ledger_id).await?;
@@ -86,7 +86,7 @@ use super::{
     error::{AuthzDenied, AuthzError},
     provider::AuthzEntityProvider,
     reload::ReloadState,
-    store::{AuthzDecision, PolicyEvaluator, make_uid},
+    store::{AuthzDecision, PolicyEvaluator, Snapshot, make_uid},
 };
 use crate::principal::cedar::ToCedarEntity;
 
@@ -274,13 +274,14 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
     /// tenant of `session`, with an ABAC context.
     ///
     /// Reads the user and tenant from one snapshot of the session, so they
-    /// cannot come from different states. Returns
+    /// cannot come from different states, and only reads it: a handler
+    /// passes `&auth_session`, a gate its `ReadOnlySession`. Returns
     /// [`AuthzError::NoPrincipal`] when the session is not authenticated,
     /// and otherwise what
     /// [`for_user_id_with_context`][Self::for_user_id_with_context] returns.
     pub async fn for_session<Ctx: BuildRequestContext>(
         self: &Arc<Self>,
-        session: &crate::session::AuthSession,
+        session: &crate::session::ReadOnlySession,
         ctx: Ctx,
     ) -> Result<AuthzSession<P, Ctx>, AuthzError> {
         let snapshot = session.snapshot().await.ok_or(AuthzError::NoPrincipal)?;
@@ -349,7 +350,7 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
     /// two entities of one UID. Groups come from the provider as entities
     /// of their own, with their parent links between them and their members
     /// named on them, so a policy reads `principal in Group::"g".members`
-    /// (the principal chapter's "Groups and other parents"). The schema, when the store has one, declares
+    /// (the principal chapter's "Groups"). The schema, when the store has one, declares
     /// `axess::Human` and `axess::Workload` with the attributes the
     /// principal module documents, or the request is refused at evaluation.
     ///
@@ -475,8 +476,9 @@ impl<P: AuthzEntityProvider, Ctx> AuthzSession<P, Ctx> {
                 decision: AuthzDecision::Deny,
                 question,
             } => {
-                let evaluator = self.store.evaluator.load();
-                match evaluator.step_up_for(
+                // Asked of the set that denied, not of one a reload has
+                // brought in since.
+                match question.snapshot.step_up_for(
                     &question.entities,
                     self.principal.clone(),
                     question.action,
@@ -629,15 +631,17 @@ impl<P: AuthzEntityProvider, Ctx> AuthzSession<P, Ctx> {
             }
         };
 
-        // 5. Evaluate Cedar policy against one snapshot of the swap slot: a
-        // wait-free read, dropped with the decision, so a reload that lands
-        // now applies to the next request and never splits this one.
-        let evaluator = self.store.evaluator.load();
+        // 5. Evaluate Cedar policy against one snapshot of the policy set:
+        // the evaluator in the swap slot and, for a `PolicyStore`, the set a
+        // reload has put in force, read once. Every question of this
+        // decision is asked of that one set, so a reload that lands now
+        // applies to the next request and never splits this one.
+        let snapshot = Snapshot::of(Arc::clone(&**self.store.evaluator.load()));
         // A session begun without a context is refused where it is begun
         // when the policies read `context`. A reload can bring that read in
         // while the session is held, so the set that is about to decide is
         // asked once more, and a session without a context is denied by it.
-        if !self.context_supplied && evaluator.mentions_context() {
+        if !self.context_supplied && snapshot.mentions_context() {
             // Who and what is in the decision event below; the error line
             // says what the operator has to change.
             error!(
@@ -652,7 +656,7 @@ impl<P: AuthzEntityProvider, Ctx> AuthzSession<P, Ctx> {
             );
             return Evaluated::Refused;
         }
-        let decision = evaluator.is_authorized(
+        let decision = snapshot.is_authorized(
             &entities,
             self.principal.clone(),
             action_uid.clone(),
@@ -665,6 +669,7 @@ impl<P: AuthzEntityProvider, Ctx> AuthzSession<P, Ctx> {
                 entities,
                 action: action_uid,
                 resource: resource_uid,
+                snapshot,
             }),
         }
     }
@@ -699,11 +704,12 @@ enum Evaluated {
     Refused,
 }
 
-/// What the policies were asked.
+/// What the policies were asked, and the set that answered.
 struct Question {
     entities: Arc<Entities>,
     action: EntityUid,
     resource: EntityUid,
+    snapshot: Snapshot,
 }
 
 #[cfg(test)]

@@ -51,6 +51,8 @@ fn record(
         credential,
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -152,6 +154,7 @@ async fn presented(server: &MockServer) -> Vec<Option<String>> {
 /// A malformed guess is refused as not authenticated.
 #[tokio::test]
 async fn a_provider_that_checks_only_the_shape_of_a_secret_proves_nothing() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let server = idp().await;
     Mock::given(method("POST"))
         .and(path("/token"))
@@ -192,6 +195,7 @@ async fn a_provider_that_checks_only_the_shape_of_a_secret_proves_nothing() {
 /// second, and each control the secret with one character changed.
 #[tokio::test]
 async fn the_controls_come_before_and_after_the_clients_request() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let server = idp().await;
     Mock::given(method("POST"))
         .and(path("/token"))
@@ -226,6 +230,7 @@ async fn the_controls_come_before_and_after_the_clients_request() {
 /// and the client's own secret is then never sent.
 #[tokio::test]
 async fn a_first_control_not_refused_sends_no_credential() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let server = idp().await;
     Mock::given(method("POST"))
         .and(path("/token"))
@@ -251,6 +256,7 @@ async fn a_first_control_not_refused_sends_no_credential() {
 /// client's own request is refused as a grant.
 #[tokio::test]
 async fn a_control_answered_with_anything_but_invalid_client_proves_nothing() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let answers = [
         ("429", oauth_error(429, "slow_down")),
         (
@@ -347,6 +353,7 @@ impl Match for SignedThenAltered {
 /// amiss until the key check.
 #[tokio::test]
 async fn the_control_assertion_differs_from_a_signature_in_one_bit() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let (der, jwk, _) = oauth_generate_rsa_keypair();
     let component = |name: &str| jwk[name].as_str().unwrap_or_default().to_string();
     let key = DecodingKey::from_rsa_components(&component("n"), &component("e"))
@@ -380,6 +387,7 @@ async fn the_control_assertion_differs_from_a_signature_in_one_bit() {
 /// the other is refused as a held pair.
 #[tokio::test]
 async fn two_registrations_proven_at_once_store_one_record() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     // Discovery waits, so both registrations pass the first check of the
     // pair before either is written.

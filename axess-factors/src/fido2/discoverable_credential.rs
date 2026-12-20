@@ -4,6 +4,7 @@
 use super::Fido2Ceremony;
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::CreationChallengeResponse;
+use webauthn_rs_proto::ResidentKeyRequirement;
 
 /// Whether a passkey registration asks the authenticator to store the
 /// credential it creates: a discoverable credential, which names its user
@@ -46,10 +47,10 @@ impl DiscoverableCredential {
     /// began. [`Discouraged`](Self::Discouraged), and any security-key
     /// ceremony, leave the challenge as the provider issued it.
     pub fn apply(self, ceremony: &Fido2Ceremony, challenge: &mut CreationChallengeResponse) {
-        let (wire, required) = match self {
+        let (resident_key, required) = match self {
             Self::Discouraged => return,
-            Self::Preferred => ("preferred", false),
-            Self::Required => ("required", true),
+            Self::Preferred => (ResidentKeyRequirement::Preferred, false),
+            Self::Required => (ResidentKeyRequirement::Required, true),
         };
         if matches!(ceremony, Fido2Ceremony::SecurityKey(_)) {
             return;
@@ -58,9 +59,7 @@ impl DiscoverableCredential {
             .public_key
             .authenticator_selection
             .get_or_insert_with(Default::default);
-        // `webauthn-rs` does not export the requirement type; it is read
-        // from its wire name, the one the browser reads.
-        selection.resident_key = serde_json::from_value(serde_json::json!(wire)).ok();
+        selection.resident_key = Some(resident_key);
         selection.require_resident_key = required;
     }
 }

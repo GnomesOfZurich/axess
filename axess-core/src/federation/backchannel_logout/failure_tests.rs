@@ -168,7 +168,10 @@ async fn a_failed_sid_invalidation_is_retryable_and_the_resend_ends_the_session(
     let rng = MockRng::new(11);
     let session = SessionKey::of(&SessionId::new(&rng));
     let user = axess_identity::testing::user("user-outage");
-    r.registry.register(&user, &session).await.unwrap();
+    r.registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     let key: SidKey = (ISS.to_string(), "sid-1".to_string());
     r.sid_map
         .register_subject_session(ISS, "subject-1", None, user, session);
@@ -240,7 +243,10 @@ async fn a_partly_failed_sub_logout_keeps_the_failed_session_for_the_retry() {
     );
     let user = axess_identity::testing::user("user-two");
     for s in [&x, &y] {
-        r.registry.register(&user, s).await.unwrap();
+        r.registry
+            .register(&user, s, crate::Admission::immediate())
+            .await
+            .unwrap();
         r.sid_map
             .register_subject_session(ISS, "subject-2", None, user, *s);
     }

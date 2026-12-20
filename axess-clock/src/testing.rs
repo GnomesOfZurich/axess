@@ -1,16 +1,12 @@
-//! Deterministic [`MockClock`] for DST.
-//!
-//! Gated on the `testing` feature so production builds don't compile the
-//! advanceable-time surface. Downstream crates that need the mock in
-//! their integration tests enable it via:
+//! [`MockClock`], a clock a test moves by hand (`testing` feature):
 //!
 //! ```toml
 //! [dev-dependencies]
-//! axess-clock = { version = "0.20", features = ["testing"] }
+//! axess-clock = { version = "0.21", features = ["testing"] }
 //! ```
 //!
-//! Workspace crates that re-export the trait surface forward the feature
-//! through their own `testing` feature (see `axess-core/Cargo.toml`).
+//! A release build with this feature fails to compile unless
+//! `allow-testing-in-release` is also on.
 
 use crate::{Clock, SignedDuration, SystemClock, Timestamp};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

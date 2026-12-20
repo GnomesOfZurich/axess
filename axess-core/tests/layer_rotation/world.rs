@@ -6,11 +6,10 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::ids::UserId;
-use axess_core::authn::service::{
-    Actor, AuthnService, OtherSessionsError, RequestAuthnService, require_valid_session,
-};
+use axess_core::authn::service::{Actor, AuthnService, OtherSessionsError, RequestAuthnService};
 use axess_core::authn::store::AuthMethod;
 use axess_core::authn::types::AuthnScope;
 use axess_core::blocking::KdfExecutor;
@@ -19,8 +18,10 @@ use axess_core::session::store::{
 };
 use axess_core::session::{
     LayerSessionEnded, SessionData, SessionEndAudit, SessionKey, UnknownLiveness,
-    extractor::AuthSession, layer::SessionLayer,
+    extractor::AuthSession, layer::Sessions,
 };
+use axess_core::stack::prelude::*;
+use axess_core::stack::{AuthGate, SessionOnly, Stacked};
 use axess_core::testing::AuthSessionTestExt;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_core::testing::registry_double::{RegistryDouble, RegistryOp, Step};
@@ -89,7 +90,7 @@ impl SessionEndAudit for Ends {
             let store = self.store.lock().unwrap().clone();
             let row = match store {
                 Some(store) => {
-                    let Ok(row) = store.load(&ended.session_id).await;
+                    let Ok(row) = store.load(&ended.session_key).await;
                     row
                 }
                 None => None,
@@ -124,8 +125,8 @@ pub struct Gate {
 /// How a world is built.
 #[derive(Clone, Copy)]
 pub struct Options {
-    /// The layer is built with the registry (`SessionLayer::new`); without
-    /// it, `SessionLayer::without_registry_insecure`.
+    /// The layer is built with the registry (`Sessions::new`); without
+    /// it, `Sessions::without_registry_insecure`.
     pub layer_registry: bool,
     /// The service is built with the registry.
     pub service_registry: bool,
@@ -245,15 +246,27 @@ impl World {
         if let Some(max) = options.max_sessions {
             builder = builder.with_max_sessions_per_user(std::num::NonZeroUsize::new(max).unwrap());
         }
-        let svc: Arc<Service> =
-            Arc::new(builder.build().with_audit_context(AuditContext::default()));
+        let svc: Arc<Service> = Arc::new(
+            builder
+                .build()
+                .with_audit_context(RequestAudit::for_test(AuditContext::default())),
+        );
         let sink: Arc<dyn SessionEndAudit> = ends.clone();
         let layer = if options.layer_registry {
-            SessionLayer::new(store.clone(), KEY, registry.clone().handle(), sink)
-                .with_clock(clock.clone())
+            Sessions::new(
+                store.clone(),
+                axess_core::session::SigningKey::try_from(KEY).unwrap(),
+                registry.clone().handle(),
+                sink,
+            )
+            .with_clock(clock.clone())
         } else {
-            SessionLayer::without_registry_insecure(store.clone(), KEY, sink)
-                .with_clock(clock.clone())
+            Sessions::without_registry_insecure(
+                store.clone(),
+                axess_core::session::SigningKey::try_from(KEY).unwrap(),
+                sink,
+            )
+            .with_clock(clock.clone())
         }
         .with_unknown_liveness(options.unknown)
         .with_max_session_age(options.max_age)
@@ -265,7 +278,7 @@ impl World {
             identity: identity.clone(),
             gate: gate.clone(),
         };
-        let app = routes(&ctx).layer(layer);
+        let app = common::serve_session_only(routes(&ctx), layer);
         Self {
             clock,
             svc,
@@ -328,7 +341,7 @@ impl World {
 }
 
 /// A route that hands the context and the session to `f`.
-fn with_ctx<F, Fut>(ctx: &Ctx, f: F) -> MethodRouter
+fn with_ctx<F, Fut>(ctx: &Ctx, f: F) -> MethodRouter<Stacked<SessionOnly>>
 where
     F: Fn(Ctx, AuthSession) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = String> + Send + 'static,
@@ -410,12 +423,12 @@ async fn whoami(s: &AuthSession) -> String {
     }
 }
 
-fn routes(ctx: &Ctx) -> Router {
+fn routes(ctx: &Ctx) -> Router<Stacked<SessionOnly>> {
     let validator = ctx.svc.session_validator();
     Router::new()
         .route(
             "/valid",
-            get(|| async { "valid" }).layer(require_valid_session(validator.clone())),
+            get(|| async { "valid" }).gate(AuthGate::live(validator.clone())),
         )
         .route(
             "/login",
@@ -479,7 +492,11 @@ fn routes(ctx: &Ctx) -> Router {
                 // A handler of the adopter's own: it registers the key the
                 // session carries, then signs the session in, which rotates.
                 let key = s.session_key().await;
-                c.registry.inner().register(&alice(), &key).await.unwrap();
+                c.registry
+                    .inner()
+                    .register(&alice(), &key, axess_core::Admission::immediate())
+                    .await
+                    .unwrap();
                 s.set_authenticated(alice(), tid("t1"), common::start())
                     .await;
                 whoami(&s).await

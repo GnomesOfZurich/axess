@@ -202,7 +202,7 @@ async fn a_sealed_row_starts_with_the_second_format_marker() {
         store.save(&key, &session(), TTL).await.unwrap();
     }
     let blob = rows(&sealed).await.remove(0).2.expect("the binary column");
-    assert_eq!(blob[..4], [0x41, 0x58, 0x53, 0x82]);
+    assert_eq!(blob[..4], [0x41, 0x58, 0x53, 0xC2]);
     let unsealed = rows(&plain).await.remove(0).2.expect("the binary column");
     assert_eq!(unsealed, rmp_serde::to_vec_named(&session()).unwrap());
 }

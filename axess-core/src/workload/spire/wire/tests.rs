@@ -201,6 +201,38 @@ fn the_decoder_keeps_what_follows_a_message_when_its_buffer_is_replaced() {
 }
 
 #[test]
+fn the_decoder_reads_every_frame_of_a_chunk_from_one_buffer() {
+    // Four frames in one chunk: taking each is not a copy of the rest into
+    // a buffer of its own, which made a chunk of many frames quadratic.
+    let mut decoder = FrameDecoder::new(64);
+    let mut body = Vec::new();
+    for message in [b"one".as_slice(), b"two", b"three", b"four"] {
+        body.extend_from_slice(&frame(message));
+    }
+    decoder.push(&body);
+    let buffer = decoder.buffer.as_ptr();
+    let mut read = Vec::new();
+    while let Some(message) = decoder.next_message().expect("a frame") {
+        assert_eq!(
+            decoder.buffer.as_ptr(),
+            buffer,
+            "the frames are read from the buffer they arrived in"
+        );
+        read.push(message.to_vec());
+    }
+    assert_eq!(
+        read,
+        [
+            b"one".to_vec(),
+            b"two".to_vec(),
+            b"three".to_vec(),
+            b"four".to_vec()
+        ]
+    );
+    assert!(decoder.is_empty());
+}
+
+#[test]
 fn the_decoder_refuses_a_frame_over_the_limit_from_its_prefix_alone() {
     let mut decoder = FrameDecoder::new(4);
     // Only the prefix has arrived, claiming 5 bytes.
@@ -302,4 +334,54 @@ proptest! {
             prop_assert!(message.len() <= 16);
         }
     }
+}
+
+#[test]
+fn the_bytes_of_a_frame_handed_out_are_wiped_where_they_lay() {
+    let mut decoder = FrameDecoder::new(64);
+    let mut body = Vec::new();
+    for message in [b"secret one".as_slice(), b"secret two", b"secret three"] {
+        body.extend_from_slice(&frame(message));
+    }
+    decoder.push(&body);
+
+    let first = decoder.next_message().expect("a frame");
+    assert_eq!(
+        first.as_deref().map(Vec::as_slice),
+        Some(b"secret one".as_slice())
+    );
+    // A third of the buffer is read: nothing has moved, and what was read
+    // is zero where it lay.
+    assert_eq!(decoder.read, FRAME_PREFIX_BYTES + 10);
+    assert!(decoder.buffer[..decoder.read].iter().all(|byte| *byte == 0));
+    assert_eq!(&decoder.buffer[decoder.read..], &body[decoder.read..]);
+
+    // Past half the buffer, the unread bytes move to the front and the
+    // buffer is cut to them. The tail they leave lies past the length once
+    // it is cut, where no read reaches: the test of `move_to_front` below
+    // shows that it is wiped first.
+    let second = decoder.next_message().expect("a frame");
+    assert_eq!(
+        second.as_deref().map(Vec::as_slice),
+        Some(b"secret two".as_slice())
+    );
+    assert_eq!(decoder.read, 0);
+    assert_eq!(decoder.buffer.as_slice(), &frame(b"secret three")[..]);
+
+    let third = decoder.next_message().expect("a frame");
+    assert_eq!(
+        third.as_deref().map(Vec::as_slice),
+        Some(b"secret three".as_slice())
+    );
+    assert!(decoder.is_empty());
+    assert!(decoder.buffer.is_empty());
+}
+
+#[test]
+fn moving_the_unread_bytes_to_the_front_wipes_the_tail_they_leave() {
+    let mut buffer = *b"read secret";
+    let moved = move_to_front(&mut buffer, 5);
+    assert_eq!(moved, 6);
+    assert_eq!(&buffer[..moved], b"secret");
+    assert_eq!(&buffer[moved..], [0; 5]);
 }

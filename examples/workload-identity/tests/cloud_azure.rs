@@ -79,6 +79,7 @@ impl Service {
     /// The three variables the AKS workload identity webhook injects into a
     /// pod labelled `azure.workload.identity/use: "true"`.
     fn fic_from_env(env: impl Fn(&str) -> Option<String>) -> Option<(AzureFicClient, PathBuf)> {
+        axess::tls::install_default_provider().expect("the default provider is in force");
         let tenant = env("AZURE_TENANT_ID")?;
         let client_id = env("AZURE_CLIENT_ID")?;
         let token_file = PathBuf::from(env("AZURE_FEDERATED_TOKEN_FILE")?);
@@ -321,6 +322,7 @@ async fn fixture(
     vault_reads: u64,
     pipeline_audience: &str,
 ) -> Fixture {
+    axess::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let ad = MockServer::start().await;
     Mock::given(method("POST"))
@@ -414,6 +416,7 @@ async fn exchange_error(
     pod_token: &str,
     scope: &str,
 ) -> AzureFicError {
+    axess::tls::install_default_provider().expect("the default provider is in force");
     let ad = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(format!("/{TENANT}/oauth2/v2.0/token")))

@@ -214,8 +214,7 @@ async fn a_stale_dispatchers_close_does_not_drop_the_new_connection() {
     assert!(!probe.is_finished(), "the live reconnector was aborted");
     assert_eq!(wakeups(&watcher), 0);
     assert!(!shared.lock().lost);
-    assert!(shared.is_replaced(1));
-    assert!(!shared.is_replaced(2));
+    assert_eq!(shared.lock().generation, 2);
 }
 
 /// The close of the current connection drops it, tells the watchers and

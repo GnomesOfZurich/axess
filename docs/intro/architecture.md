@@ -4,25 +4,19 @@ Which crate owns what, how the pieces compose, and where you plug in.
 Four decisions carry the rest of the book: the
 verifier-versus-orchestrator line, the three state slices, the
 deterministic simulation testing (DST) foundation, and the naming
-conventions. Later chapters build on these four.
-
-Evaluating? Read it end to end. Mid-integration? Skim, and come back
-when something surprises you.
+conventions.
 
 ## Workspace shape
 
-Axess is eleven library crates plus a set of example applications. The split
-does three things: it enforces a structural invariant (leaf crates do not
-depend on the orchestrator), it spares adopters the compile cost of
-features they do not use, and it makes the verifier-versus-orchestrator
-line explicit in the dependency graph.
+Axess is ten library crates plus a set of example applications. The split
+keeps leaf crates off the orchestrator and puts the
+verifier-versus-orchestrator line into the dependency graph.
 
 ```mermaid
 flowchart TD
   facade["axess<br/><i>facade</i>"]
   core["axess-core<br/><i>orchestrator</i>"]
   factors["axess-factors<br/><i>verifiers</i>"]
-  macros["axess-macros<br/><i>guard macros</i>"]
   identity["axess-identity<br/><i>typed IDs</i>"]
   events["axess-events<br/><i>audit payloads</i>"]
   cache["axess-cache<br/><i>TTL cache</i>"]
@@ -33,10 +27,7 @@ flowchart TD
 
   facade --> core
   facade --> factors
-  facade --> macros
   facade --> identity
-
-  macros --> core
 
   core --> factors
   core --> identity
@@ -54,21 +45,20 @@ flowchart TD
   events --> strings
 ```
 
-The `axess` crate is a thin facade that re-exports the curated public
-API from `axess-core` and `axess-factors`. Application code depends on
-this crate alone. The internal crates can be reorganised without
-breaking adopters as long as the types the facade exposes stay
-compatible.
+The `axess` crate is a thin facade that re-exports the public API from
+`axess-core` and `axess-factors`. Application code depends on this crate
+alone.
 
 `axess-core` is the orchestrator. It owns the session state machine,
-`AuthnService`, `AuthzStore`, the Axum middleware stack (CSRF, rate
-limit, request id, trace id), session storage backends, the
+`AuthnService`, `AuthzStore`, the stack around the application's routers
+(`AuthStack`: the edge with the client address, request ids and the trace
+context; the session assemblies with CSRF; the gates and the rate
+limiter; the checks of machine callers), session storage backends, the
 device-identity ladder, the workload identity resolvers, and the audit
 dispatch. If a type drives a transition or owns persistent state, it
 lives here.
 
-`axess-factors` holds the per-credential verifiers. The list is long
-because authentication has many kinds of credential:
+`axess-factors` holds the per-credential verifiers:
 
 - Argon2id, TOTP, HOTP, email OTP and recovery codes.
 - FIDO2, LDAP bind and mTLS.
@@ -79,19 +69,16 @@ because authentication has many kinds of credential:
   claim mappings are recipes in `examples/workload-identity`.
 - A bearer-token extractor and an outbound OAuth client.
 
-The crate is
-composable on its own and is the extension point for a custom factor:
-implement the verifier trait and register it with the service; nothing
-else changes.
+The crate works on its own and is the extension point for a custom
+factor: implement the verifier trait and register it with the service.
 
-`axess-macros` depends on `axess-core`, whose types its guard macros
-name. Everything else in the workspace is a leaf. Each leaf crate owns one
-concept (typed IDs, TTL cache, the Clock trait) and depends on nothing in
-the workspace but other leaf crates. The structural
-invariant is that no leaf crate may depend on
-`axess-core`. A leaf that `axess-core` itself depends on cannot depend on
-it in turn, because Cargo refuses to build the cycle; for the other leaves
-the rule is held at review.
+The authorization macros (`require_authz!` and `route_gate!`) are
+`macro_rules!` in `axess-core`, beside the types they name. Everything else
+in the workspace is a leaf. Each leaf crate owns one concept (typed IDs,
+TTL cache, the Clock trait) and depends on nothing in the workspace but
+other leaf crates. No leaf crate depends on `axess-core`. For a leaf that
+`axess-core` itself depends on, Cargo refuses the cycle; for the others
+it is a workspace rule.
 
 ## The verifier-versus-orchestrator line
 
@@ -108,51 +95,31 @@ helper live in `axess-core`. The same pattern applies to LDAP, to OAuth,
 to every factor: the algorithm and its config are verifier-side; the
 enum variant and the composition are orchestrator-side.
 
-The line separates two kinds of change. The
-verifier is the thing you might want to swap (an alternative WebAuthn
-library, a custom OTP scheme, an LDAP binding that reads from a sidecar
-rather than directly). The orchestrator is the thing you do not swap
-(the state machine, the audit dispatch, the storage interface) but do
-want to extend (add a factor, add a workflow, add a backend). Separate
-crates make the swap and the extension independent. A change in `axess-factors` does not invalidate
-orchestrator code; a change in `axess-core` does not touch the verifier
-crates.
-
-The line also shows up in the dependency direction. `axess-core`
-depends on `axess-factors`, never the reverse.
-
-## The one exception that proves the rule
-
-`axess-core` hosts one piece of code that does not fit the
-RP-side-orchestrator framing: the in-process IdP under
-`crate::local_idp` (feature `local-idp`, off by default). `LocalIdp`
-mints workload-identity JWTs on-host, which is OP-side issuance, not
-verifier composition. It lives in `axess-core` by design. The choice is between two costs: carve `LocalIdp` into a
-sibling crate that mirrors the verifier/issuer split in the workspace
-layout, or accept one feature-gated OP-side module inside the
-orchestrator crate. The carve-out was rejected for the reasons that retired the earlier
-`axess-delegated` crate: the structural benefit is small, an additional
-workspace member costs maintenance, and no adopter has asked for
-`LocalIdp` as a separate dependency.
-Adopters who do not enable `local-idp` pay nothing for it; adopters
-who do enable it find it through `axess::local_idp::*` regardless of
-which crate hosts the implementation.
-
-The internal layout reflects the boundary even when the crate
-boundary does not. Primitives shared between the production
-`LocalIdp` and the test `LocalIdpFixture` live in
-`axess-core/src/local_idp/primitives.rs`, outside the `testing/`
-tree, so production code does not have to import from a test module.
-The fixture itself stays under `crate::testing::local_idp` and
-imports the primitives: test code depends on production code, never the
+The line separates two kinds of change. A verifier is what you swap: an
+alternative WebAuthn library, a custom OTP scheme, an LDAP binding that
+reads from a sidecar. The orchestrator is what you extend: add a factor,
+a workflow or a backend to the state machine, the audit dispatch and the
+storage interface. `axess-core` depends on `axess-factors`, never the
 reverse.
+
+## The in-process IdP
+
+One module in `axess-core` is not RP-side orchestration: the in-process
+IdP under `crate::local_idp` (feature `local-idp`, off by default).
+`LocalIdp` mints workload-identity JWTs on the host, which is OP-side
+issuance. It is one feature-gated module rather than a crate of its own;
+without `local-idp` it is not compiled, and with it the facade exports it
+as `axess::local_idp::*`.
+
+The primitives that `LocalIdp` and the test `LocalIdpFixture` share live
+in `axess-core/src/local_idp/primitives.rs`, outside the `testing/` tree.
+The fixture, under `crate::testing::local_idp`, imports them: test code
+depends on production code, never the reverse.
 
 ## The three state slices
 
-Most authentication libraries conflate three independent state machines
-into one bag of fields and call the result a "session". Axess keeps
-them separate: the slices answer different questions, change on
-different cadences, and are owned by different concerns.
+Axess keeps three independent kinds of state apart. They answer
+different questions and change at different rates.
 
 ```mermaid
 flowchart LR
@@ -201,14 +168,11 @@ authentication state for humans and from a workload-identity resolver
 (bearer JWT, mTLS, K8s service account, and so on) for non-humans. It
 changes on every request.
 
-Keeping the slices apart lets each evolve without disturbing the others.
-
 ## Deterministic simulation testing
 
 Every place in axess that reads wall time or sources entropy on the hot
-path goes through an injected trait. This makes the test suite
-reproducible and turns subtle timing or ordering bugs into failing tests
-rather than rare incidents.
+path goes through an injected trait, so a timing or ordering bug
+reproduces as a failing test.
 
 Two traits carry the foundation. `Clock` is the first:
 
@@ -238,10 +202,9 @@ pub struct SystemRng;          // delegates to getrandom
 pub struct MockRng { /* ... */ } // seeded; reproduces byte sequence
 ```
 
-`SecureRng::fill_bytes` takes `&self`, not
-`&mut self`, so one generator can be shared as `Arc<dyn SecureRng>`
-without forcing every call site to plumb a mutable borrow through. A
-generator with state therefore needs interior mutability: `MockRng` keeps
+`SecureRng::fill_bytes` takes `&self`, not `&mut self`, so one generator
+can be shared as `Arc<dyn SecureRng>`. A generator with state therefore
+needs interior mutability: `MockRng` keeps
 its seed behind a `Mutex`, which also serialises concurrent use at the
 cost of one lock per fill. `SystemRng` holds no state and takes no lock.
 
@@ -253,10 +216,9 @@ change the service's type signature. Tests do this with
 `.with_rng(MockRng::new(seed))` and `.with_clock(MockClock::default())`;
 production wires `SystemRng` and `SystemClock`.
 
-The same discipline extends to backends: the
-production implementation talks to a real database or external service,
-and a `Mock*` implementation does the same thing in memory under test
-control.
+Backends follow the same pattern: the production implementation talks
+to a database or an external service, and a test implementation does
+the same in memory.
 
 | Trait | Production implementation | Test mock |
 |---|---|---|
@@ -270,9 +232,8 @@ control.
 
 A complete login, including session-registry interactions, factor
 verification, refresh-token rotation and audit emission, can be
-exercised in a `#[tokio::test]` with no database, no Valkey, no
-network. The same test that detects a regression on a development
-laptop detects it in CI without further configuration.
+exercised in a `#[tokio::test]` with no database, no Valkey and no
+network.
 
 One exception: axum's `IntoResponse` for `AuthnError`, behind the
 `default-error-response` feature. The trait method takes no arguments, so
@@ -282,31 +243,29 @@ deterministic, and the trait impl is only the convenience path.
 
 ## Storage backends
 
-Identity persistence is adopter-owned. Axess does not prescribe a user,
-tenant or factor schema, because every application already has one
-and the schemas do not agree on much. It prescribes the trait surface
-you implement, split into three tiers so that adopters write only what
-they need.
+The adopter owns identity persistence. Axess prescribes no user, tenant
+or factor schema, only the traits you implement, in three tiers.
 
 The narrowest tier is `IdentityLookup`, with eleven read verbs (two of
-them with default bodies). It is
-enough to support a read-replica path or a test fixture. The middle
+them with default bodies). It is enough for a read replica or a test
+fixture. The middle
 tier, `IdentityAuthnLog: IdentityLookup`, adds ten per-attempt verbs: the
 audit event, the failed-attempt and throttle counters, and the last-login
 time. It is required for production because lockout decisions depend
 on those counters. The widest tier, `IdentityAdmin: IdentityAuthnLog`,
-adds six verbs covering privileged provisioning, activation, suspension,
-and GDPR erasure, and is required for any control-plane surface.
+adds seven verbs covering privileged provisioning, activation, suspension,
+GDPR erasure and the WebAuthn user handle a FIDO2 registration mints. It
+is required for any control-plane surface and for passkey registration,
+and `AuthnService` is bounded on all three tiers.
 
-The umbrella alias `IdentityStore: IdentityAdmin` preserves the
-all-three-tiers shape for production backends. `NoopAuthnLog` is an
+`IdentityStore: IdentityAdmin` names all three tiers at once for a
+production backend. `NoopAuthnLog` is an
 adapter that wraps an `IdentityLookup` and satisfies the
 `IdentityAuthnLog` signature with a no-op, suitable for fixtures and
 read-replica contexts. Production must still implement `IdentityAuthnLog`
 directly: the no-op disables lockout.
 
-Session, refresh-token, and device storage have first-party backends
-for the obvious targets:
+Session, refresh-token and device storage have first-party backends:
 
 | Trait | Memory | SQLite | Postgres | MySQL | Valkey |
 |---|---|---|---|---|---|
@@ -322,38 +281,26 @@ implementation; the SQL or Valkey-backed implementation is yours. The
 chapter *Identity store implementation* walks through the pattern, and
 `examples/sqlite/` ships a complete one.
 
-Session backends are also re-exported through the facade under the
-`axess::backends::{sqlite, postgres, mysql, valkey, memory}` namespace.
-Application code writes `use axess::backends::sqlite::{SessionStore, DeviceStore}`
-rather than stitching together flat `SqliteSessionStore`,
-`SqlDeviceStoreError`, and similar symbols. The grouping is a facade
-detail; backend module paths inside `axess-core` are internal.
+The facade groups the backends under
+`axess::backends::{sqlite, postgres, mysql, valkey, memory}`. Application
+code writes `use axess::backends::sqlite::{SessionStore, DeviceStore}`;
+the backend module paths inside `axess-core` are internal.
 
 ### The generic `Store<K, V>` surface
 
-All five session backends also implement the generic
-`axess_core::store::Store<SessionKey, SessionData>` trait (a session is
-stored under its key, a digest of the id its cookie carries). Adopters who
-want a backend-agnostic key/value-with-TTL surface (test doubles,
-generic operations endpoints, multi-backend deployments) can hold a
-generic `S: Store<…>` and dispatch uniformly. The trait returns `impl
-Future` and has `Clone` as a supertrait, so it cannot be a `dyn Store`.
-`SessionStore` stays the primary surface for session-domain operations
-(`cycle`, `find_sessions_for_user`) because those carry primitives the
-generic `Store` deliberately omits.
-
-A fully codec-parameterised `SqlStore<K, V, C: Codec<V>>` was evaluated
-and rejected. The dialect-specific SQL bodies are too thin to justify
-the `sqlx::Database` bound noise: only `ON CONFLICT` versus
-`ON DUPLICATE KEY UPDATE` plus three placeholder styles differ. The
-slice that does dedupe cleanly lives in
-`session/storage/sql_helpers.rs`.
+The SQLite, Postgres, MySQL and Valkey session stores also implement the
+generic `axess_core::store::Store<SessionKey, SessionData>` trait (a
+session is stored under its key, a digest of the id its cookie carries),
+and `MemoryStore<K, V>` (feature `memory`) is its in-memory implementation. Code that wants a
+backend-agnostic key/value store with TTL holds a generic `S: Store<…>`.
+The trait returns `impl Future` and has `Clone` as a supertrait, so it
+cannot be a `dyn Store`. Session operations such as `cycle` and
+`find_sessions_for_user` stay on `SessionStore`; `Store` has no
+equivalent.
 
 ## Naming conventions
 
-A reviewer reading axess code can predict a type's responsibility from
-its prefix and suffix. The conventions are tight on purpose; they let
-you scan a module index without reading any function bodies.
+A type's prefix and suffix say what it is responsible for.
 
 ### Type prefixes
 
@@ -383,8 +330,7 @@ that it is bridging authentication state into authorisation evaluation.
 | `*Error` | Error type (`AuthnError`, `OAuthError`, `CryptoError`) |
 | `*Builder` | Builder pattern (`SessionConfigBuilder`, `AuthEventBuilder`) |
 
-The public surface follows these conventions. New types adopt them, and
-review catches violations.
+The public surface follows these conventions, and new types adopt them.
 
 ### Method verb conventions
 
@@ -411,43 +357,30 @@ concrete demand.
 
 ## Security invariants
 
-Three invariants run through every part of the workspace. They are not
-advice; they are enforced by lints, by review, and in some cases by
-the type system.
+Three invariants hold in every crate of the workspace.
 
-**`#![forbid(unsafe_code)]`**, declared at the root of all eleven
+**`#![forbid(unsafe_code)]`**, declared at the root of all ten
 published crates. There is no unsafe code in axess.
 
 **Constant-time comparison** for any byte-level secret
 check. HMAC cookie verification, TOTP code verification, OAuth CSRF
 state, refresh-token device binding, session fingerprint: all of these
-compare bytes through `subtle::ConstantTimeEq`. The alternative, `==`
-on bytes, leaks timing information and is rejected at review.
+compare bytes through `subtle::ConstantTimeEq`; `==` on bytes would leak
+timing.
 
 **Zeroization on drop.** Password hashes are wrapped
 in `ZeroizedString`. TOTP and HOTP shared secrets use `Zeroizing`, and
-so do the session signing keys and the encryption keys. Zeroization narrows the exposure but does not close it: an attacker with
-enough memory access can still read secrets.
+so do the session signing keys and the encryption keys. Zeroization
+narrows the exposure but does not close it: an attacker with enough
+memory access can still read secrets.
 
 The full production posture, including integration requirements and
 compliance touch-points, is in *Security posture*.
 
-## What lives where, in one paragraph
-
-If you read nothing else from this chapter: state machines, storage,
-middleware, the federation orchestration (the OAuth provider registry,
-IdP-initiated logout), device identity, and OBO/delegated
-access live in `axess-core`. The per-credential verifiers (Argon2id,
-TOTP, HOTP, FIDO2, LDAP, mTLS, OAuth, OIDC, JWT) live in `axess-factors`. Typed IDs and the principal
-enum live in `axess-identity`. Anything that reads time or
-randomness goes through `axess-clock` or `axess-rng`. Adopters
-depend on the `axess` facade; the internal split is free to
-reorganise behind that boundary.
-
-The rest of the book is detail.
-
 ## Further reading
 
+- *The stack* covers the layer order, the levels a router stands at,
+  the slots and where each gate attaches.
 - *The session state machine* covers the five-state machine in full,
   including `PendingWorkflow`.
 - *Factors and methods* covers verifier composition, method authoring,
@@ -456,5 +389,5 @@ The rest of the book is detail.
   and the entity provider contract.
 - *Session lifecycle and crypto envelope* covers the cookie shape, the
   AES-256-GCM envelope, and fingerprint binding.
-- *Contributing* covers how a change names its ROADMAP entry, the DST non-negotiable,
-  and the naming conventions tied back to this chapter.
+- *Contributing* covers how to propose a change, the DST rule and the
+  naming conventions.

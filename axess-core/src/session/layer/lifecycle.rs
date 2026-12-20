@@ -14,9 +14,8 @@
 //!   the `Set-Cookie` header, and [`mark_cookie_response`] keeps a response
 //!   that sets a cookie out of shared caches.
 //!
-//! Load invariant: fresh-mint absorbs every failure mode, so the
-//! handler never runs under a client-supplied id we don't trust the
-//! data behind.
+//! Load invariant: every failure mints a fresh id, so the handler never
+//! runs under a client-supplied id whose stored data is not trusted.
 
 use crate::cookies::MAX_COOKIE_VALUE_BYTES;
 use crate::session::config::SessionConfig;
@@ -67,13 +66,18 @@ pub(crate) struct Reporting<'a> {
     pub(crate) audit: &'a dyn SessionEndAudit,
 }
 
+/// The sink that records nothing, for the tests' reporting.
+#[cfg(test)]
+static UNRECORDED: crate::session::layer::audit::UnrecordedSessionEnds =
+    crate::session::layer::audit::UnrecordedSessionEnds::quiet();
+
 #[cfg(test)]
 impl Reporting<'static> {
     /// No metric sinks, and the sink that records nothing.
     pub(crate) fn unrecorded() -> Self {
         Self {
             metrics: None,
-            audit: &crate::session::layer::audit::UnrecordedSessionEnds,
+            audit: &UNRECORDED,
         }
     }
 }
@@ -87,7 +91,7 @@ impl LoadPolicy<'static> {
             std::sync::LazyLock::new(axess_clock::testing::MockClock::at_reference);
         static UNRECORDED: std::sync::LazyLock<std::sync::Arc<dyn SessionEndAudit>> =
             std::sync::LazyLock::new(|| {
-                std::sync::Arc::new(crate::session::layer::audit::UnrecordedSessionEnds)
+                std::sync::Arc::new(crate::session::layer::audit::UnrecordedSessionEnds::quiet())
             });
         Self {
             registry: None,
@@ -250,8 +254,8 @@ pub(crate) struct Rotation {
 /// below the current schema version is not served), check the binding
 /// fingerprint, and mint a fresh id when any of those steps fails closed.
 ///
-/// **Invariant:** the handler never runs under a client-supplied id we
-/// do not trust the data behind. If the cookie verifies but the store
+/// **Invariant:** the handler never runs under a client-supplied id whose
+/// stored data is not trusted. If the cookie verifies but the store
 /// has no record (expired, evicted, attempted fixation), if the store
 /// errors, or if the fingerprint mismatches, the load returns
 /// `stored = false` and `session` is a freshly minted one: the
@@ -608,11 +612,6 @@ pub(crate) fn build_set_cookie(
     axum::http::HeaderValue::from_str(&cookie.to_string()).ok()
 }
 
-/// Direct unit tests on the `pub(crate)` lifecycle helpers that
-/// `SessionService::call` composes. The Tower-service integration tests
-/// don't reach the boolean and relational boundaries inside these
-/// helpers, so each test here pins one of them by feeding the helper a
-/// constructed input the real call site never produces.
 #[cfg(test)]
 mod helper_tests;
 

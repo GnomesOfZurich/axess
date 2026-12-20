@@ -7,15 +7,14 @@ use crate::session::layer::SessionInner;
 use crate::testing::mock_random::MockRng;
 use axum::http::Method;
 use std::convert::Infallible;
-use tokio::sync::RwLock;
 use tower::{Layer, ServiceExt, service_fn};
 
 fn handle(seed: u64) -> SessionHandle {
     let rng = MockRng::new(seed);
-    SessionHandle(Arc::new(RwLock::new(SessionInner {
+    SessionHandle::new(SessionInner {
         session: CookieSession::mint(&rng),
         ..SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng))
-    })))
+    })
 }
 
 fn set_cookie_value(resp: &Response<Body>) -> String {
@@ -43,14 +42,9 @@ fn rotate_then_render()
         if req.method() != Method::GET {
             return Ok(Response::builder().status(200).body(Body::empty()).unwrap());
         }
-        let stale = req
-            .extensions()
-            .get::<CsrfToken>()
-            .unwrap()
-            .as_str()
-            .to_owned();
-        let issuer = req.extensions().get::<CsrfIssuer>().unwrap().clone();
-        let before = issuer.token().await.as_str().to_owned();
+        let issuer = req.extensions().get::<Issuer>().unwrap().clone();
+        let stale = issuer.entry_token();
+        let before = issuer.current_token().await;
         req.extensions()
             .get::<SessionHandle>()
             .unwrap()
@@ -58,8 +52,8 @@ fn rotate_then_render()
             .write()
             .await
             .rotate_id();
-        let after = issuer.token().await.as_str().to_owned();
-        let again = issuer.token().await.as_str().to_owned();
+        let after = issuer.current_token().await;
+        let again = issuer.current_token().await;
         let body = format!("{stale}\n{before}\n{after}\n{again}");
         Ok(Response::builder()
             .status(200)
@@ -72,7 +66,7 @@ fn rotate_then_render()
 async fn rotated_token_is_reachable_in_the_same_request_and_matches_the_cookie() {
     let key = [41u8; 32];
     let config = CsrfConfig::new(key);
-    let service = CsrfLayer::new(config.clone()).layer(rotate_then_render());
+    let service = CsrfConfig::into_layer(config.clone()).layer(rotate_then_render());
     let h = handle(3);
     let sid_before = *h.0.read().await.session.key();
 

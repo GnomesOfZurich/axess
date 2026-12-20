@@ -110,9 +110,8 @@
 //! batch and persisting the new head to the adopter's anchor of choice
 //! (sidecar file, sibling DB row, sigstore transparency log). The
 //! anchoring is what makes the chain load-bearing; without it, root
-//! can rewrite from any line and recompute. The choice of anchor is
-//! tightly coupled to the deployment's compliance regime, so we leave
-//! the wrapper to adopters rather than ship a generic stub.
+//! can rewrite from any line and recompute. The anchor depends on the
+//! deployment's compliance regime, so axess ships no such wrapper.
 
 use crate::authn::audit::archive::{ArchiveBatchId, AuditArchiver};
 use crate::authn::event::AuthEvent;

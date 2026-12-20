@@ -10,6 +10,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType, AuthFailureReason};
 use axess_core::authn::service::OAuthCallbackRoute;
 use axess_core::{
@@ -44,7 +45,9 @@ fn service_with(
     for mock in mocks {
         builder = builder.with_oauth_provider(mock);
     }
-    builder.build().with_audit_context(AuditContext::default())
+    builder
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 async fn begun(svc: &Svc, name: &str) -> (axess_core::session::extractor::AuthSession, String) {
@@ -376,7 +379,7 @@ async fn userinfo_for_another_subject_is_refused() {
             .with_user("bob", "b@example.com", vec![], vec![]),
     )
     .build()
-    .with_audit_context(AuditContext::default());
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let err = svc
         .oauth_global()

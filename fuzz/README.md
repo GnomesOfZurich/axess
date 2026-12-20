@@ -18,13 +18,14 @@ independent statement of what they must do; none keeps a copy of a decoder.
 | `device_proof_cookie`        | The reader of the device-key proof cookie: arbitrary text proves nothing, a genuine value proves its key exactly until it ends, and with one byte changed it proves nothing. |
 | `device_key_offer`           | The check of a device-key registration offer: arbitrary text is no offer, a genuine one holds exactly until it expires, and with one byte changed it does not. |
 | `device_identifier_header`   | The reader of `Sec-Secure-Session-Id` against an independent statement: a quoted or bare string whose content is a tenant id, a dot and a device id. |
-| `client_ip_forwarded`        | `TrustedProxies::client_ip` against a right-to-left reference walk of `X-Forwarded-For`. |
+| `client_ip_forwarded`        | `TrustedProxies::resolve` against a right-to-left reference walk of `X-Forwarded-For`. |
 | `egress_reserved_embedded_v4`| `ReservedRange::of` and `EgressPolicy::check_url`: an IPv6 form that embeds a reserved IPv4 address is reserved too. |
 | `service_secret_replay_any_scheme` | The signed-request middleware end to end: no replay under any signature scheme, no mutated tag accepted. |
 | `throttle_math_props`        | `Throttle::delay_after`, `retry_after` and `subject`: no panic, monotone, never fails open, keyed per /64 outside the ranges that carry an IPv4 client, and one subject per client of a NAT64 gateway. |
 | `cookie_config_prefix`       | `SessionConfig` builder: any `__Host-` or `__Secure-` spelling meets its prefix rules or is refused. |
-| `cedar_uid_injective`        | `build_uids`: distinct tenant and id pairs never render to one resource UID. |
-| `timestamp_rfc3339`          | `axess_clock::Timestamp::parse_rfc3339`: no text panics the reader, and a reading it reads, or one built from the input, is written in both forms and read back as itself. |
+| `cedar_uid_round_trip`       | The `require_authz!` gate end to end: arbitrary bytes as a path value are refused with 403 when they are not UTF-8, and otherwise reach the entity provider as the id of the template's type, byte for byte. |
+| `timestamp_rfc3339`          | `axess_clock::Timestamp::parse_rfc3339` and `Timestamp::parse_rfc3339_strict`: no text panics either reader, a reading either reads, or one built from the input, is written in both forms and read back as itself, every text the strict reader takes reads as the same reading through the other, and the strict reader takes the written forms of every reading in the years 0 to 9999. |
+| `validation_predicates`      | The hand-written format helpers of `axess_core::validation` (`is_valid_email`, `is_valid_language_code`, `is_valid_url_format`, `is_valid_name`) against the regular expressions they were written as, run by `regex` here alone: the same answer on every input except the two the module states. |
 
 Every target is expected to pass: a run that fails has found a defect in
 the library or in the target's statement of it, and fails its job.
@@ -99,7 +100,7 @@ dependencies than the workspace, and a committed lock file held by nothing
 drifts from the workspace's.)
 
 After the workspace's `Cargo.lock` changes, or a version bump, from the
-repository root with the cargo `rust-toolchain.toml` pins:
+repository root with the cargo of the channel `rust-toolchain.toml` names:
 
 ```bash
 cp Cargo.lock fuzz/Cargo.lock

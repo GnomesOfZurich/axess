@@ -45,7 +45,6 @@ async fn issue_bound_under(
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: device_info.map(str::to_owned),
-            family_id: None,
             device_id,
         },
         config,
@@ -180,7 +179,7 @@ async fn logout_finds_a_token_on_the_retired_pepper() {
     let plaintext = issue_under(&peppered(OLD_PEPPER), &store, &rng).await;
     let config = rotated_to(NEW_PEPPER, OLD_PEPPER);
 
-    revoke_refresh_token(&plaintext, &store, &config)
+    revoke_refresh_token(&plaintext, &store, &config, now())
         .await
         .expect("found under the previous pepper");
     let row = store
@@ -395,14 +394,14 @@ mod device_bound {
             "plain" => {
                 Refresh::new(plaintext, &fixture_tenant(), |_| async { true })
                     .device_info(device_info)
-                    .without_device_check()
+                    .without_device_or_key_check()
                     .run(store, config, rng, now())
                     .await
             }
             "status" => {
                 Refresh::any_tenant(plaintext, |_| async { true })
                     .device_info(device_info)
-                    .without_device_check()
+                    .without_device_or_key_check()
                     .run(store, config, rng, now())
                     .await
             }

@@ -2,15 +2,15 @@
 # axess: every jsonwebtoken operation that takes the crypto provider goes
 # through the boundary in axess_factors::jwt.
 #
-# jsonwebtoken fixes its crypto provider for the whole process at the first
-# operation that signs or verifies. With both backends compiled in, which
-# `--all-features` and cargo's feature unification both do, an operation that
-# comes before any install fixes jsonwebtoken's fallback, which panics on
-# that operation and on every later one, and no install can replace it. A
-# test whose first operation came before the settle passed under `cargo
-# test`, where another test usually settled the provider first, and failed
-# under nextest, which runs each test in a process of its own. So the
-# settle is not left to each call site: `axess_factors::jwt::encode`,
+# jsonwebtoken takes one crypto provider for the whole process: the first
+# one installed, or, where exactly one backend is compiled in, that one at
+# the first operation that signs or verifies. With both backends compiled
+# in, which `--all-features` and cargo's feature unification both do, an
+# operation that comes before any install panics. A test whose first
+# operation came before the settle passed under `cargo test`, where another
+# test usually settled the provider first, and failed under nextest, which
+# runs each test in a process of its own. So the settle is not left to
+# each call site: `axess_factors::jwt::encode`,
 # `decode`, `sign` and `verify` (re-exported by `axess::jwt`) call
 # `ensure_crypto_provider` and then jsonwebtoken, and this refuses every
 # other way to an operation, in production code, tests, examples and fuzz

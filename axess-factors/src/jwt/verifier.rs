@@ -7,10 +7,10 @@
 //! opt in to the richer surface without re-implementing signature
 //! plumbing.
 
-use crate::jwt::validation::{
-    ALLOWED_ALGORITHMS, JwtError, KeyChoice, ValidationConfig, verify_jwt_choosing,
-};
+use crate::jwt::policy::JwsPolicy;
+use crate::jwt::validation::{JwtError, KeyChoice, ValidationConfig, verify_jwt_choosing};
 use axess_clock::{Clock, SystemClock};
+#[cfg(feature = "jwt-svid")]
 use jsonwebtoken::Algorithm;
 use jsonwebtoken::jwk::JwkSet;
 use serde::de::DeserializeOwned;
@@ -112,21 +112,32 @@ impl JtiReplayError {
 
 /// Pluggable backend that records `jti` claims and rejects re-use.
 ///
-/// Implementations should atomically check whether `jti` is already
-/// recorded (return [`JtiReplayError::already_used`]) and, if not, persist
-/// it with the supplied `ttl` so the entry can be GC'd after the token
-/// expires. In-memory backends (`HashSet` keyed by jti) are fine for
-/// single-process deployments; multi-instance services should back the
-/// store on a shared key/value store (Valkey, etc.).
+/// A record is a sender and a `jti` together. Implementations should
+/// atomically check whether the record is already held (return
+/// [`JtiReplayError::already_used`]) and, if not, persist it with the
+/// supplied `ttl` so the entry can be GC'd after the token expires.
+/// In-memory backends are fine for single-process deployments;
+/// multi-instance services should back the store on a shared key/value
+/// store (Valkey, etc.).
 ///
-/// The `jti` handed in is the token's issuer and `jti` claim together, as
-/// long as the token made them. A store that logs it, or puts it in a
-/// [`JtiReplayError::Backend`] message, cuts and escapes it first.
+/// The sender names who sent the value: [`JwtVerifier`] hands in the
+/// token's issuer, its length before it; the DPoP verifier the proof's key
+/// thumbprint; device-key request proofs the tenant and the key. Each ends
+/// with a separator or starts with a length, so a store that keeps one key
+/// per record keys it by the sender and the `jti` joined. A store that
+/// bounds what it holds bounds what one sender may hold apart, so one
+/// sender cannot fill it for every other (`MemoryJtiReplayStore` in
+/// axess-core does).
+///
+/// The sender and the `jti` are the token's own text, as long as the token
+/// made them. A store that logs them, or puts them in a
+/// [`JtiReplayError::Backend`] message, cuts and escapes them first.
 pub trait JtiReplayStore: Send + Sync {
-    /// Record `jti` for at least `ttl` seconds; return
-    /// [`JtiReplayError::already_used`] if it was already present.
+    /// Record `jti` from `sender` for at least `ttl`; return
+    /// [`JtiReplayError::already_used`] if the pair was already present.
     fn check_and_record(
         &self,
+        sender: &str,
         jti: &str,
         ttl: Duration,
     ) -> impl Future<Output = Result<(), JtiReplayError>> + Send;
@@ -146,9 +157,15 @@ pub trait JtiReplayStore: Send + Sync {
 pub struct NoReplay;
 
 impl JtiReplayStore for NoReplay {
-    async fn check_and_record(&self, jti: &str, ttl: Duration) -> Result<(), JtiReplayError> {
+    async fn check_and_record(
+        &self,
+        sender: &str,
+        jti: &str,
+        ttl: Duration,
+    ) -> Result<(), JtiReplayError> {
         tracing::trace!(
             target: "axess::factors::jwt",
+            sender = %echo_jti(sender),
             jti = %echo_jti(jti),
             ttl_secs = ttl.as_secs(),
             "NoReplay: replay detection disabled, accepting jti",
@@ -186,7 +203,12 @@ pub struct VerifiedClaims<C> {
 /// Fluent JWT verifier.
 ///
 /// Construct with [`JwtVerifier::new`] from a shared `Arc<RwLock<JwkSet>>`
-/// (e.g. [`crate::oidc::JwksCache::handle`]) and refine with the
+#[cfg_attr(
+    feature = "oidc",
+    doc = " (e.g. [`JwksCache::handle`](crate::oidc::JwksCache::handle),"
+)]
+#[cfg_attr(not(feature = "oidc"), doc = " (e.g. `JwksCache::handle`,")]
+/// `oidc` feature) and refine with the
 /// `with_*` setters. The replay-store type defaults to [`NoReplay`];
 /// call [`with_replay_store`](Self::with_replay_store) to bind a concrete
 /// store.
@@ -194,6 +216,7 @@ pub struct VerifiedClaims<C> {
 /// # Example
 ///
 /// ```no_run
+/// use axess_factors::jwt::policy::JwsPolicy;
 /// use axess_factors::jwt::verifier::JwtVerifier;
 /// use jsonwebtoken::Algorithm;
 /// use jsonwebtoken::jwk::JwkSet;
@@ -211,7 +234,7 @@ pub struct VerifiedClaims<C> {
 ///     .with_audience("my-svc")
 ///     .with_clock_skew(Duration::from_secs(30))
 ///     .require_nbf(true)
-///     .with_algorithms([Algorithm::RS256, Algorithm::ES256]);
+///     .with_policy(JwsPolicy::new([Algorithm::RS256, Algorithm::ES256])?);
 ///
 /// let token = "eyJ...";
 /// let claims = verifier.verify::<serde_json::Value>(token).await?;
@@ -221,7 +244,7 @@ pub struct VerifiedClaims<C> {
 /// ```
 pub struct JwtVerifier<R = NoReplay> {
     jwks: Arc<RwLock<JwkSet>>,
-    allowed_algorithms: Vec<Algorithm>,
+    policy: JwsPolicy,
     expected_issuer: Option<String>,
     expected_audience: Option<String>,
     clock_skew: Duration,
@@ -232,6 +255,8 @@ pub struct JwtVerifier<R = NoReplay> {
     require_exp: bool,
     /// The JOSE `typ` a token must carry; `None` does not read it.
     expected_typ: Option<String>,
+    /// The longest a token may stay valid; `None` bounds nothing but `exp`.
+    max_lifetime: Option<Duration>,
     replay: Option<R>,
     /// The caller chose to accept any audience (see
     /// [`allow_any_audience`](JwtVerifier::allow_any_audience)).
@@ -246,52 +271,68 @@ pub struct JwtVerifier<R = NoReplay> {
 }
 
 impl JwtVerifier<NoReplay> {
-    /// New verifier seeded from a shared JWKS handle. Algorithm allowlist
-    /// defaults to [`ALLOWED_ALGORITHMS`] (asymmetric only) and clock
-    /// skew to 60 s.
+    /// New verifier seeded from a shared JWKS handle. It verifies under
+    /// [`JwsPolicy::default()`] (`RS*`, `PS*`, `ES256` and `ES384`, with RSA
+    /// keys of at least 2048 bits) and with a clock skew of 60 s.
     pub fn new(jwks: Arc<RwLock<JwkSet>>) -> Self {
         Self {
             jwks,
-            allowed_algorithms: ALLOWED_ALGORITHMS.to_vec(),
+            policy: JwsPolicy::default(),
             expected_issuer: None,
             expected_audience: None,
             clock_skew: Duration::from_secs(60),
             require_nbf: false,
             require_exp: true,
             expected_typ: None,
+            max_lifetime: None,
             replay: None,
             audience_waived: false,
             issuer_waived: false,
             clock: Arc::new(SystemClock),
         }
     }
+
+    /// A verifier of access tokens: [`new`](Self::new) with the `typ` an
+    /// access token carries, `at+jwt` (RFC 9068), required, so an ID token,
+    /// a logout token or any other JWT the same key signs is not taken for
+    /// one. A token typed `JWT`, or with no `typ`, is refused.
+    ///
+    /// ```
+    /// use axess_factors::jwt::verifier::JwtVerifier;
+    /// use jsonwebtoken::jwk::JwkSet;
+    /// use std::sync::{Arc, RwLock};
+    ///
+    /// let verifier = JwtVerifier::access_token(Arc::new(RwLock::new(JwkSet { keys: vec![] })))
+    ///     .with_issuer("https://idp.example.com")
+    ///     .with_audience("example-api");
+    /// assert_eq!(verifier.expected_typ(), Some("at+jwt"));
+    /// ```
+    pub fn access_token(jwks: Arc<RwLock<JwkSet>>) -> Self {
+        Self::new(jwks).with_typ("at+jwt")
+    }
 }
 
 impl<R> JwtVerifier<R> {
-    /// Override the algorithm allowlist. The default
-    /// [`ALLOWED_ALGORITHMS`] is the conservative asymmetric set
-    /// (`RS*` + `ES256` / `ES384`); RSA-PSS (`PS*`) and Ed25519
-    /// (`EdDSA`) require explicit opt-in via this method.
+    /// Verify under `policy` in place of the default: its algorithms alone,
+    /// and RSA keys of at least its floor.
     ///
-    /// Typical opt-in cases:
-    /// - **FAPI 2.0** deployments: the spec prefers `PS256` over
-    ///   `RS256`. Pass `[Algorithm::PS256]` (or
-    ///   `[Algorithm::PS256, Algorithm::ES256]` for mixed JWKS).
-    /// - **Microsoft Entra** in PSS-token configurations: same as
-    ///   FAPI 2.0.
-    /// - **Modern issuers using Ed25519**: pass `[Algorithm::EdDSA]`.
-    ///
-    /// The allowlist is intersected with each JWK's family at
-    /// verification time, so passing a mixed RSA + EC allowlist
-    /// against an RSA JWK only exercises the RSA half.
-    ///
-    /// Symmetric algorithms (`HS256`, `HS384`, `HS512`) are never accepted:
-    /// listing one here does not make a token signed with it verify, it fails
-    /// as a disallowed algorithm. A JWKS is public, and a shared-secret key in
-    /// it proves nothing about who signed.
-    pub fn with_algorithms(mut self, algs: impl Into<Vec<Algorithm>>) -> Self {
-        self.allowed_algorithms = algs.into();
+    /// The default holds `RS*`, `PS*`, `ES256` and `ES384`. A deployment
+    /// narrows it to what its issuer signs with
+    /// ([`JwsPolicy::restrict_to`]), to the CNSA transition set
+    /// ([`JwsPolicy::cnsa_transition`]), or names `EdDSA` for an issuer that
+    /// signs with Ed25519 (`JwsPolicy::new([Algorithm::EdDSA])`). A policy
+    /// never holds `HS256`, `HS384` or `HS512`: a JWKS is public, and a
+    /// shared-secret key in it proves nothing about who signed.
+    #[must_use]
+    pub fn with_policy(mut self, policy: JwsPolicy) -> Self {
+        self.policy = policy;
         self
+    }
+
+    /// The policy tokens verify under, set by
+    /// [`with_policy`](Self::with_policy).
+    pub fn policy(&self) -> &JwsPolicy {
+        &self.policy
     }
 
     /// Pin the expected `iss` claim; mismatches are rejected.
@@ -313,8 +354,13 @@ impl<R> JwtVerifier<R> {
     /// here, so `verify` refuses a verifier built with neither. This call
     /// states the decision, for the verifier whose issuer is the application's
     /// alone. It does not make
-    /// [`JwtSvidResolver`](crate::jwt::svid::JwtSvidResolver) accept the
-    /// verifier: a JWT-SVID must be validated against an audience.
+    #[cfg_attr(
+        feature = "jwt-svid",
+        doc = " [`JwtSvidResolver`](crate::jwt::svid::JwtSvidResolver)"
+    )]
+    #[cfg_attr(not(feature = "jwt-svid"), doc = " `JwtSvidResolver`")]
+    /// (`jwt-svid` feature) accept the verifier: a JWT-SVID must be validated
+    /// against an audience.
     #[must_use]
     pub fn allow_any_audience(mut self) -> Self {
         self.audience_waived = true;
@@ -411,19 +457,43 @@ impl<R> JwtVerifier<R> {
         self
     }
 
+    /// Refuse a token that stays valid for longer than `lifetime`: one whose
+    /// `exp` lies more than `lifetime` after now, or more than `lifetime`
+    /// after its `iat` when it carries one. A token without `exp` is refused
+    /// too, whatever [`require_exp`](Self::require_exp) says, since it never
+    /// ends. Counted in whole seconds, as `exp` and `iat` are.
+    ///
+    /// With a replay store this bounds how long a `jti` is kept: a record
+    /// lasts until the token's `exp` and the clock skew have passed, so no
+    /// record outlives `lifetime` and the skew, and a store sized for tokens
+    /// of this lifetime is never asked to hold one longer.
+    #[must_use]
+    pub fn with_max_lifetime(mut self, lifetime: Duration) -> Self {
+        self.max_lifetime = Some(lifetime);
+        self
+    }
+
+    /// The longest a token may stay valid, set by
+    /// [`with_max_lifetime`](Self::with_max_lifetime); `None` when only `exp`
+    /// bounds it.
+    pub fn max_lifetime(&self) -> Option<Duration> {
+        self.max_lifetime
+    }
+
     /// Attach a replay store. Tokens verified by the resulting verifier
     /// must carry a `jti` claim; if the store reports it already used
     /// the verification fails. Replaces any previously configured store.
     pub fn with_replay_store<R2: JtiReplayStore>(self, store: R2) -> JwtVerifier<R2> {
         JwtVerifier {
             jwks: self.jwks,
-            allowed_algorithms: self.allowed_algorithms,
+            policy: self.policy,
             expected_issuer: self.expected_issuer,
             expected_audience: self.expected_audience,
             clock_skew: self.clock_skew,
             require_nbf: self.require_nbf,
             require_exp: self.require_exp,
             expected_typ: self.expected_typ,
+            max_lifetime: self.max_lifetime,
             replay: Some(store),
             audience_waived: self.audience_waived,
             issuer_waived: self.issuer_waived,
@@ -453,37 +523,42 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
         &self,
         token: &str,
     ) -> Result<VerifiedClaims<C>, JwtError> {
-        self.verify_with(token, KeyChoice::ByKid, &self.allowed_algorithms)
+        self.verify_with(token, KeyChoice::ByKid, &self.policy)
             .await
     }
 
     /// As [`verify`](Self::verify), for the JWT-SVID resolver alone: only an
-    /// algorithm both this verifier and `algorithms` allow is accepted, and
-    /// a token without a `kid` is verified against each key of the set
-    /// ([`KeyChoice::EachKey`]) instead of refused. Crate-private, so no
-    /// other path verifies a token that names no key.
+    /// algorithm both this verifier's policy and `algorithms` hold is
+    /// accepted, under the policy's RSA floor, and a token without a `kid`
+    /// is verified against each key of the set ([`KeyChoice::EachKey`])
+    /// instead of refused. Crate-private, so no other path verifies a token
+    /// that names no key.
     #[cfg(feature = "jwt-svid")]
     pub(crate) async fn verify_for_svid<C: DeserializeOwned>(
         &self,
         token: &str,
         algorithms: &[Algorithm],
     ) -> Result<VerifiedClaims<C>, JwtError> {
-        let allowed: Vec<Algorithm> = self
-            .allowed_algorithms
-            .iter()
-            .copied()
-            .filter(|algorithm| algorithms.contains(algorithm))
-            .collect();
-        self.verify_with(token, KeyChoice::EachKey, &allowed).await
+        let policy = self
+            .policy
+            .restrict_to(algorithms.iter().copied())
+            .map_err(|_| {
+                JwtError::VerificationFailed(format!(
+                    "the verifier's policy ({}) holds none of the algorithms this token \
+                     kind may carry",
+                    self.policy
+                ))
+            })?;
+        self.verify_with(token, KeyChoice::EachKey, &policy).await
     }
 
     /// The body of [`verify`](Self::verify): the key picked as `choice`
-    /// says, under the algorithms `allowed`.
+    /// says, under `policy`.
     async fn verify_with<C: DeserializeOwned>(
         &self,
         token: &str,
         choice: KeyChoice,
-        allowed: &[Algorithm],
+        policy: &JwsPolicy,
     ) -> Result<VerifiedClaims<C>, JwtError> {
         if self.expected_audience.is_none() && !self.audience_waived {
             return Err(JwtError::VerificationFailed(
@@ -522,7 +597,7 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
                 token,
                 &guard,
                 &config,
-                allowed,
+                policy,
                 &*self.clock,
                 self.expected_typ.as_deref(),
                 choice,
@@ -545,26 +620,8 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
         let nbf = raw.get("nbf").and_then(|v| v.as_i64());
         let jti = raw.get("jti").and_then(|v| v.as_str()).map(String::from);
 
-        if let Some(store) = &self.replay {
-            let jti_value = jti.as_deref().ok_or_else(|| {
-                JwtError::VerificationFailed(
-                    "replay store configured but token has no `jti` claim".into(),
-                )
-            })?;
-            let ttl = compute_replay_ttl(exp, self.clock_skew, &*self.clock);
-            store
-                .check_and_record(&replay_key(iss.as_deref(), jti_value), ttl)
-                .await
-                // The store's text may quote the key it was handed, which
-                // is the token's: escaped and cut as every other remote
-                // text.
-                .map_err(|e| {
-                    JwtError::VerificationFailed(format!(
-                        "jti replay: {}",
-                        crate::remote_text::error_text(&e)
-                    ))
-                })?;
-        }
+        self.check_lifetime(exp, iat)?;
+        self.record_jti(iss.as_deref(), jti.as_deref(), exp).await?;
 
         let custom: C = serde_json::from_value(raw).map_err(|e| {
             JwtError::VerificationFailed(format!(
@@ -586,18 +643,73 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
     }
 }
 
+impl<R: JtiReplayStore> JwtVerifier<R> {
+    /// Refuse a token valid for longer than the verifier's longest
+    /// lifetime, when it has one: an `exp` further than it after now or
+    /// after `iat`, or no `exp`.
+    fn check_lifetime(&self, exp: Option<i64>, iat: Option<i64>) -> Result<(), JwtError> {
+        let Some(lifetime) = self.max_lifetime else {
+            return Ok(());
+        };
+        let longest = i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX);
+        let now = self.clock.now().unix_seconds();
+        let within = |from: i64| {
+            exp.and_then(|exp| exp.checked_sub(from))
+                .is_some_and(|left| left <= longest)
+        };
+        if within(now) && iat.is_none_or(within) {
+            return Ok(());
+        }
+        Err(JwtError::VerificationFailed(format!(
+            "the token stays valid for longer than the verifier's maximum lifetime of {longest} s, \
+             or has no `exp`"
+        )))
+    }
+
+    /// Record the token's `jti` in the replay store, when there is one,
+    /// with the issuer as its sender, for as long as the token is accepted.
+    async fn record_jti(
+        &self,
+        iss: Option<&str>,
+        jti: Option<&str>,
+        exp: Option<i64>,
+    ) -> Result<(), JwtError> {
+        let Some(store) = &self.replay else {
+            return Ok(());
+        };
+        let jti = jti.ok_or_else(|| {
+            JwtError::VerificationFailed(
+                "replay store configured but token has no `jti` claim".into(),
+            )
+        })?;
+        let ttl = compute_replay_ttl(exp, self.clock_skew, &*self.clock);
+        store
+            .check_and_record(&replay_sender(iss), jti, ttl)
+            .await
+            // The store's text may quote the key it was handed, which is the
+            // token's: escaped and cut as every other remote text.
+            .map_err(|e| {
+                JwtError::VerificationFailed(format!(
+                    "jti replay: {}",
+                    crate::remote_text::error_text(&e)
+                ))
+            })
+    }
+}
+
 /// How long a token with no `exp` is held in the replay store. Reachable
 /// only when a caller turned `require_exp` off, since the verifier refuses
 /// such a token by default: a credential with no end cannot be bounded, so
 /// its `jti` is remembered for a day rather than forgotten at once.
 const REPLAY_TTL_WITHOUT_EXP: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The replay-store key of a token: its issuer and its `jti` together, so two
-/// issuers that pick the same `jti` and share one store do not block each
-/// other. The issuer is length-prefixed, so no pair of values can collide.
-fn replay_key(iss: Option<&str>, jti: &str) -> String {
+/// The sender a token's `jti` is recorded under: its issuer, so two issuers
+/// that pick the same `jti` and share one store do not block each other, and
+/// a store that bounds each sender's share bounds each issuer's. The issuer
+/// is length-prefixed, so joined with any `jti` no two pairs collide.
+fn replay_sender(iss: Option<&str>) -> String {
     let iss = iss.unwrap_or("");
-    format!("{}:{iss}{jti}", iss.len())
+    format!("{}:{iss}", iss.len())
 }
 
 /// Compute the TTL for a replay store entry: time until the token stops
@@ -626,6 +738,8 @@ fn compute_replay_ttl(exp: Option<i64>, skew: Duration, clock: &dyn Clock) -> Du
     Duration::from_secs(secs)
 }
 
+#[cfg(test)]
+mod bounds_tests;
 #[cfg(test)]
 mod remote_text_tests;
 #[cfg(test)]

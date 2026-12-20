@@ -1,12 +1,13 @@
-//! Trace and span IDs come from the layer's RNG.
+//! Trace and span IDs come from the configuration's RNG.
 
 use super::*;
 use axess_rng::testing::MockRng;
 
 fn app(seed: u64) -> TraceContextMiddleware<axum::Router> {
-    TraceContextLayer::new()
+    TraceContextConfig::new()
         .trust_inbound(true)
         .with_rng(MockRng::new(seed))
+        .layer()
         .layer(axum::Router::new().route("/", axum::routing::get(|| async { "ok" })))
 }
 

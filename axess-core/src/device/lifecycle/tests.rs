@@ -449,12 +449,11 @@ mod webauthn_binding {
     /// Pin: bind_webauthn_credential adds a WebAuthn binding to the device.
     #[tokio::test]
     async fn bind_adds_webauthn_binding() {
-        let (svc, t, _, id) = setup_device().await;
+        let (svc, t, u, id) = setup_device().await;
 
         let added = svc
             .bind_webauthn_credential(
-                &t,
-                &id,
+                &of_user(t, u, id),
                 "cred-abc".into(),
                 AttestationClass::Basic,
                 now_at(10, 5),
@@ -484,12 +483,11 @@ mod webauthn_binding {
     /// Pin: duplicate credential_id is idempotent: returns false, no second binding.
     #[tokio::test]
     async fn bind_deduplicates_same_credential() {
-        let (svc, t, _, id) = setup_device().await;
+        let (svc, t, u, id) = setup_device().await;
 
         let first = svc
             .bind_webauthn_credential(
-                &t,
-                &id,
+                &of_user(t, u, id),
                 "cred-dup".into(),
                 AttestationClass::None,
                 now_at(10, 1),
@@ -500,8 +498,7 @@ mod webauthn_binding {
 
         let second = svc
             .bind_webauthn_credential(
-                &t,
-                &id,
+                &of_user(t, u, id),
                 "cred-dup".into(),
                 AttestationClass::AttCa,
                 now_at(10, 2),
@@ -527,8 +524,7 @@ mod webauthn_binding {
 
         let result = svc
             .bind_webauthn_credential(
-                &t,
-                &absent,
+                &of_user(t, crate::authn::ids::testing::user("u"), absent),
                 "cred-x".into(),
                 AttestationClass::None,
                 now_at(10, 0),
@@ -541,10 +537,9 @@ mod webauthn_binding {
     /// Pin: record_webauthn_usage updates last_used_at on the matching binding.
     #[tokio::test]
     async fn usage_updates_last_used_at() {
-        let (svc, t, _, id) = setup_device().await;
+        let (svc, t, u, id) = setup_device().await;
         svc.bind_webauthn_credential(
-            &t,
-            &id,
+            &of_user(t, u, id),
             "cred-use".into(),
             AttestationClass::Basic,
             now_at(10, 0),
@@ -552,7 +547,7 @@ mod webauthn_binding {
         .await
         .unwrap();
 
-        svc.record_webauthn_usage(&t, &id, "cred-use", now_at(12, 0))
+        svc.record_webauthn_usage(&of_user(t, u, id), "cred-use", now_at(12, 0))
             .await
             .unwrap();
 
@@ -568,16 +563,16 @@ mod webauthn_binding {
     /// Pin: record_webauthn_usage is a no-op for nonexistent device or credential.
     #[tokio::test]
     async fn usage_noop_for_missing_device_or_credential() {
-        let (svc, t, _, id) = setup_device().await;
+        let (svc, t, u, id) = setup_device().await;
 
         // No binding exists yet; should be silent no-op.
-        svc.record_webauthn_usage(&t, &id, "no-such-cred", now_at(11, 0))
+        svc.record_webauthn_usage(&of_user(t, u, id), "no-such-cred", now_at(11, 0))
             .await
             .unwrap();
 
         // Device doesn't exist.
         let ghost = crate::authn::ids::testing::device("ghost");
-        svc.record_webauthn_usage(&t, &ghost, "cred-x", now_at(11, 0))
+        svc.record_webauthn_usage(&of_user(t, u, ghost), "cred-x", now_at(11, 0))
             .await
             .unwrap();
     }
@@ -600,8 +595,7 @@ mod webauthn_binding {
         sink.events.lock().unwrap().clear();
 
         svc.bind_webauthn_credential(
-            &t,
-            &id,
+            &of_user(t, u, id),
             "cred-evt".into(),
             AttestationClass::Basic,
             now_at(10, 5),
@@ -619,11 +613,10 @@ mod webauthn_binding {
     /// Pin: multiple different credentials can coexist on the same device.
     #[tokio::test]
     async fn multiple_credentials_on_same_device() {
-        let (svc, t, _, id) = setup_device().await;
+        let (svc, t, u, id) = setup_device().await;
 
         svc.bind_webauthn_credential(
-            &t,
-            &id,
+            &of_user(t, u, id),
             "cred-1".into(),
             AttestationClass::Basic,
             now_at(10, 1),
@@ -631,8 +624,7 @@ mod webauthn_binding {
         .await
         .unwrap();
         svc.bind_webauthn_credential(
-            &t,
-            &id,
+            &of_user(t, u, id),
             "cred-2".into(),
             AttestationClass::AttCa,
             now_at(10, 2),
@@ -644,6 +636,55 @@ mod webauthn_binding {
         assert_eq!(device.bindings.len(), 2);
     }
 
+    /// A credential is bound only to a device of the user binding it, as
+    /// trust is granted only on one: binding to another user's device, or
+    /// recording a use of a credential on it, writes nothing.
+    #[tokio::test]
+    async fn another_users_device_is_neither_bound_nor_touched() {
+        let (svc, t, u, id) = setup_device().await;
+        assert!(
+            svc.bind_webauthn_credential(
+                &of_user(t, u, id),
+                "cred-own".into(),
+                AttestationClass::Basic,
+                now_at(10, 1),
+            )
+            .await
+            .unwrap()
+        );
+        let intruder = of_user(t, crate::authn::ids::testing::user("intruder"), id);
+
+        let added = svc
+            .bind_webauthn_credential(
+                &intruder,
+                "cred-intruder".into(),
+                AttestationClass::Basic,
+                now_at(10, 2),
+            )
+            .await
+            .unwrap();
+        svc.record_webauthn_usage(&intruder, "cred-own", now_at(10, 3))
+            .await
+            .unwrap();
+
+        assert!(!added, "no binding on another user's device");
+        let device = svc.store().load(&t, &id).await.unwrap().unwrap();
+        assert_eq!(device.user_id, Some(u), "the owner is unchanged");
+        match device.bindings.as_slice() {
+            [
+                DeviceBinding::WebAuthn {
+                    credential_id,
+                    last_used_at,
+                    ..
+                },
+            ] => {
+                assert_eq!(credential_id, "cred-own");
+                assert_eq!(*last_used_at, now_at(10, 1), "the use was not recorded");
+            }
+            other => panic!("only the owner's credential is bound: {other:?}"),
+        }
+    }
+
     /// `==` → `!=` in `record_webauthn_usage`:
     /// the credential-id match must update ONLY the matching
     /// binding. Mutation flips the comparator so we touch every
@@ -651,17 +692,27 @@ mod webauthn_binding {
     /// and observe which `last_used_at` advanced.
     #[tokio::test]
     async fn record_webauthn_usage_updates_only_matching_credential() {
-        let (svc, t, _, id) = setup_device().await;
+        let (svc, t, u, id) = setup_device().await;
         let bind_time = now_at(10, 0);
-        svc.bind_webauthn_credential(&t, &id, "cred-A".into(), AttestationClass::Basic, bind_time)
-            .await
-            .unwrap();
-        svc.bind_webauthn_credential(&t, &id, "cred-B".into(), AttestationClass::Basic, bind_time)
-            .await
-            .unwrap();
+        svc.bind_webauthn_credential(
+            &of_user(t, u, id),
+            "cred-A".into(),
+            AttestationClass::Basic,
+            bind_time,
+        )
+        .await
+        .unwrap();
+        svc.bind_webauthn_credential(
+            &of_user(t, u, id),
+            "cred-B".into(),
+            AttestationClass::Basic,
+            bind_time,
+        )
+        .await
+        .unwrap();
 
         let usage_time = now_at(11, 30);
-        svc.record_webauthn_usage(&t, &id, "cred-A", usage_time)
+        svc.record_webauthn_usage(&of_user(t, u, id), "cred-A", usage_time)
             .await
             .unwrap();
 
@@ -695,8 +746,12 @@ mod webauthn_binding {
     }
 }
 
+mod cap;
 mod ownership;
+mod presented;
 mod races;
 mod settling;
 mod sighting;
 mod trust;
+#[cfg(feature = "fido2")]
+mod webauthn_owner;

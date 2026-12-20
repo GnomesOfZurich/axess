@@ -58,9 +58,9 @@ fn a_tab_after_the_scheme_separates_the_token() {
 }
 
 #[tokio::test]
-async fn the_layer_answers_401_for_a_bearer_header_without_a_token() {
+async fn the_check_answers_401_for_a_bearer_header_without_a_token() {
     for header in ["Bearer", "Bearer ", "Bearer   "] {
-        let res = through_layer(
+        let res = through_check(
             header,
             BearerConfig::new(Vec::new()).with_clock(std::sync::Arc::new(
                 axess_clock::testing::MockClock::at_reference(),
@@ -83,13 +83,19 @@ fn extract_bearer_token_no_space_after_bearer() {
 // ── validate_bearer_token ────────────────────────────────────────────
 
 fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
+    rsa_keypair_for(2048, "RS256")
+}
+
+/// An RSA key of `bits` in PKCS#1 DER, and a key set publishing it for
+/// `alg`.
+fn rsa_keypair_for(bits: usize, alg: &str) -> (Vec<u8>, JwkSet, String) {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey as RsaPrivateKey;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::traits::PublicKeyParts;
 
-    let mut rng = rsa::rand_core::OsRng;
-    let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("key generation");
+    let mut rng = getrandom::SysRng;
+    let private_key = RsaPrivateKey::new(&mut rng, bits).expect("key generation");
     let public_key = private_key.to_public_key();
     let kid = "test-kid-bearer".to_string();
 
@@ -99,14 +105,14 @@ fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
         .as_bytes()
         .to_vec();
 
-    let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+    let n = URL_SAFE_NO_PAD.encode(public_key.n_bytes());
+    let e = URL_SAFE_NO_PAD.encode(public_key.e_bytes());
 
     let jwk_json = serde_json::json!({
         "keys": [{
             "kty": "RSA",
             "use": "sig",
-            "alg": "RS256",
+            "alg": alg,
             "kid": kid,
             "n": n,
             "e": e,
@@ -117,21 +123,29 @@ fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
 }
 
 fn sign_jwt(private_der: &[u8], kid: &str, claims: &serde_json::Value) -> String {
+    sign_jwt_under(jsonwebtoken::Algorithm::RS256, private_der, kid, claims)
+}
+
+/// A JWT over `claims` signed under `alg` with the RSA key `private_der`.
+fn sign_jwt_under(
+    alg: jsonwebtoken::Algorithm,
+    private_der: &[u8],
+    kid: &str,
+    claims: &serde_json::Value,
+) -> String {
     use crate::jwt::encode;
     use jsonwebtoken::{EncodingKey, Header};
     let key = EncodingKey::from_rsa_der(private_der);
-    let mut header = Header::new(jsonwebtoken::Algorithm::RS256);
+    let mut header = Header::new(alg);
     header.kid = Some(kid.to_string());
     encode(&header, claims, &key).expect("JWT encode")
 }
 
 fn make_config(jwks: JwkSet) -> BearerConfig {
-    BearerConfig::new(vec![BearerIssuerConfig {
-        issuer: "https://accounts.example.com".to_string(),
-        audience: Audience::Exact("my-service".to_string()),
-        jwks: Arc::new(jwks),
-        extra_claims: vec!["namespace".to_string()],
-    }])
+    BearerConfig::new(vec![
+        BearerIssuerConfig::new("https://accounts.example.com", "my-service", Arc::new(jwks))
+            .with_extra_claims(["namespace"]),
+    ])
     .with_clock(std::sync::Arc::new(
         axess_clock::testing::MockClock::at_reference(),
     ))
@@ -169,6 +183,30 @@ fn valid_bearer_token_produces_workload_identity() {
     assert_eq!(
         identity.claims.get("namespace"),
         Some(&"production".to_string())
+    );
+}
+
+/// A verified workload serialises as the identity of earlier releases did:
+/// the four values read from its token, under their names, and nothing
+/// else.
+#[test]
+fn a_verified_workload_serialises_its_claims_under_their_names() {
+    let (private_der, jwks, kid) = rsa_keypair();
+    let config = make_config(jwks);
+    let token = sign_jwt(&private_der, &kid, &valid_claims());
+    let header = format!("Bearer {token}");
+    let workload = validate_bearer_token(Some(&header), &config)
+        .expect("validates")
+        .expect("a bearer token is present");
+
+    assert_eq!(
+        serde_json::to_value(&workload).expect("serialises"),
+        serde_json::json!({
+            "subject": "spiffe://cluster.local/ns/default/sa/worker",
+            "issuer": "https://accounts.example.com",
+            "audiences": ["my-service"],
+            "claims": { "namespace": "production" },
+        })
     );
 }
 
@@ -394,7 +432,7 @@ fn nbf_is_judged_against_the_injected_clock() {
 }
 
 #[test]
-fn layer_clock_replaces_the_configured_clock() {
+fn the_check_s_clock_replaces_the_configured_clock() {
     let (private_der, jwks, kid) = rsa_keypair();
     let config = make_config(jwks);
     let token = sign_jwt(&private_der, &kid, &claims_expiring_at(MOCK_EPOCH + 300));
@@ -404,27 +442,40 @@ fn layer_clock_replaces_the_configured_clock() {
         validate_bearer_token(Some(&header), &config).is_err(),
         "the default system clock sees this token as long expired"
     );
-    let layer = BearerTokenLayer::new(config).with_clock(mock_clock());
+    let check = BearerTokenCheck::new(config).with_clock(mock_clock());
     assert!(
-        validate_bearer_token(Some(&header), &layer.config)
+        validate_bearer_token(Some(&header), &check.config)
             .unwrap()
             .is_some()
     );
 }
 
-// ── layer response ───────────────────────────────────────────────────
+// ── the check's answer ───────────────────────────────────────────────
 
-async fn through_layer(authorization: &str, config: BearerConfig) -> axum::response::Response {
-    use tower::{Layer, ServiceExt};
-    let inner = tower::service_fn(|_: axum::http::Request<axum::body::Body>| async {
-        Ok::<_, std::convert::Infallible>(axum::response::Response::new(axum::body::Body::empty()))
-    });
-    let service = BearerTokenLayer::new(config).layer(inner);
-    let req = axum::http::Request::builder()
-        .header(axum::http::header::AUTHORIZATION, authorization)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    service.oneshot(req).await.unwrap()
+/// The check's answer to a request whose `Authorization` header is
+/// `value`: its refusal, or `200` and whether it found a workload.
+fn checked(
+    value: axum::http::HeaderValue,
+    config: BearerConfig,
+) -> (axum::response::Response, bool) {
+    use axum::response::IntoResponse;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(axum::http::header::AUTHORIZATION, value);
+    match BearerTokenCheck::new(config).verify(&headers) {
+        Ok(workload) => (
+            axum::http::StatusCode::OK.into_response(),
+            workload.is_some(),
+        ),
+        Err(refused) => (refused.into_response(), false),
+    }
+}
+
+async fn through_check(authorization: &str, config: BearerConfig) -> axum::response::Response {
+    checked(
+        axum::http::HeaderValue::from_str(authorization).unwrap(),
+        config,
+    )
+    .0
 }
 
 /// Whatever check failed, the client sees the same fixed body and challenge,
@@ -446,7 +497,7 @@ async fn every_rejection_answers_with_the_same_fixed_body() {
         sign_jwt(&der, "unknown-kid", &valid_claims()),
         "not.a.jwt".to_owned(),
     ] {
-        let res = through_layer(&format!("Bearer {token}"), make_config(jwks.clone())).await;
+        let res = through_check(&format!("Bearer {token}"), make_config(jwks.clone())).await;
         assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED);
         assert_eq!(
             res.headers()[axum::http::header::WWW_AUTHENTICATE],
@@ -487,8 +538,8 @@ fn the_issuer_constructor_pins_an_audience() {
 }
 
 /// Skipping the audience check is an explicit, loudly named choice. A
-/// token for another audience is refused unless the issuer was configured
-/// with `Audience::AnyDangerous`.
+/// token for another audience is refused unless the issuer was built with
+/// `BearerIssuerConfig::any_audience_dangerous`.
 #[test]
 fn any_audience_is_an_explicit_dangerous_choice() {
     let (private_der, jwks, kid) = rsa_keypair();
@@ -519,12 +570,10 @@ fn any_audience_is_an_explicit_dangerous_choice() {
         "a token for another audience is refused by default"
     );
 
-    let any = BearerConfig::new(vec![BearerIssuerConfig {
-        issuer: "https://accounts.example.com".to_string(),
-        audience: Audience::AnyDangerous,
+    let any = BearerConfig::new(vec![BearerIssuerConfig::any_audience_dangerous(
+        "https://accounts.example.com",
         jwks,
-        extra_claims: Vec::new(),
-    }])
+    )])
     .with_clock(std::sync::Arc::new(
         axess_clock::testing::MockClock::at_reference(),
     ));
@@ -532,6 +581,155 @@ fn any_audience_is_an_explicit_dangerous_choice() {
         .expect("validates")
         .expect("a bearer token is present");
     assert_eq!(identity.audiences, vec!["some-other-service"]);
+}
+
+// ── the token's type ─────────────────────────────────────────────────
+
+/// A token signed with `typ` in its header, or with none.
+fn sign_typed(private_der: &[u8], kid: &str, typ: Option<&str>) -> String {
+    use crate::jwt::encode;
+    use jsonwebtoken::{EncodingKey, Header};
+    let key = EncodingKey::from_rsa_der(private_der);
+    let mut header = Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some(kid.to_string());
+    header.typ = typ.map(str::to_string);
+    encode(&header, &valid_claims(), &key).expect("JWT encode")
+}
+
+/// An issuer that names a `typ` accepts a token of that type, under the
+/// media-type spelling too, and refuses one of another type or of none.
+#[test]
+fn an_issuer_that_names_a_typ_refuses_a_token_of_another_type() {
+    let (der, jwks, kid) = rsa_keypair();
+    let config = BearerConfig::new(vec![
+        BearerIssuerConfig::new("https://accounts.example.com", "my-service", Arc::new(jwks))
+            .with_typ("at+jwt"),
+    ])
+    .with_clock(std::sync::Arc::new(
+        axess_clock::testing::MockClock::at_reference(),
+    ));
+    for typ in [Some("at+jwt"), Some("application/at+jwt")] {
+        let header = format!("Bearer {}", sign_typed(&der, &kid, typ));
+        assert!(
+            matches!(validate_bearer_token(Some(&header), &config), Ok(Some(_))),
+            "{typ:?} is accepted"
+        );
+    }
+    for typ in [Some("JWT"), None] {
+        let header = format!("Bearer {}", sign_typed(&der, &kid, typ));
+        assert!(
+            matches!(
+                validate_bearer_token(Some(&header), &config),
+                Err(BearerError::Jwt(_))
+            ),
+            "{typ:?} is refused"
+        );
+    }
+}
+
+/// An issuer that names no `typ` does not read it: a workload token carries
+/// `JWT` or no `typ`, and both are accepted.
+#[test]
+fn an_issuer_that_names_no_typ_accepts_a_token_of_any_type() {
+    let (der, jwks, kid) = rsa_keypair();
+    let config = make_config(jwks);
+    assert_eq!(config.issuers()[0].expected_typ(), None);
+    for typ in [Some("JWT"), None, Some("at+jwt")] {
+        let header = format!("Bearer {}", sign_typed(&der, &kid, typ));
+        assert!(
+            matches!(validate_bearer_token(Some(&header), &config), Ok(Some(_))),
+            "{typ:?} is accepted"
+        );
+    }
+}
+
+/// The access-token `typ` is assigned to the issuers marked as issuing
+/// access tokens, over any `typ` they named, and to no other.
+#[test]
+fn the_access_token_typ_is_assigned_only_to_issuers_of_access_tokens() {
+    let jwks = Arc::new(JwkSet { keys: Vec::new() });
+    let config = BearerConfig::new(vec![
+        BearerIssuerConfig::new("https://idp.example.com", "api", jwks.clone())
+            .with_typ("JWT")
+            .issues_access_tokens(),
+        BearerIssuerConfig::new("https://workloads.example.com", "api", jwks),
+    ])
+    .with_access_token_typ("at+jwt");
+    let issuers = config.issuers();
+    assert!(issuers[0].is_access_token_issuer());
+    assert_eq!(issuers[0].expected_typ(), Some("at+jwt"));
+    assert!(!issuers[1].is_access_token_issuer());
+    assert_eq!(issuers[1].expected_typ(), None);
+}
+
+// ── the issuer list ──────────────────────────────────────────────────
+
+/// Issuers added after construction join the list in order, and each reads
+/// back its audience.
+#[test]
+fn issuers_added_after_construction_read_back_in_order() {
+    let jwks = Arc::new(JwkSet { keys: Vec::new() });
+    let mut config = BearerConfig::new(vec![BearerIssuerConfig::new(
+        "https://a.example.com",
+        "api",
+        jwks.clone(),
+    )])
+    .with_issuer(BearerIssuerConfig::any_audience_dangerous(
+        "https://b.example.com",
+        jwks.clone(),
+    ));
+    config.push_issuer(BearerIssuerConfig::new(
+        "https://c.example.com",
+        "jobs",
+        jwks,
+    ));
+    let read: Vec<(&str, Option<&str>)> = config
+        .issuers()
+        .iter()
+        .map(|issuer| (issuer.issuer.as_str(), issuer.audience().exact()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("https://a.example.com", Some("api")),
+            ("https://b.example.com", None),
+            ("https://c.example.com", Some("jobs")),
+        ]
+    );
+    assert_eq!(config.issuers()[1].audience(), &Audience::AnyDangerous);
+}
+
+/// An issuer is removed in place and the others keep their order; one
+/// changed and added back as an access-token issuer is assigned the
+/// access-token `typ` the configuration was given.
+#[test]
+fn an_issuer_removed_and_one_changed_keep_the_rest_of_the_configuration() {
+    let jwks = Arc::new(JwkSet { keys: Vec::new() });
+    let trusted = |issuer: &str| BearerIssuerConfig::new(issuer, "api", jwks.clone());
+    let mut config = BearerConfig::new(vec![
+        trusted("https://a.example.com").issues_access_tokens(),
+        trusted("https://b.example.com"),
+        trusted("https://c.example.com"),
+    ])
+    .with_access_token_typ("at+jwt");
+    let changed = config.issuers()[0].clone().with_extra_claims(["scope"]);
+    config.retain_issuers(|issuer| {
+        !["https://a.example.com", "https://b.example.com"].contains(&issuer.issuer.as_str())
+    });
+    config.push_issuer(changed);
+    let read: Vec<(&str, Option<&str>)> = config
+        .issuers()
+        .iter()
+        .map(|issuer| (issuer.issuer.as_str(), issuer.expected_typ()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("https://c.example.com", None),
+            ("https://a.example.com", Some("at+jwt")),
+        ]
+    );
+    assert_eq!(config.issuers()[1].extra_claims, ["scope"]);
 }
 
 // ── several configs for one issuer ───────────────────────────────────
@@ -543,11 +741,8 @@ fn any_audience_is_an_explicit_dangerous_choice() {
 fn a_token_is_tried_against_every_config_for_its_issuer() {
     let (_, other_jwks, _) = rsa_keypair();
     let (der, jwks, kid) = rsa_keypair();
-    let issuer = |jwks: JwkSet| BearerIssuerConfig {
-        issuer: "https://accounts.example.com".to_string(),
-        audience: Audience::Exact("my-service".to_string()),
-        jwks: Arc::new(jwks),
-        extra_claims: Vec::new(),
+    let issuer = |jwks: JwkSet| {
+        BearerIssuerConfig::new("https://accounts.example.com", "my-service", Arc::new(jwks))
     };
     // The key that signed the token is the second config's.
     let config = BearerConfig::new(vec![issuer(other_jwks), issuer(jwks)]).with_clock(
@@ -566,11 +761,8 @@ fn a_token_no_config_for_its_issuer_verifies_is_refused() {
     let (_, jwks_a, _) = rsa_keypair();
     let (_, jwks_b, _) = rsa_keypair();
     let (der, _, kid) = rsa_keypair();
-    let issuer = |jwks: JwkSet| BearerIssuerConfig {
-        issuer: "https://accounts.example.com".to_string(),
-        audience: Audience::Exact("my-service".to_string()),
-        jwks: Arc::new(jwks),
-        extra_claims: Vec::new(),
+    let issuer = |jwks: JwkSet| {
+        BearerIssuerConfig::new("https://accounts.example.com", "my-service", Arc::new(jwks))
     };
     let config = BearerConfig::new(vec![issuer(jwks_a), issuer(jwks_b)]).with_clock(
         std::sync::Arc::new(axess_clock::testing::MockClock::at_reference()),
@@ -584,27 +776,14 @@ fn a_token_no_config_for_its_issuer_verifies_is_refused() {
 
 // ── the Authorization header ─────────────────────────────────────────
 
-/// Send `value` through the layer with a handler that reports whether a
-/// workload identity arrived; the status is the layer's own.
-async fn through_layer_raw(
+/// The check's status for a request whose `Authorization` header is
+/// `value`, and whether it found a workload.
+async fn through_check_raw(
     value: axum::http::HeaderValue,
     config: BearerConfig,
 ) -> (axum::http::StatusCode, bool) {
-    use tower::{Layer, ServiceExt};
-    let inner = tower::service_fn(|req: axum::http::Request<axum::body::Body>| async move {
-        let has = req.extensions().get::<WorkloadIdentity>().is_some();
-        let mut res = axum::response::Response::new(axum::body::Body::empty());
-        res.extensions_mut().insert(has);
-        Ok::<_, std::convert::Infallible>(res)
-    });
-    let service = BearerTokenLayer::new(config).layer(inner);
-    let req = axum::http::Request::builder()
-        .header(axum::http::header::AUTHORIZATION, value)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let res = service.oneshot(req).await.unwrap();
-    let has = res.extensions().get::<bool>().copied().unwrap_or(false);
-    (res.status(), has)
+    let (response, found) = checked(value, config);
+    (response.status(), found)
 }
 
 /// A header that is not valid text carries a credential nobody can read,
@@ -614,7 +793,7 @@ async fn through_layer_raw(
 async fn an_authorization_header_that_is_not_text_is_refused() {
     let (_, jwks, _) = rsa_keypair();
     let value = axum::http::HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap();
-    let (status, _) = through_layer_raw(value, make_config(jwks)).await;
+    let (status, _) = through_check_raw(value, make_config(jwks)).await;
     assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
 }
 
@@ -631,7 +810,7 @@ async fn the_bearer_scheme_is_case_insensitive_and_spaces_are_trimmed() {
         format!("Bearer {token} "),
     ] {
         let value = axum::http::HeaderValue::from_str(&header).unwrap();
-        let (status, has) = through_layer_raw(value, make_config(jwks.clone())).await;
+        let (status, has) = through_check_raw(value, make_config(jwks.clone())).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{header}");
         assert!(has, "{header} reads as the token it carries");
     }
@@ -693,4 +872,135 @@ fn a_short_issuer_is_echoed_whole_and_a_cut_keeps_characters_whole() {
         format!("a{}...", "é".repeat((MAX_ISSUER_ECHO_BYTES - 4) / 2))
     );
     assert!(echoed.len() <= MAX_ISSUER_ECHO_BYTES);
+}
+
+// ── The issuer's JWS policy ──────────────────────────────────────────
+
+/// An issuer with no policy of its own verifies under the default JWS
+/// policy, which holds RSA-PSS: a `PS256` token verifies.
+#[test]
+fn the_default_policy_verifies_ps256() {
+    let (private_der, jwks, kid) = rsa_keypair_for(2048, "PS256");
+    let token = sign_jwt_under(
+        jsonwebtoken::Algorithm::PS256,
+        &private_der,
+        &kid,
+        &valid_claims(),
+    );
+    let header = format!("Bearer {token}");
+    let workload = validate_bearer_token(Some(&header), &make_config(jwks))
+        .expect("PS256 is in the default policy")
+        .expect("a bearer token is present");
+    assert_eq!(
+        workload.subject(),
+        "spiffe://cluster.local/ns/default/sa/worker"
+    );
+}
+
+/// An `RS256` token over the sample claims, signed by a 1024-bit key with
+/// the `rsa` crate itself, since the aws-lc backend will not sign with a key
+/// under 2048 bits; and a key set publishing the key.
+fn rs256_token_of_a_1024_bit_key() -> (String, JwkSet) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use rsa::sha2::{Digest as _, Sha256};
+    use rsa::traits::PublicKeyParts;
+    let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).expect("key generation");
+    let public = key.to_public_key();
+    let jwks = serde_json::from_value(serde_json::json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": "weak-key",
+            "n": URL_SAFE_NO_PAD.encode(public.n_bytes()),
+            "e": URL_SAFE_NO_PAD.encode(public.e_bytes()),
+        }]
+    }))
+    .expect("JwkSet parse");
+    let header = serde_json::json!({"alg": "RS256", "kid": "weak-key", "typ": "JWT"});
+    let input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(valid_claims().to_string())
+    );
+    let signature = key
+        .sign(
+            rsa::Pkcs1v15Sign::new::<Sha256>(),
+            &Sha256::digest(input.as_bytes()),
+        )
+        .expect("PKCS#1 v1.5 signature");
+    (
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)),
+        jwks,
+    )
+}
+
+/// An issuer with no policy of its own refuses a token whose key is a
+/// 1024-bit RSA key, though the token's own signature holds: the default
+/// policy's floor is 2048 bits.
+#[test]
+fn a_bearer_issuer_refuses_a_1024_bit_rsa_key() {
+    let (token, jwks) = rs256_token_of_a_1024_bit_key();
+    let header = format!("Bearer {token}");
+    let result = validate_bearer_token(Some(&header), &make_config(jwks));
+    match result {
+        Err(BearerError::Jwt(e)) => {
+            assert!(e.to_string().contains("1024 bits"), "{e}");
+        }
+        other => panic!("expected the weak key to be refused, got {other:?}"),
+    }
+}
+
+/// A bearer issuer narrowed to the CNSA transition policy refuses an
+/// `ES256` token by its algorithm and an `RS384` token whose key has 2048
+/// bits by its key; the same `RS384` token verifies at an issuer with the
+/// default policy, so the floor alone refuses it. The policy reads back as
+/// it was set, and as the default when none was.
+#[test]
+fn cnsa_transition_refuses_es256_and_a_2048_bit_rs384_key() {
+    use crate::jwt::policy::JwsPolicy;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let (private_der, jwks, kid) = rsa_keypair_for(2048, "RS384");
+    let jwks = Arc::new(jwks);
+    let issuer =
+        || BearerIssuerConfig::new("https://accounts.example.com", "my-service", jwks.clone());
+    let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+    let cnsa = BearerConfig::new(vec![issuer().with_policy(JwsPolicy::cnsa_transition())])
+        .with_clock(clock.clone());
+    let default = BearerConfig::new(vec![issuer()]).with_clock(clock);
+
+    let rs384 = sign_jwt_under(
+        jsonwebtoken::Algorithm::RS384,
+        &private_der,
+        &kid,
+        &valid_claims(),
+    );
+    let rs384 = format!("Bearer {rs384}");
+    match validate_bearer_token(Some(&rs384), &cnsa) {
+        Err(BearerError::Jwt(e)) => {
+            assert!(e.to_string().contains("2048 bits"), "{e}");
+            assert!(e.to_string().contains("3072-bit"), "{e}");
+        }
+        other => panic!("expected the 2048-bit key to be refused, got {other:?}"),
+    }
+    validate_bearer_token(Some(&rs384), &default)
+        .expect("2048 bits meet the default floor")
+        .expect("a bearer token is present");
+
+    let es256 = format!(
+        "Bearer {}.{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::json!({"alg": "ES256", "kid": kid}).to_string()),
+        URL_SAFE_NO_PAD.encode(valid_claims().to_string()),
+        URL_SAFE_NO_PAD.encode([0u8; 64])
+    );
+    match validate_bearer_token(Some(&es256), &cnsa) {
+        Err(BearerError::Jwt(e)) => assert!(e.to_string().contains("ES256"), "{e}"),
+        other => panic!("expected ES256 to be refused, got {other:?}"),
+    }
+
+    assert_eq!(
+        issuer().with_policy(JwsPolicy::cnsa_transition()).policy(),
+        &JwsPolicy::cnsa_transition()
+    );
+    assert_eq!(issuer().policy(), &JwsPolicy::default());
 }

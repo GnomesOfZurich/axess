@@ -5,16 +5,17 @@
 
 use axess_core::testing::fixtures as common;
 
-use axess_core::middleware::csrf::{CsrfConfig, CsrfLayer, CsrfToken};
+use axess_core::middleware::csrf::{CsrfConfig, CsrfFormToken};
 use axess_core::session::{
     data::SessionData,
     extractor::AuthSession,
     id::SessionKey,
-    layer::SessionLayer,
+    layer::Sessions,
     store::{CycleOutcome, MemorySessionStore, SessionStore},
 };
+use axess_core::stack::{Guarded, Stacked};
 use axum::{
-    Extension, Router,
+    Router,
     body::Body,
     http::{Request, header},
     routing::{get, post},
@@ -106,32 +107,40 @@ fn router(store: CountingStore) -> Router {
 
 fn router_with(store: CountingStore, csrf: CsrfConfig) -> Router {
     let clock = common::test_clock();
-    let csrf = CsrfLayer::new(csrf);
-    Router::new()
-        .route("/plain", get(|| async { "plain" }))
-        .route("/id", get(|s: AuthSession| async move { format!("{:?}", s.session_key().await.as_bytes().len()) }))
-        .route(
-            "/set",
-            get(|s: AuthSession| async move {
-                s.set_custom("k", serde_json::json!(1)).await;
-                "set"
-            }),
-        )
-        .merge(
-            Router::new()
-                .route("/csrf", get(|| async { "csrf" }))
-                .route(
-                    "/csrf-read",
-                    get(|Extension(t): Extension<CsrfToken>| async move { t.as_str().to_owned() }),
-                )
-                .route("/csrf-post", post(|| async { "posted" }))
-                .layer(csrf),
-        )
-        .layer(
-            SessionLayer::new(store, axess_core::testing::test_key(42), axess_core::MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone())).handle(), std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds)).with_clock(clock.clone())
-                .with_ttl(Duration::from_secs(3600))
-                .with_secure(false),
-        )
+    let routes: Router<Stacked<Guarded>> =
+        Router::new()
+            .route("/plain", get(|| async { "plain" }))
+            .route(
+                "/id",
+                get(|s: AuthSession| async move {
+                    format!("{:?}", s.session_key().await.as_bytes().len())
+                }),
+            )
+            .route(
+                "/set",
+                get(|s: AuthSession| async move {
+                    s.set_custom("k", serde_json::json!(1)).await;
+                    "set"
+                }),
+            )
+            .route("/csrf", get(|| async { "csrf" }))
+            .route(
+                "/csrf-read",
+                get(|t: CsrfFormToken| async move { t.into_string() }),
+            )
+            .route("/csrf-post", post(|| async { "posted" }));
+    let sessions = Sessions::new(
+        store,
+        axess_core::testing::test_signing_key(42),
+        axess_core::MemorySessionRegistry::new()
+            .with_clock(std::sync::Arc::new(clock.clone()))
+            .handle(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
+    )
+    .with_clock(clock.clone())
+    .with_ttl(Duration::from_secs(3600))
+    .with_secure(false);
+    common::serve_guarded(routes, csrf, sessions)
 }
 
 async fn get_path(store: &CountingStore, path: &str) -> (usize, bool) {

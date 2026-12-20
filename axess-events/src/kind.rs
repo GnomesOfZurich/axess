@@ -1,27 +1,19 @@
-//! Event taxonomy: [`KindTag`] (wire-form discriminator) and
-//! [`EventPayload`] (the trait every domain payload type implements).
+//! Event kinds: [`KindTag`], the kind as it travels, and [`EventPayload`],
+//! the trait a payload enum implements.
 //!
-//! The envelope crate holds **no** central `EventKind` enum: that
-//! would couple every domain to a single registry. Instead each domain
-//! defines its own typed kind enum (e.g. axess's `AuthEventKind`,
-//! platform governance's `GovernanceEventKind`) and projects it onto a
-//! [`KindTag`] for the wire. Routing-before-decode in brokers reads
-//! `KindTag`; subscribers that own the typed enum pattern-match on it
-//! after decoding the payload.
+//! There is no central kind enum. Each application defines its own (axess
+//! has `AuthEventKind`) and writes it as a [`KindTag`]. A broker routes on
+//! the tag; a subscriber that owns the enum matches on it after decoding.
 
 use axess_strings::ShortString;
 use core::fmt;
 
 use crate::subject::EventSubjectRef;
 
-/// Wire-form event kind discriminator. A short, hashable, comparable
-/// string like `"auth.login_attempt.v2"`.
+/// An event kind as it travels, such as `"auth.login_attempt.v2"`.
 ///
-/// Backed by [`ShortString`] (Umbra-style 16-byte stack repr): inline
-/// for tags ≤ 12 bytes, refcounted heap for longer, zero-allocation
-/// for `&'static str` constants. Cardinality across the org is small
-/// (O(100s)); volume per kind is high. This is the workload
-/// `ShortString` is built for.
+/// A [`ShortString`]: inline up to 22 bytes, shared above, and with no
+/// allocation from a `&'static str`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
     feature = "rkyv",
@@ -31,8 +23,8 @@ use crate::subject::EventSubjectRef;
 pub struct KindTag(ShortString);
 
 impl KindTag {
-    /// Construct from any string slice. Allocates iff the tag exceeds
-    /// 12 bytes; for compile-time-known tags use [`KindTag::from_static`].
+    /// Construct from a string slice; allocates above 22 bytes. For a
+    /// literal, use [`KindTag::from_static`].
     #[inline]
     pub fn new(s: &str) -> Self {
         Self(ShortString::new(s))
@@ -70,19 +62,16 @@ impl From<ShortString> for KindTag {
     }
 }
 
-/// Trait implemented by every domain-specific event payload enum.
+/// An application's event payload enum.
 ///
-/// The single required method is [`EventPayload::kind_tag`]: the
-/// payload tells the envelope what kind it is. The envelope then
-/// stores the [`KindTag`] for routing-before-decode (subscribers can
-/// dispatch without deserialising the full payload).
+/// [`EventPayload::kind_tag`] names the payload's kind. The envelope stores
+/// the [`KindTag`], so a subscriber can route an event without decoding its
+/// payload.
 ///
 /// # Implementing
 ///
-/// Domains typically define a `<Domain>EventKind` enum with a
-/// `Display` impl that yields the dotted-string form
-/// (`"auth.login_attempt.v2"`), then implement this trait on the
-/// payload enum:
+/// A kind enum whose `Display` writes the dotted form
+/// (`"auth.login_attempt.v2"`), and the payload enum:
 ///
 /// ```ignore
 /// pub enum AuthEventKind {
@@ -92,8 +81,8 @@ impl From<ShortString> for KindTag {
 /// impl core::fmt::Display for AuthEventKind { /* dotted form */ }
 ///
 /// pub enum AuthEventPayload {
-///     LoginAttempt { factor_kind: FactorKind, /* … */ },
-///     DeviceFirstSeen { fingerprint_hash: FingerprintHash, /* … */ },
+///     LoginAttempt(LoginAttempt),
+///     DeviceFirstSeen(DeviceFirstSeen),
 /// }
 /// impl AuthEventPayload {
 ///     fn kind(&self) -> AuthEventKind { /* match self … */ }
@@ -115,36 +104,15 @@ pub trait EventPayload: Clone + fmt::Debug + Send + Sync + 'static {
     /// Wire-form discriminator for this payload value.
     fn kind_tag(&self) -> KindTag;
 
-    /// JSON projection of the *inner* variant value, i.e. the struct
-    /// that the matched variant wraps, not the enum tag.
-    ///
-    /// Subscribers that need a flat JSON shape (rule engines, SIEM
-    /// forwarders, audit-log columns) call this to avoid hand-rolling
-    /// per-domain `match` ladders. The default `serde_json::to_value`
-    /// on the enum itself would yield the externally tagged form
-    /// `{"MarkUpdated": {...}}`; this method returns just the inner
-    /// `{...}`.
-    ///
-    /// Implementations are mechanical: one `match` arm per variant
-    /// returning `serde_json::to_value(inner).unwrap_or_default()`.
-    /// Kept manual rather than derive-macroed: enums are small (≤10
-    /// variants), the implementation is one line per variant, and a
-    /// derive macro would force every consumer to pull `syn`/`quote`
-    /// for marginal savings.
+    /// JSON of the value the variant wraps, without the enum tag: `{...}`
+    /// where `serde_json::to_value` of the enum gives `{"LoginAttempt":
+    /// {...}}`. For subscribers that want a flat shape, such as a SIEM
+    /// forwarder or audit columns. One `match` arm per variant.
     #[cfg(feature = "serde")]
     fn to_inner_json(&self) -> serde_json::Value;
 
-    /// The entity this event is *about*, borrowed for zero-allocation
-    /// introspection. Default `None` for payloads without a
-    /// well-defined subject; override in payload enums that carry an
-    /// identifier a subscriber would filter by.
-    ///
-    /// Fills the hot-path gap that [`EventSubject`](crate::EventSubject)
-    /// (owned, envelope-level) doesn't cover: per-tick routing,
-    /// per-tenant fan-out, per-subject bucketing, tracing-span tagging.
-    /// See [`EventSubjectRef`] for the borrowed-vs-owned rationale.
-    ///
-    /// Override example, a payload carrying an instrument id:
+    /// The entity the payload is about, borrowed. `None` by default;
+    /// override it where a payload carries an id a subscriber filters by:
     ///
     /// ```ignore
     /// use axess_events::{EventPayload, EventSubjectRef, KindTag};
@@ -156,8 +124,8 @@ pub trait EventPayload: Clone + fmt::Debug + Send + Sync + 'static {
     ///
     ///     fn subject_ref(&self) -> Option<EventSubjectRef<'_>> {
     ///         Some(match self {
-    ///             Self::BarrierBreached(v) =>
-    ///                 EventSubjectRef::Other { kind: "Instrument", id: &v.instrument_id },
+    ///             Self::InvoicePaid(v) =>
+    ///                 EventSubjectRef::Other { kind: "billing.invoice", id: &v.invoice_id },
     ///             Self::ApprovalRequested(v) =>
     ///                 EventSubjectRef::Other { kind: &v.target_type, id: &v.target_id },
     ///         })

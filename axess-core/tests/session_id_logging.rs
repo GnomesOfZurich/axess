@@ -9,6 +9,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, ZeroizedString};
 use axess_core::authn::service::{Actor, AuthnService, FactorOutcome};
 use axess_core::session::store::{MemorySessionRegistry, SessionRegistry};
@@ -91,7 +92,7 @@ async fn a_refused_kick_names_the_session_by_a_prefix_only() {
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let mut sessions = Vec::new();
     for (who, seed) in [("alice", 11), ("bob", 22)] {
         let session = test_session_with_rng(MockRng::new(seed));
@@ -99,7 +100,10 @@ async fn a_refused_kick_names_the_session_by_a_prefix_only() {
             .set_authenticated(uid(who), tid("default"), common::start())
             .await;
         let key = session.session_key().await;
-        registry.register(&uid(who), &key).await.unwrap();
+        registry
+            .register(&uid(who), &key, axess_core::Admission::immediate())
+            .await
+            .unwrap();
         sessions.push((key, id_behind(&key, seed)));
     }
     let (bobs, bobs_id) = sessions[1];
@@ -146,7 +150,7 @@ async fn an_evicted_session_is_named_by_a_prefix_only() {
         .with_registry(registry.clone())
         .with_max_sessions_per_user(std::num::NonZeroUsize::new(1).expect("one"))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let mut sessions = Vec::new();
     for seed in [41, 42] {
         let session = test_session_with_rng(MockRng::new(seed));

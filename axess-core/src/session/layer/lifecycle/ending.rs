@@ -16,6 +16,19 @@
 //! may already be written, and a session with a row that says it ended is
 //! not served again. Such an ending is never taken back. Only the request
 //! that made a claim takes it back, when its own audit write failed.
+//!
+//! Once the sink has answered, the claim is marked recorded, in one
+//! compare-and-swap before the removal. A request that finishes a recorded
+//! ending removes the row and tells the sink nothing, so a removal that
+//! failed after the record leaves no second audit row. Every call the sink
+//! gets for one ending carries the stamp of its first claim, which covers
+//! the one window left: a request that stopped between the sink's answer
+//! and the mark.
+//!
+//! The ending runs in a spawned task, and a panic in it (in the sink or the
+//! store an application supplies) stays in that task: it is logged at
+//! `error` with its text, and the ending is deferred, so the request runs
+//! as a guest and the claim lapses by itself.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,9 +57,11 @@ pub(crate) fn ended_record(
     Some(LayerSessionEnded {
         user_id: *signed_in.user_id,
         tenant_id: *signed_in.tenant_id,
-        session_id: key,
+        session_key: key,
         impersonator: signed_in.impersonator.map(|imp| imp.admin),
         reason,
+        // The claim stamps it, when the ending goes through one.
+        claimed_at: None,
     })
 }
 
@@ -98,9 +113,10 @@ pub(crate) enum Ended {
     /// This call ended the session: its ending is recorded and its row
     /// removed (or left claimed, when the store failed the removal).
     Done,
-    /// This call ended nothing: another request holds the ending, or the
-    /// row could not be claimed or the ending recorded. The row stands and
-    /// the session is refused for this request.
+    /// This call ended nothing: another request holds the ending, the row
+    /// could not be claimed or the ending recorded, or the task that ran
+    /// the ending panicked. The row stands and the session is refused for
+    /// this request.
     Deferred,
 }
 
@@ -123,20 +139,55 @@ pub(crate) struct Ending {
     /// The layer's clock, which stamps the claim.
     pub(crate) now: Timestamp,
     pub(crate) ttl: Duration,
-    /// The row already carried a claim, older than its lease: an earlier
-    /// request decided this ending and did not finish it. Its audit row may
-    /// already be written, so the ending is not taken back when the sink
-    /// fails here; the claim this request stamps is left to lapse, and the
-    /// next request that presents the session finishes it.
+    /// The row already carried a claim (`row.ending`), older than its
+    /// lease: an earlier request decided this ending and did not finish it.
+    /// Its audit row may already be written, so the ending is not taken back
+    /// when the sink fails here; the claim this request stamps is left to
+    /// lapse, and the next request that presents the session finishes it.
+    /// When that claim is marked recorded, the sink is not told again.
     pub(crate) resumed: bool,
 }
 
 /// How many times the removal of a recorded ending is asked of the store.
 const REMOVAL_ATTEMPTS: usize = 2;
 
-/// How many times a claim is taken back when concurrent writes keep moving
-/// the row it is on.
-const RELEASE_ATTEMPTS: usize = 3;
+/// How many times a claim is taken back, or marked recorded, when
+/// concurrent writes keep moving the row it is on.
+const CLAIM_WRITE_ATTEMPTS: usize = 3;
+
+/// How many bytes of a panic's text the log line keeps.
+const PANIC_TEXT_BYTES: usize = 512;
+
+/// Wait for a task the layer spawned for one of its steps: its answer, or
+/// `None` when the task panicked or the runtime is shutting down. A panic
+/// is not raised again in the request that waits: it is logged at `error`
+/// with its text, under `step`, and the caller settles as it does when the
+/// runtime shuts down, with nothing known to be done.
+pub(crate) async fn join_step<T>(
+    task: tokio::task::JoinHandle<T>,
+    step: &'static str,
+) -> Option<T> {
+    match task.await {
+        Ok(answer) => Some(answer),
+        Err(join) if join.is_panic() => {
+            let payload = join.into_panic();
+            let text = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("a panic without text");
+            tracing::error!(
+                step,
+                panic = %axess_identity::log_text::log_safe(text, PANIC_TEXT_BYTES),
+                "session layer: a spawned step panicked; nothing it did is relied on, and the \
+                 request goes on as though the step had not run"
+            );
+            None
+        }
+        // The runtime is shutting down: nothing is known to be done.
+        Err(_) => None,
+    }
+}
 
 impl<S> StoredEnding<S>
 where
@@ -144,14 +195,13 @@ where
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
     /// Run the ending in a task of its own and wait for it. Dropping the
-    /// caller does not stop the task.
+    /// caller does not stop the task. A task that panicked, or that the
+    /// shutdown of the runtime cancelled, ended nothing this request can
+    /// rely on: [`Ended::Deferred`].
     pub(crate) async fn run_detached(self) -> Ended {
-        match tokio::spawn(self.run()).await {
-            Ok(ended) => ended,
-            Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
-            // The runtime is shutting down: nothing is known to be ended.
-            Err(_) => Ended::Deferred,
-        }
+        join_step(tokio::spawn(self.run()), "ending a stored session")
+            .await
+            .unwrap_or(Ended::Deferred)
     }
 
     async fn run(self) -> Ended {
@@ -169,18 +219,20 @@ where
 {
     let Ending {
         row,
-        ended,
+        mut ended,
         now,
         ttl,
         resumed,
     } = what;
     // The record names the session by the key of its row.
-    let key = ended.session_id;
+    let key = ended.session_key;
 
-    // 1. The claim: of the requests that loaded this revision, one.
-    let claim = EndingClaim {
-        since: now,
-        reason: ended.reason,
+    // 1. The claim: of the requests that loaded this revision, one. A
+    // request that takes an ending over keeps its first stamp, and whether
+    // it was recorded.
+    let claim = match row.ending.filter(|_| resumed) {
+        Some(found) => found.taken_over_at(now),
+        None => EndingClaim::new(now, ended.reason),
     };
     let mut claimed = row.clone();
     claimed.revision = row.revision.wrapping_add(1);
@@ -205,23 +257,14 @@ where
         }
     }
 
-    // 2. The row, while the session is still stored.
-    if let Err(e) = audit.session_ended(&ended).await {
-        tracing::error!(
-            error = %e,
-            reason = ended.reason.as_str(),
-            "session layer: the audit row of an ending could not be written; \
-             the session is not ended"
+    // 2. The row, while the session is still stored, unless an earlier
+    // request wrote it.
+    ended.claimed_at = Some(claim.stamp());
+    if claim.recorded {
+        tracing::info!(
+            "the ending was recorded by the request that began it; only its row is removed"
         );
-        if resumed {
-            tracing::error!(
-                "the ending was begun by an earlier request and may already be recorded: \
-                 it is not taken back, and the next request that presents the session \
-                 after the claim's lease tries again"
-            );
-        } else {
-            release(store, &key, claim, ttl).await;
-        }
+    } else if !record(store, audit, &ended, claimed, ttl, resumed).await {
         return Ended::Deferred;
     }
 
@@ -236,58 +279,138 @@ where
             Err(e) => tracing::error!(
                 error = %e,
                 "deleting an ended session failed; the row stays claimed and refused, and a \
-                 request that presents it after the claim's lease ends and records it again"
+                 request that presents it after the claim's lease removes it"
             ),
         }
     }
     Ended::Done
 }
 
-/// Take `claim` back: the ending could not be recorded, so it is not
-/// performed. Requests that were already running may have written the row
-/// meanwhile (a write keeps the claim it finds), so the claim is cleared on
-/// the row as it is stored now, and only while it is still this claim. A
-/// claim that cannot be taken back lapses, and the next request that
-/// presents the session finishes the ending.
-async fn release<S>(store: &S, key: &SessionKey, claim: EndingClaim, ttl: Duration)
+/// Tell `audit` of `ended`, and mark the claim on `claimed` (the row as
+/// this request wrote it) recorded once the sink has answered. Says whether
+/// the ending is recorded. A sink that fails takes the claim back, unless
+/// the ending was `resumed` from an earlier request, whose call may already
+/// have been recorded.
+async fn record<S>(
+    store: &S,
+    audit: &dyn SessionEndAudit,
+    ended: &LayerSessionEnded,
+    claimed: SessionData,
+    ttl: Duration,
+    resumed: bool,
+) -> bool
 where
     S: SessionStore + Send + Sync + 'static,
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
-    for _ in 0..RELEASE_ATTEMPTS {
-        let current = match super::load_current(store, key).await {
-            Ok(Some(current)) if current.ending == Some(claim) => current,
-            // Gone, or under another request's claim: not this one's to
-            // clear.
-            Ok(_) => return,
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "releasing the claim on a session failed; the claim lapses by itself"
-                );
-                return;
+    let key = ended.session_key;
+    if let Err(e) = audit.session_ended(ended).await {
+        tracing::error!(
+            error = %e,
+            reason = ended.reason.as_str(),
+            "session layer: the audit row of an ending could not be written; \
+             the session is not ended"
+        );
+        if resumed {
+            tracing::error!(
+                "the ending was begun by an earlier request and may already be recorded: \
+                 it is not taken back, and the next request that presents the session \
+                 after the claim's lease tries again"
+            );
+        } else {
+            let released = rewrite_claim(store, &key, claimed, None, ttl).await;
+            note_claim_write(released, "releasing the claim on a session");
+        }
+        return false;
+    }
+    // The record is written: the claim says so, so that a request that
+    // finishes this ending does not write a second.
+    let recorded = claimed.ending.map(|claim| EndingClaim {
+        recorded: true,
+        ..claim
+    });
+    let marked = rewrite_claim(store, &key, claimed, recorded, ttl).await;
+    note_claim_write(marked, "marking the ending of a session recorded");
+    true
+}
+
+/// What became of a rewrite of the claim on a session's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimWrite {
+    /// Written, or there was nothing left to write: the row is gone, or
+    /// holds another request's claim.
+    Settled,
+    /// The store failed.
+    Failed,
+    /// Concurrent writes kept moving the row.
+    Outrun,
+}
+
+/// Put `to` in the place of the claim `written` carries (the row as this
+/// request wrote it): `None` takes the claim back, a claim marked recorded
+/// says the audit row is written. Requests that were already running may
+/// have written the row meanwhile (a write keeps the claim it finds), so on
+/// a conflict the claim is rewritten on the row as it is stored now, and
+/// only while it is still this claim.
+async fn rewrite_claim<S>(
+    store: &S,
+    key: &SessionKey,
+    written: SessionData,
+    to: Option<EndingClaim>,
+    ttl: Duration,
+) -> ClaimWrite
+where
+    S: SessionStore + Send + Sync + 'static,
+    S::Error: std::fmt::Display + Send + Sync + 'static,
+{
+    let claim = written.ending;
+    let mut current = written;
+    for attempt in 1..=CLAIM_WRITE_ATTEMPTS {
+        if attempt > 1 {
+            current = match super::load_current(store, key).await {
+                Ok(Some(current)) if current.ending == claim => current,
+                // Gone, or under another request's claim: not this one's to
+                // rewrite.
+                Ok(_) => return ClaimWrite::Settled,
+                Err(e) => {
+                    tracing::error!(error = %e, "reading a claimed session failed");
+                    return ClaimWrite::Failed;
+                }
+            };
+        }
+        // The row is rewritten in place: on a conflict the next attempt
+        // reads it again, so nothing reads this copy after the write.
+        let old = current.revision;
+        current.revision = old.wrapping_add(1);
+        current.ending = to;
+        match store.update_if_revision(key, old, &current, ttl).await {
+            Ok(ConditionalUpdate::Written | ConditionalUpdate::Gone) => {
+                return ClaimWrite::Settled;
             }
-        };
-        let mut released = current.clone();
-        released.revision = current.revision.wrapping_add(1);
-        released.ending = None;
-        match store
-            .update_if_revision(key, current.revision, &released, ttl)
-            .await
-        {
-            Ok(ConditionalUpdate::Written | ConditionalUpdate::Gone) => return,
             Ok(ConditionalUpdate::Conflict) => {}
             Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "releasing the claim on a session failed; the claim lapses by itself"
-                );
-                return;
+                tracing::error!(error = %e, "writing the claim on a session failed");
+                return ClaimWrite::Failed;
             }
         }
     }
-    tracing::error!(
-        "releasing the claim on a session kept losing to concurrent writes; \
-         the claim lapses by itself"
-    );
+    ClaimWrite::Outrun
+}
+
+/// Log a rewrite of a claim, `what`, that did not settle. Either way the
+/// claim lapses by itself: a claim not taken back is finished by the next
+/// request that presents the session after its lease, and a record not
+/// marked is made again by it, with the same claim stamp.
+fn note_claim_write(outcome: ClaimWrite, what: &'static str) {
+    match outcome {
+        ClaimWrite::Settled => {}
+        ClaimWrite::Failed => tracing::error!(
+            step = what,
+            "the claim on a session could not be rewritten; it lapses by itself"
+        ),
+        ClaimWrite::Outrun => tracing::error!(
+            step = what,
+            "the claim on a session kept losing to concurrent writes; it lapses by itself"
+        ),
+    }
 }

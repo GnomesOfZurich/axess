@@ -4,11 +4,191 @@ All notable changes to this project are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-The sections of earlier releases read as published, except that an entry which misstated its change ends in "(corrected in 0.20.0)" where 0.20.0 corrected it. A copy of the 0.18.0 `PolicyStore::digest()` entry stood in fourteen earlier sections, 0.3.1 to 0.16.0, under a `### Changed (breaking)` heading of its own, and 0.20.0 removed each copy.
-
 ---
 
 ## [Unreleased]
+
+## [0.21.0] - 2026-12-20
+
+### Upgrade
+- Docs: [0.20.0 to 0.21.0](docs/production/migrating/0.20.0-to-0.21.0.md) lists every break of this release and what to do for each.
+- Rollout: Upgrade every node at once and plan no rollback, as 0.20.0 cannot open the session rows, device rows, CSRF tokens and OAuth ceremony keys this release writes, and a 0.20.0 node and a 0.21.0 node take different `PostgresDeviceStore` create locks, which can leave two devices.
+- Rollout: Expect each open page to reload once and each OAuth login in flight across the upgrade to restart once.
+- Egress: The HTTP clients trust the operating system's store, not bundled roots, so give a host without a CA bundle one, point `SSL_CERT_FILE` at one, or name `TrustAnchors::bundled()` (`bundled-roots` feature).
+- TLS: The HTTP and LDAP clients build aws-lc-rs in place of ring, which needs a C toolchain (NASM on Windows), and a process installs a rustls provider first with `axess::tls::install_default_provider`.
+- TLS: A peer that offers only X25519 or P-256 key exchange, or a SPIFFE peer on TLS 1.2, is no longer reached on the default provider.
+- Lockfile: Run `cargo update -p libsqlite3-sys` and `cargo update -p curve25519-dalek@5.0.0`, as axess's floors do not move an existing lockfile off the affected releases.
+- Stores: Under sqlx 0.9.1, name the PostgreSQL server in `host` or `PGHOST` where only `hostaddr` named it, name the user where none was named, and point `sqlite-unbundled` at SQLite 3.45.3 or later.
+- Authz: Load the policies with this release's `PolicyStore::from_text` before upgrading, as a policy nested deeper than 28 levels stops the application at startup.
+- Devices: Run this release's `init_schema` on PostgreSQL and SQLite, which replaces two device indexes.
+- Passwords: Find stored Argon2i, Argon2d and Argon2id version 16 hashes before upgrading, as they no longer verify and their accounts must reset their passwords.
+- Signup: Schedule `purge_expired_candidates`, which frees identifiers held by candidate accounts of earlier releases.
+- Replay: Set `maxmemory-policy noeviction` on a Valkey server that backs `ValkeyJtiReplayStore`, or build the store with `assuming_noeviction` where the server refuses `CONFIG GET`.
+
+### Security
+- Sessions: An `Origin` or `Referer` with a nested `blob:` URL no longer overflows the stack (RUSTSEC-2026-0592), and an allowed origin written with userinfo, such as `https://app.example@evil.example`, no longer admits `evil.example`.
+- Sessions: `SessionCrypto` derives separate subkeys for records and `encrypt_with_aad`, and the CSRF tag is an HMAC under its own domain label, so an HMAC made for one use no longer passes as a CSRF token, and a previous signing key equal to the current one or of one repeated byte is refused.
+- Sessions: A session admitted before `invalidate_user` can no longer be registered after it, a rotated session revoked mid-request gets no new cookie, and no gate between the session and CSRF can write the session.
+- Sessions: `cookie` 0.18.3 is required, whose `PrivateJar` no longer repeats an AES-GCM nonce after a fork (RUSTSEC-2026-0594); axess builds no `PrivateJar`.
+- Stores: `sqlx` 0.9.1 admits `libsqlite3-sys` 0.40, whose bundled SQLite 3.54.1 fixes RUSTSEC-2026-0459.
+- Authz: A policy nested deeper than 28 levels or a schema type deeper than 128 is refused at load and reload, where it could overflow the stack, and a refused reload keeps the policies in force.
+- Authz: A `require_authz!` resource id is one whole path value, so two different ids no longer name one resource, and a route holding its parameter twice is refused, where the gate decided on the last value while the handler read the first.
+- Authz: A gate decides and answers step-up from one read of the policy set, a reload that needs a missing context provider is refused, and `ValkeyEntityCache` escapes its prefix, so it can no longer delete another cache's entries.
+- JWT: `jsonwebtoken` 12 and `rsa` 0.10.0 are required, so no RSA private-key operation runs on `rsa` 0.9, whose timing leaks the key (RUSTSEC-2023-0071), which only `openidconnect` still holds, to verify, and `crypto-bigint` 0.5 leaves the tree (RUSTSEC-2026-0387 no longer applies).
+- JWT: `curve25519-dalek` 5.1.0 fixes an EdDSA miscomputation for an attacker-chosen point in its `avx512` backend (RUSTSEC-2026-0620), and `serde_json` 1.0.157 a stack overflow from nested raw-value keys in a token or document (RUSTSEC-2026-0650).
+- JWT: `serde_json` 1.0.157 also fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0659, which axess does not reach.
+- JWT: Every verifier refuses an RSA key under 2048 bits, which let a weak issuer key sign accepted tokens, and `verify_jwt`, `JwtVerifier` and `axess::jwt::decode` refuse a token whose `crit` names a parameter other than `b64`.
+- Refresh tokens: A logout with a rotated-out token revokes its family, where the newer chain stayed live, a device-bound token is not refreshed without a device or key check, and suspend, delete and reset revoke refresh tokens before ending sessions.
+- Bearer tokens: An issuer can require `at+jwt`, as Strict does of access-token issuers, so another token type no longer passes as an access token, and token exchange zeroizes its subject and actor tokens, though not the request body reqwest encodes from them.
+- OAuth: A refreshed ID token gets a login's checks, `at_hash` and the FAPI lifetime among them, and an `azp` naming another client is refused, where such a token passed.
+- OAuth: A callback with a wrong `state` no longer ends the ceremony, so a planted link cannot cancel a login, and a FAPI begin reserves its PAR marker in one write, so two begins cannot share it.
+- OAuth: A displaced session ends even when a concurrent login took its sid or the process crashed, so back-channel logout no longer misses it, and a tenant's login no longer reaches a global provider of another name.
+- OAuth: An ID token verifies under the provider's JWS policy narrowed to the IdP's list, so an IdP cannot widen it, an operator attestation covers the redirect URL and credential for fifteen minutes, and a provider's error text on a revocation's audit row is escaped and cut at 1024 bytes.
+- Signup: `begin_signup` does the same store calls and Argon2id work for a free, taken or expired identifier and enrols no passkey, so a caller can no longer tell which identifiers have accounts.
+- Login: A stored hash under an unknown cost or not Argon2id version 19 is answered as an unknown user, where it was verified at its own parameters, and the per-account limit keys the identifier the handler reads, so a repeated `username` cannot charge another account.
+- Lockout: A security profile's lockout holds on every tenant at run time and the store counts failures under it, so a store's looser policy no longer reopens a locked account, and IPv6 clients are grouped by a configurable prefix, /64 by default.
+- Passkeys: An attested ceremony finishes only against a trust anchor and device model still held at the finish, a registration under a changed user handle is refused, and a presence-only instance cannot allow other origins.
+- Passkeys: `crypto-glue` 0.2.3 moves `fido2` off the `rsa` 0.10.0-rc.19 pre-release (RUSTSEC-2023-0071), and RUSTSEC-2026-0662 in `p521` is not reached, as axess only verifies P-521 keys.
+- Devices: WebAuthn binding writes only to the requesting user's device, the compromise cascade stays in its tenant, a tenant function cannot reach another tenant's devices, and concurrent first sightings settle at the Unknown-device cap.
+- Device keys: A proof verified under the key it carries passes only once that key is compared with the device's, key routes need a rate limiter, junk proof cookies cannot sign a user out, and refresh rotation refuses a Browser-shaped proof.
+- Device keys: A registration binds the session only if owner and device did not change during the write, `encrypt_with_aad` output no longer opens as a device row, and a secure proof cookie must carry the `__Host-` prefix.
+- Replay: One issuer or registered device holds at most half a `MemoryJtiReplayStore`, so it can no longer fill the store and have every other sender refused, though a DPoP client that changes keys still can.
+- Replay: `ValkeyJtiReplayStore` refuses a server that may evict, and replicas can share a replay store for signed service requests.
+- Workload: The SPIRE client serves no X.509 SVID more than a minute before its `notBefore` and trusts no bundle authority before its own, refuses a JWT-SVID answer naming another `sub` or lacking the `aud` asked about, and refuses an empty selector hint, where it took the first SVID.
+- Workload: SPIFFE verifiers admit only the IDs given, an empty list none, cloud STS expiries are read strictly, and an AWS STS error body is read in linear time, where a nested hostile body cost quadratic work.
+- TLS: No client falls back to ring, the default provider offers the post-quantum hybrids X25519MLKEM768 and SecP256r1MLKEM768 first, against recorded traffic being decrypted later, and SPIRE TLS is 1.3 only.
+- Egress: A client that carries credentials caps its request timeout at two minutes and its connect timeout at thirty seconds, so a stalled endpoint cannot hold it.
+- LDAP: The group search sends a size limit, 1000 by default, and a time limit and stops at the limit, so a directory answer can no longer flood memory, and a search cut short fails the login, never returning partial groups.
+
+### Changed (breaking)
+- Crates: `axess-macros` is folded into `axess-core` and no longer published, `require_authz!` keeps its `axess::` path, and `axess` with `default-features = false` no longer builds Cedar or the device module.
+- Stack: A router that takes an axess extractor is built by `AuthStack::new(app, edge)`, its handlers read state with `App<T>`, and middleware that reads axess values is a gate (`gate_fn`, `gate_fn_with_state`) attached with `.gate(..)` or `.gate_routes(..)`, not a tower layer.
+- Stack: `axess::client_ip` is `axess::client_address`, `ClientIp` is `ClientAddress`, `TrustedProxies::client_ip` is `resolve`, and the edge's constructor names its peer: `Edge::new`, `Edge::with_peer`, `Edge::unix` or `Edge::supplied`.
+- Stack: `RequestIdLayer` and `TraceContextLayer` are `RequestIdConfig` and `TraceContextConfig` on the edge, read as `AssignedRequestId` and `Traceparent`, and `PeerCertChain` is removed for `PeerCertificates`, which answers 401 to a request without a client certificate.
+- Stack: A request missing a value the edge writes (connect info, client address, request id, certificates) is answered 500 with an `error` line, and on a listener with no peer address one whose proxy names no address is answered 400.
+- Principals: `PrincipalResolverChain` is removed; pass `SessionPrincipals::session()` or `SessionPrincipals::session_and(WorkloadSteps::new(f))` to `sessions(..)`, and read `AuthPrincipal` and its kin only on session routes.
+- Sessions: `SessionLayer` is `Sessions`, applied through a session assembly (`stack.guarded(routes).csrf(config).sessions(..)` or `stack.session_without_csrf(routes)`), every constructor takes a `SigningKey`, and `UnrecordedSessionEnds` is built with `insecure()`.
+- Sessions: `CsrfLayer` is the assembly's `csrf(config)` step, handlers take `CsrfFormToken` and `CsrfTokenIssuer` for `CsrfToken` and `CsrfIssuer`, gates and `SessionValidator::is_valid` read `&ReadOnlySession`, and `SessionBinding::extract` takes a `&BindingRequest`.
+- Sessions: Session rows, device rows and device-binding blobs are sealed under derived keys with new markers, `SessionCrypto::encrypt_with_aad` seals under a derived key, and CSRF tokens carry a domain label, none of which 0.20.0 opens or accepts.
+- Sessions: `SessionRegistry::register` takes an `Admission` and answers a `RegisterOutcome`, and `CutOff::KeptOne` and `CutOff::KeptNone` are struct variants holding the ended keys and a `MissedNotice`.
+- Sessions: `LayerSessionEnded` gains `claimed_at`, `EndingClaim` gains `first_claimed` and `recorded`, and `WorkflowState` is built with `WorkflowState::new`, so struct literals of these types no longer compile.
+- Sessions: `CsrfConfig::require_origin`, `Sessions::with_websocket_origins` and `ProfileValues::csrf_config` take bare `http` or `https` origins only, dropping or refusing an entry with userinfo, a path, a query, a fragment or another scheme.
+- Audit: `AuthFailureReason` gains `UserinfoNoToken`, `UserinfoUnknownProvider`, `UserinfoSubjectMismatch`, `UserinfoProviderRejected`, `UserinfoDpopKeyMissing`, `PasswordHashUnusable` and `UserHandleMismatch`.
+- Audit: Handlers take `RequestAudit` in place of the `AuditContext` extractor, the event builder's `with_audit_context` is `with_request_audit` or `with_recorded_context`, `ip_source` is `axess::authn::IpSource`, and session key fields are named `session_key`, with stored forms unchanged.
+- Authn: `AuthGate` (`authenticated`, `live`, `partial`, `predicate`), attached with `.gate(..)`, replaces `require_authn!`, `require_partial_authn!`, `predicate_required!` and `require_valid_session`.
+- Authn: The `From<OtherSessionsError<E>>` conversion for `AuthnError<E>` is removed, and `Throttle::subject` takes an `Ipv6Grouping` as its last argument.
+- Authz: `AuthzGates` replaces `AuthzInstallation` and its layer, and `require_authz!` takes the `AuthzGates` handle first, takes no `validator = ..` and returns an `AuthGate` attached with `.gate(..)`, its namespace evaluated once when the handle is built.
+- Authz: A `require_authz!` template is `Type:{name}` or `Type:literal` with an ASCII placeholder name, so `{$tenant}`, `{$user}` and a second placeholder no longer compile, and a placeholder gate attaches through `route_gate!` or `MethodGates::gate_unchecked_path`.
+- Authz: A path value that is not UTF-8, or a route that lacks the gate's parameter or holds it twice, is answered 403 with `reason=invalid_resource` where 0.20.0 answered 400 or 500, and a placeholder gate answers 401 or 403 before a 405.
+- Authz: Entity providers and `AuthzStore::for_session` take `&ReadOnlySession`, `RequestContextProvider::context_for` takes a `&ContextRequest`, `AuthzError` gains `InvalidNamespace`, and `PolicyEvaluator::adopt` is no longer public.
+- Authz: `ValkeyEntityCache` keys start with their prefix in braces (`{axess}` by default), so the cache works on a Valkey cluster and keys of earlier releases are not read.
+- Rate limiting: `RateLimiter<K>` with a `limit_key` marker replaces `RateLimitLayer`, `KeyExtractor` and the `RateLimit*` extension types, `RateLimitConfig`'s fields are private, and `allow_shared_bucket` is removed.
+- Rate limiting: A login limit wraps the handler with `limit_logins` over a `LimitedLogin<Json<T>>` or `LimitedLogin<Form<T>>` body, `T` naming its identifier through `LoginIdentified`, and the body is read once, by the handler's own extractor.
+- Rate limiting: A caller a limiter cannot name, anonymous or a login with no identifier or tenant, is limited per client address or per account where 0.20.0 answered 500 or used the raw peer, and the peer key reads `ConnectInfo<SocketAddr>` alone.
+- Machine callers: `AuthStack::service_secrets`, `bearer_tokens` and `workloads` seal machine routes at their own levels, replacing `ServiceSecretLayer`, `BearerTokenLayer`, their services and their extensions, and the bearer level needs the new `bearer` feature.
+- Bearer tokens: `BearerWorkload` replaces `WorkloadIdentity` and is what `validate_bearer_token` returns, a request without a token is answered 401 with the `Bearer` challenge, and `BearerConfig` and `BearerIssuerConfig` are built through constructors, their fields private.
+- Service secrets: `ServiceSecrets::identify` returns `Option<ServiceSecretCaller>`, which replaces `ServiceCaller`, and `ServiceSecretCheck::signed` refuses a replay store that records nothing with `ServiceSecretError::ReplayStoreRecordsNothing`.
+- Devices: `DeviceResolver::resolve` takes a `&ResolveContext`, `LifecycleDeviceResolver::new` takes a `TenantSource`, the `TenantId` request extension is no longer read, and a tenant function's answer is held to the session's tenant, an impersonation's to the impersonated user's.
+- Devices: `DevicePiiStore` gains the required `erase_token` and `sweep`, `bind_webauthn_credential` and `record_webauthn_usage` take a `&UserDevice`, and `DeviceFingerprintExtractor::extract` takes a `&HeaderMap` and an `Ipv6Grouping`, cutting IPv6 to /64 by default where it cut /48.
+- Devices: `KeyCheck` is crate-private, `RequestHead` loses its `extensions` field, and `resolve_or_keep` returns the device it wrote, with a `warn` line, when older `Unknown` devices past the bound cannot be deleted.
+- Device keys: `DeviceKeyService::router` is removed; mount the routes with `device_keys(keys, f)` on a session assembly, which takes only `Sessions<_, Devices>`, so a key service without a device resolver no longer compiles.
+- Device keys: `EcPublicKey` and `DevicePublicKey` replace `P256Key` and `P256PublicKey`, `KeyProofShape::algorithms` replaces `KEY_PROOF_ALG`, `ParsedKeyProof::verify_request` takes the stored key, and `verify_request_carried` answers a `CarriedKeyProof`.
+- Device keys: `DeviceKeyConfig::validate` refuses an origin that does not parse and a `Secure` proof cookie name without `__Host-`, `RequestHead::host()` returns `Option<RequestHost>`, and a Browser-shaped proof at refresh rotation is the new `KeyProofError::Shape`.
+- Hosts and proofs: A request whose `Host` header and target authority differ, or with two `Host` values, names no host, and a DPoP or app proof's `htu` is compared as RFC 9449 section 4.3 says, ignoring case, a default port, the query and the fragment.
+- Replay: `JtiReplayStore::check_and_record` takes the record's sender first, and `ValkeyJtiReplayStore::new` is async and checks the eviction policy, `assuming_noeviction` skipping the check.
+- Passwords: `with_previous_argon2_costs` names every earlier cost in place of `with_previous_argon2_cost`, and `hash_new_password` and `hash_new_password_checked` take the cost to hash at.
+- Signup: `begin_signup` takes the chosen password and hashes it, `SignupOutcome` gains `PasswordRefused`, and the call answers `AuthnError::Busy` when the hashing executor cannot take the job.
+- Profiles: `ProfileSetting` gains `LockoutMaxAttempts`, `LockoutThrottleFirstDelay` and `LockoutThrottleMaxDelay`, so `ProfileSetting::ALL` has 8 entries, and `ProfileValues::refresh_config` also tightens `reuse_grace`, `max_per_user` and `rotation`.
+- Profiles: A service built under a security profile holds each tenant's lockout policy to the profile's values at run time, and `IdentityAuthnLog::failed_attempts` and `record_failed_attempt` take the `LockoutPolicy` in force.
+- Refresh tokens: `revoke_refresh_token` and `revoke_refresh_token_in_tenant` take `now`, `IssueRequest` loses `family_id`, and with `device-keys` a `Refresh` given neither device store nor key refuses a device-bound token with `RefreshError::KeyCheckMissing`.
+- OAuth: `SidStore` gains the required `owed_ends_before` and `settle_owed_end`, `restore_if_vacant` answers a `RestoreOutcome`, `ValkeySidStore::with_prefix` returns a `Result`, and `TenantOAuthProviders` requires `provider_with_kind`.
+- OAuth: A callback with a wrong `state` answers `CsrfMismatch` and keeps the ceremony, a FAPI begin during an open pushed request answers the new `OAuthError::ParInFlight`, an oversized ceremony `CeremonyTooLarge`, and a begin whose session cannot be stored 500.
+- OAuth: A tenant login's scoped helpers reach only its own provider, `OwnershipAttestation::attests` takes the credential and lapses after fifteen minutes (`AttestationExpired`), `ProviderChangeError` gains `SealedCredential`, and `fetch_userinfo` answers `AuditStore` when its row fails.
+- OAuth: Route `BoundFrontChannelLogoutHandler::method_router()` on session routes in place of `handle_frontchannel_logout`, and a JWKS refresh interval below `MIN_JWKS_REFRESH_INTERVAL` is raised to it.
+- Passkeys: `IdentityAdmin` gains the required `assign_webauthn_id`, and `begin_fido2_registration` and `begin_fido2_registration_with` return the challenge alone and refuse an unknown user with `NoFlow`.
+- Delegated: The subject and actor tokens of `TokenExchangeRequest` are `ZeroizedString`, taken as `impl Into<ZeroizedString>`.
+- LDAP: `LdapGroupSearch` gains the public field `size_limit`, so a struct literal names it or `LdapGroupSearch::new` sets `DEFAULT_SIZE_LIMIT` (1000).
+- JWT: `verify_jwt` and `verify_jwt_with_typ` take a `&JwsPolicy`, `JwtVerifier::with_policy` replaces `with_algorithms`, `FapiConfig::jws_policy` replaces `allowed_id_token_algs`, `with_id_token_policy` replaces `with_id_token_signing_algs`, and `ALLOWED_ALGORITHMS` is removed.
+- JWT: `JwtError` and `ClientAssertionError` gain `WeakRsaKey`, HS256 to HS512 ID tokens are refused unless `with_client_secret_id_tokens` allows them, public signatures name `jsonwebtoken` 12 types, and the `client-assertion-rsa` feature and `RsaNotChosen` are removed.
+- DPoP: `DpopKey::to_bytes` and `from_bytes` replace `to_seed_bytes`, `DpopVerifyRequest` and `DpopProofRequest` gain `algorithms`, `DPOP_SIGNING_ALGS` replaces `DPOP_SIGNING_ALG`, and `ScopedOAuth::new_dpop_key` replaces `AuthnService::new_dpop_key`.
+- DPoP: A provider whose IdP lists `ES384` signs proofs `ES384` outside FAPI, a FAPI provider refuses a key not on P-256 with the new `OAuthError::DpopKeyAlgorithm`, and a `TenantOAuthProviderRecord` literal sets `id_tokens` and `dpop_algorithm`.
+- TLS: With no rustls provider installed the HTTP and LDAP clients fail where they ran on ring, and `X509Source` configurations may answer the new `SpireError::UnusableProvider`.
+- TLS: `OutboundMtlsClient::rustls_client_config` takes a `CryptoProvider`, and `spire::installed_provider` and `SpiffeServerCertVerifier::with_peer_id` are removed for a provider passed by value and `with_peer_ids`.
+- Egress: `ScreenedClient` is `EgressClient`, `EgressPolicy::build_client` fails with the `ClientBuildError` enum, `EgressPolicy` is `Clone` and no longer `Copy`, and `ClientSettings` takes rustls-pki-types certificates and keys.
+- Egress: Public signatures name reqwest 0.13 types.
+- Workload: An X.509 SVID not yet valid counts as a failed refresh, `SpireError` gains `AuthoritiesNotYetValid`, `with_max_message_bytes` reads a limit below 4 KiB as 4 KiB, and `with_withdrawal_grace` caps at one hour.
+- Validation: `is_valid_email` refuses U+017F and U+212A, and `is_valid_name` reads the standard library's current Unicode tables.
+- Local IdP and testing: `LocalIdpFixture::new` signs ES384 and makes 3072-bit RSA keys, password-run recording records only while armed, `take_runs` removed, and `RegistryCall::Register` carries its `admission`.
+
+### Added
+- Stack: `RequestHost` and the `Option<RequestHost>` extractor, `Ipv6Grouping` set by `Edge::ipv6_grouping`, `ClientAddress::network`, and `AuthnService::without_client` for a flow that attributes no client.
+- Rate limiting: `RateLimiter::by_service_caller`, `by_bearer_workload` and `by_workload` limit machine callers at their sealed level, and `AuthnServiceBuilder::with_identifier_fold` keys the password reset cooldown as the login limit folds it.
+- Sessions: `AuthnService::sessions` builds the sessions from the service's registry, audit sink and clock, and `AuthSession::must_persist` answers 500 when the session cannot be stored as the request leaves it.
+- OAuth: `AuthnService::drain_owed_ends` waits for the session ends a login still owes, `RequestAuthnService::oauth_global_for_session` reaches the global registration, and `OwnershipAttestation::redirect_url` and `made_at` name what an attestation covers.
+- OAuth: `OAuthProviderBuilder::with_client_secret_id_tokens` verifies HS256 to HS512 ID tokens with the client secret, `TenantOAuthProviderRecord::id_tokens` gives a tenant's provider its own policy, and the verifier drops IdP keys over 4096 bits with a warning.
+- JWT: `JwsPolicy` names the asymmetric algorithms and least RSA modulus a verifier accepts, with the presets `fapi2()` and `cnsa_transition()`, taken by `JwtVerifier::with_policy`, `BearerIssuerConfig::with_policy` and `OAuthProviderBuilder::with_id_token_policy`.
+- JWT: `JwtVerifier::access_token` requires the `at+jwt` type, `JwtVerifier::with_max_lifetime` bounds a token's `exp`, and `ValidationConfig::validate` refuses an unbounded configuration at startup.
+- DPoP: `DpopKey::generate_for` makes ES256 or ES384 keys, `OAuthProviderBuilder::with_dpop_algorithm` and `TenantOAuthProviderRecord::dpop_algorithm` pin a provider's algorithm, and the resource-server verifier accepts the `DpopAlgorithms` it is given.
+- DPoP and device keys: `axess_factors::jwk_ec` holds `EcCurve` and `EcPublicKey` for P-256 and P-384 keys, and App-shaped device-key proofs may be signed ES384.
+- TLS: `axess::tls::default_provider` and `install_default_provider` give the aws-lc-rs provider axess is tested with, with every feature that builds an HTTP or LDAP client.
+- TLS: `axess::tls::cnsa_transition_provider` and `install_cnsa_transition_provider` give a strict CNSA 2.0 provider: MLKEM1024 key exchange, `TLS13_AES_256_GCM_SHA384` alone, and ECDSA P-384 or `ML_DSA_87` signatures.
+- Egress: `TrustAnchors` sets whom the HTTP clients trust (`platform`, `bundled` behind the new `bundled-roots` feature, `from_pem`), through `EgressPolicy::with_trust_anchors`, `ClientSettings::trust_anchors` or the workload clients' `new_with_trust_anchors`.
+- Egress: `EgressPolicy::build_credential_client` builds a client that carries credentials under capped timeouts, and `EgressClient` implements the HTTP client trait of openidconnect and oauth2, so their requests run under the egress policy.
+- Bearer tokens: `BearerError` answers a refused token as a 401 with its RFC 6750 challenge, and `BearerConfig` and `BearerIssuerConfig` gain builders and accessors, among them `with_issuer`, `with_typ` and `issues_access_tokens`.
+- Replay: `MemoryJtiReplayStore::with_sender_capacity` sets one sender's share, and `capacity_refusals` counts the records refused for want of room.
+- Passwords: `classify_password_hash` and `StoredHashCost` tell a stored hash under the current cost from one under an earlier cost and from one the service does not verify.
+- Profiles: `ProfileValues` gains the refresh, lockout and step-up values with the appliers `lockout_policy` and `step_up_policy`, and `ProfileSetting::held_at_run_time` says which settings are held on each tenant at run time.
+- Workload: `ready_within` on the SPIRE sources waits for the first value for at most the given time, and `SpireClientBuilder::with_crypto_provider` sets the provider that loads SVID keys.
+- Clock: `Timestamp::parse_rfc3339_strict` reads RFC 3339 section 5.6 alone, and `axess_clock::strict_serde` reads `Timestamp` fields through it.
+- Metrics: `SessionMetrics::sid_map_count_failed`, `SessionMetrics::device_cascade_shortfall` and `FactorMetrics::password_hash_unusable` count a skipped sid-map check, devices a compromise cascade left live, and attempts against an unusable hash.
+- Authn: `AuthMethod::first_factor` names a method's first factor, `Refresh::without_device_or_key_check` is the named opt-out from both refresh checks, and `IdentityError` and `PrincipalRejection` derive `Clone`.
+- Testing: `axess::testing` adds `test_sessions`, `test_csrf`, `test_signing_key`, `test_edge` and serve fixtures, `RequestAudit::for_test`, `CsrfFormToken::for_test` and `Served::into_test_router`, registry and lockout doubles, and ES384 local IdP keys.
+
+### Fixed
+- Stores: The SQL session and device stores' health checks pass on CockroachDB, and `PostgresDeviceStore::create_or_find` keys its advisory lock by a digest in place of `hashtext`, which CockroachDB lacks, so a device create runs on CockroachDB v26.3 or later.
+- Stores: Writes of `PostgresSessionStore` and `PostgresDeviceStore` run at READ COMMITTED and retry a serialization failure, so a concurrent commit no longer fails them with SQLSTATE 40001 under a stricter default or on CockroachDB, and no create leaves two devices.
+- Sessions: A resumed session ending writes one audit row, a panic in the audit sink or store during a session step is logged and not raised again in the request, and a request dropped off its runtime still finishes its session.
+- Sessions: A saved row carries this release's data version, a newer release's row is not sealed again in this release's shape, on Valkey a failed pub/sub notice no longer reports ended sessions as not ended, and a stale subscriber reconnect no longer drops healthy watchers into polling.
+- Devices: `MemoryDevicePiiStore` no longer overwrites a mapping on a repeated token, an undecodable Valkey device row is removed with its index member, and `resolve_or_keep` reads at most `MAX_DEVICE_COOKIE_ENTRIES` entries whatever a custom resolver hands it.
+- Impersonation: An impersonation dropped early or outside a runtime ends its registry entries on the runtime it was built in, and an unconfirmed ending or anchor release is retried up to five times in the background.
+- OAuth: A token refresh returns the refreshed ID token's `groups`, `roles` and `sid`, claims that cannot be serialised refuse the login or refresh, and an allowed HS256 to HS512 ID token's `at_hash` is checked against the access token.
+- OAuth: A begin that cannot store its ceremony is refused before the user leaves for the IdP, the claim lock is set only after the audit row is written, and audit rows name the provider's kind from the same read as the provider.
+- Login: A passed FIDO2 or LDAP step clears the factor picked for it, a new login drops an abandoned login's pick, and a password refused against a hash the service does not verify no longer counts toward lockout.
+- LDAP: The `HealthCheck` of `LdapProviderConfig` connects with the provider's TLS settings, so it no longer reports healthy a directory every login fails to reach, and a failing connection driver is logged at warn.
+- Authz: `AuthzError::PolicyParse` gives each parse error by line, column and Cedar's message, where its debug form could copy the whole policy text into the error and into a refused reload's warning.
+- Authz: A `require_authz!` path value holding `/` or `:`, such as `doc:tpl:x`, reaches the policy whole, where the gate answered 500 to an authorised caller.
+- Passkeys: A passkey login finishes on the FIDO2 provider that verified its assertion, and `DiscoverablePrompt::CrossDevice` puts the `hybrid` hint first and keeps the provider's hints after it.
+- Validation: `is_valid_email` and `is_valid_name` no longer panic in an `axess-core` build without `authz`.
+- Facade: `axess` with `delegated-stored-encrypted` as its only delegated feature builds `axess::delegated`.
+- Refresh tokens: `RefreshTokenConfig::validate` refuses a previous pepper equal to the current one and a `max_lifetime` past the time range, and `lifetime_end` saturates at `Timestamp::MAX`, where it answered `None`, which read as no cap.
+
+### Changed
+- Performance: Session rows are decoded once, `SessionCrypto` keeps its subkey HMAC state, the rate limiter's store is sharded, `MemoryJtiReplayStore` drops expired records in expiry order, and the SPIRE client reads gRPC frames without copies.
+- Logs: A request that reaches a session, principal, CSRF, audit or authorization reader without the values the stack writes is answered 500 with an `error` line naming the cause, where it logged nothing.
+- Logs: `require_authz!` lines carry the target `axess_core::authz::gate` and the matched `route`, never the path sent, bearer refusals log under `axess::factors::bearer`, and an LDAP limit error names the limit sent.
+- Replay: `MemoryJtiReplayStore` holds 524,288 records by default, up from 262,144, and `ValkeyJtiReplayStore` keeps its 0.20.0 keys, so a rolling upgrade accepts no token twice.
+- Signup: A resubmitted signup begins afresh with a new secret, a signup an earlier release began resumes for its `Candidate` account, and `complete_signup` refuses an identifier another account took after the begin.
+- Sessions: On Valkey a rotation within one slot is one script, and `ValkeySessionRegistry` records each user's latest ending and scores sessions by admission time, so the session limit evicts the oldest.
+- OAuth: The issuer is compared at the callback exactly as configured, so a provider reloaded during a login to another spelling of its issuer (a trailing slash, a default port, capitals in the host) refuses that login.
+- JWT: Verifiers accept PS256, PS384 and PS512 by default, and an empty HMAC key in a key set is refused with `JwtError::KeyConstruction` when the key is built.
+- Sessions: A cookie setting no browser honours is refused by `sessions(..)` with a `StackError` where it panicked, `CsrfTokenIssuer::token` owns what it reads, and workload steps and a `supplied_certificates` source run once per request.
+- Deprecated: `ScreenedClient`, `ValkeyJtiReplayStore::checked` and `without_previous_argon2_cost` stay as aliases of `EgressClient`, `ValkeyJtiReplayStore::new` and `without_previous_argon2_costs` through 0.21.x.
+- Examples: The examples that build a service run under `SecurityProfile::Strict`, the sqlite example keeps its keys in a key file across restarts and reports start errors in place of panics, and the OAuth example keeps refresh tokens and DPoP keys per session.
+- Docs: The new chapter [The stack](docs/intro/stack.md) states the order of the request layers, the router levels, the edge, the session assemblies and where gates attach, and the security posture gives every default algorithm and the post-quantum position.
+
+### Dependencies
+- Floors: `url` 2.5.9, `cookie` 0.18.3, `serde_json` 1.0.157 and `serde` 1.0.230 are required, and `curve25519-dalek` 5.1.0 is the release to lock.
+- Stores: `sqlx` 0.9.1 with `libsqlite3-sys` 0.40, which under `sqlite-unbundled` needs a system SQLite of 3.45.3 or later.
+- Authz: `cedar-policy` 4.15.0 (Cedar 4.7), up from 4.14.1, and `miette` 7.6.0 under `authz`.
+- JWT: `jsonwebtoken` 12.0.0, up from 11.1.0, `rsa` 0.10.0, up from 0.9.10, and `crypto-glue` 0.2.3 under `fido2`.
+- HTTP: reqwest 0.13.5 on `rustls-no-provider` replaces 0.12, openidconnect builds with no HTTP client, aws-lc-rs replaces ring, and `rustls-native-certs` 0.8.5 and `http-body-util` 0.1.5 are new, with `webpki-roots` behind `bundled-roots`.
+- TLS: `rustls` 0.23.49, up from 0.23.46, whose clients send a second key share in the first hello and whose servers agree the most secure group both ends hold.
+- Passkeys: `webauthn-rs` and `webauthn-rs-proto` 0.6.3 are required under `fido2`, `crypto-glue` 0.2.3 comes through `webauthn-rs-core`, and webauthn-rs 0.6.3 offers `ES384` and `RS256` before `ES256` at registration.
+- Dependencies: `regex` and `tower` leave the library dependencies, `ldap3` comes through `axess-factors` alone, the `zeroize` feature of `hmac` is on, and `axess-testing` depends on `getrandom` 0.4.
+- Supply chain: cargo deny refuses every duplicate version that `deny.toml` does not name, so a further copy of `p256`, `rsa` or `crypto-bigint` fails, and `BSD-2-Clause` leaves the licence allow list.
+- Supply chain: cargo audit reads `fuzz/Cargo.lock` as well as `Cargo.lock` in the supply-chain script, CI and the release workflow.
+- Supply chain: cargo deny keeps its advisory database in its own default directory, apart from the clone cargo audit reads.
+- Supply chain: the weekly advisory watch opens an issue when `cedar-policy-core`, `oauth2` or `openidconnect` releases a version without `chrono`.
 
 ## [0.20.0] - 2026-11-21
 
@@ -2653,7 +2833,7 @@ Adopters depend on the `axess` facade crate. The 0.x line is pre-1.0: the public
 ### Session storage
 
 - **Five session backends.** `Memory`, `SQLite`, `Postgres`, `MySQL` / MariaDB, `Valkey`. The four persistent backends share `SessionCodec` (MessagePack + optional AES-256-GCM) so byte-level wire-format compatibility is preserved when migrating between databases. The MySQL backend is compatible with MySQL 5.7+, 8.x, and MariaDB 10.x+. See [`docs/sessions/backends.md`](docs/sessions/backends.md).
-- **CockroachDB compatibility validated.** Postgres wire protocol works unmodified. A dedicated `cockroach_compat` CI job runs the Postgres integration suite against `cockroachdb/cockroach:latest` to catch dialect divergence.
+- **CockroachDB compatibility job.** A dedicated `cockroach_compat` CI job runs the Postgres integration suite against `cockroachdb/cockroach:latest` to catch dialect divergence. This entry first said that CockroachDB compatibility was validated and that the Postgres wire protocol works unmodified, which the job did not show: its only tests that reach a server were the ten ignored tests of `tests/postgres_store.rs`, run one at a time on the session store's save, load, delete, rotation, expiry and cleanup, and each returned early and passed when it could not connect, which the job did not check; the run's log is no longer kept. No test ran the device store, a health check (both decoded `SELECT 1` as a 32-bit integer, which sqlx refuses for the INT8 that CockroachDB answers) or concurrent writes against CockroachDB. CI's CockroachDB Compatibility job now runs the ignored tests of the PostgreSQL stores in `axess-core`, built with the `postgres` and `testing` features, against CockroachDB v26.3.5, again with READ COMMITTED switched off for their isolation and create tests, and `scripts/check-test-log.sh` refuses a run in which no test of the PostgreSQL suite passed. (corrected in 0.21.0)
 - **`Store<SessionId, SessionData>` cross-backend surface** shipped on every session backend. Adopters can hold `Arc<dyn Store<…>>` or generic `S: Store<…>` for backend-agnostic dispatch. `SessionStore` remains the primary surface; it carries the `cycle` and `find_sessions_for_user` primitives that `Store` omits.
 - **`HealthCheck` trait** on every session and cache backend (bounded 2-second probe). Fail-soft on Valkey: errors degrade to miss + warn-log, so an unhealthy result is operational signal rather than a hard failure.
 - **`MemoryStore<K, V>` shared backend** with `axess_clock::Clock` injection. Used by `MemorySessionStore` and the in-memory refresh-token store, with deterministic test mocks driving manual clock advance.

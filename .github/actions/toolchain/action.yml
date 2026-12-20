@@ -1,0 +1,56 @@
+# The Rust toolchain rust-toolchain.toml names, installed for a job that runs
+# on a push, a pull request or a schedule: the stable channel. The channel
+# is read from that file and written nowhere else, so a job builds with what
+# a checkout builds with after `rustup update`, and meets each stable
+# release, and the lints it adds, the day it ships. The last step prints the
+# release the channel resolved to, so a failure that a new release causes
+# reads as one in the job's log.
+#
+# The other channels are chosen where they are needed: the MSRV job of
+# ci.yml installs the `rust-version` of Cargo.toml (scripts/check-msrv.sh),
+# beta.yml the beta channel, and the fuzz and Miri jobs the dated nightly
+# (.github/actions/pinned-nightly). Neither a job that may ask for an OIDC
+# token or publishes nor a job it needs builds with this action: release.yml
+# and docs.yml run it once per run, in the job that resolves the stable
+# release, and their other jobs install that release by number.
+# scripts/check-workflow-pins.sh refuses a channel that moves in such a
+# job; the jobs of ci.yml, which release.yml calls, are held as ci.yml's
+# own and use this action.
+name: Rust toolchain
+description: Installs the channel rust-toolchain.toml names, with the components a job names, and prints the release it resolved to.
+inputs:
+  components:
+    description: Components beside the minimal profile, comma-separated (clippy, rustfmt, llvm-tools-preview).
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: channel
+      name: Read the channel rust-toolchain.toml names
+      shell: bash
+      run: |
+        set -eu
+        channel=$(sed -n 's/^channel *= *"\([A-Za-z0-9][A-Za-z0-9.-]*\)" *$/\1/p' rust-toolchain.toml)
+        if [ -z "$channel" ]; then
+          echo "::error::rust-toolchain.toml names no channel (channel = \"stable\")."
+          exit 1
+        fi
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      with:
+        toolchain: ${{ steps.channel.outputs.channel }}
+        components: ${{ inputs.components }}
+    # rust-src in every job, as rust-toolchain.toml names it: the
+    # compile-fail cases' expected rustc output quotes the standard
+    # library's source, which rustc shows only when it is installed.
+    - name: The standard library's source
+      shell: bash
+      env:
+        CHANNEL: ${{ steps.channel.outputs.channel }}
+      run: rustup component add rust-src --toolchain "$CHANNEL"
+    - name: The release the channel resolved to
+      shell: bash
+      run: |
+        rustc --version
+        cargo --version

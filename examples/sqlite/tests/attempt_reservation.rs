@@ -58,7 +58,11 @@ async fn a_reservation_is_refused_once_the_count_reaches_the_limit() {
         None
     );
     assert_eq!(
-        backend.failed_attempts(&user).await.unwrap().0,
+        backend
+            .failed_attempts(&user, &backend.lockout_policy())
+            .await
+            .unwrap()
+            .0,
         3,
         "a refusal changes nothing"
     );
@@ -80,7 +84,14 @@ async fn parallel_reservations_cannot_pass_the_limit() {
         }
     }
     assert_eq!(granted, 3);
-    assert_eq!(backend.failed_attempts(&user).await.unwrap().0, 3);
+    assert_eq!(
+        backend
+            .failed_attempts(&user, &backend.lockout_policy())
+            .await
+            .unwrap()
+            .0,
+        3
+    );
 }
 
 #[tokio::test]
@@ -90,13 +101,26 @@ async fn releasing_gives_one_back_and_clears_the_time_at_zero() {
     backend.reserve_attempt(&user, &limit(5)).await.unwrap();
     backend.reserve_attempt(&user, &limit(5)).await.unwrap();
     backend.release_attempt(&user).await.unwrap();
-    let (count, last) = backend.failed_attempts(&user).await.unwrap();
+    let (count, last) = backend
+        .failed_attempts(&user, &backend.lockout_policy())
+        .await
+        .unwrap();
     assert_eq!((count, last.is_some()), (1, true));
     backend.release_attempt(&user).await.unwrap();
-    assert_eq!(backend.failed_attempts(&user).await.unwrap(), (0, None));
+    assert_eq!(
+        backend
+            .failed_attempts(&user, &backend.lockout_policy())
+            .await
+            .unwrap(),
+        (0, None)
+    );
     backend.release_attempt(&user).await.unwrap();
     assert_eq!(
-        backend.failed_attempts(&user).await.unwrap().0,
+        backend
+            .failed_attempts(&user, &backend.lockout_policy())
+            .await
+            .unwrap()
+            .0,
         0,
         "never below zero"
     );
@@ -181,8 +205,8 @@ mod lockout_outlives_the_window {
 
     #[tokio::test]
     async fn the_raw_count_is_reported_at_the_limit_after_the_window() {
-        // The read uses the store's own policy (five attempts, one hour),
-        // so the count is driven to that limit.
+        // The read is handed the store's own policy (five attempts, one
+        // hour), so the count is driven to that limit.
         let clock = window_clock();
         let (backend, user) = backend(&clock).await;
         let own = backend.lockout_policy();
@@ -190,7 +214,10 @@ mod lockout_outlives_the_window {
             backend.reserve_attempt(&user, &own).await.unwrap().unwrap();
         }
         clock.advance(axess_clock::SignedDuration::hours(2));
-        let (count, last) = backend.failed_attempts(&user).await.unwrap();
+        let (count, last) = backend
+            .failed_attempts(&user, &backend.lockout_policy())
+            .await
+            .unwrap();
         assert_eq!(
             (count, last.is_some()),
             (own.effective_max_attempts(), true),
@@ -272,7 +299,7 @@ mod extreme_policy_values {
                 ..LockoutPolicy::default()
             };
             backend
-                .record_failed_attempt(&user)
+                .record_failed_attempt(&user, &backend.lockout_policy())
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", extreme.name));
             clock.advance(axess_clock::SignedDuration::hours(2));
@@ -327,4 +354,40 @@ mod extreme_policy_values {
             );
         }
     }
+}
+
+/// The counter applies the policy the library passes, not the store's own:
+/// failures the store's one-hour window would expire still count under a
+/// passed policy whose window is a day, so a security profile that holds a
+/// longer window than the store is not undone by the store's reading.
+#[tokio::test]
+async fn the_counter_expires_failures_by_the_policy_passed_not_the_stores_own() {
+    let clock = MockClock::at_reference();
+    let (backend, user) = backend(&clock).await;
+    let held = LockoutPolicy {
+        max_attempts: 10,
+        attempt_window: std::time::Duration::from_secs(24 * 60 * 60),
+        ..LockoutPolicy::default()
+    };
+    for _ in 0..3 {
+        backend
+            .record_failed_attempt(&user, &held)
+            .await
+            .expect("counted");
+    }
+    clock.advance(axess_clock::SignedDuration::hours(2));
+    assert_eq!(
+        backend.failed_attempts(&user, &held).await.unwrap().0,
+        3,
+        "a day's window keeps failures of two hours ago"
+    );
+    assert_eq!(
+        backend
+            .failed_attempts(&user, &backend.lockout_policy())
+            .await
+            .unwrap()
+            .0,
+        0,
+        "the store's own hour expires them"
+    );
 }

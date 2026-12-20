@@ -104,7 +104,7 @@ fn a_subkeyed_blob_opens_only_for_its_row_and_its_salt() {
 fn the_earlier_direct_layout_of_the_current_format_is_read_and_stale() {
     let crypto = SessionCrypto::new(KEY).with_legacy_blobs(LegacyBlobs::Accept);
     let body = crypto
-        .encrypt_with_aad(&BoundFormat::SESSION.aad(A), b"old layout")
+        .seal_as_earlier_release(&BoundFormat::SESSION.aad(A), b"old layout")
         .unwrap();
     let mut blob = BoundFormat::SESSION.magic.to_vec();
     blob.extend_from_slice(&body);

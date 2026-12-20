@@ -4,6 +4,7 @@ use crate::authn::ids::{DeviceId, TenantId, UserId};
 use axess_clock::{SignedDuration, Timestamp, Until};
 use axess_identity::define_id;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 define_id! {
@@ -117,17 +118,22 @@ pub struct RefreshToken {
     ///
     /// Carried through rotation so every member of a rotation family
     /// retains the link back to the originating
-    /// [`Device`](crate::device::Device). When family revocation
+    #[cfg_attr(feature = "device", doc = "[`Device`](crate::device::Device).")]
+    #[cfg_attr(not(feature = "device"), doc = "`Device`.")]
+    /// When family revocation
     /// fires (rotated-out token reused, a compromise signal), the set of
     /// `device_id` values across the family identifies which devices to
-    /// transition to [`DeviceTrustLevel::Revoked`] via
-    /// [`cascade_revoke_devices_and_tokens`].
+    #[cfg_attr(
+        feature = "device",
+        doc = "transition to [`DeviceTrustLevel::Revoked`](crate::device::DeviceTrustLevel::Revoked) via [`cascade_revoke_devices_and_tokens`](crate::device::cascade_revoke_devices_and_tokens)."
+    )]
+    #[cfg_attr(
+        not(feature = "device"),
+        doc = "transition to `DeviceTrustLevel::Revoked` via `cascade_revoke_devices_and_tokens`."
+    )]
     ///
     /// `None` for tokens issued before device support landed or for clients that
     /// chose not to associate the token with a device.
-    ///
-    /// [`DeviceTrustLevel::Revoked`]: crate::device::DeviceTrustLevel::Revoked
-    /// [`cascade_revoke_devices_and_tokens`]: crate::device::cascade_revoke_devices_and_tokens
     pub device_id: Option<DeviceId>,
     /// When the login the token descends from completed, as opposed to when
     /// this token was minted. A token issued from a session carries the
@@ -265,6 +271,8 @@ pub struct RefreshTokenConfig {
     /// family cannot be rotated for ever. Must be at least `ttl`. `None`
     /// (see [`with_max_lifetime`](Self::with_max_lifetime)) leaves expiry
     /// sliding only: a token refreshed at least once per `ttl` never expires.
+    /// A lifetime longer than the longest span a time can be moved by
+    /// ([`SignedDuration::MAX`]) is refused: it is no cap.
     pub max_lifetime: Option<Duration>,
     /// Whether a token may store the unkeyed digest of its `device_info`
     /// (no `hash_pepper`). Default `false`: a `device_info` with no pepper is
@@ -294,11 +302,13 @@ impl RefreshTokenConfig {
     pub const MIN_PEPPER_LEN: usize = 32;
 
     /// Check the invariants every issuing and refreshing function relies on:
-    /// `ttl` is positive, `max_per_user` is at least 1 and a configured
+    /// `ttl` is positive, `max_per_user` is at least 1, a configured
     /// `hash_pepper` is at least [`MIN_PEPPER_LEN`](Self::MIN_PEPPER_LEN)
-    /// bytes. Those functions call this first and return
-    /// [`RefreshError::InvalidConfig`] with the same message; call it at
-    /// start-up to fail early.
+    /// bytes, a keyed `previous_hash_pepper` differs from it (compared in
+    /// constant time), and a `max_lifetime` is positive, at least `ttl` and
+    /// no longer than [`SignedDuration::MAX`]. Those functions call this
+    /// first and return [`RefreshError::InvalidConfig`] with the same
+    /// message; call it at start-up to fail early.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.ttl.is_zero() {
             return Err("ttl must be positive");
@@ -327,6 +337,11 @@ impl RefreshTokenConfig {
         {
             return Err("previous_hash_pepper must not be empty; use None to stop accepting it");
         }
+        if self.previous_equals_current() {
+            return Err(
+                "previous_hash_pepper equals hash_pepper: a rotation keeps the replaced pepper there and the new one in hash_pepper",
+            );
+        }
         if matches!(self.previous_hash_pepper, Some(PreviousPepper::Unkeyed))
             && self.hash_pepper.is_none()
         {
@@ -341,17 +356,39 @@ impl RefreshTokenConfig {
             if max < self.ttl {
                 return Err("max_lifetime must be at least ttl");
             }
+            if SignedDuration::try_from(max).is_err() {
+                return Err("max_lifetime must be no longer than the longest span of time");
+            }
         }
         Ok(())
     }
 
+    /// Whether a keyed previous pepper holds the bytes of the current one,
+    /// compared in constant time.
+    fn previous_equals_current(&self) -> bool {
+        match (
+            self.pepper(),
+            self.previous_hash_pepper
+                .as_ref()
+                .and_then(PreviousPepper::keyed_bytes),
+        ) {
+            (Some(current), Some(previous)) => bool::from(current.ct_eq(previous)),
+            _ => false,
+        }
+    }
+
     /// The instant a token descending from `authenticated_at` can no longer
     /// be refreshed: `authenticated_at + max_lifetime`, or `None` without a
-    /// cap (or when the sum is out of range, which reads as no cap).
+    /// cap. A sum past the last reading is the last reading,
+    /// [`Timestamp::MAX`]: a lifetime that is set always ends.
     pub fn lifetime_end(&self, authenticated_at: Timestamp) -> Option<Timestamp> {
-        self.max_lifetime
-            .and_then(|max| SignedDuration::try_from(max).ok())
-            .and_then(|max| authenticated_at.checked_add(max))
+        let max = self.max_lifetime?;
+        Some(
+            SignedDuration::try_from(max)
+                .ok()
+                .and_then(|max| authenticated_at.checked_add(max))
+                .unwrap_or(Timestamp::MAX),
+        )
     }
 
     /// Refuse a `device_info` that would be stored (or compared) as an
@@ -511,7 +548,12 @@ pub enum RefreshError<E: std::error::Error + Send + Sync + 'static> {
 
     /// The device the token was issued to is revoked or no longer exists.
     /// Returned only by a refresh with a device check
-    /// ([`Refresh::device_store`](super::Refresh::device_store)), before
+    #[cfg_attr(
+        feature = "device",
+        doc = "([`Refresh::device_store`](super::Refresh::device_store)),"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "(`Refresh::device_store`),")]
+    /// before
     /// anything is rotated; the token is left as it is.
     #[error("device revoked")]
     DeviceRevoked,
@@ -519,7 +561,11 @@ pub enum RefreshError<E: std::error::Error + Send + Sync + 'static> {
     /// The device store could not answer the device check, so the refresh
     /// was refused rather than allowed unchecked. Carries the store's
     /// message. Returned only by a refresh with a device check
-    /// ([`Refresh::device_store`](super::Refresh::device_store)).
+    #[cfg_attr(
+        feature = "device",
+        doc = "([`Refresh::device_store`](super::Refresh::device_store))."
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "(`Refresh::device_store`).")]
     #[error("device store error: {0}")]
     DeviceStore(String),
 
@@ -543,15 +589,26 @@ pub enum RefreshError<E: std::error::Error + Send + Sync + 'static> {
     #[error("the refresh token was presented without its device key")]
     KeyProofInvalid,
 
-    /// The token's device has a key and this refresh cannot check it: it was
-    /// given the device store ([`Refresh::device_store`](super::Refresh::device_store))
-    /// and not the device-key service (`Refresh::device_key`), or the build
-    /// has no `device-keys` feature. Nothing was rotated or revoked. A keyed
-    /// device's token is never refreshed into a session that is not bound
-    /// to the key, so give the refresh the key service.
+    /// The token's device has a key, or may have one, and this refresh
+    /// cannot check it: it was given the device store
+    #[cfg_attr(
+        feature = "device",
+        doc = "([`Refresh::device_store`](super::Refresh::device_store))"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "(`Refresh::device_store`)")]
+    /// and not the
+    /// device-key service (`Refresh::device_key`) for a device that holds a
+    /// key, or the build has no `device-keys` feature; or, with that
+    /// feature, it was given neither for a token that names a device
+    /// ([`Refresh::without_device_check`](super::Refresh::without_device_check)
+    /// alone). Nothing was rotated or revoked. A keyed device's token is
+    /// never refreshed into a session that is not bound to the key, so give
+    /// the refresh the key service, or say
+    /// [`Refresh::without_device_or_key_check`](super::Refresh::without_device_or_key_check)
+    /// where neither check is meant.
     #[error(
-        "the token's device has a key and this refresh was not given the device-key service \
-         (Refresh::device_key)"
+        "the token's device has a key or may have one, and this refresh was not given the \
+         device-key service (Refresh::device_key)"
     )]
     KeyCheckMissing,
 

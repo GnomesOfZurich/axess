@@ -77,6 +77,7 @@ async fn idp() -> MockServer {
 }
 
 async fn provider(server: &MockServer) -> OAuthProviderConfig {
+    install_provider();
     let clock = axess_clock::testing::MockClock::at_reference();
     OAuthProviderConfig::discover_screened(
         "idp",
@@ -162,6 +163,7 @@ async fn a_success_answer_that_does_not_parse_is_reported_bounded() {
 /// bounded as well: discovery reads up to its own cap from the issuer.
 #[tokio::test]
 async fn a_discovery_document_that_does_not_parse_is_reported_bounded() {
+    install_provider();
     let server = MockServer::start().await;
     let mut doc = oauth_discovery_document(&server.uri());
     doc["response_types_supported"] = json!(long_text());
@@ -187,6 +189,7 @@ async fn a_discovery_document_that_does_not_parse_is_reported_bounded() {
 #[cfg(feature = "outbound-oauth")]
 #[tokio::test]
 async fn an_outbound_token_response_that_does_not_parse_is_reported_bounded() {
+    install_provider();
     let clock = axess_clock::testing::MockClock::at_reference();
     use axess_factors::outbound_oauth_client::{ClientAuthMethod, OutboundOAuthClient};
     let server = MockServer::start().await;
@@ -218,6 +221,7 @@ async fn an_outbound_token_response_that_does_not_parse_is_reported_bounded() {
 #[cfg(feature = "social")]
 #[tokio::test]
 async fn a_social_userinfo_answer_that_does_not_parse_is_reported_bounded() {
+    install_provider();
     use axess_factors::social::{SocialClaims, SocialError, SocialProvider, SocialProviderConfig};
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -249,4 +253,10 @@ async fn a_social_userinfo_answer_that_does_not_parse_is_reported_bounded() {
         .await
         .expect_err("not JSON");
     assert_bounded("social userinfo", err.to_string());
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

@@ -61,7 +61,10 @@ async fn valkey_a_session_is_held_and_revoked_under_its_key_alone() {
         .expect("PSUBSCRIBE");
 
     let capture = TracingCapture::install();
-    registry.register(&user, &key).await.expect("register");
+    registry
+        .register(&user, &key, crate::Admission::immediate())
+        .await
+        .expect("register");
     let client = connect().await;
     let keys = user_keys(&prefix, &user).expect("one slot");
     let mut written = Vec::new();
@@ -85,9 +88,15 @@ async fn valkey_a_session_is_held_and_revoked_under_its_key_alone() {
     written.push(channel);
 
     let kept = SessionKey::of(&SessionId::new(&SystemRng));
-    registry.register(&user, &kept).await.expect("register");
-    registry.register(&user, &key).await.expect("register");
-    let CutOff::KeptOne(ended) = registry
+    registry
+        .register(&user, &kept, crate::Admission::immediate())
+        .await
+        .expect("register");
+    registry
+        .register(&user, &key, crate::Admission::immediate())
+        .await
+        .expect("register");
+    let CutOff::KeptOne { ended, .. } = registry
         .invalidate_other_sessions(&user, &kept)
         .await
         .expect("the cut-off")
@@ -137,7 +146,10 @@ async fn valkey_a_member_that_is_not_a_key_fails_the_listing() {
     let registry = registry_under(&prefix).await;
     let user = UserId::new(&SystemRng);
     let session = SessionKey::of(&SessionId::new(&SystemRng));
-    registry.register(&user, &session).await.expect("register");
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .expect("register");
     assert_eq!(
         registry.active_sessions(&user).await.unwrap(),
         vec![session]
@@ -189,8 +201,14 @@ async fn valkey_the_cut_off_removes_a_member_that_is_not_a_key_and_warns() {
     let registry = registry_under(&prefix).await;
     let user = UserId::new(&SystemRng);
     let [kept, other] = [(); 2].map(|()| SessionKey::of(&SessionId::new(&SystemRng)));
-    registry.register(&user, &kept).await.expect("register");
-    registry.register(&user, &other).await.expect("register");
+    registry
+        .register(&user, &kept, crate::Admission::immediate())
+        .await
+        .expect("register");
+    registry
+        .register(&user, &other, crate::Admission::immediate())
+        .await
+        .expect("register");
 
     let client = connect().await;
     let keys = user_keys(&prefix, &user).expect("one slot");
@@ -212,7 +230,7 @@ async fn valkey_the_cut_off_removes_a_member_that_is_not_a_key_and_warns() {
         .expect("plant a member");
 
     let capture = TracingCapture::install();
-    let CutOff::KeptOne(ended) = registry
+    let CutOff::KeptOne { ended, .. } = registry
         .invalidate_other_sessions(&user, &kept)
         .await
         .expect("the cut-off")

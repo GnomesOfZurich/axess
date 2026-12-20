@@ -32,6 +32,8 @@ fn record(issuer: &str) -> TenantOAuthProviderRecord {
         credential: TenantClientCredential::Secret(FactorSecret::Plain("secret".into())),
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -135,6 +137,7 @@ async fn upsert_refuses_ipv6_forms_that_carry_a_reserved_ipv4_address() {
 
 #[tokio::test]
 async fn an_endpoint_the_document_names_is_refused_by_name() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     for (field, url, range) in [
         (
             "token_endpoint",
@@ -170,6 +173,7 @@ async fn an_endpoint_the_document_names_is_refused_by_name() {
 
 #[tokio::test]
 async fn the_unscreened_opt_out_reaches_a_loopback_idp() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     let (_, jwk, _) = oauth_generate_rsa_keypair();
     axess_testing::oauth_wiremock::oauth_mount_oidc_endpoints(&server, &jwk).await;

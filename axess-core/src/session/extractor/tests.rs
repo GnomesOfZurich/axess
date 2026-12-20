@@ -9,13 +9,10 @@
 mod custom_bag_tests {
     use super::super::*;
     use crate::session::layer::SessionInner;
-    use tokio::sync::RwLock;
 
     fn make_session() -> AuthSession {
         let inner = SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng));
-        AuthSession(crate::session::layer::SessionHandle(Arc::new(RwLock::new(
-            inner,
-        ))))
+        AuthSession::from_handle(crate::session::layer::SessionHandle::new(inner))
     }
 
     /// A session put into a pending workflow carries the fingerprint of the
@@ -23,7 +20,7 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn a_pending_workflow_binds_the_request_fingerprint() {
         let session = make_session();
-        session.0.0.write().await.pending_fingerprint = Some("fp-client".into());
+        session.handle().0.write().await.pending_fingerprint = Some("fp-client".into());
         session
             .set_pending_workflow(
                 axess_identity::testing::user("u-wf"),
@@ -52,7 +49,7 @@ mod custom_bag_tests {
         let before = session.peek_session_key().await;
         session.set_identifying(user, tenant).await;
         {
-            let g = session.0.0.read().await;
+            let g = session.handle().0.read().await;
             assert!(g.regenerate, "identifying must rotate the id");
             assert_eq!(g.pre_cycle, Some(before));
         }
@@ -62,9 +59,41 @@ mod custom_bag_tests {
         session
             .begin_authenticating(user, tenant, "password".into(), vec![])
             .await;
-        let g = session.0.0.read().await;
+        let g = session.handle().0.read().await;
         assert!(g.regenerate, "authenticating must rotate the id");
         assert_eq!(g.pre_cycle, Some(before));
+    }
+
+    /// The factor a person picked belongs to the login it was picked in: a
+    /// new login of the same user, by the same method, begins with no pick,
+    /// so one left by an abandoned login is not taken for the new login's
+    /// step.
+    #[tokio::test]
+    async fn a_new_login_drops_the_factor_pick_of_an_abandoned_one() {
+        use crate::authn::factor::{FactorKind, FactorStep};
+        let user = axess_identity::testing::user("alice");
+        let tenant = axess_identity::testing::tenant("acme");
+        let steps = vec![FactorStep::AnyOf(vec![
+            FactorKind::Password,
+            FactorKind::Fido2,
+        ])];
+        let session = make_session();
+        session
+            .begin_authenticating(user, tenant, "password".into(), steps.clone())
+            .await;
+        let pick = serde_json::json!({
+            "kind": FactorKind::Fido2,
+            "user": user.to_string(),
+            "steps_left": 1,
+        });
+        assert!(session.set_custom("axess.factor.chosen", pick).await);
+
+        session
+            .begin_authenticating(user, tenant, "password".into(), steps)
+            .await;
+
+        let left = session.get_custom("axess.factor.chosen").await;
+        assert!(left.is_none(), "the new login has no pick: {left:?}");
     }
 
     /// Becoming authenticated drops what the visitor put in the session
@@ -175,7 +204,7 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn set_custom_on_a_non_object_bag_does_not_panic() {
         let session = make_session();
-        session.0.0.write().await.data.custom = serde_json::json!([1, 2, 3]);
+        session.handle().0.write().await.data.custom = serde_json::json!([1, 2, 3]);
 
         assert!(session.set_custom("k", serde_json::json!("v")).await);
 
@@ -256,7 +285,7 @@ mod custom_bag_tests {
         session.set_custom("k", serde_json::json!("v")).await;
         // Reset modified to observe just the next operation.
         {
-            let mut g = session.0.0.write().await;
+            let mut g = session.handle().0.write().await;
             g.modified = false;
         }
         session
@@ -264,7 +293,7 @@ mod custom_bag_tests {
                 obj.remove("k");
             })
             .await;
-        let modified = { session.0.0.read().await.modified };
+        let modified = { session.handle().0.read().await.modified };
         assert!(modified, "removing a key should mark session modified");
     }
 
@@ -275,11 +304,11 @@ mod custom_bag_tests {
         let session = make_session();
         session.set_custom("k", serde_json::json!("v")).await;
         {
-            let mut g = session.0.0.write().await;
+            let mut g = session.handle().0.write().await;
             g.modified = false;
         }
         session.mutate_custom(|_| { /* noop */ }).await;
-        let modified = { session.0.0.read().await.modified };
+        let modified = { session.handle().0.read().await.modified };
         assert!(!modified, "no-op mutate_custom should not mark modified");
     }
 
@@ -294,19 +323,22 @@ mod custom_bag_tests {
                 bag.insert("state".into(), serde_json::json!("aaaa"));
             })
             .await;
-        session.0.0.write().await.modified = false;
+        session.handle().0.write().await.modified = false;
         session
             .mutate_custom(|bag| {
                 bag.insert("state".into(), serde_json::json!("bbbb"));
             })
             .await;
         assert!(
-            session.0.0.read().await.modified,
+            session.handle().0.read().await.modified,
             "an equal-length change must be persisted"
         );
-        session.0.0.write().await.modified = false;
+        session.handle().0.write().await.modified = false;
         session.mutate_custom(|_| {}).await;
-        assert!(!session.0.0.read().await.modified, "no change, no write");
+        assert!(
+            !session.handle().0.read().await.modified,
+            "no change, no write"
+        );
     }
 }
 
@@ -314,13 +346,10 @@ mod custom_bag_tests {
 mod extractor_tests {
     use super::super::*;
     use crate::session::layer::SessionInner;
-    use tokio::sync::RwLock;
 
     fn make_session() -> AuthSession {
         let inner = SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng));
-        AuthSession(crate::session::layer::SessionHandle(Arc::new(RwLock::new(
-            inner,
-        ))))
+        AuthSession::from_handle(crate::session::layer::SessionHandle::new(inner))
     }
 
     /// `snapshot()` returns `Some(AuthSnapshot)` for an
@@ -393,7 +422,7 @@ mod extractor_tests {
         let user = axess_identity::testing::user("u");
         let tenant = axess_identity::testing::tenant("t");
         session
-            .begin_authenticating(user, tenant, Arc::from("password"), vec![])
+            .begin_authenticating(user, tenant, std::sync::Arc::from("password"), vec![])
             .await;
 
         let t1 = axess_clock::testing::MockClock::reference_time();
@@ -487,7 +516,7 @@ mod extractor_tests {
         // Shrink the cap so the test runs fast.
         const CAP: usize = 256;
         {
-            let mut g = session.0.0.write().await;
+            let mut g = session.handle().0.write().await;
             g.max_custom_bytes = CAP;
         }
         // Empty object is ~2 bytes ("{}"). With key "k" and a string
@@ -527,7 +556,7 @@ mod extractor_tests {
     async fn set_custom_with_zero_limit_accepts_any_size() {
         let session = make_session();
         {
-            let mut g = session.0.0.write().await;
+            let mut g = session.handle().0.write().await;
             g.max_custom_bytes = 0;
         }
         let large_value = "v".repeat(10_000);
@@ -686,7 +715,7 @@ mod extractor_tests {
     async fn regenerate_sets_the_regenerate_flag() {
         let session = make_session();
         session.regenerate().await;
-        let g = session.0.0.read().await;
+        let g = session.handle().0.read().await;
         assert!(g.regenerate);
     }
 
@@ -720,7 +749,7 @@ mod extractor_tests {
         // Populate device_id directly on the inner data and re-read.
         let device = axess_identity::testing::device("dev-extractor");
         {
-            session.0.0.write().await.data.device_id = Some(device);
+            session.handle().0.write().await.data.device_id = Some(device);
         }
         assert_eq!(
             session.device_id().await,
@@ -729,10 +758,6 @@ mod extractor_tests {
         );
     }
 
-    /// `SessionMissing::into_response` MUST emit a non-default
-    /// HTTP response: specifically a 500-equivalent. The mutation
-    /// `-> Default::default()` would produce an empty 200 OK, hiding
-    /// the misconfiguration (missing `SessionLayer`) from operators.
     /// The key is the session's name everywhere but the cookie: it is the
     /// key the cookie's session holds. Reading it marks the session as
     /// needed beyond the request; the observers' read does not.
@@ -741,21 +766,25 @@ mod extractor_tests {
         let session = make_session();
         let key = session.peek_session_key().await;
         assert!(
-            !session.0.0.read().await.needs_persist,
+            !session.handle().0.read().await.needs_persist,
             "an observer's read does not store a session"
         );
         assert_eq!(
             key,
-            *session.0.0.read().await.session.key(),
+            *session.handle().0.read().await.session.key(),
             "the key is the cookie's session's key"
         );
         assert_eq!(session.session_key().await, key);
         assert!(
-            session.0.0.read().await.needs_persist,
+            session.handle().0.read().await.needs_persist,
             "a handler that reads the key keys something on it"
         );
     }
 
+    /// `SessionMissing::into_response` MUST emit a non-default
+    /// HTTP response: specifically a 500-equivalent. The mutation
+    /// `-> Default::default()` would produce an empty 200 OK, hiding
+    /// the misconfiguration (missing `Sessions`) from operators.
     #[test]
     fn session_missing_into_response_is_internal_server_error() {
         use axum::response::IntoResponse;
@@ -765,5 +794,34 @@ mod extractor_tests {
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "SessionMissing must surface as 500, not Default::default()"
         );
+    }
+}
+
+/// The session extractors under a state of the stack, for a request that
+/// carries no session: the defensive answer, a 500, never a guest.
+#[cfg(test)]
+mod no_carrier_tests {
+    use super::super::*;
+    use crate::stack::{BeforeCsrf, Guarded, SessionOnly, Stacked};
+
+    #[tokio::test]
+    async fn a_request_with_no_session_is_refused_by_each_session_extractor() {
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        let guarded = Stacked::<Guarded>::new(());
+        assert!(matches!(
+            AuthSession::from_request_parts(&mut parts, &guarded).await,
+            Err(SessionMissing)
+        ));
+        let session_only = Stacked::<SessionOnly>::new(());
+        assert!(
+            AuthSession::from_request_parts(&mut parts, &session_only)
+                .await
+                .is_err()
+        );
+        let before_csrf = Stacked::<BeforeCsrf>::new(());
+        assert!(matches!(
+            ReadOnlySession::from_request_parts(&mut parts, &before_csrf).await,
+            Err(SessionMissing)
+        ));
     }
 }

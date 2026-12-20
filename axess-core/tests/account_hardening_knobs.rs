@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axess_core::Clock;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::PasswordRules;
 use axess_core::authn::service::{AuthnBuildError, AuthnService};
 use axess_core::authn::{AuditContext, RequestAuthnService};
 use axess_core::session::{
     extractor::AuthSession,
-    layer::SessionLayer,
+    layer::Sessions,
     store::{
         MemorySessionRegistry, MemorySessionStore, SessionRegistryAdapter, SessionRegistryHandle,
     },
@@ -65,7 +66,7 @@ fn reset_service(
         AuthnService::builder(identity(clock), MockFactorStore::new()).with_clock(clock.clone()),
     )
     .build()
-    .with_audit_context(AuditContext::default())
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 #[tokio::test]
@@ -197,14 +198,16 @@ fn impersonation_app(max_age: Option<Duration>) -> Router {
     if let Some(age) = max_age {
         builder = builder.with_impersonation_max_authn_age(age);
     }
-    let svc = builder.build().with_audit_context(AuditContext::default());
+    let svc = builder
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let handle: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(reg));
     let store = MemorySessionStore::new().with_clock(Arc::new(clock.clone()));
-    let layer = SessionLayer::new(
+    let layer = Sessions::new(
         store,
-        KEY,
+        axess_core::session::SigningKey::try_from(KEY).unwrap(),
         handle.clone(),
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_secure(false);
@@ -219,27 +222,34 @@ fn impersonation_app(max_age: Option<Duration>) -> Router {
             ));
             async move {
                 s.set_authenticated(u.id, u.tenant_id, at).await;
-                reg.register(&u.id, &s.session_key().await).await;
+                reg.register(
+                    &u.id,
+                    &s.session_key().await,
+                    axess_core::Admission::immediate(),
+                )
+                .await;
                 "in"
             }
         })
     };
     let (imp_svc, imp_admin, imp_target) = (svc, admin.clone(), target);
-    Router::new()
-        .route("/login", login(0, admin.clone(), handle.clone()))
-        .route("/login_stale", login(60, admin, handle))
-        .route(
-            "/impersonate",
-            get(move |s: AuthSession| {
-                let (svc, a, t) = (imp_svc.clone(), imp_admin.clone(), imp_target.clone());
-                async move {
-                    svc.begin_impersonation(&a, &t, &s)
-                        .await
-                        .map_or("refused", |()| "impersonating")
-                }
-            }),
-        )
-        .layer(layer)
+    axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/login", login(0, admin.clone(), handle.clone()))
+            .route("/login_stale", login(60, admin, handle))
+            .route(
+                "/impersonate",
+                get(move |s: AuthSession| {
+                    let (svc, a, t) = (imp_svc.clone(), imp_admin.clone(), imp_target.clone());
+                    async move {
+                        svc.begin_impersonation(&a, &t, &s)
+                            .await
+                            .map_or("refused", |()| "impersonating")
+                    }
+                }),
+            ),
+        layer,
+    )
 }
 
 async fn call(app: &Router, jar: &mut Option<String>, path: &str) -> String {

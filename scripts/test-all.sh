@@ -26,7 +26,10 @@
 #   t=0 and collected at the end. Saves their wall-time entirely.
 # - Doc-tests and clippy each run with their own `CARGO_TARGET_DIR` so
 #   they fan out alongside each other while lib+integration tests run in
-#   the main `target/`. Trades extra disk for serious wall-clock savings.
+#   the main target. Trades extra disk for serious wall-clock savings.
+#   Both live under the ambient `CARGO_TARGET_DIR` when one is set, and
+#   under `target/` otherwise, so a caller that moves its target moves
+#   all of the run's build output with it.
 #
 # Usage: ./scripts/test-all.sh [--skip-clippy] [--skip-fmt] [--skip-doc]
 #                              [--skip-rustdoc]
@@ -36,6 +39,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 AXESS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 MANIFEST="$AXESS_DIR/Cargo.toml"
+# The doc-test and clippy targets sit beside the main one, as the other
+# scripts place theirs.
+TARGET_BASE="${CARGO_TARGET_DIR:-$AXESS_DIR/target}"
 
 SKIP_CLIPPY=false
 SKIP_FMT=false
@@ -52,6 +58,11 @@ for arg in "$@"; do
     *)               echo "Unknown flag: $arg"; exit 1 ;;
   esac
 done
+
+# The compiler the results come from, at their head: rust-toolchain.toml
+# names the stable channel, which moves, so a failure that a new release
+# causes reads as one.
+echo "Toolchain: $(rustc --version 2>&1); $(cargo --version 2>&1)"
 
 PASS=0
 FAIL=0
@@ -197,12 +208,15 @@ bg_step "Ban #[non_exhaustive]" false bash -c '
   # Skip lines that are doc comments / line comments so prose mentioning
   # `#[non_exhaustive]` does not flag. Real attribute uses live on
   # code lines (optionally indented), not after `//` / `///` / `//!`.
-  hits=$(grep -RIn --include="*.rs" \
-      -e "#\[non_exhaustive\]" \
-      -e "#\[ *non_exhaustive *\]" \
-      axess axess-cache axess-clock axess-core axess-events axess-factors \
-      axess-identity axess-macros axess-rng axess-strings axess-testing examples \
-      | grep -v ":[[:space:]]*//" || true)
+  # Every Rust source git tracks is searched, so a crate added later is
+  # covered; git grep exits 1 on no match and above 1 when it cannot search.
+  status=0
+  found=$(git -C "$0" grep -n -I -e "#\[ *non_exhaustive *\]" -- "*.rs") || status=$?
+  if [ "$status" -gt 1 ]; then
+    echo "git grep could not search the sources (exit $status)." >&2
+    exit 1
+  fi
+  hits=$(printf "%s\n" "$found" | grep -v ":[[:space:]]*//" | grep -v "^$" || true)
   if [ -n "$hits" ]; then
     echo "$hits"
     echo "#[non_exhaustive] is forbidden in first-party crates." >&2
@@ -210,7 +224,7 @@ bg_step "Ban #[non_exhaustive]" false bash -c '
     exit 1
   fi
   echo "OK: no #[non_exhaustive] occurrences."
-'
+' "$AXESS_DIR"
 
 # ── 5. Fmt (backgrounded from t=0) ────────────────────────────────────
 # `cargo fmt --check` reads source files and doesn't touch `target/`,
@@ -247,7 +261,7 @@ run_step "Workspace integration tests (--all-features)" true false \
 # ── 3. Doc-tests (backgrounded with isolated target dir) ─────────────────────
 #
 # Doc-tests share `target/debug` artifacts with steps 1+2, but routing them
-# to their own `CARGO_TARGET_DIR=target/doctest` lets the compile + run
+# to their own `doctest` folder under the target lets the compile + run
 # phase fan out alongside clippy at the cost of one extra crate-build's
 # worth of disk. Net wall-clock saving is the smaller of (doc-test time,
 # clippy time). Doc-test compilation dominates a typical run; the bg
@@ -255,7 +269,7 @@ run_step "Workspace integration tests (--all-features)" true false \
 
 if [ "$SKIP_DOC" = false ]; then
   bg_step "Workspace doc-tests" true \
-    env CARGO_TARGET_DIR="$AXESS_DIR/target/doctest" \
+    env CARGO_TARGET_DIR="$TARGET_BASE/doctest" \
     cargo test --manifest-path "$MANIFEST" --workspace --all-features --doc
 fi
 
@@ -263,13 +277,13 @@ fi
 #
 # Clippy invokes `clippy-driver` instead of `rustc`, which doesn't share its
 # build cache with the regular `cargo test` artifacts anyway. Pinning a
-# separate `CARGO_TARGET_DIR=target/clippy` removes the file-lock
+# separate `clippy` folder under the target removes the file-lock
 # contention against steps 1+2 and lets clippy run in parallel with the
 # doc-test step above.
 
 if [ "$SKIP_CLIPPY" = false ]; then
   bg_step "Workspace clippy (-D warnings)" false \
-    env CARGO_TARGET_DIR="$AXESS_DIR/target/clippy" \
+    env CARGO_TARGET_DIR="$TARGET_BASE/clippy" \
     cargo clippy --manifest-path "$MANIFEST" --workspace --all-features --all-targets -- -D warnings
 fi
 
@@ -299,6 +313,11 @@ bg_step "Prose style" false \
 # its ```rust,ignore blocks, which no compiler reads.
 bg_step "Documented identifiers exist" false \
   "$SCRIPT_DIR/check-doc-identifiers.sh"
+
+# Its crafted cases: each shape of a removed name it must refuse, and the
+# forms it must let pass.
+bg_step "Documented identifiers gate cases" false \
+  "$SCRIPT_DIR/check-doc-identifiers-tests.sh"
 
 
 # ── Speed-up note ─────────────────────────────────────────────────────────────

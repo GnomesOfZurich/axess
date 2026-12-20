@@ -38,7 +38,7 @@ where
     ///
     /// A session that is not authenticated is refused with
     /// [`AuthnError::NoFlow`]. One an administrator is impersonating
-    /// ([`AuthSession::impersonator`]) is refused with
+    /// ([`ReadOnlySession::impersonator`](crate::session::ReadOnlySession::impersonator)) is refused with
     /// [`AuthnError::Impersonated`] and a failed `LoginAttempt` row with the
     /// reason `impersonated`, naming the administrator as actor: a refresh
     /// token is a credential of the user that would outlive the
@@ -94,7 +94,6 @@ where
                 user_id: &snapshot.user_id,
                 tenant_id: &snapshot.tenant_id,
                 device_info,
-                family_id: None,
                 device_id,
             },
             config,

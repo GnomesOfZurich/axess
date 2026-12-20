@@ -1,10 +1,10 @@
 //! What a session answers about its device: the device a request proved,
 //! and that device as the signed-in user's own.
 
-use super::AuthSession;
+use super::ReadOnlySession;
 use crate::session::data::{AuthState, SessionData};
 
-impl AuthSession {
+impl ReadOnlySession {
     /// The session's device when this request proved it, `None` otherwise
     /// (no device, one a resolver found by other means such as a
     /// fingerprint, or one the session only kept from an earlier request
@@ -31,7 +31,7 @@ impl AuthSession {
     /// holds for the person at the browser: `None` for the rest of a request
     /// in which another person signed in on a signed-in session.
     pub async fn proven_device(&self) -> Option<crate::device::ProvenDevice> {
-        let inner = self.0.0.read().await;
+        let inner = self.handle().0.read().await;
         proven_device_of(&inner.data, inner.device_in_force())
     }
 
@@ -50,7 +50,7 @@ impl AuthSession {
     /// or one inside a login) holds for whoever signs in, and one resolved
     /// for another person holds for nobody else.
     pub async fn user_device(&self) -> Option<crate::device::UserDevice> {
-        let inner = self.0.0.read().await;
+        let inner = self.handle().0.read().await;
         let AuthState::Authenticated {
             user_id,
             tenant_id,

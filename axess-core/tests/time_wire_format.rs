@@ -368,10 +368,10 @@ fn a_session_row_keeps_every_stamp_of_its_state() {
             assurance: vec![assurance.clone()],
         },
         touched_at: Some(at!("2026-01-01T00:01:00Z")),
-        ending: Some(EndingClaim {
-            since: at!("2026-01-01T00:02:00.5Z"),
-            reason: SessionEndReason::AgeCap,
-        }),
+        ending: Some(EndingClaim::new(
+            at!("2026-01-01T00:02:00.5Z"),
+            SessionEndReason::AgeCap,
+        )),
         ..SessionData::default()
     };
     data.custom = serde_json::json!({});
@@ -431,14 +431,11 @@ fn a_session_row_keeps_every_stamp_of_its_state() {
         pending.auth_state
     );
 
-    let workflow = WorkflowState {
-        kind: WorkflowKind::Signup,
-        current_step: 0,
-        total_steps: 1,
-        initiated_at: MockClock::reference_time(),
-        verification_digest: Some("digest".into()),
-        verification_expires_at: Some(Until::At(at!("2026-01-01T01:00:00.000000001Z"))),
-    };
+    let workflow = WorkflowState::new(WorkflowKind::Signup, 1, MockClock::reference_time())
+        .with_verification(
+            "digest".into(),
+            Until::At(at!("2026-01-01T01:00:00.000000001Z")),
+        );
     let pinned = r#"{"kind":"Signup","current_step":0,"total_steps":1,"initiated_at":"2026-01-01T00:00:00Z","verification_digest":"digest","verification_expires_at":"2026-01-01T01:00:00.000000001Z"}"#;
     writes_as(&workflow, pinned);
     assert_eq!(reads_back::<WorkflowState>(pinned), workflow);

@@ -12,8 +12,9 @@
 //!    back-channel logout.
 //!
 //! Plus the supporting helpers (`is_oauth_expired`, `record_oauth_failure`,
-//! `clear_oauth_state`) and the three free functions used only by this
-//! module (`normalize_issuer`, `is_valid_pkce_verifier`, `compute_claim_lock`).
+//! `clear_oauth_state`) and the free functions used only by this module
+//! (`is_valid_pkce_verifier`, `compute_claim_lock`, and the ceremony's
+//! spelling of a DPoP key).
 //!
 //! [`AuthnService`]: crate::authn::service::AuthnService
 

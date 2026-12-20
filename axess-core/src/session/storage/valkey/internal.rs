@@ -8,7 +8,7 @@
 use crate::session::id::SessionKey;
 use fred::util::redis_keyslot;
 
-pub(super) use super::registry_keys::{UserKeys, user_keys};
+pub(super) use super::registry_keys::{ENDED_AT_MEMBER, UserKeys, user_keys};
 
 // ── Key helpers ──────────────────────────────────────────────────────────────
 
@@ -181,6 +181,42 @@ for _, member in ipairs(redis.call('ZRANGE', KEYS[2], 0, -1)) do
 end
 return removed
 "#;
+
+/// Register a session in one server-side step, unless the user's sessions
+/// were ended at or after the time it was admitted: the check and the write
+/// are one step, so an ending lands before the registration, which then
+/// finds its time, or after it, and removes the entry.
+///
+/// KEYS: `[registry, registered_at, forward, forward_order, ended_at]`, the
+/// user's keys, which share a slot. ARGV: `[member, now_ms, cutoff_ms,
+/// ttl_secs, admitted_ms, ended_member]`. Members at or below `cutoff_ms`
+/// go; the member is scored `now_ms` in `registry` and, unless it is there
+/// already, `admitted_ms` in `registered_at`; a record kept under it goes;
+/// every key lives `ttl_secs`. Answers [`REGISTER_REGISTERED`], or
+/// [`REGISTER_ENDED_SINCE`] with nothing written when `ended_member`'s
+/// score in `ended_at` is a time at or after `admitted_ms`.
+pub(super) const REGISTER_SCRIPT: &str = r#"
+local ended = redis.call('ZSCORE', KEYS[5], ARGV[6])
+if ended and tonumber(ARGV[5]) <= tonumber(ended) then
+  return 'ended-since'
+end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[3])
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+redis.call('ZADD', KEYS[2], 'NX', ARGV[5], ARGV[1])
+redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('ZREM', KEYS[4], ARGV[1])
+for i = 1, 4 do
+  redis.call('EXPIRE', KEYS[i], ARGV[4])
+end
+return 'registered'
+"#;
+
+/// [`REGISTER_SCRIPT`]'s answer when the session was registered.
+pub(super) const REGISTER_REGISTERED: &str = "registered";
+
+/// [`REGISTER_SCRIPT`]'s answer when the user's sessions were ended at or
+/// after the time the session was admitted: nothing was written.
+pub(super) const REGISTER_ENDED_SINCE: &str = "ended-since";
 
 /// End every session of a user but one, in one server-side step, so that no
 /// registration, move or ending falls between the look for the session to
@@ -453,6 +489,29 @@ if current == ARGV[1] then
   return 1
 end
 return 0
+"#;
+
+/// Move a stored session blob to a new key only while the old key still
+/// holds exactly the bytes that were compared: the rotation of a stored
+/// session, in one step where both keys share a slot.
+///
+/// KEYS: `[old_session, new_session]`, two different keys. ARGV:
+/// `[old_blob, new_blob, ttl_seconds]`. Returns `1` when the new blob was
+/// written and the old key removed, `0` when the old key holds other bytes
+/// (a concurrent write; nothing is written), and `-1` when the old key is
+/// gone. The SET runs before the DEL; if it errors the script aborts before
+/// the DEL and the old session survives a failed write.
+pub(super) const COMPARE_MOVE_SCRIPT: &str = r#"
+local current = redis.call('GET', KEYS[1])
+if not current then
+  return -1
+end
+if current ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
+redis.call('DEL', KEYS[1])
+return 1
 "#;
 
 /// Remove a stored session blob only while the key still holds exactly the

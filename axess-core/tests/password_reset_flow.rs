@@ -12,6 +12,7 @@
 
 use axess_core::testing::fixtures as common;
 
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::store::IdentityPasswordHistory;
 use axess_core::authn::{AuditContext, RequestAuthnService};
@@ -49,7 +50,7 @@ fn make_service_with_user(user: User) -> RequestAuthnService<MockIdentityStore, 
     AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 // ── begin_password_reset ───────────────────────────────────────────────
@@ -91,7 +92,7 @@ async fn begin_password_reset_inactive_tenant_returns_none() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let token = svc
         .begin_password_reset("alice", "default", std::time::Duration::from_secs(300))
         .await
@@ -123,7 +124,7 @@ async fn begin_password_reset_suspended_account_returns_none() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let token = svc
         .begin_password_reset("alice", "default", std::time::Duration::from_secs(300))
@@ -153,7 +154,7 @@ async fn begin_password_reset_unknown_user_returns_none() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let token = svc
         .begin_password_reset("nobody", "default", std::time::Duration::from_secs(300))
         .await
@@ -180,7 +181,7 @@ async fn begin_password_reset_expires_at_is_in_the_future() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let token = svc
         .begin_password_reset("alice", "default", std::time::Duration::from_secs(300))
         .await
@@ -286,7 +287,7 @@ async fn begin_password_reset_invalid_user_returns_none() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let token = svc
         .begin_password_reset("alice", "default", std::time::Duration::from_secs(300))
         .await
@@ -327,7 +328,7 @@ async fn complete_password_reset_rejects_password_reuse() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     // Begin a reset to issue a real token.
     let token = svc
@@ -399,7 +400,7 @@ async fn password_history_records_each_hash_once() {
         .with_clock(clock.clone())
         .without_password_reset_cooldown()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     for password in ["First-password-1", "Second-password-2", "Third-password-3"] {
         let token = svc
@@ -458,7 +459,7 @@ async fn a_refused_reset_writes_no_password_history() {
     let svc = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert!(
         inspector
             .password_history(&user.id, 10)
@@ -526,7 +527,7 @@ async fn a_reset_to_a_password_that_breaks_the_rules_is_refused_and_keeps_the_ol
     let svc = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let token = svc
         .begin_password_reset("alice", "default", std::time::Duration::from_secs(300))
         .await
@@ -589,7 +590,7 @@ async fn complete_password_reset_judges_expiry_on_the_service_clock() {
         let svc = AuthnService::builder(identity, MockFactorStore::new())
             .with_clock(clock.clone())
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let token = svc
             .begin_password_reset("alice", "default", ttl)
             .await

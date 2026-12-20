@@ -187,13 +187,18 @@ where
 
     /// The tenant's lockout policy as the pipeline applies it: the store's
     /// policy clamped into its bounds by
-    /// [`LockoutPolicy::bounded`](crate::authn::types::LockoutPolicy::bounded).
+    /// [`LockoutPolicy::bounded`](crate::authn::types::LockoutPolicy::bounded),
+    /// then, for a service built under a security profile, held at the
+    /// profile's attempts and throttle delays or tighter.
     ///
     /// The policy's fields are public and a store builds one from its rows,
     /// so a value past a bound reaches here; the request is served under
     /// the clamped policy, which is at least as closed as the one asked
     /// for, and the fault is reported once per service at error level with
     /// the field and the bound, so the operator sees what the store holds.
+    /// A value looser than the profile's, a store's `throttle: None`
+    /// included, is served at the profile's value and reported once per
+    /// service the same way, unless the setting was waived by name.
     pub(super) fn lockout_policy(
         &self,
         tenant_id: &TenantId,
@@ -212,7 +217,7 @@ where
                  (reported once per service)"
             );
         }
-        policy.bounded()
+        self.inner.held_lockout_policy(policy.bounded(), tenant_id)
     }
 
     /// The lockout the failure counter and the tenant's policy impose now,
@@ -234,7 +239,7 @@ where
     ) -> Result<Option<crate::authn::types::DerivedLockout>, AuthnError<I::Error>> {
         let policy = self.lockout_policy(tenant_id);
         let now = self.inner.clock.now();
-        match self.inner.identity.failed_attempts(user_id).await {
+        match self.inner.identity.failed_attempts(user_id, &policy).await {
             Ok((count, last)) => Ok(policy.derived_lockout(count, last, now)),
             Err(e) => {
                 self.inner.metrics.factors.factor_counter_store_outage();
@@ -340,12 +345,13 @@ where
         self.emit_audit(builder).await
     }
 
-    /// Write the `FactorVerified Failure` audit row for a wrong credential.
+    /// Write the `FactorVerified Failure` audit row for a wrong credential,
+    /// with the request's context.
     ///
-    /// This is the one intentional bypass of `emit_audit` /
-    /// `emit_audit_at`: a failed write is logged with `user_id` context and
-    /// the flow carries on, because the counter has already moved and
-    /// refusing now would be an answer an attacker can tell apart.
+    /// A failed write is logged with `user_id` context and the flow carries
+    /// on ([`record_audit_carrying_on`](Self::record_audit_carrying_on)),
+    /// because the counter has already moved and refusing now would be an
+    /// answer an attacker can tell apart.
     async fn record_factor_failure_audit(
         &self,
         user_id: &UserId,
@@ -354,14 +360,11 @@ where
         session: &AuthSession,
     ) {
         if let Err(e) = self
-            .inner
-            .identity
-            .record_event(
+            .record_audit_carrying_on(
                 AuthEventBuilder::failure(AuthEventType::FactorVerified)
                     .attributed_to(user_id, tenant_id)
                     .with_factor(current_kind.clone())
-                    .with_session(session.session_key().await)
-                    .build_at(self.inner.clock.now()),
+                    .with_session(session.session_key().await),
             )
             .await
         {
@@ -430,7 +433,12 @@ where
 
         let counted = match reserved {
             Some(n) => Ok(n),
-            None => self.inner.identity.record_failed_attempt(user_id).await,
+            None => {
+                self.inner
+                    .identity
+                    .record_failed_attempt(user_id, &policy)
+                    .await
+            }
         };
         let count = match counted {
             Ok(n) => n,

@@ -40,6 +40,7 @@ async fn discover(
     clock: &MockClock,
     server: &MockServer,
 ) -> Result<OAuthProviderBuilder, OAuthError> {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     OAuthProviderConfig::discover_screened(
         "test",
         &server.uri(),

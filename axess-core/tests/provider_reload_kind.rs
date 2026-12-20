@@ -14,6 +14,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEvent, AuthEventStatus, AuthEventType, AuthFailureReason};
 use axess_core::authn::factor::{FactorKind, FederatedProvider};
 use axess_core::authn::service::{
@@ -60,6 +61,7 @@ async fn candidate(
     name: &str,
     server: &MockServer,
 ) -> Result<OAuthProviderConfig, OAuthError> {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     OAuthProviderConfig::discover_screened(
         name,
         &server.uri(),
@@ -117,7 +119,7 @@ fn id_token(issuer: &str, nonce: &str) -> String {
 /// A whole login through the global provider `sso`; the kind the session's
 /// assurance records.
 async fn global_login_kind(service: &Service, server: &MockServer) -> FactorKind {
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     request
         .begin_oauth_login("sso", &OAuthLoginOptions::default(), &session)
@@ -173,7 +175,7 @@ async fn a_global_reload_configures_the_kind_its_logins_and_rows_record() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     request
         .reload_oauth_provider_as(
@@ -256,7 +258,7 @@ async fn a_reload_names_the_kind_and_a_refused_one_changes_nothing() {
             FederatedProvider::Github,
         )
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     request
         .reload_oauth_provider_as(
@@ -324,7 +326,7 @@ async fn an_undone_change_puts_the_kind_back_with_the_provider() {
             FederatedProvider::Github,
         )
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     identity.arm_record_event_failure();
     let refused = request
@@ -370,7 +372,7 @@ async fn a_tenant_reload_configures_the_kind_its_logins_and_rows_record() {
         .with_clock(clock.clone())
         .with_live_tenant_oauth_providers(live.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let acme = tid("acme");
 
     request
@@ -458,6 +460,7 @@ impl ProviderSource for KindSource {
         &'a self,
         _: &'a ProviderKey,
     ) -> ReloadFuture<'a, Result<BuiltProvider, ProviderSourceError>> {
+        axess_core::tls::install_default_provider().expect("the default provider is in force");
         Box::pin(async move {
             let provider = OAuthProviderConfig::discover_screened(
                 "sso",

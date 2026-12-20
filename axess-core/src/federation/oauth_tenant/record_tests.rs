@@ -24,6 +24,8 @@ fn record() -> TenantOAuthProviderRecord {
         credential: TenantClientCredential::Secret(FactorSecret::Plain("s3cret".into())),
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 1,
     }
 }
@@ -328,4 +330,110 @@ fn a_kind_is_written_only_when_set_and_is_not_bound() {
     assert_eq!(json["kind"], serde_json::json!("Microsoft"));
     let read: TenantOAuthProviderRecord = serde_json::from_value(json).unwrap();
     assert_eq!(read.kind, Some(FederatedProvider::Microsoft));
+}
+
+/// A record whose ID tokens take the defaults is written as before, with no
+/// `id_tokens` key, and reads back with the defaults; a policy and the
+/// client-secret choice are written, read back, and do not move the binding
+/// a sealed credential opens under.
+#[test]
+fn id_token_settings_are_written_only_when_set_and_are_not_bound() {
+    use axess_factors::jwt::policy::JwsPolicy;
+    use jsonwebtoken::Algorithm;
+    let plain = record();
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("id_tokens").is_none(), "{json}");
+    let read: TenantOAuthProviderRecord = serde_json::from_value(json).unwrap();
+    assert_eq!(read.id_tokens, TenantIdTokens::default());
+
+    let cipher = FactorSecretCipher::new(KEY);
+    let mut sealed = record();
+    sealed.seal(&cipher).unwrap();
+    let mut set = sealed.clone();
+    set.id_tokens = TenantIdTokens {
+        policy: Some(
+            JwsPolicy::new([Algorithm::PS256, Algorithm::EdDSA])
+                .unwrap()
+                .with_min_rsa_bits(3072)
+                .unwrap(),
+        ),
+        client_secret: true,
+    };
+    assert_eq!(
+        &*set.open_secret(Some(&cipher)).unwrap(),
+        "s3cret",
+        "the ID-token settings are not part of the binding"
+    );
+    let json = serde_json::to_value(&set).unwrap();
+    assert_eq!(
+        json["id_tokens"],
+        serde_json::json!({
+            "policy": { "algorithms": ["PS256", "EdDSA"], "min_rsa_bits": 3072 },
+            "client_secret": true,
+        })
+    );
+    let read: TenantOAuthProviderRecord = serde_json::from_value(json).unwrap();
+    assert_eq!(read.id_tokens, set.id_tokens);
+}
+
+/// A record without a DPoP algorithm pin is written as before, with no
+/// `dpop_algorithm` key, and reads back without one; a pin is written by its
+/// JWS name, read back, and does not move the binding a sealed credential
+/// opens under. A name that is no DPoP algorithm does not read.
+#[test]
+fn a_dpop_algorithm_pin_is_written_only_when_set_and_is_not_bound() {
+    use axess_factors::oauth::DpopAlgorithm;
+    let json = serde_json::to_value(record()).unwrap();
+    assert!(json.get("dpop_algorithm").is_none(), "{json}");
+    let read: TenantOAuthProviderRecord = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(read.dpop_algorithm, None);
+
+    let cipher = FactorSecretCipher::new(KEY);
+    let mut sealed = record();
+    sealed.seal(&cipher).unwrap();
+    for (pin, name) in [
+        (DpopAlgorithm::Es256, "ES256"),
+        (DpopAlgorithm::Es384, "ES384"),
+    ] {
+        let mut pinned = sealed.clone();
+        pinned.dpop_algorithm = Some(pin);
+        assert_eq!(
+            &*pinned.open_secret(Some(&cipher)).unwrap(),
+            "s3cret",
+            "the pin is not part of the binding"
+        );
+        let written = serde_json::to_value(&pinned).unwrap();
+        assert_eq!(written["dpop_algorithm"], serde_json::json!(name));
+        let read: TenantOAuthProviderRecord = serde_json::from_value(written).unwrap();
+        assert_eq!(read.dpop_algorithm, Some(pin));
+    }
+
+    for name in ["PS256", "es384", "EdDSA"] {
+        let mut stored = json.clone();
+        stored["dpop_algorithm"] = serde_json::json!(name);
+        assert!(
+            serde_json::from_value::<TenantOAuthProviderRecord>(stored).is_err(),
+            "{name}"
+        );
+    }
+}
+
+/// A stored policy that no constructor would build (an empty list, a
+/// symmetric algorithm, a floor under 2048 bits) does not read: the record
+/// is refused rather than verified under something else.
+#[test]
+fn a_stored_id_token_policy_no_constructor_builds_is_refused() {
+    let json = serde_json::to_value(record()).unwrap();
+    for policy in [
+        serde_json::json!({ "algorithms": [], "min_rsa_bits": 2048 }),
+        serde_json::json!({ "algorithms": ["HS256"], "min_rsa_bits": 2048 }),
+        serde_json::json!({ "algorithms": ["RS256"], "min_rsa_bits": 1024 }),
+    ] {
+        let mut stored = json.clone();
+        stored["id_tokens"] = serde_json::json!({ "policy": policy });
+        assert!(
+            serde_json::from_value::<TenantOAuthProviderRecord>(stored).is_err(),
+            "{policy}"
+        );
+    }
 }

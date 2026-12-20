@@ -1,13 +1,11 @@
-//! Shared event vocabulary for the axess workspace and platform domains.
+//! A typed event envelope for an application's domain events.
 //!
-//! [`Event<P>`] is the cross-cutting envelope: id, time, tenant, kind,
-//! subject, actor, trace context, status, body. The body is either a
-//! clear typed payload `P` or an opaque [`EncryptedBlob`]; chosen by
-//! the producer at emission time, transparent to subscribers without
-//! the key.
+//! [`Event<P>`] carries the common fields (id, time, tenant, kind, subject,
+//! actor, trace context, status) and a body. The producer chooses the body:
+//! a typed payload `P` in the clear, or an [`EncryptedBlob`] that a
+//! subscriber without the key cannot read.
 //!
-//! Each domain defines its own payload enum implementing
-//! [`EventPayload`]; the envelope crate stays domain-agnostic.
+//! Each domain defines its own payload enum implementing [`EventPayload`].
 //!
 //! # Quick start
 //!
@@ -58,7 +56,7 @@
 //! | Feature | Default | Effect |
 //! |---------|---------|--------|
 //! | `serde` | yes | All envelope types implement `Serialize` / `Deserialize`. |
-//! | `rkyv`  | no  | All envelope types implement rkyv `Archive` / `Serialize` / `Deserialize`. Required for org-internal binary streams (Iggy, replay archives). |
+//! | `rkyv`  | no  | All envelope types implement rkyv `Archive` / `Serialize` / `Deserialize`, for binary streams and archives. |
 //! | `full`  | no  | Both `serde` and `rkyv`. |
 
 #![forbid(unsafe_code)]
@@ -92,9 +90,8 @@ pub use status::EventStatus;
 pub use subject::{EventSubject, EventSubjectRef, RecordedSessionId};
 pub use trace::TraceContext;
 
-/// Cross-cutting event envelope. Domain-specific payload `P` lives in
-/// the [`body`](Event::body) field, wrapped in [`EventBody`] to allow
-/// either clear payloads or opaque encrypted bytes.
+/// Event envelope. The payload `P` is in [`body`](Event::body), clear or
+/// encrypted.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
     feature = "rkyv",
@@ -105,33 +102,27 @@ pub struct Event<P>
 where
     P: EventPayload,
 {
-    /// 16-byte ULID-shaped identifier. Sortable by time.
+    /// The event's id, random from [`EventId::new`]. It does not sort by
+    /// time; order by [`time_micros`](Event::time_micros).
     pub id: EventId,
-    /// Monotone version of the envelope schema. Bumps when fields are
-    /// added or layout changes; subscribers reject envelopes with a
-    /// version they don't recognise rather than mis-decode them.
+    /// Version of the envelope schema. A subscriber should reject a
+    /// version it does not know rather than misread it.
     pub envelope_version: u8,
-    /// Wall-clock instant the event was minted, expressed as
-    /// microseconds since the Unix epoch (UTC). i64 covers ±292,000
-    /// years from 1970, enough headroom for any audit horizon.
-    /// Aligns with the workspace-wide epoch-microseconds convention
-    /// (MiFID II nanosecond-precision regulation tolerates µs).
+    /// When the event was minted, in microseconds since the Unix epoch
+    /// (UTC).
     pub time_micros: i64,
-    /// Tenant scope. `None` only for system-level events that
-    /// genuinely transcend tenants (operator account flows,
-    /// cross-tenant admin work).
+    /// Tenant scope. `None` only for an event that belongs to no tenant,
+    /// such as operator or cross-tenant administration.
     pub tenant_id: Option<TenantId>,
-    /// Wire-form kind discriminator. Lets brokers route without
-    /// decoding the payload. Derived from
-    /// [`EventPayload::kind_tag`] at construction time.
+    /// The payload's [`EventPayload::kind_tag`], so a broker can route
+    /// without decoding the payload.
     pub kind: KindTag,
     /// "Who is this event *about*": the entity whose state changed.
     /// `None` for events with no specific subject.
     pub subject: Option<EventSubject>,
-    /// "Who initiated this event": the principal who *did* the
-    /// thing. Differs from `subject` for impersonation flows; equals
-    /// the system principal for autonomous flows. `None` when
-    /// unknown.
+    /// Who initiated the event. It differs from `subject` under
+    /// impersonation, and is the system principal for automatic work.
+    /// `None` when unknown.
     pub actor: Option<EventSubject>,
     /// W3C trace context for cross-service correlation. `None` if no
     /// upstream context is in scope.
@@ -150,10 +141,8 @@ impl<P: EventPayload> Event<P> {
 
 /// Either a clear typed payload or an opaque encrypted blob.
 ///
-/// The kind tag on the envelope tells subscribers what type the
-/// plaintext is supposed to be, regardless of whether the body is
-/// `Clear` or `Encrypted` here. Subscribers without the decryption
-/// key can still route on every other envelope field.
+/// The envelope's kind names the payload type either way, and a
+/// subscriber without the key can route on every other field.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
     feature = "rkyv",

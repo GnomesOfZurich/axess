@@ -43,6 +43,7 @@ fn admit(svids: Vec<RawX509Svid>) -> Result<X509Context, SpireError> {
         response(svids),
         &trust_domain("example.org"),
         &SvidSelector::First,
+        &KeyCheck::standard(),
         at(60),
     )
 }
@@ -118,6 +119,7 @@ fn an_expired_svid_is_refused() {
         response(vec![raw(&minted, &ca.bundle_der())]),
         &trust_domain("example.org"),
         &SvidSelector::First,
+        &KeyCheck::standard(),
         now,
     );
     assert!(refusal(outcome).contains("expired at 2026-01-02T00:00:00"));
@@ -127,6 +129,7 @@ fn an_expired_svid_is_refused() {
             response(vec![raw(&minted, &ca.bundle_der())]),
             &trust_domain("example.org"),
             &SvidSelector::First,
+            &KeyCheck::standard(),
             at(24 * 3600 - 1),
         )
         .is_ok()
@@ -234,7 +237,13 @@ fn the_selector_picks_among_several_svids() {
         response(vec![raw(&first, &ca.bundle_der()), hinted])
     };
     let admit_with = |selector: SvidSelector| {
-        admit_x509(svids(), &trust_domain("example.org"), &selector, at(60))
+        admit_x509(
+            svids(),
+            &trust_domain("example.org"),
+            &selector,
+            &KeyCheck::standard(),
+            at(60),
+        )
     };
 
     let by_default = admit_with(SvidSelector::First).expect("the first");
@@ -317,6 +326,7 @@ fn federated_bundles_are_kept_beside_the_svids_own() {
         },
         &trust_domain("example.org"),
         &SvidSelector::First,
+        &KeyCheck::standard(),
         at(60),
     )
     .expect("a valid response");
@@ -358,6 +368,7 @@ fn a_federated_bundle_that_does_not_read_is_left_out_and_the_svid_admitted() {
         },
         &trust_domain("example.org"),
         &SvidSelector::First,
+        &KeyCheck::standard(),
         at(60),
     )
     .expect("the workload's own SVID does not depend on a partner's bundle");
@@ -392,7 +403,29 @@ fn an_expired_svid_the_selector_did_not_choose_is_left_out() {
         ]),
         &trust_domain("example.org"),
         &SvidSelector::First,
+        &KeyCheck::standard(),
         at(24 * 3600),
+    )
+    .expect("the selected SVID is valid");
+    assert_eq!(context.svids().len(), 1);
+    assert_eq!(context.svids()[0].spiffe_id().as_str(), ID);
+}
+
+#[test]
+fn an_svid_the_selector_did_not_choose_is_left_out_while_it_is_not_valid_yet() {
+    let ca = TestCa::new("example.org authority");
+    let current = ca.svid(ID, Day(1), Day(3));
+    // Valid from the second of January; read a minute into the first.
+    let early = ca.svid("spiffe://example.org/reports/acme", Day(2), Day(3));
+    let context = admit_x509(
+        response(vec![
+            raw(&current, &ca.bundle_der()),
+            raw(&early, &ca.bundle_der()),
+        ]),
+        &trust_domain("example.org"),
+        &SvidSelector::First,
+        &KeyCheck::standard(),
+        at(60),
     )
     .expect("the selected SVID is valid");
     assert_eq!(context.svids().len(), 1);
@@ -413,6 +446,7 @@ fn a_context_read_later_leaves_out_what_expired_since() {
         ]),
         &trust_domain("example.org"),
         &SvidSelector::SpiffeId(WorkloadId::parse(ID).expect("a SPIFFE ID")),
+        &KeyCheck::standard(),
         at(60),
     )
     .expect("three valid SVIDs");
@@ -562,6 +596,7 @@ fn a_federated_bundle_of_expired_authorities_is_left_out_and_recorded() {
         },
         &trust_domain("example.org"),
         &SvidSelector::First,
+        &KeyCheck::standard(),
         at(60),
     )
     .expect("the workload's own SVID does not depend on a partner's bundle");

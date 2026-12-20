@@ -1,7 +1,7 @@
 //! The parts of the ownership proofs a registration does not show on its
-//! own: what an attestation names, which attestation the operator's proof
-//! accepts, which client counts as public, how a refusal reads, and which
-//! of a tenant's proofs are asked.
+//! own: what an attestation names and covers, how long it holds, which
+//! attestation the operator's proof accepts, which client counts as public,
+//! how a refusal reads, and which of a tenant's proofs are asked.
 
 use super::directory_tests;
 use super::*;
@@ -19,13 +19,18 @@ fn record() -> TenantOAuthProviderRecord {
     directory_tests::record("acme", ISSUER, "client-x", directory_tests::secret())
 }
 
+/// The operator's attestation of [`record`] with an empty credential, as
+/// the claims below open it, made at the reference time the claims' clock
+/// reads.
 fn attestation(purpose: OwnershipPurpose) -> OwnershipAttestation {
-    OwnershipAttestation::recorded(
-        user("operator"),
-        tenant("acme"),
-        ("sso", ISSUER, "client-x"),
-        purpose,
-    )
+    attestation_at(purpose, MockClock::reference_time())
+}
+
+fn attestation_at(
+    purpose: OwnershipPurpose,
+    made_at: axess_clock::Timestamp,
+) -> OwnershipAttestation {
+    OwnershipAttestation::recorded(user("operator"), &record(), "", purpose, made_at)
 }
 
 fn claim<'a>(
@@ -80,7 +85,9 @@ fn an_attestation_names_the_operator_tenant_provider_pair_and_write() {
     assert_eq!(made.name(), "sso");
     assert_eq!(made.issuer(), ISSUER);
     assert_eq!(made.client_id(), "client-x");
+    assert_eq!(made.redirect_url(), record().redirect_url);
     assert_eq!(made.purpose(), OwnershipPurpose::HandOver);
+    assert_eq!(made.made_at(), MockClock::reference_time());
     assert_eq!(
         attestation(OwnershipPurpose::Register).purpose(),
         OwnershipPurpose::Register
@@ -88,9 +95,9 @@ fn an_attestation_names_the_operator_tenant_provider_pair_and_write() {
 }
 
 #[test]
-fn an_attestation_attests_only_the_record_whose_four_names_it_carries() {
+fn an_attestation_attests_only_the_record_whose_names_and_redirect_it_carries() {
     let made = attestation(OwnershipPurpose::Register);
-    assert!(made.attests(&record()));
+    assert!(made.attests(&record(), ""));
 
     let mut other_tenant = record();
     other_tenant.tenant_id = tenant("beta");
@@ -100,13 +107,83 @@ fn an_attestation_attests_only_the_record_whose_four_names_it_carries() {
     other_issuer.issuer = "https://other.example".into();
     let mut other_client = record();
     other_client.client_id = "client-y".into();
+    let mut other_redirect = record();
+    other_redirect.redirect_url = "https://other.example/callback".into();
     for (what, other) in [
         ("tenant", other_tenant),
         ("name", other_name),
         ("issuer", other_issuer),
         ("client id", other_client),
+        ("redirect URL", other_redirect),
     ] {
-        assert!(!made.attests(&other), "another {what} is not attested");
+        assert!(!made.attests(&other, ""), "another {what} is not attested");
+    }
+}
+
+#[test]
+fn an_attestation_attests_only_the_credential_it_was_made_with() {
+    let made = OwnershipAttestation::recorded(
+        user("operator"),
+        &record(),
+        "s3cret",
+        OwnershipPurpose::Register,
+        MockClock::reference_time(),
+    );
+    assert!(made.attests(&record(), "s3cret"));
+    for other in ["", "s3creT", "s3cret ", "another secret"] {
+        assert!(
+            !made.attests(&record(), other),
+            "{other:?} is not the attested credential"
+        );
+    }
+}
+
+#[test]
+fn an_attestations_debug_leaves_the_credential_out() {
+    let made = OwnershipAttestation::recorded(
+        user("operator"),
+        &record(),
+        "s3cret",
+        OwnershipPurpose::Register,
+        MockClock::reference_time(),
+    );
+    let shown = format!("{made:?}");
+    assert!(shown.contains("redirect_url"), "{shown}");
+    assert!(!shown.contains("credential"), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+}
+
+#[tokio::test]
+async fn the_operator_proof_holds_for_fifteen_minutes_either_way() {
+    let held = record();
+    let now = MockClock::reference_time();
+    let minutes = |m: i32| axess_clock::SignedDuration::minutes(m);
+    let second = axess_clock::SignedDuration::seconds(1);
+    let fifteen_and_a_second = minutes(15).checked_add(second).unwrap();
+    for (made_at, holds) in [
+        (now, true),
+        (now.checked_sub(minutes(15)).unwrap(), true),
+        (now.checked_add(minutes(15)).unwrap(), true),
+        (now.checked_sub(fifteen_and_a_second).unwrap(), false),
+        (now.checked_add(fifteen_and_a_second).unwrap(), false),
+    ] {
+        let attested = attestation_at(OwnershipPurpose::Register, made_at);
+        let verdict = OperatorAttestation
+            .prove(&claim(
+                &held,
+                "",
+                OwnershipPurpose::Register,
+                Some(&attested),
+            ))
+            .await;
+        let expected = if holds {
+            Ok(OwnershipProven::Attested {
+                operator: user("operator"),
+            })
+        } else {
+            Err(OwnershipRefused::AttestationExpired)
+        };
+        assert_eq!(verdict, expected, "made at {made_at:?}");
     }
 }
 
@@ -145,6 +222,16 @@ async fn the_operator_proof_holds_for_the_record_and_write_attested_only() {
             write: OwnershipPurpose::HandOver,
         })
     );
+
+    let for_another_credential = OperatorAttestation
+        .prove(&claim(
+            &held,
+            "s3cret",
+            OwnershipPurpose::Register,
+            Some(&register),
+        ))
+        .await;
+    assert_eq!(for_another_credential, Err(OwnershipRefused::NotAttested));
 
     let mut another = record();
     another.client_id = "client-y".into();

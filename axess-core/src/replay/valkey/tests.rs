@@ -9,16 +9,21 @@ fn idle_client() -> Client {
     Client::new(Config::default(), None, None, None)
 }
 
+/// A key is the prefix and the digest of the sender and the `jti` joined,
+/// the sender first: `a` alone hashes as the sender `a` before an empty
+/// `jti` does, and as an empty sender before `a`.
 #[tokio::test]
-async fn a_key_is_the_prefix_and_the_digest_of_the_jti() {
-    let store = ValkeyJtiReplayStore::new(idle_client());
+async fn a_key_is_the_prefix_and_the_digest_of_the_sender_and_the_jti() {
+    let store = ValkeyJtiReplayStore::assuming_noeviction(idle_client());
     assert_eq!(
-        store.key("a"),
+        store.key("", "a"),
         "axess:jti:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
     );
+    assert_eq!(store.key("a", ""), store.key("", "a"));
+    assert_ne!(store.key("s:", "a"), store.key("", "a"));
     let other = store.with_prefix("p");
     assert_eq!(
-        other.key("a"),
+        other.key("", "a"),
         "p:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
     );
     assert_eq!(
@@ -37,6 +42,8 @@ struct Keys {
     held: std::sync::Mutex<Vec<(String, i64)>>,
     down: bool,
     policy: &'static str,
+    /// How many times the policy was asked for.
+    asked: std::sync::atomic::AtomicUsize,
 }
 
 impl sealed::Sealed for Keys {}
@@ -55,6 +62,8 @@ impl SetOnce for Keys {
     }
 
     async fn eviction_policy(&self) -> Result<String, Error> {
+        self.asked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.down {
             return Err(Error::new(fred::error::ErrorKind::Unknown, "down"));
         }
@@ -91,6 +100,41 @@ async fn only_a_server_that_never_evicts_passes_the_policy_check() {
     ));
 }
 
+/// `new` asks the server for its policy once, and builds no store on a
+/// server that evicts or does not say; `assuming_noeviction` asks nothing
+/// and records, even on a server that would evict.
+#[tokio::test]
+async fn new_checks_the_policy_and_assuming_noeviction_asks_nothing() {
+    use std::sync::atomic::Ordering;
+    let keys = |policy: &'static str, down: bool| Keys {
+        policy,
+        down,
+        ..Keys::default()
+    };
+    let store = ValkeyJtiReplayStore::new(keys("noeviction", false))
+        .await
+        .expect("a server that never evicts");
+    assert_eq!(store.client.asked.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        ValkeyJtiReplayStore::new(keys("allkeys-lru", false))
+            .await
+            .map(|_| ()),
+        Err(EvictionPolicyError::Evicts("allkeys-lru".into()))
+    );
+    assert!(matches!(
+        ValkeyJtiReplayStore::new(keys("noeviction", true)).await,
+        Err(EvictionPolicyError::Unknown(_))
+    ));
+    let assumed = ValkeyJtiReplayStore::assuming_noeviction(keys("allkeys-lru", false));
+    assert!(
+        assumed
+            .check_and_record("s:", "jti-1", Duration::from_secs(1))
+            .await
+            .is_ok()
+    );
+    assert_eq!(assumed.client.asked.load(Ordering::Relaxed), 0);
+}
+
 /// A `jti` is recorded once, under its key and for the ttl asked; a second
 /// record of it is a replay, and a command that fails is a store that
 /// cannot answer.
@@ -98,50 +142,53 @@ async fn only_a_server_that_never_evicts_passes_the_policy_check() {
 async fn a_jti_is_recorded_once_and_a_failed_command_refuses() {
     let store = ValkeyJtiReplayStore::over(Keys::default());
     let ttl = Duration::from_secs(120);
-    assert!(store.check_and_record("jti-1", ttl).await.is_ok());
+    assert!(store.check_and_record("s:", "jti-1", ttl).await.is_ok());
     assert!(matches!(
-        store.check_and_record("jti-1", ttl).await,
+        store.check_and_record("s:", "jti-1", ttl).await,
         Err(JtiReplayError::AlreadyUsed(text)) if !text.as_str().contains("jti-1")
     ));
-    assert!(store.check_and_record("jti-2", ttl).await.is_ok());
+    assert!(store.check_and_record("s:", "jti-2", ttl).await.is_ok());
+    assert!(store.check_and_record("t:", "jti-1", ttl).await.is_ok());
     assert_eq!(
         store.client.held.lock().unwrap().as_slice(),
-        &[(store.key("jti-1"), 120_000), (store.key("jti-2"), 120_000)]
+        &[
+            (store.key("s:", "jti-1"), 120_000),
+            (store.key("s:", "jti-2"), 120_000),
+            (store.key("t:", "jti-1"), 120_000)
+        ]
     );
     let down = ValkeyJtiReplayStore::over(Keys {
         down: true,
         ..Keys::default()
     });
     assert!(matches!(
-        down.check_and_record("jti-1", ttl).await,
+        down.check_and_record("s:", "jti-1", ttl).await,
         Err(JtiReplayError::Backend(_))
     ));
 }
 
 async fn records_once(store: &ValkeyJtiReplayStore, client: &Client) {
     let ttl = Duration::from_secs(120);
-    assert!(store.check_and_record("jti-1", ttl).await.is_ok());
+    assert!(store.check_and_record("s:", "jti-1", ttl).await.is_ok());
     assert!(matches!(
-        store.check_and_record("jti-1", ttl).await,
+        store.check_and_record("s:", "jti-1", ttl).await,
         Err(JtiReplayError::AlreadyUsed(_))
     ));
-    assert!(store.check_and_record("jti-2", ttl).await.is_ok());
+    assert!(store.check_and_record("s:", "jti-2", ttl).await.is_ok());
     // The record expires with the ttl the verifier asked for.
-    let left: i64 = client.pttl(store.key("jti-1")).await.unwrap();
+    let left: i64 = client.pttl(store.key("s:", "jti-1")).await.unwrap();
     assert!(left > 0 && left <= 120_000, "{left}");
     // Of two nodes recording one jti at once, exactly one succeeds.
     let (a, b) = tokio::join!(
-        store.check_and_record("jti-3", ttl),
-        store.check_and_record("jti-3", ttl)
+        store.check_and_record("s:", "jti-3", ttl),
+        store.check_and_record("s:", "jti-3", ttl)
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
 }
 
-/// The answer of `checked`, without the store.
-async fn checked(client: &Client) -> Result<(), EvictionPolicyError> {
-    ValkeyJtiReplayStore::checked(client.clone())
-        .await
-        .map(|_| ())
+/// The answer of `new`, without the store.
+async fn built(client: &Client) -> Result<(), EvictionPolicyError> {
+    ValkeyJtiReplayStore::new(client.clone()).await.map(|_| ())
 }
 
 mod valkey {
@@ -164,11 +211,12 @@ mod valkey {
     async fn a_jti_is_recorded_once_and_expires_with_its_ttl() {
         let client = live_client(fred::types::RespVersion::RESP2).await;
         let sweep = crate::testing::valkey_sweep::on_node("jti");
-        let store = ValkeyJtiReplayStore::new(client.clone()).with_prefix(sweep.prefix());
+        let store =
+            ValkeyJtiReplayStore::assuming_noeviction(client.clone()).with_prefix(sweep.prefix());
         records_once(&store, &client).await;
     }
 
-    /// `checked` reads what a live server answers `CONFIG GET` with, in the
+    /// `new` reads what a live server answers `CONFIG GET` with, in the
     /// reply shape of each protocol version the client speaks: a server
     /// that runs `noeviction` passes, and the same server set to evict is
     /// refused with the policy's name. The server is left as it was found,
@@ -179,16 +227,16 @@ mod valkey {
     /// these tests reach runs `noeviction`; no other answer exists to read.
     #[tokio::test]
     #[ignore = "requires a running Valkey (VALKEY_URL)"]
-    async fn checked_reads_a_live_servers_policy_under_both_protocols() {
+    async fn new_reads_a_live_servers_policy_under_both_protocols() {
         use fred::types::RespVersion;
         for version in [RespVersion::RESP2, RespVersion::RESP3] {
             let client = live_client(version.clone()).await;
             let node = client.client_config();
             let held = HeldPolicy::take(&node, node.clone(), &client).await;
             set_policy(&client, "noeviction").await;
-            let kept = checked(&client).await;
+            let kept = built(&client).await;
             set_policy(&client, "allkeys-lru").await;
-            let evicting = checked(&client).await;
+            let evicting = built(&client).await;
             held.restore(&client).await;
 
             assert_eq!(kept, Ok(()), "{version:?}");
@@ -210,17 +258,18 @@ mod valkey_cluster {
     async fn a_jti_is_recorded_once_on_a_cluster() {
         let client = crate::testing::valkey_cluster::cluster_client().await;
         let sweep = crate::testing::valkey_sweep::on_cluster("jti");
-        let store = ValkeyJtiReplayStore::new(client.clone()).with_prefix(sweep.prefix());
+        let store =
+            ValkeyJtiReplayStore::assuming_noeviction(client.clone()).with_prefix(sweep.prefix());
         records_once(&store, &client).await;
     }
 
     /// On a cluster every node is asked: with one node of three set to
-    /// evict, `checked` refuses each time it is called, where asking one
+    /// evict, `new` refuses each time it is called, where asking one
     /// node at random would pass two times in three. The node is left as it
     /// was found, also when the test fails ([`HeldPolicy`]).
     #[tokio::test]
     #[ignore = "requires a Valkey cluster (VALKEY_CLUSTER_URL)"]
-    async fn checked_asks_every_node_of_a_cluster() {
+    async fn new_asks_every_node_of_a_cluster() {
         use crate::testing::valkey_cluster::{cluster_client, cluster_config};
         let client = cluster_client().await;
         let nodes = client.active_connections();
@@ -238,12 +287,12 @@ mod valkey_cluster {
             let found = policy_of(&client.with_cluster_node(node)).await.unwrap();
             assert_eq!(found, "noeviction", "{node:?}: the test cluster's default");
         }
-        let all_keep = checked(&client).await;
+        let all_keep = built(&client).await;
 
         set_policy(&one, "volatile-ttl").await;
         let mut answers = Vec::new();
         for _ in 0..8 {
-            answers.push(checked(&client).await);
+            answers.push(built(&client).await);
         }
         held.restore(&one).await;
 

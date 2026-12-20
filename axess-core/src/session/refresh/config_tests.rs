@@ -12,7 +12,6 @@ fn request<'a>(user: &'a UserId, tenant: &'a TenantId) -> IssueRequest<'a> {
         user_id: user,
         tenant_id: tenant,
         device_info: None,
-        family_id: None,
         device_id: None,
     }
 }
@@ -162,7 +161,6 @@ async fn a_device_string_without_a_pepper_is_an_invalid_config() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: Some("laptop".to_owned()),
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -205,7 +203,6 @@ async fn allow_unkeyed_hashes_and_a_pepper_each_permit_a_device_string() {
                 user_id: &fixture_user(),
                 tenant_id: &fixture_tenant(),
                 device_info: Some("laptop".to_owned()),
-                family_id: None,
                 device_id: None,
             },
             &config,
@@ -252,4 +249,72 @@ fn a_short_pepper_is_refused_and_the_bound_passes() {
         ..at_bound
     };
     assert_eq!(rotating_away.validate(), Ok(()));
+}
+
+/// A previous pepper equal to the current one is refused: it names no
+/// rotation, and every miss would be looked up twice under the same key.
+/// A previous pepper that differs in one byte, or in its length, passes.
+#[test]
+fn a_previous_pepper_equal_to_the_current_one_is_refused() {
+    let pepper = vec![7u8; RefreshTokenConfig::MIN_PEPPER_LEN];
+    let equal = RefreshTokenConfig {
+        hash_pepper: Some(Zeroizing::new(pepper.clone())),
+        previous_hash_pepper: Some(PreviousPepper::keyed(pepper.clone())),
+        ..RefreshTokenConfig::default()
+    };
+    let why = equal
+        .validate()
+        .expect_err("an equal previous pepper is refused");
+    assert!(why.contains("previous_hash_pepper"), "{why}");
+
+    let mut other = pepper.clone();
+    other[0] = 8;
+    let rotating = RefreshTokenConfig {
+        previous_hash_pepper: Some(PreviousPepper::keyed(other)),
+        ..equal.clone()
+    };
+    assert_eq!(rotating.validate(), Ok(()));
+    let longer = RefreshTokenConfig {
+        previous_hash_pepper: Some(PreviousPepper::keyed([pepper.as_slice(), &[7]].concat())),
+        ..equal
+    };
+    assert_eq!(
+        longer.validate(),
+        Ok(()),
+        "a longer pepper is another pepper"
+    );
+}
+
+/// A `max_lifetime` past the range a time can be carried by is refused by
+/// name: it is no cap, and reading it as one hides a mistake.
+#[test]
+fn a_max_lifetime_past_the_time_range_is_refused() {
+    let endless = RefreshTokenConfig::default().with_max_lifetime(Some(std::time::Duration::MAX));
+    let why = endless
+        .validate()
+        .expect_err("a max_lifetime past the range is refused");
+    assert!(why.contains("max_lifetime"), "{why}");
+}
+
+/// The end of a family whose lifetime runs past the last reading is the
+/// last reading, not "no end": a lifetime that is set always ends.
+#[test]
+fn a_lifetime_end_past_the_range_saturates_at_the_last_reading() {
+    let late = Timestamp::MAX.minus(SignedDuration::days(1));
+    let config =
+        RefreshTokenConfig::default().with_max_lifetime(Some(std::time::Duration::from_hours(48)));
+    assert_eq!(config.lifetime_end(late), Some(Timestamp::MAX));
+    let endless = RefreshTokenConfig::default().with_max_lifetime(Some(std::time::Duration::MAX));
+    assert_eq!(endless.lifetime_end(now()), Some(Timestamp::MAX));
+    // Within the range the end is the sum, and without a cap there is none.
+    assert_eq!(
+        config.lifetime_end(now()),
+        Some(now().plus(SignedDuration::hours(48)))
+    );
+    assert_eq!(
+        RefreshTokenConfig::default()
+            .with_max_lifetime(None)
+            .lifetime_end(now()),
+        None
+    );
 }

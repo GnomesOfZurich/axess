@@ -1,0 +1,17 @@
+error[E0308]: mismatched types
+ --> tests/ui/require_authz_with_a_string_for_its_handle.rs:6:13
+  |
+6 |     let _ = require_authz!("App", "View", "Doc:x");
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |             |
+  |             expected `&AuthzGates`, found `&&str`
+  |             arguments to this function are incorrect
+  |
+  = note: expected reference `&AuthzGates`
+             found reference `&&'static str`
+note: method defined here
+ --> $WORKSPACE/axess-core/src/authz/gate.rs
+  |
+  |     pub fn gate<const PATH: bool>(
+  |            ^^^^
+  = note: this error originates in the macro `require_authz` (in Nightly builds, run with -Z macro-backtrace for more info)

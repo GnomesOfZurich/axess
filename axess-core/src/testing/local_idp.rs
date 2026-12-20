@@ -1,6 +1,7 @@
 //! In-process IdP test fixture: mints workload-identity JWTs
-//! against an in-memory keypair (ES256 unless asked otherwise) and exposes
-//! the matching JWKS.
+//! against an in-memory keypair (ES384 unless asked otherwise) and exposes
+//! the matching JWKS. Gated on the `local-idp` feature, which has ES256 and
+//! ES384 keys and compiles no `rsa`; its RSA keys are behind `local-idp-rsa`.
 //!
 //! **Scope: test / dev only.** This fixture is for adopters writing
 //! integration tests that exercise the inbound JWT-SVID resolver,
@@ -213,34 +214,35 @@ struct LocalIdpInner {
 }
 
 impl LocalIdpFixture {
-    /// Generate a fresh P-256 keypair and configure the fixture to issue
-    /// tokens with `iss = issuer` and `alg = ES256`.
+    /// Generate a fresh P-384 keypair and configure the fixture to issue
+    /// tokens with `iss = issuer` and `alg = ES384`.
     ///
-    /// ES256 is the default because it is fast (about a millisecond), its
-    /// tokens are small, and it needs no `rsa` crate, whose private-key
-    /// operations leak timing (RUSTSEC-2023-0071, the Marvin attack). A
-    /// verifier that cannot take ES256 gets RSA from `new_rsa` or
-    /// [`with_algorithm`](Self::with_algorithm), with the `local-idp-rsa`
+    /// ES384 is the default because it is the curve CNSA 2.0 names, it is
+    /// fast (about a millisecond), its tokens are small, and it needs no
+    /// `rsa` crate in the build. A verifier held to ES256 gets it from
+    /// [`with_algorithm`](Self::with_algorithm); one that cannot take EC
+    /// gets RSA from `new_rsa` or `with_algorithm`, with the `local-idp-rsa`
     /// feature. Adopters wanting a stable keypair across runs reach for
     /// [`with_signing_key`](Self::with_signing_key) instead.
     pub fn new(issuer: impl Into<String>) -> Self {
-        Self::with_signing_key(issuer, LocalIdpSigningKey::generate_es256())
+        Self::with_signing_key(issuer, LocalIdpSigningKey::generate_es384())
     }
 
-    /// Generate a fresh RSA-2048 keypair and configure the fixture to issue
+    /// Generate a fresh RSA-3072 keypair and configure the fixture to issue
     /// tokens with `iss = issuer` and `alg = RS256`, for a verifier that
-    /// cannot take ES256. Key generation takes ~50-200ms; construct once
-    /// and share via `Clone`. See [`new`](Self::new) for why RSA is not the
-    /// default.
+    /// cannot take EC. Key generation takes a second or more in a debug
+    /// build; construct once and share via `Clone`. See [`new`](Self::new)
+    /// for why RSA is not the default.
     #[cfg(feature = "local-idp-rsa")]
     pub fn new_rsa(issuer: impl Into<String>) -> Self {
         Self::with_signing_key(issuer, LocalIdpSigningKey::generate_rsa())
     }
 
     /// Construct with an explicit signing algorithm. Dispatches by
-    /// algorithm family: `ES256` produces a fresh P-256 keypair (per
-    /// [`LocalIdpSigningKey::generate_es256`]); with the `local-idp-rsa`
-    /// feature, `RS256` / `RS384` / `RS512` produce a fresh RSA-2048 keypair
+    /// algorithm family: `ES256` and `ES384` produce a fresh P-256 or P-384
+    /// keypair (per [`LocalIdpSigningKey::generate_es256`] and
+    /// [`LocalIdpSigningKey::generate_es384`]); with the `local-idp-rsa`
+    /// feature, `RS256` / `RS384` / `RS512` produce a fresh RSA-3072 keypair
     /// (per `LocalIdpSigningKey::generate_rsa_with_algorithm`).
     ///
     /// # Panics
@@ -251,8 +253,8 @@ impl LocalIdpFixture {
     pub fn with_algorithm(issuer: impl Into<String>, algorithm: Algorithm) -> Self {
         Self::try_with_algorithm(issuer, algorithm).unwrap_or_else(|e| {
             panic!(
-                "LocalIdpFixture::with_algorithm supports ES256, and RS256/RS384/RS512 with the \
-                 `local-idp-rsa` feature: {e}"
+                "LocalIdpFixture::with_algorithm supports ES256 and ES384, and \
+                 RS256/RS384/RS512 with the `local-idp-rsa` feature: {e}"
             )
         })
     }
@@ -263,8 +265,8 @@ impl LocalIdpFixture {
     /// # Errors
     ///
     /// [`LocalIdpKeyError::UnsupportedAlgorithm`] for an algorithm other
-    /// than `ES256`, `RS256`, `RS384` or `RS512`, and for one of the three
-    /// RSA algorithms in a build without the `local-idp-rsa` feature;
+    /// than `ES256`, `ES384`, `RS256`, `RS384` or `RS512`, and for one of the
+    /// three RSA algorithms in a build without the `local-idp-rsa` feature;
     /// [`LocalIdpKeyError::KeyGeneration`] if an RSA keypair could not be
     /// generated.
     pub fn try_with_algorithm(
@@ -273,6 +275,7 @@ impl LocalIdpFixture {
     ) -> Result<Self, LocalIdpKeyError> {
         let signing_key = match algorithm {
             Algorithm::ES256 => LocalIdpSigningKey::generate_es256(),
+            Algorithm::ES384 => LocalIdpSigningKey::generate_es384(),
             #[cfg(feature = "local-idp-rsa")]
             Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512 => {
                 LocalIdpSigningKey::try_generate_rsa_with_algorithm(algorithm)?
@@ -285,8 +288,8 @@ impl LocalIdpFixture {
             }
             other => {
                 return Err(LocalIdpKeyError::UnsupportedAlgorithm(format!(
-                    "{other:?} (the fixture generates ES256 keys, and RS256, RS384 and RS512 keys \
-                     with the `local-idp-rsa` feature)"
+                    "{other:?} (the fixture generates ES256 and ES384 keys, and RS256, RS384 \
+                     and RS512 keys with the `local-idp-rsa` feature)"
                 )));
             }
         };
@@ -546,22 +549,18 @@ impl LocalIdpFixture {
     /// current signing key, every historical signing key, and any
     /// extra public JWKs that declare an `alg` field.
     ///
-    /// Designed for the `JwtVerifier::with_algorithms(...)` call site:
+    /// Designed for a `JwsPolicy` handed to `JwtVerifier::with_policy`:
     ///
     /// ```rust,ignore
     /// let verifier = JwtVerifier::new(idp.jwks_handle())
     ///     .with_issuer(idp.issuer())
     ///     .with_audience("https://api.example.com")
-    ///     .with_algorithms(idp.verifier_algorithms());
+    ///     .with_policy(JwsPolicy::new(idp.verifier_algorithms())?);
     /// ```
     ///
-    /// The default `JwtVerifier` allowlist is `RS256 / RS384 / RS512`
-    /// only; adopters who mint ES256 tokens (or rotate through mixed
-    /// RSA + EC keys) get silent verification failures without
-    /// explicitly extending the allowlist. This accessor returns the
-    /// exact set that the fixture's JWKS supports today, so the
-    /// allowlist tracks rotations and cross-algorithm history
-    /// automatically.
+    /// It returns the exact set the fixture's JWKS supports at the call,
+    /// so a policy built from it tracks rotations and cross-algorithm
+    /// history, and admits nothing the fixture does not sign with.
     ///
     /// Order: current signing key first (so the most-used algorithm
     /// is hit first when the verifier iterates), then historical, then

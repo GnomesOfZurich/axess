@@ -1,0 +1,53 @@
+error[E0277]: the trait bound `fn(RequestAudit) -> impl Future<Output = String> {audited}: Handler<(axum_core::extract::private::ViaParts, RequestAudit), ()>` is not satisfied
+  --> tests/ui/principals_outside_the_stack.rs:21:49
+   |
+21 |     let _ = Router::<()>::new().route("/a", get(audited));
+   |                                                 ^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, RequestAudit), ()>` is not implemented for fn item `fn(RequestAudit) -> impl Future<Output = String> {audited}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(AuthPrincipal) -> impl Future<Output = String> {who}: Handler<(axum_core::extract::private::ViaParts, AuthPrincipal), ()>` is not satisfied
+  --> tests/ui/principals_outside_the_stack.rs:22:49
+   |
+22 |     let _ = Router::<()>::new().route("/p", get(who));
+   |                                                 ^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, AuthPrincipal), ()>` is not implemented for fn item `fn(AuthPrincipal) -> impl Future<Output = String> {who}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(AuthPrincipal) -> impl Future<Output = String> {who}: Handler<(axum_core::extract::private::ViaParts, AuthPrincipal), Stacked<Sessionless>>` is not satisfied
+  --> tests/ui/principals_outside_the_stack.rs:23:67
+   |
+23 |     let _ = Router::<Stacked<Sessionless>>::new().route("/p", get(who));
+   |                                                                   ^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, AuthPrincipal), Stacked<Sessionless>>` is not implemented for fn item `fn(AuthPrincipal) -> impl Future<Output = String> {who}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)

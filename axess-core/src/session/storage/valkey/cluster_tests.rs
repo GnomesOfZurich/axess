@@ -281,7 +281,10 @@ mod valkey_cluster {
             let user = UserId::new(&SystemRng);
             let [gone, kept, other] = [(); 3].map(|()| SessionKey::of(&SessionId::new(&SystemRng)));
             for session in [&gone, &kept, &other] {
-                registry.register(&user, session).await.expect("register");
+                registry
+                    .register(&user, session, crate::Admission::immediate())
+                    .await
+                    .expect("register");
             }
             let keys = user_keys(&prefix, &user).expect("one slot");
             registry
@@ -308,7 +311,13 @@ mod valkey_cluster {
                 .invalidate_other_sessions(&user, &kept)
                 .await
                 .expect("the cut-off");
-            assert_eq!(ended, CutOff::KeptOne(vec![other]));
+            assert_eq!(
+                ended,
+                CutOff::KeptOne {
+                    ended: vec![other],
+                    missed: None,
+                }
+            );
             assert_eq!(
                 registry.active_sessions(&user).await.expect("listed"),
                 vec![kept]
@@ -360,8 +369,14 @@ mod valkey_cluster {
                     SessionKey::of(&SessionId::new(&SystemRng)),
                     SessionKey::of(&SessionId::new(&SystemRng)),
                 );
-                registry.register(&user, &kept).await.expect("register");
-                registry.register(&user, &other).await.expect("register");
+                registry
+                    .register(&user, &kept, crate::Admission::immediate())
+                    .await
+                    .expect("register");
+                registry
+                    .register(&user, &other, crate::Admission::immediate())
+                    .await
+                    .expect("register");
                 assert!(registry.is_valid(&user, &kept).await.expect("is_valid"));
                 // Registered in one tick, the two are equally old and in no
                 // promised order.
@@ -375,7 +390,10 @@ mod valkey_cluster {
                         .invalidate_other_sessions(&user, &kept)
                         .await
                         .expect("the cut-off"),
-                    CutOff::KeptOne(vec![other])
+                    CutOff::KeptOne {
+                        ended: vec![other],
+                        missed: None,
+                    }
                 );
             }
         }

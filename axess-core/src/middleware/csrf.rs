@@ -34,35 +34,34 @@
 //! [`CsrfConfig::websocket_origin_check`](crate::middleware::csrf::CsrfConfig::websocket_origin_check)
 //! turns the host rule off.
 //!
-//! The token is `HMAC(signing_key, nonce || session_key)`, where `session_key`
-//! is the 32 bytes of the session's key (the digest of its id that names it in
-//! the store; the id itself never leaves the session layer), so it is bound to
+//! The token is `HMAC(signing_key, "axess.csrf.v2" || 0x00 || nonce ||
+//! session_key)`, where the label keeps the tag apart from any other HMAC
+//! under the same key and `session_key` is the 32 bytes of the session's key
+//! (the digest of its id that names it in the store; the id itself never
+//! leaves the session layer), so it is bound to
 //! the session that was current when it was minted: a token minted under one
 //! session fails validation once the request carries a different session (e.g.
 //! after the session is regenerated on login). A token stolen from
 //! one session therefore cannot be replayed against another. Tokens are
 //! constant-time verified against the cookie.
 //!
-//! # Layering requirement
+//! # Where it runs
 //!
-//! The [`CsrfLayer`] reads the current session key from the session-handle
-//! request extension that the session layer injects. It MUST therefore be
-//! layered **inside** (i.e. run after) the session layer so the handle is
-//! present by the time this middleware runs. In an `axum` `Router`, layers
-//! applied later wrap earlier ones, so add the session layer *after*
-//! `CsrfLayer`:
+//! CSRF is a step of the stack's guarded assembly, inside the session layer,
+//! so it always sees the session the token is bound to:
 //!
 //! ```rust,ignore
-//! let app = Router::new()
-//!     .route("/api/transfer", post(transfer))
-//!     .layer(CsrfLayer::new(csrf_config)) // inner: runs second, sees the handle
-//!     .layer(session_layer);              // outer: runs first, injects the handle
+//! let guarded = stack
+//!     .guarded(routes)                      // Router<Stacked<Guarded, ..>>
+//!     .csrf(CsrfConfig::new(csrf_key))      // inside the session layer
+//!     // the session layer outside it
+//!     .sessions(sessions, SessionPrincipals::session())?;
 //! ```
 //!
-//! If the session-handle extension is absent on a state-changing request,
-//! the middleware **fails closed** (403) rather than validating an unbound
-//! token, so a mis-ordered stack surfaces as a hard failure instead of a
-//! silent loss of the session-binding property.
+//! Its settings are checked there: a cookie setting no browser honours is
+//! refused by `sessions(..)` with the setting named. A state-changing
+//! request that reaches the CSRF step with no session is refused (403),
+//! which a stack never builds.
 //!
 //! # Threat model
 //!
@@ -73,35 +72,23 @@
 //!   token), network MITM (use HTTPS + HSTS), or login CSRF (use a
 //!   pre-session token strategy).
 //!
-//! # Wiring
+//! # The token in a handler
 //!
-//! ```rust,ignore
-//! use axess::middleware::csrf::{CsrfLayer, CsrfConfig};
+//! A handler of the guarded routes takes [`CsrfFormToken`] and injects it
+//! into an HTML form, or hands it to a single-page app from an endpoint of
+//! its own. Because the token is bound to the session's key, a client that
+//! caches it across a session change (a login, which regenerates the
+//! session) must take it again afterwards, or its first state-changing
+//! request after the change is refused.
 //!
-//! let csrf = CsrfLayer::new(CsrfConfig::new(signing_key));
-//!
-//! let app = Router::new()
-//!     .route("/api/transfer", post(transfer))
-//!     .layer(csrf)           // inner: sees the session handle
-//!     .layer(session_layer); // outer: injects the session handle first
-//! ```
-//!
-//! Read the token from the `CsrfToken` request extension and inject it into
-//! HTML forms or expose it to your SPA via a `/csrf` endpoint. Because the
-//! token is bound to the session's key, a client that caches the token across a
-//! session change (e.g. login, which regenerates the session) must re-read
-//! it afterwards or its first post-login state-changing request will 403.
-//!
-//! **Rotating the session in the handler.** The [`CsrfToken`] request
-//! extension is bound to the session's key observed at request entry, and a
-//! handler cannot change a value it was handed by clone. A handler that
-//! rotates the session (e.g. after login) and then embeds a token in the
-//! page it renders must therefore take the [`CsrfIssuer`] request extension
-//! and call [`CsrfIssuer::token`](crate::middleware::csrf::CsrfIssuer::token) *after* rotating: it returns a token bound
-//! to the post-rotation key, and it is the very token the layer ships as the
-//! response `Set-Cookie`, so the embedded value and the cookie always agree.
-//! Before any rotation `token()` returns the same value as the [`CsrfToken`]
-//! extension.
+//! **Rotating the session in the handler.** [`CsrfFormToken`] is bound to the
+//! session's key as the request arrived. A handler that rotates the session
+//! (a login) and then embeds a token in the page it renders takes
+//! [`CsrfTokenIssuer`] and calls [`CsrfTokenIssuer::token`] *after*
+//! rotating: it returns a token bound to the rotated key, and it is the very
+//! token the stack sets as the response's cookie, so the embedded value and
+//! the cookie always agree. Before any rotation `token()` returns the same
+//! value as [`CsrfFormToken`].
 
 use axess_rng::SecureRng;
 use axum::{
@@ -112,7 +99,6 @@ use axum::{
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tower::{Layer, Service};
 use zeroize::{Zeroize, Zeroizing};
@@ -147,7 +133,7 @@ const TOKEN_NONCE_BYTES: usize = 32;
 
 use crate::cookies::MAX_COOKIE_VALUE_BYTES;
 
-/// Configuration for [`CsrfLayer`].
+/// Configuration of the stack's CSRF step, a guarded assembly's `csrf(..)`.
 #[derive(Clone)]
 pub struct CsrfConfig {
     /// Wiped when the last clone of the config drops.
@@ -173,6 +159,8 @@ pub struct CsrfConfig {
     /// Without an allow-list, refuse a WebSocket upgrade whose `Origin` is
     /// not the request's own host and scheme.
     websocket_origin_check: bool,
+    /// The request-guard sink, told of every refusal.
+    metrics: Arc<dyn crate::metrics::RequestGuardMetrics>,
 }
 
 /// Whether [`CsrfConfig::require_origin`] should warn about entries it dropped.
@@ -192,7 +180,7 @@ fn should_warn_dropped_origins(kept: usize, rejected: usize) -> bool {
 impl CsrfConfig {
     /// Create a new config with the given HMAC signing key. Use a key of its
     /// own: either an independent 32-byte secret, or a purpose-bound subkey
-    /// of the session layer's master key (`SessionLayer::derive_subkey`,
+    /// of the session layer's master key (`Sessions::derive_subkey`,
     /// for example with the label `axess.v1.csrf`). Do not pass the session
     /// master itself, so a leak of one use does not hand over the other.
     /// There is no previous-key fallback: changing this key invalidates the
@@ -227,6 +215,7 @@ impl CsrfConfig {
             allowed_origins: Arc::from(Vec::new()),
             mint_on_every_request: false,
             websocket_origin_check: true,
+            metrics: Arc::new(crate::metrics::NoopMetrics),
         }
     }
 
@@ -250,11 +239,11 @@ impl CsrfConfig {
     /// reads the token (default: `false`).
     ///
     /// By default a cookieless request stores a session and sets cookies
-    /// only when a handler actually used the token, through the
-    /// [`CsrfToken`] extension or [`CsrfIssuer::token`]. That keeps bots,
-    /// health checks and asset requests from writing a row each. Turn this
-    /// on for a single-page app that reads the token cookie in JavaScript on
-    /// its first load without any handler touching the extension.
+    /// only when a handler took the token, as [`CsrfFormToken`] or
+    /// through [`CsrfTokenIssuer`]. That keeps bots, health checks and asset
+    /// requests from writing a row each. Turn this on for a single-page app
+    /// that reads the token cookie in JavaScript on its first load without
+    /// any handler taking the token.
     pub fn mint_on_every_request(mut self, mint: bool) -> Self {
         self.mint_on_every_request = mint;
         self
@@ -359,24 +348,32 @@ impl CsrfConfig {
     ///
     /// `origins` are matched against the browser's `Origin` / `Referer`
     /// after both sides are canonicalized via [`url::Url::origin`]
-    /// (scheme + host case-folded, `userinfo@` stripped, default port
-    /// dropped for `http`/`https`). Adopters can therefore pass any
-    /// RFC-6454-equivalent form. Wildcard / regex matching is deliberately
-    /// not supported; if several subdomains are legitimate, list them
-    /// explicitly.
+    /// (scheme + host case-folded, default port dropped). Adopters can
+    /// therefore pass any RFC-6454-equivalent form of an origin. An entry
+    /// must be an origin and nothing more: one that names a username or a
+    /// password, a path other than `/`, a query or a fragment, even an empty
+    /// one, is rejected as a malformed one is, not reduced to the origin it
+    /// contains. Such an entry is not what it reduces to, and userinfo hides
+    /// what that is: `https://app.example@evil.example` is the origin
+    /// `https://evil.example`.
+    /// Only `http` and `https` origins are allowed, on either side: a
+    /// browser sends no other scheme, and an entry or a presented value
+    /// with another, such as `ws`, `wss`, `ftp` or `blob`, is refused.
+    /// Wildcard and regex matching are not supported: list each subdomain
+    /// that may send requests.
     ///
     /// # Panics
     ///
     /// Panics if `origins` is empty, or yielded at least one input but
-    /// every entry failed to canonicalize (missing scheme, opaque-origin
-    /// scheme, unparseable URL). Either would leave `allowed_origins`
-    /// empty, which the request-time gate treats as "Origin check
-    /// disabled": the adopter would think Origin validation was on when
-    /// it was actually off, and a call with an empty list would turn off
-    /// a check an earlier call had turned on. Fail-fast at construction
-    /// matches `SessionConfigBuilder::build`'s discipline for the same
-    /// misconfig class. A caller whose list may be empty decides before
-    /// it calls.
+    /// every entry failed to canonicalize (missing scheme, a scheme other
+    /// than `http` or `https`, unparseable URL, or more than an origin: a
+    /// path, a query, a fragment or userinfo). Either would leave
+    /// `allowed_origins` empty, which the request-time gate treats as
+    /// "Origin check disabled": Origin validation would look on while it
+    /// was off, and a call with an empty list would turn off a check an
+    /// earlier call had turned on. `SessionConfigBuilder::build` fails fast
+    /// on the same class of misconfiguration. A caller whose list may be
+    /// empty decides before it calls.
     ///
     /// If only *some* entries fail to canonicalize, the surviving ones are
     /// kept and the failures are logged at `WARN`. The gate stays armed, so
@@ -390,7 +387,7 @@ impl CsrfConfig {
         for raw in origins {
             supplied_any = true;
             let raw = raw.as_ref();
-            match normalize_origin(raw) {
+            match Self::strict_origin(raw) {
                 Some(n) => normalized.push(Arc::from(n)),
                 None => rejected.push(raw.to_owned()),
             }
@@ -403,8 +400,9 @@ impl CsrfConfig {
         assert!(
             !normalized.is_empty(),
             "CsrfConfig::require_origin: all {} supplied origin(s) failed to canonicalize \
-             (missing scheme, opaque-origin scheme, or unparseable URL): {:?}. \
-             Leaving the list empty would silently disable the Origin/Referer gate.",
+             (missing scheme, a scheme other than http or https, unparseable URL, or more \
+             than an origin: a path, query, fragment or userinfo): {:?}. Leaving the list \
+             empty would silently disable the Origin/Referer gate.",
             rejected.len(),
             rejected,
         );
@@ -413,8 +411,9 @@ impl CsrfConfig {
                 rejected = ?rejected,
                 kept = normalized.len(),
                 "CsrfConfig::require_origin: {} supplied origin(s) failed to \
-                 canonicalize and were dropped. Requests from them will be \
-                 rejected as if they were never allow-listed.",
+                 canonicalize or were more than an origin, and were dropped. \
+                 Requests from them will be rejected as if they were never \
+                 allow-listed.",
                 rejected.len(),
             );
         }
@@ -429,68 +428,60 @@ impl CsrfConfig {
     pub fn allowed_origins(&self) -> &[Arc<str>] {
         &self.allowed_origins
     }
-}
 
-mod issuer;
-pub use issuer::{CsrfIssuer, CsrfToken};
-
-/// Tower layer that issues and validates CSRF tokens.
-#[derive(Clone)]
-pub struct CsrfLayer {
-    config: CsrfConfig,
-    metrics: Arc<dyn crate::metrics::RequestGuardMetrics>,
-}
-
-impl CsrfLayer {
-    /// Construct a layer that issues and validates CSRF tokens with `config`.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the cookie name carries a `__Host-` or `__Secure-` prefix
-    /// the configuration cannot honour (no `Secure`, or for `__Host-` a path
-    /// other than `/`), when `SameSite=None` is set without `Secure`
-    /// (browsers drop such a cookie silently), or when the cookie path does
-    /// not start with `/` or holds `;` or a control character.
-    pub fn new(config: CsrfConfig) -> Self {
-        check_cookie_rules(
-            config.effective_cookie_name(),
-            config.secure,
-            &config.path,
-            config.same_site,
-        );
-        Self {
-            config,
-            metrics: Arc::new(crate::metrics::NoopMetrics),
-        }
-    }
-
-    /// Attach the metric sinks; the layer reports the request-guard concern
-    /// (`csrf_rejected`, with the [`CsrfRefusal`](crate::metrics::CsrfRefusal)
-    /// that names why).
+    /// Attach the metric sinks: the request-guard concern, `csrf_rejected`,
+    /// with the [`CsrfRefusal`](crate::metrics::CsrfRefusal) that names why.
     pub fn with_metrics(mut self, metrics: crate::metrics::MetricSinks) -> Self {
         self.metrics = metrics.guard;
         self
     }
+
+    /// The cookie setting no browser honours, named: what the stack's
+    /// `sessions(..)` refuses a guarded assembly for. `None` when the
+    /// settings stand.
+    pub(crate) fn refused_settings(&self) -> Option<crate::stack::StackError> {
+        guards::cookie_rules_refusal(
+            self.effective_cookie_name(),
+            self.secure,
+            &self.path,
+            self.same_site,
+        )
+        .map(crate::stack::StackError::CsrfSettings)
+    }
+
+    /// The tower layer the stack's CSRF step applies.
+    pub(crate) fn into_layer(self) -> CsrfGuardLayer {
+        CsrfGuardLayer { config: self }
+    }
 }
 
-impl<S> Layer<S> for CsrfLayer {
+mod issuer;
+pub(crate) use issuer::Issuer;
+pub use issuer::{CsrfFormToken, CsrfMissing, CsrfTokenIssuer};
+
+/// The layer the stack's CSRF step applies: a guarded assembly's
+/// `csrf(..)`.
+#[derive(Clone)]
+pub(crate) struct CsrfGuardLayer {
+    config: CsrfConfig,
+}
+
+impl<S> Layer<S> for CsrfGuardLayer {
     type Service = CsrfService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
         CsrfService {
             inner,
             config: self.config.clone(),
-            metrics: self.metrics.clone(),
         }
     }
 }
 
-/// Tower service produced by [`CsrfLayer`].
+/// The service the CSRF step wraps the guarded routes in.
 #[derive(Clone)]
-pub struct CsrfService<S> {
+pub(crate) struct CsrfService<S> {
     inner: S,
     config: CsrfConfig,
-    metrics: Arc<dyn crate::metrics::RequestGuardMetrics>,
 }
 
 impl<S> Service<Request<Body>> for CsrfService<S>
@@ -508,8 +499,9 @@ where
     }
 
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
+        // The metrics sink travels in the configuration, one clone of it
+        // per request.
         let config = self.config.clone();
-        let metrics = self.metrics.clone();
         let mut inner = self.inner.clone();
         std::mem::swap(&mut inner, &mut self.inner);
 
@@ -517,7 +509,7 @@ where
             let cookie_token = extract_cookie_token(&req, config.effective_cookie_name());
 
             // Read the current session key from the handle the session layer
-            // injects. The token is HMAC-bound to this id, so the session
+            // injects. The token is HMAC-bound to this key, so the session
             // layer MUST wrap this middleware (see the module docs). Clone
             // the handle out first so the request borrow ends before we await
             // the read lock.
@@ -540,7 +532,9 @@ where
                     true
                 };
                 if !admitted {
-                    metrics.csrf_rejected(crate::metrics::CsrfRefusal::WebSocketOrigin);
+                    config
+                        .metrics
+                        .csrf_rejected(crate::metrics::CsrfRefusal::WebSocketOrigin);
                     tracing::warn!(
                         route = %crate::logged_route::logged_route(req.extensions()),
                         "csrf: WebSocket upgrade refused, Origin is not an allowed origin or the \
@@ -574,7 +568,7 @@ where
                 {
                     Ok(req) => req,
                     Err(Refused(reason)) => {
-                        metrics.csrf_rejected(reason);
+                        config.metrics.csrf_rejected(reason);
                         return Ok(forbidden());
                     }
                 };
@@ -592,16 +586,13 @@ where
                 .extensions()
                 .get::<crate::session::layer::FreshSession>()
                 .is_some();
-            let read = Arc::new(AtomicBool::new(false));
-            let issuer = CsrfIssuer::new(
+            let issuer = Issuer::new(
                 config.signing_key.clone(),
                 config.rng.clone(),
                 session_handle.clone(),
-                session_key.map(|key| (key, extension_token.clone())),
-                read.clone(),
+                session_key,
+                extension_token,
             );
-            req.extensions_mut()
-                .insert(CsrfToken::tracked(extension_token, read.clone()));
             req.extensions_mut().insert(issuer.clone());
 
             let mut response = inner.call(req).await?;
@@ -632,7 +623,7 @@ where
             // the guest unstored and the response without cookies.
             if fresh_session
                 && !config.mint_on_every_request
-                && !read.load(Ordering::Relaxed)
+                && !issuer.was_read()
                 && session_key_after == session_key
             {
                 token_to_set = None;
@@ -663,16 +654,15 @@ fn forbidden() -> Response<Body> {
     (StatusCode::FORBIDDEN, "CSRF validation failed").into_response()
 }
 
-mod guards;
-use guards::check_cookie_rules;
+pub(crate) mod guards;
 // Shared with the session layer, which applies the same Origin rule to a
 // WebSocket upgrade.
-pub(crate) use guards::{
-    is_websocket_upgrade, normalize_origin, origin_is_own_host, origin_matches_allowed,
-};
+pub(crate) use guards::{is_websocket_upgrade, origin_is_own_host, origin_matches_allowed};
 mod issued;
 use issued::{EntryToken, build_cookie, entry_token, replacement_token};
 mod presented;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod presenter;
 #[cfg(test)]
 use presented::extract_presented_token;
 use presented::{Refused, extract_cookie_token, is_state_changing, validate_state_changing};

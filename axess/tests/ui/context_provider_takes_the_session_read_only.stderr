@@ -1,0 +1,5 @@
+error[E0599]: no method named `clear` found for reference `&ReadOnlySession` in the current scope
+  --> tests/ui/context_provider_takes_the_session_read_only.rs:19:31
+   |
+19 |             request.session().clear().await;
+   |                               ^^^^^ method not found in `&ReadOnlySession`

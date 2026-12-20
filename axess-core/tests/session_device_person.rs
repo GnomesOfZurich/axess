@@ -4,8 +4,11 @@
 //! written without one; the next request resolves a device for the new
 //! person. A device resolved for nobody (a guest's request) holds for
 //! whoever signs in. A step-up and an impersonation keep the person at the
-//! browser, and with them the device. A device a row holds while nobody is
-//! signed in holds for nobody on a request that resolves nothing.
+//! browser, and with them the device, but a later request of an
+//! impersonation across tenants has none where the resolver's tenant
+//! function answers the administrator's tenant, which is not reported as a
+//! fault of the deployment. A device a row holds while nobody is signed in
+//! holds for nobody on a request that resolves nothing.
 
 #![cfg(all(feature = "testing", feature = "memory", feature = "device"))]
 
@@ -17,23 +20,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::ids::{DeviceId, TenantId};
 use axess_core::authn::service::AuthnService;
 use axess_core::authn::types::Tenant;
 use axess_core::session::store::SessionStore;
-use axess_core::session::{extractor::AuthSession, layer::SessionLayer, store::MemorySessionStore};
+use axess_core::session::{extractor::AuthSession, layer::Sessions, store::MemorySessionStore};
+use axess_core::stack::{SessionOnly, Stacked};
 use axess_core::testing::AuthSessionTestExt;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_core::{
     BoundDevice, DefaultFingerprintExtractor, DeviceLifecycleService, DeviceResolver, DeviceStore,
     LifecycleDeviceResolver, MemoryDeviceStore,
 };
+use axess_testing::mock_tracing::TracingCapture;
 use axum::{
     Router,
     body::Body,
     extract::Path,
-    http::{Request, header, request::Parts},
+    http::{Request, header},
     routing::get,
 };
 use common::{
@@ -94,11 +100,14 @@ struct FailsWhile<R> {
 impl<R: DeviceResolver> DeviceResolver for FailsWhile<R> {
     type Error = StoreDown;
 
-    async fn resolve(&self, parts: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
+    async fn resolve(
+        &self,
+        cx: &axess_core::device::ResolveContext<'_>,
+    ) -> Result<Option<BoundDevice>, Self::Error> {
         if self.failing.load(Ordering::SeqCst) {
             return Err(StoreDown);
         }
-        self.inner.resolve(parts).await.map_err(|_| StoreDown)
+        self.inner.resolve(cx).await.map_err(|_| StoreDown)
     }
 }
 
@@ -200,21 +209,25 @@ fn world() -> World {
         DefaultFingerprintExtractor::new(Arc::new(|_: &TenantId| [9u8; 32])),
         DeviceLifecycleService::new(devices.clone()),
         clock.clone(),
+        axess_core::TenantSource::Session,
     )
     .with_tenant_fn(|_| Some(tenant()));
     let failing = Arc::new(AtomicBool::new(false));
-    let layer = SessionLayer::without_registry_insecure(
+    let layer = Sessions::without_registry_insecure(
         sessions.clone(),
-        axess_core::testing::test_key(42),
-        Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::testing::test_signing_key(42),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_secure(false);
-    let unresolved = routes(&clock, &service).layer(layer.clone());
-    let app = routes(&clock, &service).layer(layer.with_device_resolver(FailsWhile {
-        inner: resolver,
-        failing: failing.clone(),
-    }));
+    let unresolved = common::serve_session_only(routes(&clock, &service), layer.clone());
+    let app = common::serve_session_only(
+        routes(&clock, &service),
+        layer.with_device_resolver(FailsWhile {
+            inner: resolver,
+            failing: failing.clone(),
+        }),
+    );
     World {
         app,
         unresolved,
@@ -226,8 +239,10 @@ fn world() -> World {
 
 type Authn = AuthnService<MockIdentityStore, MockFactorStore>;
 
-fn routes(clock: &MockClock, service: &Authn) -> Router {
-    let audited = |service: &Authn| service.with_audit_context(AuditContext::default());
+fn routes(clock: &MockClock, service: &Authn) -> Router<Stacked<SessionOnly>> {
+    let audited = |service: &Authn| {
+        service.with_audit_context(RequestAudit::for_test(AuditContext::default()))
+    };
     Router::new()
         .route(
             "/sign-in/{user}",
@@ -236,6 +251,19 @@ fn routes(clock: &MockClock, service: &Authn) -> Router {
                 move |session: AuthSession, Path(user): Path<String>| async move {
                     session
                         .set_authenticated(uid(&user), tenant(), clock.now())
+                        .await;
+                    "in"
+                }
+            }),
+        )
+        .route(
+            "/sign-in-to/{user}/{tenant}",
+            get({
+                let clock = clock.clone();
+                move |session: AuthSession, Path(to): Path<(String, String)>| async move {
+                    let (user, tenant) = to;
+                    session
+                        .set_authenticated(uid(&user), tid(&tenant), clock.now())
                         .await;
                     "in"
                 }
@@ -438,10 +466,17 @@ async fn a_step_up_keeps_the_device() {
 /// The start of an impersonation, within the administrator's tenant and
 /// across tenants, keeps the administrator at the browser and with them the
 /// device: the session answers it and the row of the impersonated session
-/// keeps it. The end of the impersonation leaves no device.
+/// keeps it. Across tenants the session runs in the user's tenant, and the
+/// resolver's tenant function answers the administrator's, another tenant
+/// than the session's: a later request of the impersonation has no device,
+/// as for any signed-in session. The end of the impersonation leaves no
+/// device.
 #[tokio::test]
-async fn an_impersonation_keeps_the_administrators_device() {
-    for (path, target) in [("/impersonate", "u1"), ("/impersonate-across", "u3")] {
+async fn an_impersonation_starts_on_the_administrators_device_and_keeps_it_only_in_their_tenant() {
+    for (path, target, later) in [
+        ("/impersonate", "u1", true),
+        ("/impersonate-across", "u3", false),
+    ] {
         let w = world();
         let (mut browser, admins) = w.signed_in("admin").await;
         let begun = w.get(&mut browser, path).await;
@@ -451,13 +486,49 @@ async fn an_impersonation_keeps_the_administrators_device() {
         );
         assert_eq!(w.stored_device(target).await, Some(admins), "{path}");
         let device = w.get(&mut browser, "/device").await;
-        assert_eq!(device, admins.to_string(), "{path}");
+        let expected = if later {
+            admins.to_string()
+        } else {
+            "none".to_string()
+        };
+        assert_eq!(device, expected, "{path}");
         assert_eq!(
             w.get(&mut browser, "/end-impersonation").await,
             "true none none none",
             "{path}"
         );
     }
+}
+
+/// An impersonation across tenants under a tenant function that answers
+/// the administrator's tenant has no device, as the function is held to the
+/// tenant the session runs in, and that is not reported as a fault of the
+/// deployment's tenant source. The report stays for a session that signed
+/// in to another tenant than the function answers, which is reported after
+/// it.
+#[tokio::test]
+async fn an_impersonation_across_tenants_is_not_reported_as_a_fault_of_the_tenant_source() {
+    let w = world();
+    let capture = TracingCapture::install();
+    let reported = || {
+        capture
+            .events()
+            .iter()
+            .filter(|e| {
+                e.level == tracing::Level::ERROR
+                    && e.message.contains("another tenant than the session")
+            })
+            .count()
+    };
+    let (mut admin, _) = w.signed_in("admin").await;
+    w.get(&mut admin, "/impersonate-across").await;
+    assert_eq!(w.get(&mut admin, "/device").await, "none");
+    assert_eq!(reported(), 0, "an impersonation across tenants is no fault");
+
+    let mut carol = Browser::default();
+    assert_eq!(w.get(&mut carol, "/sign-in-to/u3/t2").await, "in");
+    assert_eq!(w.get(&mut carol, "/device").await, "none");
+    assert_eq!(reported(), 1, "a session in another tenant is reported");
 }
 
 /// A device a row holds while a login is in progress was resolved on an

@@ -1063,19 +1063,22 @@ async fn a_withdrawal_grace_never_outlives_the_certificate() {
     let ca = TestCa::new("example.org authority");
     let first = ca.svid(ID, Day(1), Day(2));
     serve(&agent, &ca, &first);
-    // A grace of two days, on an SVID that is valid for one.
+    // A grace of an hour, the longest there is, on an SVID withdrawn half
+    // an hour before its end.
     let source = world
         .builder("example.org")
         .with_max_bundle_age(NEVER_STALE)
-        .with_withdrawal_grace(std::time::Duration::from_secs(48 * 3600))
+        .with_withdrawal_grace(std::time::Duration::from_secs(3600))
         .build()
         .watch_x509()
         .expect("inside a runtime");
     within(source.ready()).await;
+    world.clock.advance_secs(23 * HOUR + 30 * MINUTE);
+    idle(120).await;
 
     agent.refuse(METHOD, 7, "no identity issued");
     world.recorder.at_least(1, "deferred:x509_svid").await;
-    world.clock.advance_secs(24 * HOUR - 1);
+    world.clock.advance_secs(30 * MINUTE - 1);
     assert_eq!(leaf(&source), first.cert_der);
     world.clock.advance_secs(1);
     assert_eq!(

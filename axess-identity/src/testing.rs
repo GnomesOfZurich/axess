@@ -1,20 +1,10 @@
-//! Test fixtures for the identity layer.
+//! Test fixtures for identity (`testing` feature).
 //!
-//! Two surfaces in one module (single canonical location for everything
-//! tests need from `axess-identity`):
-//!
-//! - **Deterministic-id helpers** ([`tenant`], [`user`], [`device`],
-//!   [`session`], [`event`]): label → stable [`Uuid`] v5 mapping over a
-//!   fixed test namespace. Same label → same id across the suite and
-//!   across runs.
-//! - **[`MockResolver`]**: a [`PrincipalResolver`] that returns a
-//!   pre-built [`Principal`] (or a canned [`IdentityError`]) on every
-//!   `resolve` call.
-//!
-//! Gated on the `testing` feature so production builds don't compile
-//! this surface. Downstream crates enable via
-//! `axess-identity = { ..., features = ["testing"] }` in their
-//! `[dev-dependencies]` (or forward through their own `testing` feature).
+//! - [`tenant`], [`user`], [`device`], [`session`] and [`event`] map a
+//!   label to a [`Uuid`] v5 id over a fixed namespace: the same label
+//!   gives the same id in every test and run.
+//! - [`MockResolver`] is a [`PrincipalResolver`] that returns a fixed
+//!   [`Principal`] or [`IdentityError`] on every call.
 //!
 //! ```rust,ignore
 //! use axess_identity::testing;
@@ -33,9 +23,7 @@ use crate::{IdentityError, Principal, PrincipalResolver};
 
 // ── Deterministic-id helpers ─────────────────────────────────────────────────
 
-/// Fixed namespace UUID for label → id mapping in tests. Stable across the
-/// workspace so cross-crate test fixtures agree on the bytes a given
-/// label produces.
+/// Namespace of the label ids, the same in every crate.
 pub const TEST_NAMESPACE: Uuid = Uuid::from_bytes([
     0x9a, 0x36, 0xb1, 0xfe, 0x3c, 0xf2, 0x4b, 0xa5, 0x88, 0x46, 0xe1, 0x47, 0x65, 0x09, 0xc7, 0x12,
 ]);
@@ -147,7 +135,7 @@ mod tests {
         Principal::Human(HumanPrincipal {
             user_id: UserId::from_bytes([1u8; 16]),
             tenant_id: TenantId::from_bytes([2u8; 16]),
-            session_id: None,
+            session_key: None,
             impersonator: None,
             attributes: BTreeMap::new(),
         })

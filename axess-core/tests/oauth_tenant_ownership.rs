@@ -13,6 +13,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::factor::{FactorKind, FederatedProvider};
 use axess_core::authn::ids::TenantId;
@@ -58,6 +59,8 @@ fn record(
         credential: TenantClientCredential::Secret(FactorSecret::Plain(secret.into())),
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -95,6 +98,7 @@ fn identity(clock: &MockClock) -> MockIdentityStore {
 }
 
 fn probe_or_attestation() -> OwnershipProofs {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     OwnershipProofs::accept(TokenEndpointProbe::new()).or_accept(OperatorAttestation)
 }
 
@@ -219,7 +223,7 @@ async fn a_held_pair_is_refused_without_a_request_to_the_identity_provider() {
 
 /// An attestation is written to the audit trail before it exists: a
 /// `MethodEnabled` row naming the operator, the tenant, the provider and,
-/// in its reason, the issuer and the client id.
+/// in its reason, the issuer, the client id and the redirect URL.
 #[tokio::test]
 async fn an_attestation_is_an_audit_row_naming_the_operator_the_tenant_and_the_pair() {
     let clock = common::test_clock();
@@ -227,7 +231,7 @@ async fn an_attestation_is_an_audit_row_naming_the_operator_the_tenant_and_the_p
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let attestation = request
         .attest_tenant_oauth_client_as(
@@ -261,7 +265,8 @@ async fn an_attestation_is_an_audit_row_naming_the_operator_the_tenant_and_the_p
         reason,
         format!(
             "{CLIENT_OWNERSHIP_ATTESTED_REASON} purpose=register \
-             issuer=\"https://idp.example\" client_id=\"public-app\""
+             issuer=\"https://idp.example\" client_id=\"public-app\" \
+             redirect_url=\"https://rp.example/callback\""
         )
     );
 }
@@ -275,7 +280,7 @@ async fn an_attestation_whose_row_cannot_be_written_is_refused() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     identity.arm_record_event_failure();
 
     let refused = request
@@ -306,7 +311,7 @@ async fn a_public_client_needs_an_operators_attestation() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let public = record("acme", &issuer, "public-app", "");
 
     let text = refusal(directory.upsert(public.clone()).await);
@@ -343,6 +348,7 @@ async fn a_public_client_needs_an_operators_attestation() {
 /// without one.
 #[tokio::test]
 async fn a_tenant_with_its_own_proofs_accepts_only_those() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = idp().await;
     let issuer = server.uri();
@@ -382,7 +388,7 @@ async fn a_hand_over_needs_the_owners_proof() {
     let service = AuthnService::builder(identity(&clock), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     // Written past the directory, as a record from before it asked for proof.
     store
         .put(record("squatter", &issuer, OWNERS_CLIENT, "guessed"))

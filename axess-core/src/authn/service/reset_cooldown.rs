@@ -36,6 +36,9 @@ pub(crate) struct ResetCooldowns {
     capacity: usize,
     cooldown: Duration,
     clock: Arc<dyn Clock>,
+    /// The store's fold of a normalised identifier, the one the login limit
+    /// applies; `None` keys the normalised identifier.
+    fold: Option<fn(String) -> String>,
 }
 
 /// The cooldowns that have not run out. Every cooldown has the same length,
@@ -55,7 +58,15 @@ impl ResetCooldowns {
             capacity: capacity.max(1),
             cooldown,
             clock,
+            fold: None,
         }
+    }
+
+    /// The record, keying each identifier as `fold` folds it once
+    /// normalised.
+    pub(crate) fn with_fold(mut self, fold: Option<fn(String) -> String>) -> Self {
+        self.fold = fold;
+        self
     }
 
     /// Whether this tenant and identifier asked within the cooldown. When
@@ -67,11 +78,20 @@ impl ResetCooldowns {
     /// NFKC, lowercase, invisible format characters dropped, trimmed), so
     /// `alice@x.com` and `ALICE@x.com\u{200B}` are one request. A part that
     /// normalises to nothing is keyed as the empty string, as an over-long
-    /// one already is by the caller.
+    /// one already is by the caller. An identifier left after normalising
+    /// is then folded by the fold the service was given, so two spellings
+    /// of one account that the store folds together are one request; the
+    /// fold is never given an empty one, as the login limit never gives it
+    /// one.
     pub(crate) fn ask(&self, tenant_identifier: &str, identifier: &str) -> Asked {
         let mut hasher = sha2::Sha256::new();
-        for part in [tenant_identifier, identifier] {
-            let part = crate::validation::normalise_identifier(part).unwrap_or_default();
+        let tenant = crate::validation::normalise_identifier(tenant_identifier).unwrap_or_default();
+        let normalised = crate::validation::normalise_identifier(identifier);
+        let identifier = match (normalised, self.fold) {
+            (Some(normalised), Some(fold)) => fold(normalised),
+            (normalised, _) => normalised.unwrap_or_default(),
+        };
+        for part in [tenant, identifier] {
             hasher.update((part.len() as u64).to_be_bytes());
             hasher.update(part.as_bytes());
         }
@@ -204,36 +224,49 @@ mod tests {
         );
     }
 
+    /// A fold is given an identifier axess has normalised, which is never
+    /// empty, as the login limit gives it one. An identifier that
+    /// normalises to nothing, and the empty one the caller passes for an
+    /// over-long identifier, are keyed as they are, without the fold.
+    #[test]
+    fn the_fold_is_never_given_an_identifier_that_normalises_to_nothing() {
+        fn fold_of_a_normalised_identifier(normalised: String) -> String {
+            assert!(
+                !normalised.is_empty(),
+                "the fold was given an empty identifier"
+            );
+            normalised.replace('.', "")
+        }
+        let clock = MockClock::at_reference();
+        let cooldowns = cooldowns(8, &clock).with_fold(Some(fold_of_a_normalised_identifier));
+
+        assert!(!cooldowns.asked("t1", ""));
+        assert!(cooldowns.asked("t1", " \u{200B} "), "nothing left, one key");
+        assert!(!cooldowns.asked("t1", "a.b@example.com"));
+        assert!(
+            cooldowns.asked("t1", "ab@example.com"),
+            "an identifier left after normalising is still folded"
+        );
+    }
+
     /// A full record says so at warn level, once a second at most.
+    ///
+    /// The capture keeps a second dispatcher registered and rebuilds the
+    /// callsite interest, so the warning is seen here even when a test on
+    /// another thread, with no subscriber, reached its callsite first.
     #[test]
     fn a_full_record_sounds_a_warning_throttled_to_once_a_second() {
-        let buf = axess_testing::mock_tracing::PrintedLines::new();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(buf.clone())
-            .finish();
+        let printed = axess_testing::mock_tracing::LineCapture::install();
+        let alarms = || printed.text().matches("WARN").count();
         let clock = MockClock::at_reference();
-        let alarms =
-            |buf: &axess_testing::mock_tracing::PrintedLines| buf.text().matches("WARN").count();
-        tracing::subscriber::with_default(subscriber, || {
-            let cooldowns = cooldowns(1, &clock);
-            assert!(!cooldowns.asked("t1", "a@example.com"));
-            for n in 0..5 {
-                assert!(!cooldowns.asked("t1", &format!("b{n}@example.com")));
-            }
-            assert_eq!(
-                alarms(&buf),
-                1,
-                "five evictions in one instant, one warning"
-            );
-            clock.advance(axess_clock::SignedDuration::seconds(2));
-            assert!(!cooldowns.asked("t1", "c@example.com"));
-            assert_eq!(
-                alarms(&buf),
-                2,
-                "a second warning after the second has passed"
-            );
-        });
+        let cooldowns = cooldowns(1, &clock);
+        assert!(!cooldowns.asked("t1", "a@example.com"));
+        for n in 0..5 {
+            assert!(!cooldowns.asked("t1", &format!("b{n}@example.com")));
+        }
+        assert_eq!(alarms(), 1, "five evictions in one instant, one warning");
+        clock.advance(axess_clock::SignedDuration::seconds(2));
+        assert!(!cooldowns.asked("t1", "c@example.com"));
+        assert_eq!(alarms(), 2, "a second warning after the second has passed");
     }
 }

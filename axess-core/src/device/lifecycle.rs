@@ -148,10 +148,14 @@ where
     ///
     /// A request that carries a user and no valid device cookie creates a
     /// device. Without a bound a client that drops its cookie, or a script,
-    /// adds a row per login for ever. When a user already holds this many
-    /// `Unknown` devices, the least recently seen are deleted before the new
-    /// one is written. Only `Unknown` rows are evicted: a device the user has
-    /// been recognised on (`Seen`, `Trusted`) stays.
+    /// adds a row per login for ever. Once a new device is written, the
+    /// user's least recently seen `Unknown` devices beyond this many are
+    /// deleted, never the new one. Requests that create devices for one
+    /// user at once may leave the user above the bound while they run, by
+    /// at most one device per request in flight; once they have all
+    /// finished the user holds no more than the bound. Only `Unknown` rows
+    /// are evicted: a device the user has been recognised on (`Seen`,
+    /// `Trusted`) stays.
     pub fn with_max_unknown_devices_per_user(mut self, max: usize) -> Self {
         self.max_unknown_per_user = max.max(1);
         self
@@ -407,7 +411,7 @@ where
     /// **Takes a [`UserDevice`], not an id.** Trust is written only onto a
     /// device the request proved it holds, for the user the session is
     /// authenticated as (see
-    /// [`AuthSession::user_device`](crate::session::extractor::AuthSession::user_device)),
+    /// [`ReadOnlySession::user_device`](crate::session::extractor::ReadOnlySession::user_device)),
     /// so a row found by fingerprint ([`Self::ensure_device`]) or a device a
     /// session only kept cannot be promoted: neither yields a
     /// [`ProvenDevice`]. A login on a device the request did not prove
@@ -524,11 +528,12 @@ where
         }
     }
 
-    /// Whether a trust write for `user` may touch `row`: the row is owned by
-    /// `user`, or has no owner and is claimed for `user` by the store's
-    /// conditional write. A row another user owns is not, and nothing is
-    /// written to it. A revoked row with no owner is passed on unclaimed:
-    /// nothing is written to a revoked row, and the caller reports it.
+    /// Whether a write for `user` (a trust change, a WebAuthn binding or its
+    /// use) may touch `row`: the row is owned by `user`, or has no owner and
+    /// is claimed for `user` by the store's conditional write. A row another
+    /// user owns is not, and nothing is written to it. A revoked row with no
+    /// owner is passed on unclaimed: nothing is written to a revoked row, and
+    /// the caller reports it.
     async fn is_users(
         &self,
         tenant: &TenantId,
@@ -541,7 +546,7 @@ where
             Some(_) => {
                 tracing::warn!(
                     device_id = %row.id,
-                    "a trust write named a device another user owns; nothing was written"
+                    "a device write named a device another user owns; nothing was written"
                 );
                 Ok(false)
             }
@@ -618,26 +623,29 @@ where
     /// Record a `DeviceBinding::WebAuthn` on a device after a successful
     /// FIDO2 registration ceremony.
     ///
-    /// If the device already carries a `WebAuthn` binding for the same
-    /// `credential_id`, this is a no-op (idempotent). Otherwise the new
-    /// binding is appended and a [`AuthEventType::DeviceBindingAdded`]
-    /// audit event is emitted.
+    /// Like [`grant_trust`](Self::grant_trust) it takes a [`UserDevice`], the
+    /// device the request proved with the session's user: a device another
+    /// user owns gains no binding, and one with no owner is claimed for the
+    /// user before the binding is written. If the device already carries a
+    /// `WebAuthn` binding for the same `credential_id`, this is a no-op
+    /// (idempotent) that claims nothing. Otherwise the new binding is
+    /// appended and a [`AuthEventType::DeviceBindingAdded`] audit event is
+    /// emitted.
     ///
     /// Returns `Ok(true)` when a new binding was added and `Ok(false)` when
     /// nothing was added: the credential was already bound, the device does
-    /// not exist, or the device is `Revoked` (a revoked device never gains a
-    /// binding, including when it was revoked while this call ran).
+    /// not exist, another user owns it, or the device is `Revoked` (a
+    /// revoked device never gains a binding, including when it was revoked
+    /// while this call ran).
     #[cfg(feature = "fido2")]
     pub fn bind_webauthn_credential(
         &self,
-        tenant: &TenantId,
-        device_id: &DeviceId,
+        device: &UserDevice,
         credential_id: String,
         attestation_class: crate::device::types::AttestationClass,
         now: Timestamp,
     ) -> impl Future<Output = Result<bool, S::Error>> + Send {
-        let tenant = *tenant;
-        let device_id = *device_id;
+        let (tenant, user, device_id) = (device.tenant(), device.user(), device.device().id());
         let event_sink = self.event_sink.clone();
         async move {
             let mut attempts = 0;
@@ -653,6 +661,8 @@ where
                 }
 
                 // Dedup: don't add a second binding for the same credential.
+                // Decided before the ownership check, so a call that adds
+                // nothing claims no device either.
                 let already_bound = device.bindings.iter().any(|b| {
                     matches!(
                         b,
@@ -662,6 +672,11 @@ where
                     )
                 });
                 if already_bound {
+                    return Ok(false);
+                }
+
+                // Nor does another user's device gain one.
+                if !self.is_users(&tenant, &device, &user, now).await? {
                     return Ok(false);
                 }
 
@@ -699,9 +714,11 @@ where
 
             // Emit `DeviceBindingAdded` after the write so the
             // binding is persisted even if the sink fails.
+            // The binding is `user`'s: the row is theirs, or was claimed
+            // for them after the snapshot in `device` was read.
             let event = AuthEventBuilder::success(AuthEventType::DeviceBindingAdded)
-                .maybe_attributed_to(device.user_id.as_ref(), Some(&tenant))
-                .with_device(device_id)
+                .attributed_to(&user, &tenant)
+                .with_device(device.id)
                 .build_at(now);
             event_sink.emit(event).await;
 
@@ -712,20 +729,22 @@ where
     /// Update the `last_used_at` timestamp on an existing
     /// `DeviceBinding::WebAuthn` after a successful FIDO2 assertion.
     ///
-    /// No-op if the device doesn't exist, is `Revoked`, or has no `WebAuthn`
-    /// binding matching `credential_id`. A concurrent bindings edit makes the
-    /// write conflict; the row is then re-read and the update applied to what
-    /// is stored now.
+    /// Takes the [`UserDevice`] the request proved, as
+    /// [`bind_webauthn_credential`](Self::bind_webauthn_credential) does: a
+    /// device with no owner is claimed for the user before the use is
+    /// written. No-op, which claims nothing, if the device doesn't exist, is
+    /// `Revoked`, is another user's, or has no `WebAuthn` binding matching
+    /// `credential_id`. A concurrent
+    /// bindings edit makes the write conflict; the row is then re-read and
+    /// the update applied to what is stored now.
     #[cfg(feature = "fido2")]
     pub fn record_webauthn_usage(
         &self,
-        tenant: &TenantId,
-        device_id: &DeviceId,
+        device: &UserDevice,
         credential_id: &str,
         now: Timestamp,
     ) -> impl Future<Output = Result<(), S::Error>> + Send {
-        let tenant = *tenant;
-        let device_id = *device_id;
+        let (tenant, user, device_id) = (device.tenant(), device.user(), device.device().id());
         let credential_id = credential_id.to_owned();
         async move {
             for _ in 0..=BINDINGS_RETRIES {
@@ -733,7 +752,6 @@ where
                     Some(d) => d,
                     None => return Ok(()),
                 };
-
                 let mut bindings = device.bindings.clone();
                 let mut touched = false;
                 for binding in &mut bindings {
@@ -749,7 +767,10 @@ where
                         break;
                     }
                 }
-                if !touched {
+                // Owned by the user, or claimed for them, only once there is
+                // a use to record: a call that matches no binding writes
+                // nothing, an owner included.
+                if !touched || !self.is_users(&tenant, &device, &user, now).await? {
                     return Ok(());
                 }
                 // Bindings-only; a revoked device is left as it is.

@@ -3,10 +3,10 @@
 #
 # The main branch ruleset requires "Release Gate" plus the named jobs; the
 # gate is what covers the matrix entries (Build Check, Feature Isolation,
-# Factor Isolation), whose check names change whenever a row is added. A
-# job added to ci.yml but not to the gate's `needs` would run, could fail,
-# and would not block the release pull request. This refuses that by name,
-# and refuses a need that names no job.
+# Factor Isolation, Crate Feature Sets), whose check names change whenever
+# a row is added. A job added to ci.yml but not to the gate's `needs` would
+# run, could fail, and would not block the release pull request. This
+# refuses that by name, and refuses a need that names no job.
 #
 # Usage: ./scripts/check-ci-gate.sh [WORKFLOW]   (default: .github/workflows/ci.yml)
 

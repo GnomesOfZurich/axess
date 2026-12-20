@@ -10,22 +10,14 @@
 //! - `service`: [`AuthnService`], [`RequestAuthnService`], [`AuthnServiceBuilder`], [`LoginOutcome`], [`SignupOutcome`], [`FactorOutcome`]
 //! - `error`: [`AuthnError`]
 //!
-//! # Naming conventions
+//! # Name prefixes
 //!
-//! **`Authn` prefix**: types specific to the authentication layer: `AuthnService`,
-//! `AuthnError`, `AuthnScope`, `AuthnBackend`. These are internal to `authn/`.
-//!
-//! **`Auth` prefix**: types shared across authentication and authorization:
-//! `AuthSession` (wraps session state for both layers), `AuthState` (session
-//! state machine), `AuthEvent` (audit log entries from any auth operation),
-//! `AuthMethod` (factor chain definition).
-//!
-//! **`Authz` prefix**: types specific to the authorization layer: `AuthzStore`,
-//! `AuthzSession`, `AuthzError`, `AuthzDenied`.
-//!
-//! **Submodule files** use a `_service` suffix when a same-named file exists
-//! elsewhere in the crate (e.g. `authn/service/fido2_service.rs` alongside
-//! `federation/fido2.rs`) to keep IDE tabs distinguishable.
+//! - `Authn`: authentication only (`AuthnService`, `AuthnError`,
+//!   `AuthnScope`, `AuthnBackend`).
+//! - `Auth`: shared by authentication and authorization (`AuthSession`,
+//!   `AuthState`, `AuthEvent`, `AuthMethod`).
+//! - `Authz`: authorization only (`AuthzStore`, `AuthzSession`,
+//!   `AuthzError`, `AuthzDenied`).
 
 pub mod assurance;
 pub mod audit;
@@ -52,6 +44,7 @@ pub use audit::archive::{FilesystemArchiveError, FilesystemAuditArchiver};
 pub use error::AuthnError;
 pub use event::{
     AuditContext, AuthEvent, AuthEventBuilder, AuthEventStatus, AuthEventType, AuthFailureReason,
+    RequestAudit,
 };
 pub use factor::{
     BreachCheckError, BreachCheckUnavailable, BreachedPasswordCheck, EmailOtpConfig, FactorConfig,
@@ -65,7 +58,7 @@ pub use service::OtherSessionsError;
 pub use service::{
     ActiveSessionsError, Actor, AuthnService, AuthnServiceBuilder, ChosenPasswordError,
     FactorOutcome, LoginOutcome, NoSessionRegistryError, PrepareOutcome, RequestAuthnService,
-    SessionValidator, SignupOutcome, SignupVerification, require_valid_session,
+    SessionValidator, SignupOutcome, SignupVerification,
 };
 #[cfg(feature = "oauth")]
 pub use service::{DEFAULT_JWKS_REFRESH_INTERVAL, DEFAULT_SID_MAP_CAPACITY};

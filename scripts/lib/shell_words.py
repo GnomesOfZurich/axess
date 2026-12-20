@@ -202,6 +202,13 @@ class Script:
         self.problems.append((self.line_of(min(offset, max(len(self.text) - 1, 0))), message))
 
 
+def arithmetic_expansion(text):
+    """Whether `text`, the text of an expansion the lexer read, is an
+    arithmetic expansion: `$((a + 1))` is, `$((a);(b))` is the output of a
+    command substitution whose commands open with a subshell."""
+    return text.startswith("$((") and text.endswith("))") and Lexer(Script(text, lambda k: 1)).opens_arithmetic(1)
+
+
 def lex(text, line_of):
     """The Script of `text`; `line_of(offset)` maps an offset to a line."""
     script = Script(text, line_of)
@@ -313,7 +320,7 @@ class Lexer:
                     return
                 self.s.problem(self.i - 1, "a closing parenthesis that closes nothing")
                 continue
-            if c == "(" and not t.startswith("((", self.i):
+            if c == "(" and not self.opens_arithmetic(self.i):
                 if pattern and case_depth and cur is None:
                     self.i += 1
                     continue
@@ -371,6 +378,28 @@ class Lexer:
         if stop == ")":
             self.s.problem(len(t), "a substitution that does not close")
 
+    def opens_arithmetic(self, i):
+        """Whether the `((` at i opens an arithmetic expression. bash takes it
+        as one only when the parenthesis that closes its second `(` is
+        followed at once by a `)`; otherwise the two are a subshell and the
+        first parenthesis of what it runs: `((a); b)` runs a and b, and
+        `$((a) )` is the output of a subshell running a. An expression that
+        never closes is taken as arithmetic, and reported as one."""
+        t = self.t
+        if not t.startswith("((", i):
+            return False
+        depth = 1
+        k = i + 2
+        while k < len(t):
+            if t[k] == "(":
+                depth += 1
+            elif t[k] == ")":
+                depth -= 1
+                if depth == 0:
+                    return t[k + 1:k + 2] == ")"
+            k += 1
+        return True
+
     def arithmetic(self, i):
         """The index after the `))` that closes an arithmetic expression whose
         `((` ends just before i. A substitution inside it runs; it is read."""
@@ -422,6 +451,15 @@ class Lexer:
                 end = t.find("\n", self.i)
                 end = len(t) if end == -1 else end
                 line = t[self.i:end]
+                # In a body whose delimiter is not quoted, a line that ends
+                # in a backslash no other backslash escapes goes on into the
+                # next, and the shell compares the delimiter with the joined
+                # line: `x\` then `EOF` is no delimiter, `EO\` then `F` is.
+                while not quoted and end < len(t) and (len(line) - len(line.rstrip("\\"))) % 2:
+                    following = t.find("\n", end + 1)
+                    following = len(t) if following == -1 else following
+                    line = line[:-1] + t[end + 1:following]
+                    end = following
                 if (line.lstrip("\t") if tabs else line) == delimiter:
                     body_end = self.i
                     self.i = min(end + 1, len(t))
@@ -440,7 +478,7 @@ class Lexer:
             if t[j] == "\\":
                 j += 2
                 continue
-            if t.startswith("$((", j):
+            if t.startswith("$", j) and self.opens_arithmetic(j + 1):
                 j = self.arithmetic(j + 3)
                 continue
             if t.startswith("$(", j):
@@ -611,7 +649,7 @@ class Lexer:
             end = len(t) if end == -1 else end + 2
             w.exp(t[start:end], splits=True)
             self.i = end
-        elif t.startswith("$((", self.i):
+        elif t.startswith("$", self.i) and self.opens_arithmetic(self.i + 1):
             self.i = self.arithmetic(self.i + 3)
             w.exp(t[start:self.i], splits=not quoted)
         elif t.startswith("$(", self.i):
@@ -654,7 +692,7 @@ class Lexer:
                 i = self.i
                 self.i = saved
                 continue
-            if t.startswith("$(", i) and not t.startswith("$((", i):
+            if t.startswith("$(", i) and not self.opens_arithmetic(i + 1):
                 saved = self.i
                 self.i = i + 2
                 self.commands(stop=")")
@@ -664,7 +702,7 @@ class Lexer:
             if c == "`":
                 i = self.backticks(i)
                 continue
-            if t.startswith("$((", i):
+            if t.startswith("$", i) and self.opens_arithmetic(i + 1):
                 i = self.arithmetic(i + 3)
                 continue
             if t.startswith("${", i):

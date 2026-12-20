@@ -23,7 +23,8 @@ where
     RE: std::error::Error + Send + Sync + 'static,
 {
     /// The device store could not mark the device revoked (a missing device
-    /// is among the causes). Its tokens were revoked all the same.
+    /// is among the causes). The tokens were still revoked, unless that
+    /// half failed too: this variant is returned first and does not say.
     #[error("device revocation failed: {0}")]
     Device(#[source] DE),
 
@@ -71,12 +72,46 @@ where
     D: DeviceStore,
     R: RefreshTokenStore,
 {
+    let (device, tokens) =
+        revoke_both_halves(device_store, refresh_store, tenant_id, device_id, now).await;
+    first_failure(device, tokens)
+}
+
+/// The two halves of [`revoke_device`], each attempted whatever the other
+/// answers.
+async fn revoke_both_halves<D, R>(
+    device_store: &D,
+    refresh_store: &R,
+    tenant_id: &TenantId,
+    device_id: &DeviceId,
+    now: Timestamp,
+) -> (
+    Result<(), D::Error>,
+    Result<DeviceTokenRevocation, R::Error>,
+)
+where
+    D: DeviceStore,
+    R: RefreshTokenStore,
+{
     let device = device_store
         .set_trust_level(tenant_id, device_id, DeviceTrustLevel::Revoked, now)
         .await;
     let tokens = refresh_store
         .revoke_device_tokens(tenant_id, device_id)
         .await;
+    (device, tokens)
+}
+
+/// [`revoke_device`]'s answer from its two halves: the number of tokens
+/// revoked, or the first failure.
+fn first_failure<DE, RE>(
+    device: Result<(), DE>,
+    tokens: Result<DeviceTokenRevocation, RE>,
+) -> Result<u64, RevokeDeviceError<DE, RE>>
+where
+    DE: std::error::Error + Send + Sync + 'static,
+    RE: std::error::Error + Send + Sync + 'static,
+{
     device.map_err(RevokeDeviceError::Device)?;
     match tokens.map_err(RevokeDeviceError::Tokens)? {
         DeviceTokenRevocation::Revoked { tokens } => Ok(tokens),
@@ -156,19 +191,77 @@ where
     D: DeviceStore,
     R: RefreshTokenStore,
 {
-    let mut revoked = 0u64;
+    cascade_and_tally(device_store, refresh_store, targets, now)
+        .await
+        .revoked
+}
+
+/// What became of the devices a cascade was given.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CascadeTally {
+    /// Devices marked revoked whose tokens were revoked.
+    pub(crate) revoked: u64,
+    /// Devices whose row was already gone and whose tokens were revoked:
+    /// nothing of them is left usable.
+    pub(crate) gone: u64,
+    /// Devices of which something may still be usable: the row could not
+    /// be marked revoked and still stands, or the tokens were not revoked.
+    pub(crate) left_live: u64,
+}
+
+/// Revoke each device in `targets` and its tokens, as
+/// [`cascade_revoke_devices_and_tokens`] does, and say what became of each.
+///
+/// A device whose trust write failed is read again when its tokens were
+/// revoked: a row that is gone (evicted, erased or deleted since the
+/// family was issued) leaves nothing live and counts as gone, not as left
+/// live. A read that fails counts as left live.
+pub(crate) async fn cascade_and_tally<D, R>(
+    device_store: &D,
+    refresh_store: &R,
+    targets: &[(TenantId, DeviceId)],
+    now: Timestamp,
+) -> CascadeTally
+where
+    D: DeviceStore,
+    R: RefreshTokenStore,
+{
+    let mut tally = CascadeTally::default();
     for (tenant_id, device_id) in targets {
-        match revoke_device(device_store, refresh_store, tenant_id, device_id, now).await {
-            Ok(_) => revoked += 1,
-            Err(e) => tracing::warn!(
-                error = %e,
-                %tenant_id,
-                %device_id,
-                "cascade_revoke_devices_and_tokens: per-target revoke failed; continuing"
+        let (device, tokens) =
+            revoke_both_halves(device_store, refresh_store, tenant_id, device_id, now).await;
+        let tokens_revoked = matches!(tokens, Ok(DeviceTokenRevocation::Revoked { .. }));
+        let outcome = first_failure(device, tokens);
+        let gone = match &outcome {
+            Err(RevokeDeviceError::Device(_)) if tokens_revoked => matches!(
+                device_store.load_fresh(tenant_id, device_id).await,
+                Ok(None)
             ),
+            _ => false,
+        };
+        match outcome {
+            Ok(_) => tally.revoked += 1,
+            Err(e) if gone => {
+                tracing::warn!(
+                    error = %e,
+                    %tenant_id,
+                    %device_id,
+                    "cascade_revoke_devices_and_tokens: the device is gone and its refresh tokens are revoked"
+                );
+                tally.gone += 1;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    %tenant_id,
+                    %device_id,
+                    "cascade_revoke_devices_and_tokens: per-target revoke failed; continuing"
+                );
+                tally.left_live += 1;
+            }
         }
     }
-    revoked
+    tally
 }
 
 /// Revoke every device bound to a given refresh-token family, and every
@@ -181,6 +274,10 @@ where
 /// token is detected being reused. A token of another family issued to the
 /// same device is revoked with it, so the thief holding a second family on
 /// the device does not keep access.
+///
+/// Only devices of `tenant_id` are acted on: a device of another tenant
+/// that the store answers, against the lookup's contract, is left as it is
+/// and named in a `warn` line.
 ///
 /// Returns `Ok(count)`, the number of devices whose row and tokens were both
 /// revoked. A lookup error is propagated; a failure on one device is logged
@@ -205,94 +302,21 @@ where
     let devices = device_store
         .find_by_refresh_family(tenant_id, family_id)
         .await?;
-    let targets: Vec<(TenantId, DeviceId)> = devices.iter().map(|d| (d.tenant_id, d.id)).collect();
+    let mut targets: Vec<(TenantId, DeviceId)> = Vec::with_capacity(devices.len());
+    for device in &devices {
+        if device.tenant_id == *tenant_id {
+            targets.push((device.tenant_id, device.id));
+        } else {
+            tracing::warn!(
+                %tenant_id,
+                device_tenant_id = %device.tenant_id,
+                device_id = %device.id,
+                "the refresh-family lookup answered a device of another tenant; it was left alone"
+            );
+        }
+    }
     Ok(cascade_revoke_devices_and_tokens(device_store, refresh_store, &targets, now).await)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::device::store::MemoryDeviceStore;
-    use crate::device::types::{Device, DeviceBinding, FingerprintHash};
-
-    fn t(s: &str) -> TenantId {
-        axess_identity::testing::tenant(s)
-    }
-
-    fn d(id: &str, fp: u8, tenant: &TenantId) -> Device {
-        let now =
-            crate::device::store::whole_second(axess_clock::testing::MockClock::reference_time());
-        Device {
-            id: axess_identity::testing::device(id),
-            tenant_id: *tenant,
-            user_id: Some(axess_identity::testing::user("u")),
-            trust_level: DeviceTrustLevel::Trusted,
-            fingerprint_hash: FingerprintHash::from_bytes([fp; 32]),
-            first_seen_at: now,
-            last_seen_at: now,
-            revoked_at: None,
-            demoted_at: None,
-            bindings: Vec::<DeviceBinding>::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn cascade_revokes_all_targets_and_returns_count() {
-        let store = MemoryDeviceStore::new();
-        let tenant = t("tenant-1");
-        let dev_a = d("dev-a", 0xaa, &tenant);
-        let dev_b = d("dev-b", 0xbb, &tenant);
-        store.save(&dev_a, crate::device::test_now()).await.unwrap();
-        store.save(&dev_b, crate::device::test_now()).await.unwrap();
-
-        let targets = vec![(tenant, dev_a.id), (tenant, dev_b.id)];
-        let now =
-            crate::device::store::whole_second(axess_clock::testing::MockClock::reference_time());
-        let count = cascade_revoke_devices(&store, &targets, now).await;
-        assert_eq!(count, 2);
-
-        let after_a = store.load(&tenant, &dev_a.id).await.unwrap().unwrap();
-        let after_b = store.load(&tenant, &dev_b.id).await.unwrap().unwrap();
-        assert_eq!(after_a.trust_level, DeviceTrustLevel::Revoked);
-        assert_eq!(after_b.trust_level, DeviceTrustLevel::Revoked);
-        assert_eq!(after_a.revoked_at, Some(now));
-        assert_eq!(after_b.revoked_at, Some(now));
-    }
-
-    #[tokio::test]
-    async fn cascade_skips_unknown_devices_without_aborting() {
-        // The store has dev-a but not dev-b. The cascade must revoke
-        // dev-a and log+continue past dev-b.
-        let store = MemoryDeviceStore::new();
-        let tenant = t("tenant-1");
-        let dev_a = d("dev-a", 0xaa, &tenant);
-        store.save(&dev_a, crate::device::test_now()).await.unwrap();
-
-        let targets = vec![
-            (tenant, dev_a.id),
-            (tenant, axess_identity::testing::device("dev-missing")),
-        ];
-        let count = cascade_revoke_devices(
-            &store,
-            &targets,
-            axess_clock::testing::MockClock::reference_time(),
-        )
-        .await;
-        assert_eq!(count, 1, "only dev-a was actually present in the store");
-
-        let after_a = store.load(&tenant, &dev_a.id).await.unwrap().unwrap();
-        assert_eq!(after_a.trust_level, DeviceTrustLevel::Revoked);
-    }
-
-    #[tokio::test]
-    async fn cascade_handles_empty_target_list() {
-        let store = MemoryDeviceStore::new();
-        let count = cascade_revoke_devices::<MemoryDeviceStore>(
-            &store,
-            &[],
-            axess_clock::testing::MockClock::reference_time(),
-        )
-        .await;
-        assert_eq!(count, 0);
-    }
-}
+mod tests;

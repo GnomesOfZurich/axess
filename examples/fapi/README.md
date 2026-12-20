@@ -1,25 +1,30 @@
 # FAPI 2.0 Example
 
-Financial-grade API (FAPI) 2.0 Baseline Security Profile example for Axess.
+The FAPI 2.0 Baseline Security Profile with Axess: `private_key_jwt`
+client authentication, PAR (Pushed Authorization Requests), DPoP
+(sender-constrained tokens), `form_post`, a DPoP-bound refresh,
+RP-Initiated Logout and token revocation.
 
-Demonstrates `private_key_jwt` client authentication, PAR (Pushed Authorization Requests), DPoP (sender-constrained tokens), form_post response mode, a DPoP-bound refresh, RP-Initiated Logout, and token revocation.
+## Roles
 
-## What this example actually is
+This example is the **Relying Party** (RP): the application that delegates
+identity to an OpenID Provider (OP), accepts its tokens and runs a session.
 
-This example is the **Relying Party** (RP) side of OAuth 2.0 / FAPI 2.0. It is the application that delegates identity to an external Identity Provider (the OP), accepts the resulting tokens, and runs a session on top.
+- **OP.** Owns user identity, runs the login UI, issues tokens: Keycloak,
+  Ory Hydra, Okta, Azure AD, Auth0, a company's central SSO.
+- **RP.** The application. Holds the session and calls the OP for identity.
+  This is what axess provides.
 
-It is *not* a competing implementation of Keycloak. The OAuth specs deliberately split the system into two roles:
+PAR and DPoP are RP-to-OP protocols, so a real flow needs an OP. Axess is
+not one. Its `local-idp` feature mints workload-identity JWTs for
+service-to-service flows; it is not a user-facing OP.
 
-- **OP (OpenID Provider).** Owns user identity, runs the login UI, issues tokens. Examples: Keycloak, Ory Hydra, Okta, Azure AD, Auth0, your company's central SSO, etc.
-- **RP (Relying Party).** Your application. Holds the session, talks to the user, calls the OP for identity, receives tokens. This is what axess provides.
-
-PAR and DPoP are RP-to-OP protocols, so you need an OP to talk to in order to demonstrate them end to end. Axess does not try to be that OP, and that's the architectural decision behind the verifier-vs-orchestrator split in the workspace: axess deliberately does not compete with Keycloak/Hydra/etc. on the IdP side. (The `local-idp` feature mints workload-identity JWTs in-process, but that is on-host issuance for service-to-service flows, not a full user-facing OP. For human-user FAPI flows you want a real OP.)
-
-The `keycloak/` directory in this example is just a quick way to get an OP locally so the demo is clickable. In production you would point `FAPI_ISSUER` at whatever OP your organisation already runs.
+The `keycloak/` directory runs an OP locally for the demo. In production,
+point `FAPI_ISSUER` at the organisation's OP.
 
 ## Quick start (Keycloak in podman)
 
-A pre-configured Keycloak realm lives under [`keycloak/`](keycloak/). Spin it up with one command, then run the example.
+[`keycloak/`](keycloak/) holds a configured Keycloak realm. Start it, then run the example.
 
 ```sh
 # from this directory
@@ -38,21 +43,21 @@ cargo run -p axess-example-fapi
 # open http://localhost:3000
 ```
 
-Login as the seeded user: `alice` / `alice`. The success page shows the claims and a DPoP proof; refresh the tokens from there or from `/profile`, then log out.
+Log in as `alice` / `alice`. The success page shows the claims and a DPoP proof. Refresh the tokens there or on `/profile`, then log out.
 
-Open `localhost`, not `127.0.0.1`. The session cookie belongs to one host name, and the redirect URI the realm registers is `http://localhost:3000/auth/callback`: a login started on `127.0.0.1` comes back to `localhost` without its cookie and fails. The example listens on `127.0.0.1:3000`, which the browser reaches for `localhost` unless another server holds port 3000 on `::1`.
+Open `localhost`, not `127.0.0.1`. The session cookie belongs to one host name, and the realm's redirect URI is `http://localhost:3000/auth/callback`, so a login started on `127.0.0.1` returns without its cookie and fails. The example listens on `127.0.0.1:3000`, which the browser reaches for `localhost` unless another server holds port 3000 on `::1`.
 
-Tear down when done:
+Tear down:
 
 ```sh
 podman compose -f keycloak/compose.yml down -v
 ```
 
-(Docker users: the same `compose.yml` works under `docker compose`. Podman is the documented path; Docker is incidental.)
+The same `compose.yml` works under `docker compose`.
 
 ## What the realm pre-configures
 
-The [`keycloak/fapi-realm.json`](keycloak/fapi-realm.json) is imported on Keycloak startup. It sets up:
+Keycloak imports [`keycloak/fapi-realm.json`](keycloak/fapi-realm.json) at startup. It holds:
 
 - Realm `fapi` with brute-force protection enabled, signing with an `ES256` key (Keycloak's default, `RS256`, is outside the FAPI profile's `PS256`, `ES256`, `EdDSA`, and the example refuses an `RS256` ID token)
 - Client `axess-fapi-client` with:
@@ -65,82 +70,96 @@ The [`keycloak/fapi-realm.json`](keycloak/fapi-realm.json) is imported on Keyclo
   - Redirect URIs locked to `http://localhost:3000/auth/callback` and `127.0.0.1` equivalent
   - Post-logout redirects locked to `http://localhost:3000/` and `127.0.0.1` equivalent
 - User `alice` (password `alice`, email `alice@bank.example.com`) in group `finance-team` with realm role `portfolio-viewer` and the realm's default roles, whose `offline_access` lets the login's `offline_access` scope return a refresh token
-- Admin console at `http://localhost:8080` with credentials `admin` / `admin` for inspection
+- An admin console at `http://localhost:8080`, `admin` / `admin`
 
-## Mock mode (no Keycloak required)
-
-If you want to see the wiring without running any container, ask for the mock explicitly:
+## Mock mode (no Keycloak)
 
 ```sh
 FAPI_MOCK=1 cargo run -p axess-example-fapi
 ```
 
-Without `FAPI_ISSUER` and without `FAPI_MOCK=1` the example refuses to start: the mock IdP accepts any code, so an unset or misspelled `FAPI_ISSUER` must not fall into it silently. It logs a warning while it runs. Never run it where others can reach it.
-
-Mock mode uses an in-process `MockOAuthProvider`. It exercises the API surface but cannot do a real PAR round-trip (no PAR endpoint to push to). Use this for inspecting the example code; use Keycloak for any flow you actually care about end to end.
+The mock is an in-process `MockOAuthProvider`. It accepts any code, has no
+PAR endpoint and logs a warning while it runs; use it to read the wiring,
+never where others can reach it. Without `FAPI_ISSUER` and without
+`FAPI_MOCK=1` the example refuses to start, so an unset or misspelled
+`FAPI_ISSUER` never falls into the mock.
 
 ## Who may sign up
 
-An identity the IdP authenticates is not automatically a local user. On its first login the example creates one only when the identity's e-mail address is in one of the domains named by `FAPI_ALLOWED_EMAIL_DOMAINS` (comma separated, required in live mode); anything else is refused and leaves no user behind. A concurrent first login for the same identity signs in as the user the other one created. Replace the domain check with your own tenant policy (an allowed issuer, a group, an invitation).
+An identity the IdP authenticates is not yet a local user. On first login the example creates one only when the e-mail address is in a domain named by `FAPI_ALLOWED_EMAIL_DOMAINS` (comma separated, required in live mode). Anything else is refused and leaves no user behind. Two concurrent first logins for one identity sign in as the same user. A real application replaces the domain check with its own tenant policy: an allowed issuer, a group, an invitation.
 
 ## Client authentication
 
-FAPI 2.0 lets the client authenticate by `private_key_jwt` or mTLS, never by a client secret, and `build` refuses a FAPI provider that would send one. The example uses `private_key_jwt`: it builds the provider with `OAuthProviderConfig::discover_with_private_key_jwt`, and every PAR, token and revocation request carries a fresh assertion signed for the issuer.
+FAPI 2.0 allows `private_key_jwt` or mTLS, never a client secret, and `build` refuses a FAPI provider that would send one. The example builds its provider with `OAuthProviderConfig::discover_with_private_key_jwt`; every PAR, token and revocation request carries a fresh assertion signed for the issuer.
 
 The key:
 
-- `FAPI_PRIVATE_KEY_FILE=/path/to/key.pem` names the PEM private key the client signs with. `FAPI_PRIVATE_KEY_ALG` is its algorithm (`ES256` by default; FAPI 2.0 allows `PS256`, `ES256` and `EdDSA`, and `PS256` needs the `client-assertion-rsa` feature of `axess` on this example's `jwt-rust-crypto` backend, since that signature runs in rsa 0.9 (RUSTSEC-2023-0071)) and `FAPI_PRIVATE_KEY_KID` the `kid` the IdP registered it under. Register the public half at your IdP for the client.
-- Without `FAPI_PRIVATE_KEY_FILE`, and only when the issuer host is `localhost` or `127.0.0.1`, the example signs with [`keycloak/dev-client-key.pem`](keycloak/dev-client-key.pem) (`ES256`, `kid` `axess-fapi-dev`) and logs a warning; any other issuer makes it exit with an error. That key is published with the source: the bundled realm accepts it and nothing else must. Never register it at a real IdP.
+- `FAPI_PRIVATE_KEY_FILE=/path/to/key.pem` names the PEM private key. `FAPI_PRIVATE_KEY_ALG` is its algorithm (default `ES256`; FAPI 2.0 allows `PS256`, `ES256` and `EdDSA`), and `FAPI_PRIVATE_KEY_KID` the `kid` the IdP registered it under. Register the public half at the IdP.
+- Without `FAPI_PRIVATE_KEY_FILE`, and only for an issuer on `localhost` or `127.0.0.1`, the example signs with [`keycloak/dev-client-key.pem`](keycloak/dev-client-key.pem) (`ES256`, `kid` `axess-fapi-dev`) and logs a warning. Any other issuer is an error. That key is public: never register it at a real IdP.
 
-To use a key of your own with the bundled realm, generate one and put its public JWK in the client's `jwks.string` attribute in `keycloak/fapi-realm.json`, then recreate the container (below):
+To use another key with the bundled realm, generate one, put its public JWK in the client's `jwks.string` attribute in `keycloak/fapi-realm.json`, and recreate the container (below):
 
 ```sh
 openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out client-key.pem
 ```
 
-The example's tests check that the development key and the realm's registered key are one pair.
+The tests check that the development key and the realm's registered key are one pair.
 
-## Session limits
+## Security profile and session limits
 
-The library's defaults are a session that lives 24 hours idle and 7 days in
-all. This example sets its own, 15 minutes idle (`STRICT_IDLE_TTL`) and 10
-hours in all (`STRICT_MAX_SESSION_AGE`), the values the security review
-recommends for a bank: a session left open on a shared machine, or a stolen
-cookie, is useful for far less time. The two constants are the whole change;
-raise them for a product that wants longer sessions, and copy them if yours
-should be strict. The library defaults are unchanged.
+The example runs under `SecurityProfile::Strict` (`axess::profile`). The
+service is built through `ProfileValues::authn_service_builder`, so its
+Argon2id cost, password-reset lifetimes and recency checks are the profile's,
+and it refuses to build with a looser setting. The store serves
+`ProfileValues::lockout_policy`. Sessions take
+`ProfileValues::session_config_builder`: 15 minutes idle and 8 hours from the
+login, against the library defaults of 24 hours and 7 days.
+`docs/production/strict-profile.md` lists every value.
+
+## The stack
+
+The routes are served through `AuthStack`: its edge resolves each request's
+client address, and the routes sit inside the sessions without a CSRF step
+(`session_without_csrf`). The callback is a cross-site `POST` from the
+provider (`form_post`), which carries no CSRF token; refresh and logout
+accept only the application's own origin.
 
 ## Rate limiting and housekeeping
 
-`/auth/login` pushes an authorization request to the IdP and opens a session, so the example limits it to ten requests a minute per client address (`axess::RateLimitLayer` keyed on the address `client_ip::layer` resolves) and prunes expired sessions and unfinished logins from the store every five minutes. The limit counts per process: a deployment with several replicas must also rate-limit `/auth/login` at the edge (the TLS terminator or gateway).
+`/auth/login` pushes an authorization request to the IdP and opens a
+session, so it is limited to ten requests a minute per client address
+(`axess::RateLimiter::by_client_address`, keyed on the address the edge
+resolves). Expired sessions and unfinished logins are pruned every five
+minutes. The limit counts per process: with several replicas, also limit
+`/auth/login` at the TLS terminator or gateway.
 
 ## Conformance testing
 
-The OpenID Foundation runs a free hosted conformance suite at <https://www.certification.openid.net/>. It acts as a scripted OP that drives an RP through the full FAPI 2.0 test matrix (happy path plus adversarial cases). Point it at this example's `/auth/callback` to certify the implementation; use Keycloak for everyday development.
+The OpenID Foundation's hosted conformance suite at <https://www.certification.openid.net/> acts as a scripted OP that runs an RP through the FAPI 2.0 test matrix, adversarial cases included. Point it at this example's `/auth/callback`.
 
 ## What the example demonstrates
 
 | Feature | How it's shown |
 |---------|---------------|
 | **private_key_jwt** | The provider authenticates with a signed client assertion; no client secret exists |
-| **PAR** | `begin_oauth_login` auto-pushes params to PAR endpoint when FAPI enabled |
-| **DPoP** | The token request carries a proof; after login the page shows a proof for a hypothetical API call, signed by the key the token is bound to |
-| **form_post** | The callback accepts `POST` (form_post) only; there is no query-mode `GET` callback, so the code never appears in a URL |
-| **Refresh** | The refresh button exchanges the stored refresh token with a proof from the login's key, so the new access token stays bound to it |
-| **RP-Initiated Logout** | Logout button redirects to IdP's `end_session_endpoint` with the login's `id_token_hint` |
-| **Token Revocation** | Logout handler revokes the login's refresh token with `revoke_oauth_token()` before redirecting |
-| **Dual-mode** | Same code; env vars switch between mock and Keycloak |
+| **PAR** | `begin_oauth_login` pushes the parameters to the PAR endpoint when FAPI is on |
+| **DPoP** | The token request carries a proof; after login the page shows a proof for a sample API call, signed by the key the token is bound to |
+| **form_post** | The callback accepts `POST` only, so the code never appears in a URL |
+| **Refresh** | Exchanges the stored refresh token with a proof from the login's key; the new access token stays bound to it |
+| **RP-Initiated Logout** | Logout redirects to the IdP's `end_session_endpoint` with the login's `id_token_hint` |
+| **Token Revocation** | Logout revokes the login's refresh token with `revoke_oauth_token()` before redirecting |
+| **Two modes** | Environment variables switch between mock and Keycloak |
 
 ## Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/` | Home page with login link |
-| GET | `/auth/login` | Initiates FAPI login (PAR + redirect) |
+| GET | `/` | Home page with a login link |
+| GET | `/auth/login` | Starts the FAPI login (PAR and redirect) |
 | POST | `/auth/callback` | IdP callback (form_post mode only) |
 | GET | `/profile` | The signed-in user and the key the tokens are bound to |
 | POST | `/auth/refresh` | DPoP-bound refresh of the tokens |
-| POST | `/auth/logout` | RP-Initiated Logout + token revocation |
+| POST | `/auth/logout` | RP-Initiated Logout and token revocation |
 
 ## Customising the realm
 
@@ -151,6 +170,6 @@ podman compose -f keycloak/compose.yml down -v
 podman compose -f keycloak/compose.yml up -d
 ```
 
-The `-v` on `down` wipes the H2 volume so the import re-runs. Without `-v` the existing realm state wins and your JSON changes are ignored.
+`-v` wipes the H2 volume so the import runs again; without it the stored realm wins and JSON changes are ignored.
 
-Alternatively, use the admin console (`http://localhost:8080`, `admin`/`admin`) to tweak the realm interactively, then export from *Realm Settings > Action > Partial export* to update the JSON.
+Or change the realm in the admin console (`http://localhost:8080`, `admin` / `admin`) and export it from *Realm Settings > Action > Partial export*.

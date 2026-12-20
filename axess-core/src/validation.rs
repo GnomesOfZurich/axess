@@ -2,26 +2,17 @@
 //!
 //! Provides reusable checks for passwords, OTP codes, email/URL formats,
 //! tenant names, and locale identifiers.
-
-use regex::Regex;
-use std::sync::LazyLock;
-
-macro_rules! static_regex {
-    ($name:ident, $pattern:expr) => {
-        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).unwrap());
-    };
-}
-
-static_regex!(
-    EMAIL_RE,
-    r#"(?i)^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"#
-);
-static_regex!(LANG_RE, r#"^[a-z]{2}(-[A-Z]{2})?$"#);
-static_regex!(
-    URL_RE,
-    r#"^(https?://)([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+)(:[0-9]{1,5})?(/[^\s?#]*)?(\?[^\s#]*)?(\#[^\s]*)?$"#
-);
-static_regex!(NAME_RE, r#"^[\p{L}\p{M}\p{N} ._''\-]{2,128}$"#);
+//!
+//! The format checks ([`is_valid_email`], [`is_valid_language_code`],
+//! [`is_valid_url_format`], [`is_valid_name`]) are written by hand, without a
+//! regular expression engine. The crate's tests and a fuzz target hold
+//! each to a reference regular expression, and each answers as that
+//! expression does, with two exceptions: an email address is ASCII (the
+//! expression's Unicode case folding also takes the long s, `\u{17F}`, and
+//! the Kelvin sign, `\u{212A}`, for `s` and `k`), and a name character is
+//! judged by the Unicode tables of the Rust standard library and of
+//! `unicode-normalization`, so a letter a later Unicode release assigns is
+//! a letter.
 
 /// Validate a password against simple complexity rules.
 pub fn is_valid_password(
@@ -62,20 +53,54 @@ pub fn meets_password_rules(password: &str, rules: &crate::authn::factor::Passwo
     )
 }
 
-/// Basic regex validation of email addresses (not fully RFC 5322 compliant).
+/// Basic validation of email addresses (not fully RFC 5322 compliant): at
+/// most 254 bytes; a local part of ASCII letters and digits and
+/// ``.!#$%&'*+/=?^_`{|}~-``; one `@`; a domain of one or more labels, each 1
+/// to 63 ASCII letters, digits and hyphens that neither starts nor ends
+/// with a hyphen. Letters in either case.
 pub fn is_valid_email(email: &str) -> bool {
     if email.len() > 254 {
         return false;
     }
-    EMAIL_RE.is_match(email)
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && local.bytes().all(is_email_local_byte) && is_host_name(domain, 1)
+}
+
+/// A byte the local part of an address may hold: an ASCII letter or digit,
+/// or one of ``.!#$%&'*+/=?^_`{|}~-``.
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b".!#$%&'*+/=?^_`{|}~-".contains(&b)
+}
+
+/// Whether `host` is at least `min_labels` labels joined by `.`, each 1 to
+/// 63 ASCII letters, digits and hyphens with a letter or digit at both ends.
+fn is_host_name(host: &str, min_labels: usize) -> bool {
+    host.split('.').count() >= min_labels
+        && host.split('.').all(|label| {
+            let label = label.as_bytes();
+            (1..=63).contains(&label.len())
+                && label
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                && label.first().is_some_and(u8::is_ascii_alphanumeric)
+                && label.last().is_some_and(u8::is_ascii_alphanumeric)
+        })
 }
 
 /// ISO 639-1 (2 lowercase letters) or IETF BCP 47 (e.g., `"en-US"`) language code.
 pub fn is_valid_language_code(code: &str) -> bool {
-    if code.len() != 2 && code.len() != 5 {
-        return false;
+    match *code.as_bytes() {
+        [a, b] => a.is_ascii_lowercase() && b.is_ascii_lowercase(),
+        [a, b, b'-', c, d] => {
+            a.is_ascii_lowercase()
+                && b.is_ascii_lowercase()
+                && c.is_ascii_uppercase()
+                && d.is_ascii_uppercase()
+        }
+        _ => false,
     }
-    LANG_RE.is_match(code)
 }
 
 /// ISO 3166-1 alpha-2 or alpha-3 country code (e.g., `"US"`, `"CHE"`).
@@ -84,17 +109,78 @@ pub fn is_valid_country_code(code: &str) -> bool {
     (len == 2 || len == 3) && code.chars().all(|c| c.is_ascii_uppercase())
 }
 
-/// Validate URL format (http/https, domain required, max 2048 chars).
+/// Validate URL format (max 2048 bytes, surrounding whitespace included;
+/// the whitespace is then ignored):
+/// `http://` or `https://`, in lower case; a host name of at least two
+/// labels, each 1 to 63 ASCII letters, digits and hyphens that neither
+/// starts nor ends with a hyphen; an optional port of 1 to 5 digits; then
+/// nothing, or a path, query or fragment (starting `/`, `?` or `#`) with
+/// no whitespace in it.
 pub fn is_valid_url_format(url: &str) -> bool {
     if url.len() > 2048 {
         return false;
     }
-    URL_RE.is_match(url.trim())
+    let url = url.trim();
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+        .unwrap_or(rest.len());
+    let (host, rest) = rest.split_at(host_end);
+    if !is_host_name(host, 2) {
+        return false;
+    }
+    let rest = match rest.strip_prefix(':') {
+        Some(port_on) => {
+            let digits = port_on
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(port_on.len());
+            if !(1..=5).contains(&digits) {
+                return false;
+            }
+            &port_on[digits..]
+        }
+        None => rest,
+    };
+    (rest.is_empty() || rest.starts_with(['/', '?', '#'])) && !rest.contains(char::is_whitespace)
 }
 
-/// Validate entity names: Unicode letters, marks, numbers, spaces, punctuation (2-128 chars).
+/// Validate entity names: 2 to 128 characters, each a Unicode letter, mark
+/// or number (general categories L, M and N), a space, or one of `.`, `_`,
+/// `'` and `-`.
+///
+/// The categories are read from the Rust standard library
+/// (`char::is_alphabetic`, `char::is_numeric`) and from
+/// `unicode-normalization` (`is_combining_mark`, general category M), so a
+/// name spelled with combining marks, as a decomposed (NFD) accent is, is a
+/// name. The symbols Unicode counts as alphabetic, the circled and squared
+/// Latin letters, are not letters here.
 pub fn is_valid_name(name: &str) -> bool {
-    NAME_RE.is_match(name)
+    (2..=128).contains(&name.chars().take(129).count()) && name.chars().all(is_name_char)
+}
+
+/// A character a name may hold: see [`is_valid_name`].
+fn is_name_char(c: char) -> bool {
+    matches!(c, ' ' | '.' | '_' | '\'' | '-')
+        || c.is_numeric()
+        || unicode_normalization::char::is_combining_mark(c)
+        || (c.is_alphabetic() && !is_alphabetic_symbol(c))
+}
+
+/// The characters Unicode counts as alphabetic (`Other_Alphabetic`) that are
+/// symbols by general category (So): the circled, squared, negative circled
+/// and negative squared Latin letters.
+fn is_alphabetic_symbol(c: char) -> bool {
+    matches!(c,
+        '\u{24B6}'..='\u{24E9}'
+        | '\u{1F130}'..='\u{1F149}'
+        | '\u{1F150}'..='\u{1F169}'
+        | '\u{1F170}'..='\u{1F189}'
+    )
 }
 
 /// Validate a numeric OTP code string (all digits, exact expected length).

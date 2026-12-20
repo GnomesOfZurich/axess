@@ -2,13 +2,12 @@
 //!
 //! Login with GitHub via [`axess::social::SocialProvider`].
 //!
-//! This example demonstrates the **plain-OAuth-2.0** user-login flow
-//! for IdPs that do not support OIDC: GitHub user login, Twitter/X,
-//! Discord, Reddit, Spotify, Strava. Identity comes from a userinfo
-//! HTTPS GET, not from a signed ID token; see the
-//! [`axess::social`](https://docs.rs/axess/latest/axess/social/)
-//! module docs for the security delta vs OIDC and when to reach for
-//! this vs `OAuthProviderConfig::discover()`.
+//! The plain OAuth 2.0 login flow for IdPs without OIDC: GitHub user login,
+//! Twitter/X, Discord, Reddit, Spotify, Strava. Identity comes from a
+//! userinfo HTTPS GET, not from a signed ID token. The
+//! [`axess_factors::social`](https://docs.rs/axess-factors/latest/axess_factors/social/)
+//! module docs compare it with OIDC and say when to use
+//! `OAuthProviderConfig::discover()` instead.
 //!
 //! ## Running
 //!
@@ -42,6 +41,10 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 #[derive(Clone)]
 struct AppState {
     github: Arc<Provider>,
+    /// Whether the pre-auth cookies are `Secure`: yes unless
+    /// `AXESS_DEV_INSECURE_COOKIES=1` is set for plain HTTP in a debug
+    /// build. Read once, at start.
+    secure: bool,
 }
 
 #[tokio::main]
@@ -52,6 +55,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )))
         .with(tracing_subscriber::fmt::layer())
         .try_init()?;
+
+    // Every HTTP client axess builds runs on the process's rustls crypto
+    // provider and is refused while there is none: install aws-lc-rs at
+    // start, before the providers below build theirs, and stop if the
+    // process runs on another provider already.
+    axess::tls::install_default_provider()?;
 
     let client_id = std::env::var("GITHUB_CLIENT_ID").unwrap_or_else(|_| missing_creds());
     let client_secret = std::env::var("GITHUB_CLIENT_SECRET").unwrap_or_else(|_| missing_creds());
@@ -67,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState {
         github: Arc::new(github),
+        secure: axess_example_dev_env::secure_cookies(),
     };
 
     let app = Router::new()
@@ -94,12 +104,6 @@ async fn home() -> Html<&'static str> {
 <p><a href="/auth/login/github">Login with GitHub →</a></p>
 </body></html>"#,
     )
-}
-
-/// Whether the pre-auth cookies are `Secure`: yes unless
-/// `AXESS_DEV_INSECURE_COOKIES=1` is set for plain HTTP in development.
-fn secure_cookies() -> bool {
-    std::env::var("AXESS_DEV_INSECURE_COOKIES").map_or(true, |v| v != "1")
 }
 
 /// The name of a pre-auth cookie. Under `Secure` it carries the `__Host-`
@@ -134,15 +138,15 @@ async fn login(State(state): State<AppState>, cookies: Cookies) -> impl IntoResp
     let auth = state.github.build_auth_url();
 
     // Store CSRF state + PKCE verifier in short-lived cookies. A real
-    // app would use the SessionLayer's pre-auth session instead; cookies
+    // app would use axess's pre-auth session instead; cookies
     // keep this example focused on the social flow.
     //
     // `Lax` still sends them on the top-level GET the provider redirects
     // back with, and withholds them from cross-site sub-requests. They are
     // `Secure` and `__Host-` prefixed unless `AXESS_DEV_INSECURE_COOKIES=1`
-    // is set for plain HTTP; `Path=/` and no `Domain` are what the prefix
-    // requires.
-    let secure = secure_cookies();
+    // is set for plain HTTP in a debug build; `Path=/` and no `Domain` are
+    // what the prefix requires.
+    let secure = state.secure;
     cookies.add(pre_auth_cookie_for("oauth_state", auth.state, secure));
     cookies.add(pre_auth_cookie_for(
         "oauth_pkce",
@@ -167,7 +171,7 @@ async fn callback(
     // Verify CSRF state matches what we issued at /auth/login/github. Only
     // the prefixed name is read under `Secure`: a planted bare `oauth_state`
     // cookie is not the one this app set and does not count.
-    let secure = secure_cookies();
+    let secure = state.secure;
     let stored_state = cookies
         .get(&pre_auth_cookie("oauth_state", secure))
         .map(|c| c.value().to_string())

@@ -1,0 +1,31 @@
+# zizmor's policy for the Hardening workflow's zizmor job. Every action is
+# pinned to a full commit SHA, the policy scripts/check-workflow-pins.sh also
+# holds, GitHub's own actions included: zizmor's default would let those
+# stand on a tag.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin
+  # The self-repository audit asks for local actions written as
+  # `$/.github/actions/<name>`, and the actionlint scripts/install-actionlint.sh
+  # pins refuses that form as an action without a ref, so no workflow can
+  # satisfy both. The audit is off until the pinned actionlint reads the
+  # form; scripts/check-self-repository-waiver.sh fails from then on, and
+  # the audit comes back with every local action moved to `$/`.
+  self-repository:
+    disable: true
+  # The cache-poisoning audit reads a workflow pushed on a release branch or
+  # a tag as one that publishes. Only release.yml publishes, from a tag, and
+  # none of its jobs restores a cache. ci.yml, mutants.yml and hardening.yml
+  # restore caches and run on those refs, but name no secret beyond a
+  # GITHUB_TOKEN that reads, and run no publish or release step, so a
+  # poisoned cache there has no release to reach. The waiver stands only
+  # while that holds: scripts/check-cache-poisoning-waiver.sh refuses a
+  # secret, a token that writes or a publish step in these three, a cache in
+  # any job of release.yml, and a waiver for any other workflow.
+  cache-poisoning:
+    ignore:
+      - ci.yml
+      - mutants.yml
+      - hardening.yml

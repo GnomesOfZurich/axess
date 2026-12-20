@@ -36,7 +36,7 @@ pub struct EventQueryFilter {
     /// a tenant's own audit screen; set it for an operator view. Federated
     /// rows carry the tenant whenever the ceremony or scope named one
     /// (`begin_oauth_login_with_tenant_provider`, `oauth_in_tenant`, `oauth_for_session`
-    /// on an authenticated session).
+    /// and `oauth_global_for_session` on an authenticated session).
     pub include_unscoped: bool,
     /// Maximum number of rows to return (newest-first). 0 means
     /// "backend default"; implementations should pick a safe cap

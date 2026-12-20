@@ -61,6 +61,21 @@ impl Provisioning {
     }
 }
 
+/// Whether a tenant creates a user only for an e-mail address the provider
+/// verified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmailVerification {
+    /// Create a user only when the provider vouches for the address
+    /// (`email_verified` is `true` in the ID token). The default: an
+    /// unverified address can be any address the person typed, another
+    /// user's included, so it must not create or match an account.
+    #[default]
+    Required,
+    /// Create a user whatever the provider says about the address, for a
+    /// tenant that keeps no address and matches no account on one.
+    NotRequired,
+}
+
 /// What one tenant allows when an unknown identity arrives.
 #[derive(Clone, Debug)]
 pub struct TenantPolicy {
@@ -69,10 +84,10 @@ pub struct TenantPolicy {
     pub tenant: TenantId,
     /// Whether to create users on first login.
     pub provisioning: Provisioning,
-    /// Refuse to create a user whose provider did not say the address is
-    /// verified. The address is not stored by this example; the switch is
+    /// Whether a user is created only for an address the provider says it
+    /// verified. The address is not stored by this example; the setting is
     /// here to show where a policy that does store it would stop.
-    pub require_verified_email: bool,
+    pub email_verification: EmailVerification,
 }
 
 /// Why claims could not be turned into a local user.
@@ -203,7 +218,9 @@ where
         if self.policy.provisioning == Provisioning::LinkedOnly {
             return Err(ResolveError::NotProvisioned);
         }
-        if self.policy.require_verified_email && claims.email_verified != Some(true) {
+        if self.policy.email_verification == EmailVerification::Required
+            && claims.email_verified != Some(true)
+        {
             return Err(ResolveError::UnverifiedEmail);
         }
 

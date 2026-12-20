@@ -211,9 +211,8 @@ def port_open(port):
 
 def make_key(outdir):
     """A fresh P-256 key for private_key_jwt, signing ES256, the algorithm
-    examples/oauth defaults to and builds without the client-assertion-rsa
-    feature: returns the PEM path and the public JWK the suite verifies
-    assertions against."""
+    examples/oauth defaults to: returns the PEM path and the public JWK the
+    suite verifies assertions against."""
     path = os.path.join(outdir, "private-key-jwt.pem")
     subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt",
                     "ec_paramgen_curve:P-256", "-out", path], check=True, capture_output=True)
@@ -370,10 +369,24 @@ def export_plan(suite, plan_id, path):
         return False
 
 
+def toolchain_of(root):
+    """The compiler a run built with: `rustc --version` and `cargo --version`
+    in the tree, where rustup selects what cargo builds with. The tree names
+    the stable channel, which moves, so the results name the release."""
+    def version(program):
+        try:
+            found = subprocess.run([program, "--version"], cwd=root, capture_output=True, text=True,
+                                   check=True).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            found = ""
+        return found or "a %s that reports no version" % program
+    return "%s and %s" % (version("rustc"), version("cargo"))
+
+
 def tree_of(root):
     """The tree a run is made against, as the results name it: the axess
-    version of the workspace manifest and the commit, and whether the tree
-    held changes not committed."""
+    version of the workspace manifest and the commit, whether the tree held
+    changes not committed, and the compiler it was built with."""
     with open(os.path.join(root, "Cargo.toml")) as f:
         manifest = f.read()
     found = re.search(r'^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"', manifest, re.M | re.S)
@@ -384,7 +397,8 @@ def tree_of(root):
                               check=True).stdout.strip()
     commit = git("rev-parse", "--short=12", "HEAD")
     dirty = git("status", "--porcelain", "--untracked-files=no")
-    return "axess %s at commit %s%s" % (version, commit, ", with changes not committed" if dirty else "")
+    return "axess %s at commit %s%s, built with %s" % (version, commit, ", with changes not committed" if dirty else "",
+                                                      toolchain_of(root))
 
 
 def provenance(run):

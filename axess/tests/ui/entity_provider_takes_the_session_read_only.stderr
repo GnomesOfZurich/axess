@@ -1,0 +1,69 @@
+error[E0053]: method `entities_for` has an incompatible type for trait
+  --> tests/ui/entity_provider_takes_the_session_read_only.rs:18:18
+   |
+18 |         session: &'a AuthSession,
+   |                  ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
+   |
+   = note: expected signature `fn(&'a WritesForItsEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send>>`
+help: change the parameter type to match the trait
+   |
+18 -         session: &'a AuthSession,
+18 +         session: &'a axess::ReadOnlySession,
+   |
+
+error[E0053]: method `entities_for` has an incompatible type for trait
+  --> tests/ui/entity_provider_takes_the_session_read_only.rs:35:12
+   |
+35 |         _: &'a AuthSession,
+   |            ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
+   |
+   = note: expected signature `fn(&'a WritesForItsDiscriminator, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsDiscriminator, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send>>`
+help: change the parameter type to match the trait
+   |
+35 -         _: &'a AuthSession,
+35 +         _: &'a axess::ReadOnlySession,
+   |
+
+error[E0053]: method `cache_discriminator` has an incompatible type for trait
+  --> tests/ui/entity_provider_takes_the_session_read_only.rs:45:18
+   |
+45 |         session: &'a AuthSession,
+   |                  ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
+   |
+   = note: expected signature `fn(&'a WritesForItsDiscriminator, &'a ReadOnlySession) -> Pin<Box<(dyn Future<Output = Option<std::string::String>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsDiscriminator, &AuthSession) -> Pin<Box<dyn Future<Output = Option<std::string::String>> + Send>>`
+help: change the parameter type to match the trait
+   |
+45 -         session: &'a AuthSession,
+45 +         session: &'a axess::ReadOnlySession,
+   |
+
+error[E0053]: method `entities_for` has an incompatible type for trait
+  --> tests/ui/entity_provider_takes_the_session_read_only.rs:59:12
+   |
+59 |         _: &'a AuthSession,
+   |            ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
+   |
+   = note: expected signature `fn(&'a WritesForItsSharedEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsSharedEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send>>`
+help: change the parameter type to match the trait
+   |
+59 -         _: &'a AuthSession,
+59 +         _: &'a axess::ReadOnlySession,
+   |
+
+error[E0053]: method `shared_entities_for` has an incompatible type for trait
+  --> tests/ui/entity_provider_takes_the_session_read_only.rs:69:18
+   |
+69 |         session: &'a AuthSession,
+   |                  ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
+   |
+   = note: expected signature `fn(&'a WritesForItsSharedEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<Arc<cedar_policy::Entities>, AuthzError>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsSharedEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<Arc<cedar_policy::Entities>, AuthzError>> + Send>>`
+help: change the parameter type to match the trait
+   |
+69 -         session: &'a AuthSession,
+69 +         session: &'a axess::ReadOnlySession,
+   |

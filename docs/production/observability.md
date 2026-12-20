@@ -1,26 +1,15 @@
 # Observability and metrics
 
-This page is the contract for what axess reports to an operator: which
-signals are metrics, which are events, how the metric traits are cut, how
-they are named and labelled, and how one exporter is wired to all of them.
-The metrics are cut into one narrow trait per concern. The operations
-runbook lists alerts and the rate-limiting page lists two counters; both
-link here for the contract.
+What axess reports to an operator: which signals are metrics and which
+are events, the metric traits, their names and labels, and how to wire one
+exporter to all of them.
 
-## Why one trait per concern
-
-One trait for every counter grows a method for every subsystem that wants
-one. A new capability then has two bad choices: extend the trait, so that
-one more name sits in a surface every exporter has to read, or log a line
-and leave the operator to grep. An operator cannot alert on a log line
-without building a second pipeline, so a CSRF refusal, a duplicate provider
-registration, a signing-key fallback, a `sid` map eviction and a
-fingerprint fallback each have a counter beside their `tracing` line.
-
-The cut is structural. A counter belongs to a concern, each concern is its
-own trait with default no-op methods, and an adopter implements the concerns
-it exports. A method added to one concern cannot break, or even be seen by,
-an implementor of another.
+Metrics are split into one trait per concern. Each trait has default no-op
+methods, and an exporter implements only the concerns it exports. A method
+added to one concern does not affect an implementor of another. A signal an
+operator would alert on (a CSRF refusal, a duplicate provider registration,
+a signing-key fallback, a `sid` map eviction, a fingerprint fallback) has a
+counter beside its `tracing` line.
 
 ## Where each signal fires
 
@@ -45,8 +34,8 @@ site is named by the function that reports.
 | `session_row_refused` | `SessionMetrics` | `session/layer/lifecycle/load.rs` (`load_stored_session`) |
 | `session_invalidated` | `SessionMetrics` | `service/account.rs` (`evict_sessions`), `service/login.rs` (`logout`) |
 | `session_binding_mismatch` | `SessionMetrics` | `session/layer/lifecycle.rs` (`check_binding`) |
-| `rate_limit_allowed` | `RequestGuardMetrics` | `middleware/ratelimit.rs` (`RateLimitService`'s `call`) |
-| `rate_limit_rejected` | `RequestGuardMetrics` | `middleware/ratelimit.rs` (`RateLimitService`'s `call`) |
+| `rate_limit_allowed` | `RequestGuardMetrics` | `middleware/ratelimit/limiter.rs` (the limiter's draw) |
+| `rate_limit_rejected` | `RequestGuardMetrics` | `middleware/ratelimit/limiter.rs` (the limiter's draw) |
 | `authz_cache_hit`, `_miss`, `_eviction`, `_invalidation` and the four batched forms | `AuthzCacheMetrics` | `authz/cache/entity_cache.rs` (`flush_metrics`) |
 | `authz_policy_reloaded`, `authz_policy_reload_refused` | `AuthzCacheMetrics` | `authz/reload.rs` (`reload_from`) |
 | `provider_reloaded(ProviderCategory)`, `provider_removed(ProviderCategory)`, `provider_reload_refused(ProviderCategory)` | `ProviderRegistryMetrics` | `authn/service/provider_reload/install.rs` (`settle`) |
@@ -62,7 +51,7 @@ site is named by the function that reports.
 | `csrf: Origin/Referer validation failed` (field `route`: the matched route template, `-` when none matched) | `middleware/csrf/presented.rs` (`validate_state_changing`) | CSRF refusal, origin | `csrf_rejected(OriginMismatch)` |
 | `csrf: request rejected during token extraction` | `middleware/csrf/presented.rs` (`validate_state_changing`) | CSRF refusal, unreadable | `csrf_rejected(TokenUnreadable)` |
 | `csrf: token validation failed` (field `route`: the matched route template, `-` when none matched) | `middleware/csrf/presented.rs` (`validate_state_changing`) | CSRF refusal, bad token | `csrf_rejected(TokenInvalid)` |
-| `csrf: WebSocket upgrade refused` (field `route`: the matched route template, `-` when none matched) | `middleware/csrf.rs` (`CsrfService`'s `call`) | CSRF refusal, upgrade | `csrf_rejected(WebSocketOrigin)` |
+| `csrf: WebSocket upgrade refused` (field `route`: the matched route template, `-` when none matched) | `middleware/csrf.rs` (the CSRF step's `call`) | CSRF refusal, upgrade | `csrf_rejected(WebSocketOrigin)` |
 | `session: WebSocket upgrade refused` (field `route`: the matched route template, `-` when none matched) | `session/layer/service.rs` (`websocket_admitted`) | the same refusal, made by the session layer | `csrf_rejected(WebSocketOrigin)` |
 | `oauth: replacing existing provider registration` | `federation/oauth.rs` (`OAuthRegistrySlot::add`) | duplicate registration | `provider_duplicate_registration`, counted when the service is built (`report_duplicate_providers`) |
 | `session decryption failed with current key; trying previous key` | `session/crypto.rs` (`decrypt_with_aad_reporting`) | rotation fallback | `encryption_key_fallback` |
@@ -72,10 +61,10 @@ site is named by the function that reports.
 | `sid_map capacity reached; dropped oldest mapping` | `service/oauth_service/login/complete.rs` (`evict_for_capacity`) | capacity eviction | `sid_map_evicted(count)` |
 | `a stored session below the current schema version was not served` (`warn`; fields `session`, `version`, `current`) | `session/layer/lifecycle/load.rs` (`load_stored_session`) | a stored row below `SESSION_DATA_VERSION`, refused | `session_row_refused`; alert on any count above zero after the upgrade window: something beside the library writes rows to the session store |
 
-These lines stay events only, because an operator has nothing in them to count: the TTL prune of the `sid` map (routine housekeeping), the stale
-re-seal failures of the stores (the store error already surfaces as a
-request error), and the configuration warnings at build time such as
-`CsrfConfig::secure(false)`.
+These stay events only, with no counter: the TTL prune of the `sid` map
+(routine housekeeping), the stale re-seal failures of the stores (the
+store error already surfaces as a request error), and build-time
+configuration warnings such as `CsrfConfig::secure(false)`.
 
 ### Implementors in the tree
 
@@ -88,29 +77,27 @@ request error), and the configuration warnings at build time such as
 | `BatchMetrics`, `PerEvent` | `axess-core/src/authz/cache/entity_cache/tests.rs` | test recorders |
 | `CountingMetrics` | `axess-core/src/session/layer/lifecycle/helper_tests.rs` | test recorder |
 
-An adopter that never calls `with_metrics` runs with the default sink,
-`MetricSinks::noop()`, and nothing is counted. Counting starts when it
-passes sinks of its own (see [Wiring one exporter](#wiring-one-exporter)).
+Without a `with_metrics` call a component uses `MetricSinks::noop()` and
+counts nothing (see [Wiring one exporter](#wiring-one-exporter)).
 
 ## The traits
 
 | Trait | Concern | Fed by |
 |-------|---------|--------|
 | `AuthFlowMetrics` | logins and lockouts | `AuthnService` |
-| `FactorMetrics` | factor verification, throttle, lockout counter store, recovery-code pepper | `AuthnService` |
-| `SessionMetrics` | session lifecycle, binding, the `sid` map | `AuthnService`, `SessionLayer` |
-| `RotationMetrics` | use of a previous key during a rotation window; SVID and bundle rotation from a SPIRE agent | `SessionCrypto`, `SessionLayer`, `SpireClient` |
+| `FactorMetrics` | factor verification, throttle, lockout counter store, recovery-code pepper, stored password hashes the deployment does not verify | `AuthnService` |
+| `SessionMetrics` | session lifecycle, binding, the `sid` map, the device cascade of a refresh-token compromise | `AuthnService`, `Sessions` |
+| `RotationMetrics` | use of a previous key during a rotation window; SVID and bundle rotation from a SPIRE agent | `SessionCrypto`, `Sessions`, `SpireClient` |
 | `ProviderRegistryMetrics` | duplicate provider registrations; provider reloads, removals and refusals | `AuthnService` |
-| `RequestGuardMetrics` | rate limiting and CSRF | `RateLimitLayer`, `CsrfLayer` |
+| `RequestGuardMetrics` | rate limiting and CSRF | `RateLimitConfig`, `CsrfConfig` |
 | `AuthzCacheMetrics` | entity-cache hits, misses, evictions; policy reloads and refusals | `EntityCache::flush_metrics`, `AuthzStore::reload_policies` |
 | `AuditMetrics` | audit store outage, audit shedding | `AuthnService` |
-| `DeviceKeyMetrics` | device-key offers, registrations and proofs; request proofs; requests of a bound session that arrived without a proof and ran as a guest; unbound sessions `Require` ended | `DeviceKeyService` (`with_metrics`), and the `SessionLayer` it is given to |
+| `DeviceKeyMetrics` | device-key offers, registrations and proofs; request proofs; requests of a bound session that arrived without a proof and ran as a guest; unbound sessions `Require` ended | `DeviceKeyService` (`with_metrics`), and the `Sessions` it is given to |
 
-Every method has a default empty body, and `NoopMetrics` implements every
-trait. A type implements the traits of the concerns it exports and nothing
-else; it still compiles when a later release adds a method to a concern.
+Every method has a default empty body, so an implementor still compiles
+when a later release adds a method. `NoopMetrics` implements every trait.
 
-These methods, with what to alert on:
+What to alert on:
 
 | Method | Trait | Alert on |
 |--------|-------|----------|
@@ -120,6 +107,9 @@ These methods, with what to alert on:
 | `fingerprint_key_fallback` | `RotationMetrics` | same, for the fingerprint signing key |
 | `session_fingerprint_backfilled` | `SessionMetrics` | a rate that does not fall after binding was turned on |
 | `sid_map_evicted(count)` | `SessionMetrics` | any steady count: the `sid` map capacity is too small |
+| `sid_map_count_failed` | `SessionMetrics` | a steady count: the `sid` store cannot count its mappings, so logins skip the capacity check and the map is not held to its capacity |
+| `device_cascade_shortfall(left_live)` | `SessionMetrics` | any count: a refresh-token compromise cascade left devices, or their refresh tokens, live |
+| `password_hash_unusable` | `FactorMetrics` | any count: an account's stored password hash is not one the deployment verifies (another algorithm or version, unparseable, or an Argon2id version 19 cost not named), so the user cannot sign in with that password until the password is reset or, for an Argon2id version 19 hash, its cost is named |
 | `session_row_refused` | `SessionMetrics` | any count above zero after the upgrade window: sessions of the earlier release are signed out once at the upgrade, so a row below the current schema version after that was written by something beside the library |
 | `back_channel_logout_unmatched` | `SessionMetrics` | a steady rate: logout tokens reach an instance that cannot find the session (instances that do not share a `sid` store), or arrive for sessions that already ended |
 | `provider_reloaded(category)` | `ProviderRegistryMetrics` | a reload nobody ordered; compare the count across instances after one |
@@ -134,30 +124,24 @@ These methods, with what to alert on:
 | `workload_credential_withdrawal_deferred(kind)` | `RotationMetrics` | any count: the SPIRE agent refused the workload and a source serves what it held under the withdrawal grace |
 | `workload_bundle_skipped(kind)` | `RotationMetrics` | any count: a federated trust domain's bundle did not read and its peers cannot be verified |
 
-The two reload counters live on `AuthzCacheMetrics` and not on a trait of
-their own: the trait already covers the authorization concern (it is fed by the
-same `AuthzStore` that owns the cache the reload invalidates), an exporter
-that wants reload counts wants the cache counts beside them, and a tenth
-trait would add one `with_*` slot for two methods. `AuthzStore::with_metrics`
-takes a `MetricSinks` like every other component and reads only that sink.
+The policy reload counters sit on `AuthzCacheMetrics`, because the
+`AuthzStore` that reloads also owns the cache the reload invalidates.
+`AuthzStore::with_metrics` takes a `MetricSinks` and reads only that sink.
 
-The five workload counters live on `RotationMetrics` for the
-reason above: they are the rotation of a credential, an exporter that watches
-one rotation wants the other beside it, and a tenth trait would add a slot for
-five methods. `SpireClientBuilder::with_metrics` takes a `MetricSinks` and
-reads only that sink; the SPIFFE ID, the expiry and the error are in the
+The workload counters sit on `RotationMetrics`.
+`SpireClientBuilder::with_metrics` takes a `MetricSinks` and reads only
+that sink. The SPIFFE ID, the expiry and the error are in the
 `axess::workload::spire` event and in the `WorkloadApiEvent` a
 `WorkloadApiListener` receives.
 
-`WorkloadCredentialKind` is a closed enum (`X509Svid`, `JwtSvid`,
-`X509Bundles`, `JwtBundles`) with `as_str()`, the one label those counters
-may carry.
+Each label is a closed enum with `as_str()`, which returns the snake_case
+label value:
 
-`ProviderCategory` is a closed enum (`OAuth`, `Fido2`, `Ldap`) with `as_str()`, the one label the provider counters may carry.
-
-`CsrfRefusal` is a closed enum (`NoSession`, `OriginMismatch`,
-`WebSocketOrigin`, `TokenUnreadable`, `TokenInvalid`) with `as_str()`
-returning the snake_case label value.
+| Enum | Variants | Carried by |
+|------|----------|------------|
+| `WorkloadCredentialKind` | `X509Svid`, `JwtSvid`, `X509Bundles`, `JwtBundles` | the workload counters |
+| `ProviderCategory` | `OAuth`, `Fido2`, `Ldap` | the provider counters |
+| `CsrfRefusal` | `NoSession`, `OriginMismatch`, `WebSocketOrigin`, `TokenUnreadable`, `TokenInvalid` | `csrf_rejected` |
 
 ## Metric or event
 
@@ -178,7 +162,7 @@ The rule:
    names do not go on a counter; they go on the event, where they can be
    redacted, sampled and retained under the audit rules.
 3. The audit trail is not a metric source. It is complete and durable; a
-   counter is lossy and cheap. Both exist for a login failure on purpose.
+   counter is lossy and cheap. A login failure has both.
 4. A signal that is configuration, not behaviour (`CsrfConfig::secure(false)`),
    is a build-time event and has no metric.
 
@@ -207,16 +191,15 @@ bounded set the library defines:
   factor kind (`FactorKind::as_str()`, a closed set) where a method gains it;
 - not allowed on a counter: user id, session id, IP address, provider name,
   path, and **tenant** unless the deployment's tenant count is small and
-  known. An unbounded tenant label is a cardinality bomb that grows with
-  sign-ups, and a hostile caller who can mint tenants controls the size of
-  your time-series database. Where tenant breakdown is wanted, emit it from
-  the audit pipeline, which is built for unbounded keys;
+  known. An unbounded tenant label grows with sign-ups, and a caller who
+  can create tenants controls the size of the time-series database. For a
+  breakdown by tenant, use the audit pipeline, which is built for
+  unbounded keys;
 - a per-method argument is added only when its type is a closed enum.
 
-The traits take `&self` and no context, so an exporter that wants a label
-the method does not carry reads it from the surrounding span. That is a
-choice the exporter makes knowingly; the library never supplies an
-unbounded one.
+The methods take `&self` and no context. An exporter that wants a label
+the method does not carry can read it from the surrounding span; the
+library never supplies an unbounded label.
 
 ## Wiring one exporter
 
@@ -230,10 +213,10 @@ let sinks = MetricSinks::all(exporter);
 let authn = AuthnService::builder(identity, factors)
     .with_metrics(sinks.clone())
     .build();
-let sessions = SessionLayer::new(store, key, registry, authn.session_end_audit())
+let sessions = authn.sessions(store, signing_key)?
     .with_metrics(sinks.clone());
-let limits = RateLimitLayer::new(limiter).with_metrics(sinks.clone());
-let csrf = CsrfLayer::new(config).with_metrics(sinks.clone());
+let limits = RateLimiter::by_client_address(limit_config.with_metrics(sinks.clone()));
+let csrf = CsrfConfig::new(csrf_key).with_metrics(sinks.clone());
 let crypto = SessionCrypto::new(key).with_metrics(sinks.rotation());
 ```
 
@@ -266,9 +249,9 @@ service also counts what the session layer does with key-bound sessions.
 
 ## Failure modes
 
-- A sink that panics: the call is on the request path, so an exporter must
-  not panic or block. The traits are synchronous on purpose: an exporter
-  that must do I/O queues the increment.
+- The call is on the request path, so an exporter must not panic or
+  block. The traits are synchronous: an exporter that does I/O queues the
+  increment.
 - A concern wired to nothing: the no-op sink. There is no state in which a
   component lacks a sink, so no call site checks for one.
 - Duplicate registrations are reported when the service is built, once per

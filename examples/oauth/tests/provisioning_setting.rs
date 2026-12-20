@@ -49,12 +49,38 @@ fn an_unreadable_value_is_refused_and_an_unset_one_is_not() {
 }
 
 /// An unset `OAUTH_ID_TOKEN_ALGS` pins the registered default instead of
-/// accepting every algorithm the provider advertises.
+/// accepting every algorithm the provider advertises, and a name that is not
+/// an asymmetric signature algorithm the provider verifies stops the start
+/// instead of being dropped.
 #[test]
-fn id_token_algorithms_default_to_rs256() {
-    use axess_example_oauth::app::id_token_algs_from_setting as algs;
-    assert_eq!(algs(None), ["RS256"]);
-    assert_eq!(algs(Some("")), ["RS256"]);
-    assert_eq!(algs(Some(" , ")), ["RS256"]);
-    assert_eq!(algs(Some("ES256, PS256")), ["ES256", "PS256"]);
+fn the_id_token_policy_defaults_to_rs256_and_refuses_a_name_it_cannot_verify() {
+    use axess::federation::oauth::JwsPolicy;
+    use axess_example_oauth::app::id_token_policy_from_setting as policy;
+    use jsonwebtoken::Algorithm;
+    let rs256 = JwsPolicy::new([Algorithm::RS256]).expect("asymmetric");
+    assert_eq!(policy(None), Ok(rs256));
+    assert_eq!(policy(Some("")), Ok(rs256));
+    assert_eq!(policy(Some(" , ")), Ok(rs256));
+    assert_eq!(
+        policy(Some("ES256, PS256")),
+        Ok(JwsPolicy::new([Algorithm::ES256, Algorithm::PS256]).expect("asymmetric"))
+    );
+    for refused in ["HS256", "none", "ES521", "RS256,HS256"] {
+        let err = policy(Some(refused)).expect_err(refused);
+        assert!(err.contains("OAUTH_ID_TOKEN_ALGS"), "{err}");
+    }
+}
+
+/// `ES512` and `ES256K` are registered JOSE algorithms the provider cannot
+/// verify: the refusal says so instead of denying that they exist.
+#[test]
+fn a_registered_algorithm_the_provider_cannot_verify_is_named_as_such() {
+    use axess_example_oauth::app::id_token_policy_from_setting as policy;
+    for unverifiable in ["ES512", "ES256K"] {
+        let err = policy(Some(unverifiable)).expect_err(unverifiable);
+        assert!(
+            err.contains("not an asymmetric signature algorithm the provider verifies"),
+            "{err}"
+        );
+    }
 }

@@ -1,10 +1,11 @@
 //! Pools for the live-server tests of the Postgres and MySQL stores.
 //!
-//! Each call hands back a pool on a schema (Postgres) or database (MySQL)
-//! that nothing else uses, so tests that run in parallel, and runs that
-//! repeat against the same server, never see each other's rows. The tests
-//! that use these are `#[ignore]`d; when they are run on purpose a missing
-//! URL or an unreachable server is a failure, never a skip.
+//! Each call hands back a pool on a schema (PostgreSQL), a database and a
+//! schema in it (CockroachDB) or a database (MySQL) that nothing else uses,
+//! so tests that run in parallel, and runs that repeat against the same
+//! server, never see each other's rows. The tests that use these are
+//! `#[ignore]`d; when they are run on purpose a missing URL or an
+//! unreachable server is a failure, never a skip.
 //!
 //! A name carries the time it was made, read from the server's own clock,
 //! and an earlier run's leftovers are those the server's clock says are
@@ -68,8 +69,8 @@ fn is_stale(name: &str, now: u128) -> bool {
         .is_ok_and(|made| now.saturating_sub(made) > STALE_AFTER_NANOS)
 }
 
-/// Drop what an earlier run left behind: list the `axt%` schemas (Postgres)
-/// or databases (MySQL) with `list_sql`, and drop every one [`is_stale`]
+/// Drop what an earlier run left behind: list the `axt%` schemas (PostgreSQL)
+/// or databases (CockroachDB, MySQL) with `list_sql`, and drop every one [`is_stale`]
 /// accepts at `now` with the statement `drop_sql` builds for it. Once per
 /// process for each server (`swept`), through [`sweep_stale_once`].
 #[cfg(any(feature = "postgres", feature = "mysql"))]
@@ -148,7 +149,25 @@ fn url_from(var: &str) -> String {
 /// A Postgres pool whose connections all use a fresh, empty schema.
 #[cfg(feature = "postgres")]
 pub(crate) async fn postgres_pool(max_connections: u32) -> sqlx::PgPool {
-    use sqlx::postgres::PgPoolOptions;
+    postgres_pool_on(max_connections, None).await
+}
+
+/// A Postgres pool as [`postgres_pool`] makes it, whose connections each
+/// run `session` once they are set to their schema, as a role's or a
+/// database's settings would apply on the server (`SET
+/// default_transaction_isolation TO 'serializable'`, say).
+#[cfg(feature = "postgres")]
+pub(crate) async fn postgres_pool_with_session(
+    max_connections: u32,
+    session: &'static str,
+) -> sqlx::PgPool {
+    postgres_pool_on(max_connections, Some(session)).await
+}
+
+#[cfg(feature = "postgres")]
+async fn postgres_pool_on(max_connections: u32, session: Option<&'static str>) -> sqlx::PgPool {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::str::FromStr;
 
     let url = url_from("POSTGRES_URL");
     let admin = PgPoolOptions::new()
@@ -162,19 +181,48 @@ pub(crate) async fn postgres_pool(max_connections: u32) -> sqlx::PgPool {
     )
     .await;
     let schema = unique_name(now);
+    let mut options = PgConnectOptions::from_str(&url).expect("POSTGRES_URL parses");
     static SWEPT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-    sweep_stale(
-        &SWEPT,
-        &admin,
-        "SELECT schema_name::text FROM information_schema.schemata WHERE schema_name LIKE 'axt%'",
-        |stale| format!("DROP SCHEMA IF EXISTS {stale} CASCADE"),
-        now,
-    )
-    .await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create the test schema");
+    if is_cockroach(&admin).await {
+        // A database of its own as well. A CREATE SCHEMA or DROP SCHEMA
+        // changes the descriptor of the database it is in, and CockroachDB
+        // refuses (40001) a transaction whose timestamp has moved past a
+        // change to a descriptor it used. Tests that share a database have
+        // their transactions refused that way by each other's schemas, and a
+        // create that waits on its lock behind the other creators can be
+        // refused at every one of its runs.
+        sweep_stale(
+            &SWEPT,
+            &admin,
+            "SELECT datname::text FROM pg_database WHERE datname LIKE 'axt%'",
+            |stale| format!("DROP DATABASE IF EXISTS {stale} CASCADE"),
+            now,
+        )
+        .await;
+        for create in [
+            format!("CREATE DATABASE {schema}"),
+            format!("CREATE SCHEMA {schema}.{schema}"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(create))
+                .execute(&admin)
+                .await
+                .expect("create the test database and its schema");
+        }
+        options = options.database(&schema);
+    } else {
+        sweep_stale(
+            &SWEPT,
+            &admin,
+            "SELECT schema_name::text FROM information_schema.schemata WHERE schema_name LIKE 'axt%'",
+            |stale| format!("DROP SCHEMA IF EXISTS {stale} CASCADE"),
+            now,
+        )
+        .await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .expect("create the test schema");
+    }
     admin.close().await;
 
     PgPoolOptions::new()
@@ -185,12 +233,181 @@ pub(crate) async fn postgres_pool(max_connections: u32) -> sqlx::PgPool {
                 sqlx::query(sqlx::AssertSqlSafe(set))
                     .execute(&mut *conn)
                     .await?;
+                if let Some(session) = session {
+                    sqlx::query(session).execute(&mut *conn).await?;
+                }
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect_with(options)
         .await
         .expect("connect to the test schema")
+}
+
+/// Whether the server `pool` reaches is CockroachDB rather than PostgreSQL.
+#[cfg(feature = "postgres")]
+pub(crate) async fn is_cockroach(pool: &sqlx::PgPool) -> bool {
+    let version: String = sqlx::query_scalar("SELECT version()")
+        .fetch_one(pool)
+        .await
+        .expect("read the server's version");
+    version.contains("CockroachDB")
+}
+
+/// The isolation levels a PostgreSQL server, role or database may default
+/// to, each with the statement that makes it a connection's default
+/// (`default_transaction_isolation`), as `ALTER ROLE ... SET` or `ALTER
+/// DATABASE ... SET` does for every connection of the role or database.
+/// CockroachDB takes all three, and runs a level a cluster setting has
+/// switched off as SERIALIZABLE.
+#[cfg(feature = "postgres")]
+pub(crate) const POSTGRES_DEFAULT_ISOLATIONS: [(&str, &str); 3] = [
+    (
+        "read committed",
+        "SET default_transaction_isolation TO 'read committed'",
+    ),
+    (
+        "repeatable read",
+        "SET default_transaction_isolation TO 'repeatable read'",
+    ),
+    (
+        "serializable",
+        "SET default_transaction_isolation TO 'serializable'",
+    ),
+];
+
+/// Run `test` once under each default of [`POSTGRES_DEFAULT_ISOLATIONS`],
+/// given the level's name and the statement that sets it. Every level runs
+/// to its end, also after an earlier one has failed, and the call then fails
+/// once, naming each level that failed and its panic. A loop that stopped at
+/// its first failing level would never show how the later ones answer.
+#[cfg(feature = "postgres")]
+pub(crate) async fn under_each_default<F, Fut>(mut test: F)
+where
+    F: FnMut(&'static str, &'static str) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut failed = Vec::new();
+    for (level, session) in POSTGRES_DEFAULT_ISOLATIONS {
+        if let Err(panic) = CatchPanic(Box::pin(test(level, session))).await {
+            failed.push(format!("[{level}] {}", panic_text(&*panic)));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "failed under {} of {} default isolations:\n{}",
+        failed.len(),
+        POSTGRES_DEFAULT_ISOLATIONS.len(),
+        failed.join("\n")
+    );
+}
+
+/// The future it wraps, with a panic in it answered as an `Err` holding
+/// the panic's payload. The wrapped future is dropped with this one.
+#[cfg(feature = "postgres")]
+struct CatchPanic<F>(std::pin::Pin<Box<F>>);
+
+#[cfg(feature = "postgres")]
+impl<F: std::future::Future> std::future::Future for CatchPanic<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let inner = self.0.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(out)) => std::task::Poll::Ready(Ok(out)),
+            Err(panic) => std::task::Poll::Ready(Err(panic)),
+        }
+    }
+}
+
+/// The message of a panic's payload, as `panic!` and `assert!` leave it.
+#[cfg(feature = "postgres")]
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+    match (panic.downcast_ref::<String>(), panic.downcast_ref::<&str>()) {
+        (Some(text), _) => text,
+        (None, Some(text)) => text,
+        (None, None) => "a panic without a message",
+    }
+}
+
+/// What `op` answers when a change to the row it writes commits while it
+/// waits on that row: `holder` is a transaction that has changed the row
+/// and not committed, `op` is started, and `holder` commits once a
+/// transaction waits on it ([`waits_on_holder`]). An `op` that never waits,
+/// and a commit of `holder` the server refuses, fail the test.
+#[cfg(feature = "postgres")]
+pub(crate) async fn commit_while_waited_on<T: Send + 'static>(
+    observer: &sqlx::PgPool,
+    holder: sqlx::Transaction<'static, sqlx::Postgres>,
+    op: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let (committed, done) = commit_or_refusal_while_waited_on(observer, holder, op).await;
+    committed.expect("commit the held change");
+    done
+}
+
+/// [`commit_while_waited_on`], answering the commit of `holder` beside what
+/// `op` answers instead of failing the test when the server refuses it.
+/// CockroachDB may order `op` first and then refuse the commit (40001),
+/// where PostgreSQL has `op` wait for it.
+#[cfg(feature = "postgres")]
+pub(crate) async fn commit_or_refusal_while_waited_on<T: Send + 'static>(
+    observer: &sqlx::PgPool,
+    mut holder: sqlx::Transaction<'static, sqlx::Postgres>,
+    op: impl std::future::Future<Output = T> + Send + 'static,
+) -> (Result<(), sqlx::Error>, T) {
+    let holder_pid: Option<i32> = if is_cockroach(observer).await {
+        None
+    } else {
+        Some(
+            sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *holder)
+                .await
+                .expect("the holder's backend"),
+        )
+    };
+    let task = tokio::spawn(op);
+    let mut polls = 0;
+    while !waits_on_holder(observer, holder_pid).await {
+        assert!(polls < 1_000, "the write never waited on the held change");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        polls += 1;
+    }
+    let committed = holder.commit().await;
+    (committed, task.await.expect("the write's task"))
+}
+
+/// Whether a transaction waits on the held change. On PostgreSQL
+/// (`holder_pid`, the holder's backend) a backend the holder blocks, which
+/// only a write is, so the write has taken its snapshot before the commit.
+/// On CockroachDB (`None`) a lock of the observer's database and schema,
+/// the test's own, that a transaction has asked for and not been granted
+/// (`crdb_internal.cluster_locks`): a write's, or the read of one at
+/// SERIALIZABLE, which there waits on a change that has not committed.
+#[cfg(feature = "postgres")]
+async fn waits_on_holder(observer: &sqlx::PgPool, holder_pid: Option<i32>) -> bool {
+    let waiting: Result<bool, sqlx::Error> = match holder_pid {
+        Some(pid) => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(observer)
+        .await,
+        None => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM crdb_internal.cluster_locks \
+                 WHERE database_name = current_database() \
+                 AND schema_name = current_schema() AND NOT granted)",
+            )
+            .fetch_one(observer)
+            .await
+        }
+    };
+    waiting.expect("ask whether a transaction waits on the held change")
 }
 
 /// A MySQL pool on a fresh, empty database.
@@ -278,6 +495,45 @@ mod tests {
         let name = unique_name(now);
         assert!(!is_stale(&name, now));
         assert!(is_stale(&name, now + 2 * STALE_AFTER_NANOS));
+    }
+
+    /// Every default runs, also after an earlier one failed, and the failure
+    /// names each level that failed with its message, and no other level.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn each_default_runs_and_each_failure_is_named() {
+        let ran = std::sync::Mutex::new(Vec::new());
+        let outcome = CatchPanic(Box::pin(under_each_default(|level, session| {
+            ran.lock().unwrap().push((level, session));
+            async move {
+                assert_ne!(level, "repeatable read", "refused at the second");
+                if level == "serializable" {
+                    panic!("refused at the third");
+                }
+            }
+        })))
+        .await;
+        assert_eq!(*ran.lock().unwrap(), POSTGRES_DEFAULT_ISOLATIONS);
+        let panic = outcome.expect_err("two levels failed");
+        let text = panic_text(&*panic);
+        assert!(
+            text.starts_with("failed under 2 of 3 default isolations:\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[repeatable read] assertion `left != right` failed: refused at the second"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("[serializable] refused at the third"),
+            "{text}"
+        );
+        assert!(!text.contains("[read committed]"), "{text}");
+
+        let passing = CatchPanic(Box::pin(under_each_default(|_, _| async {}))).await;
+        assert!(passing.is_ok(), "no level failed");
     }
 
     /// A drop that fails (another process dropped the schema first) is

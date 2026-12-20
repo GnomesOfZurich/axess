@@ -73,7 +73,9 @@ impl Harness {
     async fn login(&self, sid: &str) {
         let req = self
             .svc
-            .with_audit_context(crate::authn::event::AuditContext::default());
+            .with_audit_context(crate::authn::RequestAudit::for_test(
+                crate::authn::event::AuditContext::default(),
+            ));
         let session = test_session();
         let c = claims(sid);
         let lock = compute_claim_lock("test", &c.subject, &session).await;
@@ -224,10 +226,12 @@ async fn a_service_without_a_registry_records_nothing() {
         session
             .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
             .await;
-        svc.with_audit_context(crate::authn::event::AuditContext::default())
-            .complete_oauth_login(&user, &c, &session)
-            .await
-            .expect("login");
+        svc.with_audit_context(crate::authn::RequestAudit::for_test(
+            crate::authn::event::AuditContext::default(),
+        ))
+        .complete_oauth_login(&user, &c, &session)
+        .await
+        .expect("login");
     }
     assert!(svc.sid_map().is_empty());
     assert_eq!(svc.sid_map().subject_len(), 0);

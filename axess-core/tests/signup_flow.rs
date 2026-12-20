@@ -6,6 +6,7 @@ use axess_clock::testing::Shift;
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::Actor;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{AuditContext, RequestAuthnService};
 use axess_core::{
     authn::{
@@ -51,7 +52,7 @@ fn make_service() -> RequestAuthnService<MockIdentityStore, MockFactorStore> {
     AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 /// Begin a signup and return the verification secret it minted.
@@ -61,7 +62,7 @@ async fn begin(
     user: User,
 ) -> String {
     match service
-        .begin_signup(user, "default", session)
+        .begin_signup(user, None, "default", session)
         .await
         .unwrap()
     {
@@ -82,7 +83,7 @@ async fn begin_signup_moves_the_session_to_a_fresh_id() {
 
     let user = candidate_user("u1", "alice@example.com");
     let outcome = service
-        .begin_signup(user, "default", &session)
+        .begin_signup(user, None, "default", &session)
         .await
         .unwrap();
 
@@ -91,17 +92,32 @@ async fn begin_signup_moves_the_session_to_a_fresh_id() {
 }
 
 #[tokio::test]
-async fn begin_signup_creates_user_and_sets_pending_workflow() {
-    let service = make_service();
+async fn begin_signup_sets_pending_workflow_and_stores_nothing() {
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock.clone())
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let user = candidate_user("u1", "alice@example.com");
     let outcome = service
-        .begin_signup(user, "default", &session)
+        .begin_signup(user, None, "default", &session)
         .await
         .unwrap();
 
     assert!(matches!(outcome, SignupOutcome::Started(_)));
+    assert!(
+        identity
+            .find_user("alice@example.com", &test_tenant().id)
+            .await
+            .unwrap()
+            .is_none(),
+        "no user is stored before the address is verified"
+    );
 
     // Session should be in PendingWorkflow(Signup).
     let state = session.auth_state().await;
@@ -127,16 +143,15 @@ async fn begin_signup_stores_the_user_in_the_tenant_it_validated() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     // The record names some other tenant; the slug names `default`.
     let mut user = candidate_user("u1", "alice@example.com");
     user.tenant_id = tid("some-other-tenant");
-    service
-        .begin_signup(user, "default", &session)
-        .await
-        .unwrap();
+    let secret = begin(&service, &session, user).await;
+    assert_eq!(session.pending_tenant_id().await, Some(test_tenant().id));
+    service.complete_signup(&session, &secret).await.unwrap();
 
     let stored = identity
         .find_user("alice@example.com", &test_tenant().id)
@@ -144,7 +159,11 @@ async fn begin_signup_stores_the_user_in_the_tenant_it_validated() {
         .unwrap()
         .expect("the user lands in the tenant the slug resolved to");
     assert_eq!(stored.tenant_id, test_tenant().id);
-    assert_eq!(session.pending_tenant_id().await, Some(test_tenant().id));
+    assert!(
+        stored.status.is_active(),
+        "created active: {:?}",
+        stored.status
+    );
 }
 
 #[tokio::test]
@@ -163,12 +182,12 @@ async fn begin_signup_active_user_returns_already_exists() {
         .with_clock(clock.clone())
         .with_signup_conflicts_revealed()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let user = candidate_user("u2", "alice@example.com");
     let outcome = service
-        .begin_signup(user, "default", &session)
+        .begin_signup(user, None, "default", &session)
         .await
         .unwrap();
 
@@ -176,11 +195,11 @@ async fn begin_signup_active_user_returns_already_exists() {
     assert!(session.auth_state().await.is_guest());
 }
 
-/// A duplicate `begin_signup` against an existing *Candidate* row is not
-/// resumed for a different session: whoever types an identifier would
+/// A `begin_signup` for the identifier of an existing *Candidate* row is
+/// answered as for any taken identifier: whoever types an identifier would
 /// otherwise be handed the half-created account of the person it belongs
-/// to. Only the session already pending signup for that user gets `Started`
-/// again (an idempotent resubmit).
+/// to. Only the session an earlier release left pending that candidate
+/// resumes it.
 #[tokio::test]
 async fn begin_signup_orphan_candidate_is_not_handed_to_a_stranger() {
     let clock = common::test_clock();
@@ -193,12 +212,12 @@ async fn begin_signup_orphan_candidate_is_not_handed_to_a_stranger() {
         .with_clock(clock.clone())
         .with_signup_conflicts_revealed()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let user = candidate_user("u2", "alice@example.com");
     let outcome = service
-        .begin_signup(user, "default", &session)
+        .begin_signup(user, None, "default", &session)
         .await
         .unwrap();
 
@@ -213,8 +232,8 @@ async fn begin_signup_orphan_candidate_is_not_handed_to_a_stranger() {
     );
 }
 
-/// The session that began a signup can submit it again: that is the same
-/// session, already bound to the user, and gets `Started` once more.
+/// The session that began a signup can submit it again: the signup begins
+/// afresh, with a new secret, and is `Started` once more.
 #[tokio::test]
 async fn begin_signup_resubmit_from_the_pending_session_is_idempotent() {
     let clock = common::test_clock();
@@ -224,16 +243,16 @@ async fn begin_signup_resubmit_from_the_pending_session_is_idempotent() {
     let service = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let user = candidate_user("u1", "alice@example.com");
     let first = service
-        .begin_signup(user.clone(), "default", &session)
+        .begin_signup(user.clone(), None, "default", &session)
         .await
         .unwrap();
     assert!(matches!(first, SignupOutcome::Started(_)));
     let again = service
-        .begin_signup(user, "default", &session)
+        .begin_signup(user, None, "default", &session)
         .await
         .unwrap();
     assert!(matches!(again, SignupOutcome::Started(_)), "{again:?}");
@@ -248,12 +267,12 @@ async fn begin_signup_bad_tenant_returns_tenant_not_active() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let user = candidate_user("u1", "alice@example.com");
     let outcome = service
-        .begin_signup(user, "default", &session)
+        .begin_signup(user, None, "default", &session)
         .await
         .unwrap();
 
@@ -279,6 +298,97 @@ async fn complete_signup_activates_user_and_authenticates() {
     );
 }
 
+/// A signup that sets a password keeps its hash in the session until the
+/// secret is verified; the completion stores it as the user's password
+/// factor, under the tenant's rules, at the service's cost.
+#[tokio::test]
+async fn complete_signup_stores_the_password_the_signup_set() {
+    use axess_core::authn::factor::{FactorConfig, FactorKind};
+    use axess_core::authn::store::FactorStore as _;
+    use axess_core::authn::types::AuthnScope;
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let factors = MockFactorStore::new();
+    let service = AuthnService::builder(identity, factors.clone())
+        .with_clock(clock.clone())
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let session = test_session();
+    let scope = AuthnScope::User {
+        tenant_id: test_tenant().id,
+        user_id: uid("u1"),
+    };
+
+    let SignupOutcome::Started(Some(verification)) = service
+        .begin_signup(
+            candidate_user("u1", "alice@example.com"),
+            Some("Sample2+LongEnough"),
+            "default",
+            &session,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a free identifier carries its secret");
+    };
+    assert!(
+        factors
+            .load_factor(&scope, FactorKind::Password)
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is stored before the address is verified"
+    );
+
+    service
+        .complete_signup(&session, verification.secret())
+        .await
+        .unwrap();
+
+    let Some(FactorConfig::Password(stored)) = factors
+        .load_factor(&scope, FactorKind::Password)
+        .await
+        .unwrap()
+    else {
+        panic!("the password factor is stored");
+    };
+    assert!(axess_factors::verify_password("Sample2+LongEnough", &stored.hash).is_ok());
+    assert!(!axess_factors::password_needs_rehash_for(
+        &stored.hash,
+        axess_factors::Argon2Cost::default()
+    ));
+    assert_eq!(stored.rules, axess_factors::PasswordRules::default());
+    assert_eq!(stored.password_id, None);
+}
+
+/// A password the rules or the breach check refuse answers
+/// `PasswordRefused` with the reason, keeps nothing and leaves the session
+/// as it was.
+#[tokio::test]
+async fn begin_signup_refuses_a_password_outside_the_rules() {
+    let service = make_service();
+    let session = test_session();
+    let outcome = service
+        .begin_signup(
+            candidate_user("u1", "alice@example.com"),
+            Some("short"),
+            "default",
+            &session,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            SignupOutcome::PasswordRefused(axess_factors::NewPasswordError::RulesNotMet)
+        ),
+        "{outcome:?}"
+    );
+    assert!(session.auth_state().await.is_guest());
+}
+
 #[tokio::test]
 async fn complete_signup_without_pending_workflow_returns_no_flow() {
     let service = make_service();
@@ -299,7 +409,7 @@ async fn signup_records_audit_events() {
     let service = AuthnService::builder(identity.clone(), factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let user = candidate_user("u1", "alice@example.com");
@@ -339,7 +449,7 @@ async fn suspend_user_changes_status() {
     let service = AuthnService::builder(identity.clone(), factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let detail = StatusDetail::administrative("policy violation", common::start());
     service
@@ -382,7 +492,7 @@ async fn activate_user_changes_status() {
     let service = AuthnService::builder(identity.clone(), factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     service
         .activate_user_across_tenants(Actor::System, &uid("u1"))
@@ -422,7 +532,7 @@ async fn suspend_then_reactivate() {
     let service = AuthnService::builder(identity.clone(), factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     // Suspend.
     let detail = StatusDetail::administrative("investigation", common::start());
@@ -471,7 +581,7 @@ fn service_over_user(
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (service, identity)
 }
 
@@ -609,7 +719,7 @@ async fn signup_rejects_oversized_identifier() {
         updated_by: UserId::system(),
         updated_at: now,
     };
-    let result = service.begin_signup(user, "default", &session).await;
+    let result = service.begin_signup(user, None, "default", &session).await;
     assert!(matches!(result, Err(AuthnError::InvalidAssertion)));
 }
 
@@ -631,7 +741,7 @@ async fn signup_rejects_control_chars_in_display_name() {
         updated_by: UserId::system(),
         updated_at: now,
     };
-    let result = service.begin_signup(user, "default", &session).await;
+    let result = service.begin_signup(user, None, "default", &session).await;
     assert!(matches!(result, Err(AuthnError::InvalidAssertion)));
 }
 
@@ -647,7 +757,7 @@ async fn complete_signup_admits_a_tenant_whose_timed_suspension_has_lapsed() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let secret = begin(
         &service,
@@ -685,7 +795,7 @@ async fn complete_signup_refuses_a_tenant_suspended_since_the_begin() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let secret = begin(
         &service,
@@ -759,7 +869,7 @@ async fn an_expired_or_replaced_secret_completes_nothing() {
         .with_clock(clock.clone())
         .with_signup_verification_ttl(std::time::Duration::from_secs(3600))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let user = candidate_user("u1", "a@example.com");
     let first = begin(&service, &session, user.clone()).await;
@@ -795,14 +905,14 @@ async fn a_completed_signups_secret_cannot_be_used_again() {
     assert!(matches!(result, Err(AuthnError::NoFlow)), "{result:?}");
 }
 
-/// A signup pending without a stored digest (begun by an older release, or
-/// built by hand) cannot be completed with any secret.
+/// A signup pending without a stored digest (built by hand) cannot be
+/// completed with any secret.
 #[tokio::test]
 async fn a_pending_signup_without_a_digest_cannot_be_completed() {
     let service = make_service();
     let user = candidate_user("u1", "a@example.com");
     service
-        .begin_signup(user.clone(), "default", &test_session())
+        .begin_signup(user.clone(), None, "default", &test_session())
         .await
         .unwrap();
     let session = common::signup_session_for(&user).await;

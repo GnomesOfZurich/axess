@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -72,7 +73,7 @@ class Section(unittest.TestCase):
 
 
 class Tree(unittest.TestCase):
-    def test_the_tree_is_the_manifests_version_and_the_commit(self):
+    def test_the_tree_is_the_manifests_version_the_commit_and_the_compiler(self):
         with tempfile.TemporaryDirectory() as root:
             def git(*args):
                 subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.org"]
@@ -84,11 +85,29 @@ class Tree(unittest.TestCase):
             git("commit", "-q", "-m", "one")
             head = subprocess.run(["git", "-C", root, "rev-parse", "--short=12", "HEAD"],
                                   check=True, capture_output=True, text=True).stdout.strip()
-            self.assertEqual(run_rp.tree_of(root), "axess 9.8.7 at commit %s" % head)
+            # The compiler is the one the tree's rustup selects, as cargo
+            # builds with it; a recorded rustc and cargo stand first on the
+            # path here.
+            bin_dir = os.path.join(root, "bin")
+            os.mkdir(bin_dir)
+            for program, answer in (("rustc", "rustc 1.98.1 (1a2b3c4d5 2026-08-05)"),
+                                    ("cargo", "cargo 1.98.1 (6e7f8a9b0 2026-08-01)")):
+                with open(os.path.join(bin_dir, program), "w") as f:
+                    f.write('#!/bin/sh\n[ "$*" = --version ] || exit 2\n[ -z "$NO_TOOLCHAIN" ] || exit 1\necho "%s"\n' % answer)
+                os.chmod(os.path.join(bin_dir, program), 0o755)
+            built = ", built with rustc 1.98.1 (1a2b3c4d5 2026-08-05) and cargo 1.98.1 (6e7f8a9b0 2026-08-01)"
+            path = bin_dir + os.pathsep + os.environ["PATH"]
+            with mock.patch.dict(os.environ, {"PATH": path}):
+                self.assertEqual(run_rp.tree_of(root), "axess 9.8.7 at commit %s%s" % (head, built))
+            with mock.patch.dict(os.environ, {"PATH": path, "NO_TOOLCHAIN": "1"}):
+                self.assertEqual(run_rp.tree_of(root),
+                                 "axess 9.8.7 at commit %s, built with a rustc that reports no version"
+                                 " and a cargo that reports no version" % head)
             with open(os.path.join(root, "Cargo.toml"), "a") as f:
                 f.write("# changed\n")
-            self.assertEqual(run_rp.tree_of(root),
-                             "axess 9.8.7 at commit %s, with changes not committed" % head)
+            with mock.patch.dict(os.environ, {"PATH": path}):
+                self.assertEqual(run_rp.tree_of(root),
+                                 "axess 9.8.7 at commit %s, with changes not committed%s" % (head, built))
 
 
 if __name__ == "__main__":

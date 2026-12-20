@@ -6,12 +6,24 @@
 //!
 //! # Backends
 //!
-//! - [`SqliteDeviceStore`] (`device,sqlite`): production-grade store
+#![cfg_attr(
+    any(feature = "sqlite", feature = "sqlite-unbundled"),
+    doc = "- [`SqliteDeviceStore`]"
+)]
+#![cfg_attr(
+    not(any(feature = "sqlite", feature = "sqlite-unbundled")),
+    doc = "- `SqliteDeviceStore`"
+)]
+//! (`device,sqlite`): production-grade store
 //!   backed by sqlx. Optional AES-256-GCM envelope on the bindings
 //!   column.
-//! - [`PostgresDeviceStore`] (`device,postgres`): same shape as the
+#![cfg_attr(feature = "postgres", doc = "- [`PostgresDeviceStore`]")]
+#![cfg_attr(not(feature = "postgres"), doc = "- `PostgresDeviceStore`")]
+//! (`device,postgres`): same shape as the
 //!   SQLite backend with `$1`-style bind syntax.
-//! - [`MysqlDeviceStore`] (`device,mysql`): same shape as the SQLite
+#![cfg_attr(feature = "mysql", doc = "- [`MysqlDeviceStore`]")]
+#![cfg_attr(not(feature = "mysql"), doc = "- `MysqlDeviceStore`")]
+//! (`device,mysql`): same shape as the SQLite
 //!   backend with `?`-style binds + `ON DUPLICATE KEY UPDATE` upsert.
 //!   Compatible with MySQL 8.x and MariaDB 10.5+.
 //! - `ValkeyDeviceStore` (`device,valkey`): Valkey-backed store with TTL eviction.

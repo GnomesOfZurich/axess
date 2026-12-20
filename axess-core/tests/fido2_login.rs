@@ -6,6 +6,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_core::Clock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::{
     FactorConfig, FactorCredential, FactorKind, FactorStep, Fido2Config, Fido2Credential,
@@ -246,7 +247,7 @@ fn fixture_with_steps(
         .with_clock(clock.clone())
         .with_fido2_options(Fido2Options::default())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Fixture {
         service,
         identity,
@@ -428,6 +429,43 @@ async fn a_stored_passkey_still_satisfies_the_fido2_factor() {
         "got {outcome:?}"
     );
     assert!(session.is_authenticated().await);
+}
+
+/// The factor a person picked at a step belongs to that step: once a
+/// passkey passes it, the next step of the method begins with no pick.
+#[tokio::test]
+async fn a_passed_fido2_step_leaves_no_factor_pick_for_the_next_step() {
+    let f = fixture_with_steps(
+        true,
+        vec![vec![
+            FactorStep::AnyOf(vec![FactorKind::Password, FactorKind::Fido2]),
+            FactorStep::Required(FactorKind::Totp),
+        ]],
+        axess_core::authn::types::EntityState::Active,
+    );
+    let session = test_session();
+    f.service
+        .begin_login("alice", "default", &session)
+        .await
+        .unwrap();
+    f.service
+        .prepare_factor_choice(&session, FactorKind::Fido2)
+        .await
+        .unwrap();
+    assert!(
+        session.get_custom("axess.factor.chosen").await.is_some(),
+        "the pick is recorded for the step"
+    );
+
+    let cred = FactorCredential::fido2_assertion(&assertion()).unwrap();
+    let outcome = f.service.verify_factor(&cred, &session).await.unwrap();
+
+    assert!(
+        matches!(outcome, FactorOutcome::FactorRequired(FactorKind::Totp)),
+        "got {outcome:?}"
+    );
+    let pick = session.get_custom("axess.factor.chosen").await;
+    assert!(pick.is_none(), "the passed step's pick is gone: {pick:?}");
 }
 
 /// Fill the session's custom data to within a few bytes of its limit, so
@@ -925,7 +963,7 @@ async fn a_cross_tenant_refusal_is_audited_and_counted() {
                 .with_auth_flow(std::sync::Arc::new(counter.clone())),
         )
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     service
         .begin_discoverable_login_in_tenant(&axess_identity::testing::tenant("t2"), &session)
@@ -958,7 +996,7 @@ async fn a_cross_tenant_refusal_is_audited_and_counted() {
         Some(test_user("u1", "alice").tenant_id),
         "attributed to the user's tenant of record"
     );
-    assert_eq!(rows[0].session_id, Some(session.session_key().await));
+    assert_eq!(rows[0].session_key, Some(session.session_key().await));
     assert_eq!(
         counter.0.load(std::sync::atomic::Ordering::SeqCst),
         1,

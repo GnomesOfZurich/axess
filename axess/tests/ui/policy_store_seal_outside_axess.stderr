@@ -1,0 +1,27 @@
+error[E0603]: module `sealed` is private
+ --> tests/ui/policy_store_seal_outside_axess.rs:9:61
+  |
+9 |     let _ = store.as_policy_store(axess_core::authz::store::sealed::Token(()));
+  |                                                             ^^^^^^  ----- tuple struct `Token` is not publicly re-exported
+  |                                                             |
+  |                                                             private module
+  |
+note: the module `sealed` is defined here
+ --> $WORKSPACE/axess-core/src/authz/store.rs
+  |
+  | mod sealed {
+  | ^^^^^^^^^^
+
+error[E0603]: module `sealed` is private
+  --> tests/ui/policy_store_seal_outside_axess.rs:30:60
+   |
+30 |     fn as_policy_store(&self, _: axess_core::authz::store::sealed::Token) -> Option<&PolicyStore> {
+   |                                                            ^^^^^^  ----- struct `Token` is not publicly re-exported
+   |                                                            |
+   |                                                            private module
+   |
+note: the module `sealed` is defined here
+  --> $WORKSPACE/axess-core/src/authz/store.rs
+   |
+   | mod sealed {
+   | ^^^^^^^^^^

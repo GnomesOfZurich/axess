@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axess_clock::{Clock, SystemClock};
+use axess_factors::egress::TrustAnchors;
 use axess_identity::{TenantId, UserId};
 
 use crate::delegated::error::DelegatedError;
@@ -29,12 +30,14 @@ const MAX_REFRESH_SKEW: std::time::Duration = std::time::Duration::from_secs(86_
 /// holds more than this many keys.
 const REFRESH_LOCK_PRUNE_THRESHOLD: usize = 1024;
 
-/// The process-wide default HTTP client: built once, so every session
-/// that does not call [`StoredDelegationSession::with_client_settings`]
+/// The process-wide default HTTP client, believing the operating system's
+/// trust store: built once, so every session that names no other anchors
+/// and does not call [`StoredDelegationSession::with_client_settings`]
 /// shares one connection pool. A clone is a reference-count bump.
 ///
-/// A build failure (the TLS backend failed to initialise) is returned, not
-/// remembered, so the next session tries again. No client stands in for it:
+/// A build failure (no crypto provider installed, or a trust store that
+/// holds no certificate) is returned, not remembered, so the next session
+/// tries again. No client stands in for it:
 /// the refresh POST carries the client credentials and the refresh token,
 /// and a stock `reqwest::Client` would follow a 307 or 308 with them and
 /// wait for ever.
@@ -43,7 +46,8 @@ fn default_http_client() -> Result<reqwest::Client, DelegatedError> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let built = crate::outbound_http::hardened_client(|settings| settings)?;
+    let built =
+        crate::outbound_http::hardened_client(&TrustAnchors::platform(), |settings| settings)?;
     Ok(CLIENT.get_or_init(|| built).clone())
 }
 
@@ -122,6 +126,7 @@ where
     tenant: TenantId,
     user: UserId,
     http: reqwest::Client,
+    trust_anchors: TrustAnchors,
     clock: Arc<dyn Clock>,
     refresh_skew: std::time::Duration,
 }
@@ -133,23 +138,59 @@ where
     /// Build a session. Defaults: [`SystemClock`], the shared default
     /// [`reqwest::Client`], 60-second refresh skew.
     ///
+    /// The trust anchors are the operating system's store
+    /// ([`TrustAnchors::platform`](axess_factors::egress::TrustAnchors::platform));
+    /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names others.
+    ///
     /// # Errors
     ///
     /// [`DelegatedError::ClientBuild`] when the default HTTP client cannot be
-    /// built (the TLS backend failed to initialise). No client with the
-    /// protections missing is built in its place.
+    /// built: the process installed no rustls crypto provider, or the
+    /// operating system's trust store holds no certificate (a Linux host or
+    /// container with no CA bundle;
+    /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names other
+    /// anchors). No client with the protections missing is built in its
+    /// place.
     pub fn new(
         provider: Arc<DelegatedProvider>,
         store: Arc<S>,
         tenant: TenantId,
         user: UserId,
     ) -> Result<Self, DelegatedError> {
+        Self::new_with_trust_anchors(provider, store, tenant, user, TrustAnchors::platform())
+    }
+
+    /// As [`new`](Self::new), the HTTP client believing `trust_anchors` in
+    /// place of the operating system's store: the bundled web roots
+    /// (`bundled-roots` feature) on a host or in a container with no CA
+    /// bundle, or the deployment's own set. The anchors stay when
+    /// [`with_client_settings`](Self::with_client_settings) builds the client
+    /// again, unless its settings name others.
+    ///
+    /// # Errors
+    ///
+    /// [`DelegatedError::ClientBuild`] when the HTTP client cannot be built:
+    /// the process installed no rustls crypto provider, or `trust_anchors`
+    /// are the operating system's and its store holds no certificate.
+    pub fn new_with_trust_anchors(
+        provider: Arc<DelegatedProvider>,
+        store: Arc<S>,
+        tenant: TenantId,
+        user: UserId,
+        trust_anchors: TrustAnchors,
+    ) -> Result<Self, DelegatedError> {
+        let http = if trust_anchors == TrustAnchors::platform() {
+            default_http_client()?
+        } else {
+            crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?
+        };
         Ok(Self {
             provider,
             store,
             tenant,
             user,
-            http: default_http_client()?,
+            http,
+            trust_anchors,
             clock: Arc::new(SystemClock),
             refresh_skew: DEFAULT_REFRESH_SKEW,
         })
@@ -178,7 +219,7 @@ where
             axess_factors::egress::ClientSettings,
         ) -> axess_factors::egress::ClientSettings,
     ) -> Result<Self, DelegatedError> {
-        self.http = crate::outbound_http::hardened_client(configure)?;
+        self.http = crate::outbound_http::hardened_client(&self.trust_anchors, configure)?;
         Ok(self)
     }
 

@@ -189,7 +189,11 @@ async fn present(store: &SqliteSessionStore, id: SessionId) -> Presented {
         .handle();
     assert!(
         registry
-            .register(&ids::user("u"), &SessionKey::of(&id))
+            .register(
+                &ids::user("u"),
+                &SessionKey::of(&id),
+                crate::Admission::immediate()
+            )
             .await
     );
     let keys = SigningKeyRing::from_master(&[0xCC; 32]);

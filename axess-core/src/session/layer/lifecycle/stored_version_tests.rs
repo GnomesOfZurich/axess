@@ -36,7 +36,11 @@ async fn load_typed(row: &SessionData, id: SessionId) -> (LoadOutcome, u64, usiz
     let registry: Arc<dyn SessionRegistryHandle> = MemorySessionRegistry::new()
         .with_clock(Arc::new(clock.clone()))
         .handle();
-    assert!(registry.register(&user(), &SessionKey::of(&id)).await);
+    assert!(
+        registry
+            .register(&user(), &SessionKey::of(&id), crate::Admission::immediate())
+            .await
+    );
     let keys = SigningKeyRing::from_master(&[0xCC; 32]);
     let cfg = SessionConfig::default();
     let mut headers = axum::http::HeaderMap::new();

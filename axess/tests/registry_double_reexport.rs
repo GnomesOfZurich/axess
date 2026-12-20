@@ -14,11 +14,18 @@ async fn the_facade_builds_the_registry_double_and_reads_its_calls() {
     let session = SessionKey::of(&axess::SessionId::new(&MockRng::new(3)));
     let registry = RegistryDouble::new().before(|_, _| async { Step::Forward });
 
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, axess::Admission::immediate())
+        .await
+        .unwrap();
 
     assert_eq!(
         registry.calls(),
-        vec![RegistryCall::Register { user, session }]
+        vec![RegistryCall::Register {
+            user,
+            session,
+            admission: axess::Admission::immediate(),
+        }]
     );
     assert_eq!(registry.count(RegistryOp::Register), 1);
     assert!(registry.is_valid(&user, &session).await.unwrap());

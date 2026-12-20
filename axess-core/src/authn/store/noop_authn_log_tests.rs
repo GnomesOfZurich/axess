@@ -27,13 +27,22 @@ async fn record_failed_attempt_always_returns_zero() {
     let wrapped = NoopAuthnLog(MockIdentityStore::new());
     let uid = axess_identity::testing::user("noop-victim");
     for _ in 0..50 {
-        let count = wrapped.record_failed_attempt(&uid).await.unwrap();
+        let count = wrapped
+            .record_failed_attempt(&uid, &crate::authn::types::LockoutPolicy::default())
+            .await
+            .unwrap();
         assert_eq!(
             count, 0,
             "NoopAuthnLog must always report 0 so the lockout pipeline \
              never crosses any max_attempts threshold, a threshold of one included"
         );
-        assert_eq!(wrapped.failed_attempts(&uid).await.unwrap(), (0, None));
+        assert_eq!(
+            wrapped
+                .failed_attempts(&uid, &crate::authn::types::LockoutPolicy::default())
+                .await
+                .unwrap(),
+            (0, None)
+        );
     }
 }
 
@@ -102,6 +111,7 @@ async fn the_throttle_records_nothing_and_reads_nothing() {
         &axess_identity::testing::tenant("t"),
         &axess_identity::testing::user("noop-victim"),
         None,
+        crate::client_address::Ipv6Grouping::default(),
     );
     for _ in 0..5 {
         wrapped

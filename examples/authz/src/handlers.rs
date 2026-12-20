@@ -1,23 +1,19 @@
-//! Axum handlers demonstrating Cedar authorization patterns.
+//! Axum handlers, one per authorization API:
 //!
-//! Each handler shows a different Axess authz API:
-//! - `require()`; hard 403 on denial (typical for mutations)
-//! - `is_permitted()`; boolean check (typical for UI capability hints)
-//! - `batch_check()`; multiple checks in one call (typical for list views)
+//! - `require()`: a 403 on denial, for mutations;
+//! - `is_permitted()`: a boolean, for UI capability hints;
+//! - `batch_check()`: several checks in one call, for list views.
 //!
 //! Every handler begins its authorization session with a request context
-//! (`AuthzStore::for_user_id_with_context`). The example's policies read
-//! `context` (the delete rule), and a policy set that reads `context` is
-//! never decided for a session without one: `AuthzStore::for_user_id` would
-//! answer `AuthzError::ContextRequired` here, on every route and not on the
-//! delete route alone, because the question is asked of the policy set.
+//! (`AuthzStore::for_user_id_with_context`). The delete rule reads
+//! `context`, so `AuthzStore::for_user_id` would answer
+//! `AuthzError::ContextRequired` on every route: the policy set, not the
+//! route, decides that a context is needed.
 //!
-//! The user id in each path and the `mfa` query flag are demo inputs chosen
-//! by the caller. A real handler builds its authorization session from the
-//! authenticated session (`AuthzStore::for_session`, which refuses a session
-//! that is not fully authenticated) and takes the MFA fact from the session's
-//! verified factors; accepting either from the request would let any caller
-//! claim them.
+//! The user id in each path and the `mfa` query flag are demo inputs the
+//! caller chooses. A real handler builds the session with
+//! `AuthzStore::for_session`, which refuses a session that is not fully
+//! authenticated, and reads the MFA fact from the session's verified factors.
 
 use crate::AppState;
 use axess::authorization::{AuthzDenied, AuthzError, StandardRequestContext};

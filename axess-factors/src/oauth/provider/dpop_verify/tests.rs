@@ -18,6 +18,7 @@ fn malformed_proof_is_rejected() {
             access_token: None,
             max_iat_skew: Duration::from_secs(60),
             jti_cache: &cache,
+            algorithms: DpopAlgorithms::default(),
         },
         axess_clock::testing::MockClock::reference_time(),
     );
@@ -195,6 +196,7 @@ fn an_out_of_range_skew_refuses_verification_without_panicking() {
                 access_token: None,
                 max_iat_skew: skew,
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             axess_clock::testing::MockClock::reference_time(),
         );
@@ -353,6 +355,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -376,6 +379,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache(),
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         )
@@ -433,6 +437,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -445,10 +450,10 @@ mod verify_dpop_proof_tests {
 
     /// Every asymmetric algorithm the JWT verifier of this crate can be told
     /// to accept, and the two it must never accept, are refused in a DPoP
-    /// proof, and the refusal states the policy: it names the one accepted
-    /// algorithm and promises no other.
+    /// proof by a verifier left at its default set, and the refusal states
+    /// the policy: it names the algorithms the verifier accepts.
     #[test]
-    fn every_algorithm_but_es256_is_refused_as_policy() {
+    fn every_algorithm_but_es256_is_refused_by_the_default_set() {
         let now = axess_clock::testing::MockClock::reference_time();
         for alg in [
             "ES384", "ES512", "EdDSA", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
@@ -464,12 +469,11 @@ mod verify_dpop_proof_tests {
             let err = verify(&built.proof, now).expect_err("only ES256 is accepted");
             let text = err.to_string();
             assert!(
-                text.contains("must be ES256, the only algorithm this verifier accepts"),
+                text.contains("must be one of ES256, the algorithms this verifier accepts"),
                 "alg {alg:?}: {text}"
             );
             assert!(!text.contains("not yet"), "alg {alg:?}: {text}");
         }
-        assert_eq!(DPOP_SIGNING_ALG, "ES256");
     }
 
     /// A header that marks an extension critical is refused: no extension
@@ -497,6 +501,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -526,6 +531,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -557,6 +563,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -630,6 +637,7 @@ mod verify_dpop_proof_tests {
                     access_token: None,
                     max_iat_skew: skew,
                     jti_cache: &cache,
+                    algorithms: DpopAlgorithms::default(),
                 },
                 now,
             );
@@ -657,11 +665,61 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
         let err = result.expect_err("htu mismatch must reject");
         assert!(format!("{err}").contains("htu"));
+    }
+
+    /// A proof whose `htu` spells the request's URL with an upper-case host,
+    /// the default port written out or lower-case percent escapes names the
+    /// same URI (RFC 9449 §4.3), and is accepted.
+    #[test]
+    fn an_htu_in_another_spelling_of_the_same_uri_is_accepted() {
+        let now = axess_clock::testing::MockClock::reference_time();
+        for (n, (claim, url)) in [
+            (
+                "https://API.example.com/token",
+                "https://api.example.com/token",
+            ),
+            (
+                "https://api.example.com:443/token",
+                "https://api.example.com/token",
+            ),
+            (
+                "https://api.example.com/a%2fb",
+                "https://api.example.com/a%2Fb",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let jti = format!("spelling-{n}");
+            let built = build(
+                Builder {
+                    htu: claim,
+                    jti: &jti,
+                    ..Builder::default()
+                },
+                now,
+            );
+            let cache = cache();
+            let result = verify_dpop_proof(
+                DpopVerifyRequest {
+                    proof_jwt: &built.proof,
+                    htm: "POST",
+                    htu: url,
+                    access_token: None,
+                    max_iat_skew: Duration::from_secs(60),
+                    jti_cache: &cache,
+                    algorithms: DpopAlgorithms::default(),
+                },
+                now,
+            );
+            assert!(result.is_ok(), "{claim} names {url}: {result:?}");
+        }
     }
 
     /// `iat` skew strictly beyond `max_iat_skew` rejects.
@@ -692,6 +750,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(max_skew.unsigned_abs()),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -718,6 +777,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(max_skew.unsigned_abs()),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -742,6 +802,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_millis(60_999),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -773,6 +834,7 @@ mod verify_dpop_proof_tests {
                 access_token: Some("the-real-access-token"),
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -806,6 +868,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );
@@ -820,6 +883,7 @@ mod verify_dpop_proof_tests {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &cache,
+                algorithms: DpopAlgorithms::default(),
             },
             now,
         );

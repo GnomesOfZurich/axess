@@ -8,7 +8,7 @@
 //! JWKS access (workload identity verification, federated IdPs, custom
 //! token validators).
 
-use crate::egress::{EgressPolicy, ScreenedClient};
+use crate::egress::{EgressClient, EgressPolicy};
 use crate::oidc::error::OidcError;
 use crate::oidc::jwks_cache::JwksCache;
 use jsonwebtoken::jwk::JwkSet;
@@ -86,7 +86,7 @@ impl DiscoveryDocument {
     /// [`OidcError::NonHttpsIssuer`]; [`OidcError::EgressRefused`] is a URL
     /// the policy refuses; [`OidcError::DiscoveryFetch`] is a transport
     /// failure, a non-2xx status or a redirected answer.
-    pub async fn fetch(issuer_url: &str, client: &ScreenedClient) -> Result<Self, OidcError> {
+    pub async fn fetch(issuer_url: &str, client: &EgressClient) -> Result<Self, OidcError> {
         Self::fetch_inner(issuer_url, client.inner(), client.policy()).await
     }
 
@@ -94,8 +94,8 @@ impl DiscoveryDocument {
     /// request, and no answer taken that did not come from the URL asked.
     async fn fetch_inner(
         issuer_url: &str,
-        http_client: &openidconnect::reqwest::Client,
-        policy: EgressPolicy,
+        http_client: &reqwest::Client,
+        policy: &EgressPolicy,
     ) -> Result<Self, OidcError> {
         require_https_or_loopback(issuer_url)?;
         policy
@@ -106,8 +106,8 @@ impl DiscoveryDocument {
             })?;
 
         let url = format!("{}{WELL_KNOWN_SUFFIX}", issuer_url.trim_end_matches('/'));
-        let requested = openidconnect::reqwest::Url::parse(&url)
-            .map_err(|e| OidcError::DiscoveryFetch(format!("{e}")))?;
+        let requested =
+            reqwest::Url::parse(&url).map_err(|e| OidcError::DiscoveryFetch(format!("{e}")))?;
         let response = http_client
             .get(requested.clone())
             .send()
@@ -220,7 +220,7 @@ impl Discovery {
     ///
     /// As [`DiscoveryDocument::fetch`], and the key set's own
     /// fetch errors ([`JwksCache::fetch`]).
-    pub async fn fetch(issuer_url: &str, client: &ScreenedClient) -> Result<Self, OidcError> {
+    pub async fn fetch(issuer_url: &str, client: &EgressClient) -> Result<Self, OidcError> {
         let document = DiscoveryDocument::fetch(issuer_url, client).await?;
         let jwks_cache = JwksCache::fetch(document.jwks_uri.clone(), client).await?;
         Ok(Self {

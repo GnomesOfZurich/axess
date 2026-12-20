@@ -124,9 +124,9 @@ entry_ "a tracker row inside a code span is refused" 1 "names a tracker row, 'AB
   'A store keeps its rows (`ABCD-42`).'
 entry_ "standards and advisories are no tracker rows" 0 "OK: 1 entries" \
   'A key is a SHA-256 digest on P-256 under RFC-9449, AES-256 and UTF-8 (RUSTSEC-2026-0459, CVE-2026-1234).'
-entry_ "a seat label is refused" 1 "names a seat, package or ruling, 'Z9'" \
+entry_ "an internal label of one digit is refused" 1 "names an internal label, 'Z9'" \
   'A store keeps its rows, as Z9 ruled.'
-entry_ "a package label of two digits is refused" 1 "names a seat, package or ruling, 'K12'" \
+entry_ "an internal label of two digits is refused" 1 "names an internal label, 'K12'" \
   'A store keeps its rows since K12.'
 entry_ "a label inside a code span, and a longer name, pass" 0 "OK: 1 entries" \
   'A pair `Store<T1, T2>` keeps ES256, X25519, E0308 and HTTP/2 apart.'

@@ -48,6 +48,7 @@ async fn idp() -> MockServer {
 }
 
 async fn provider(server: &MockServer) -> OAuthProviderConfig {
+    install_provider();
     OAuthProviderConfig::discover_screened(
         "idp",
         &server.uri(),
@@ -95,4 +96,10 @@ async fn each_refusal_of_the_poll_is_its_own_outcome() {
         matches!(&denied, DeviceTokenOutcome::Denied(text) if text == "the user said no"),
         "{denied:?}"
     );
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

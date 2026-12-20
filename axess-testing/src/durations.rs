@@ -13,14 +13,13 @@ pub struct ExtremeDuration {
     pub value: Duration,
 }
 
-/// Zero, the smallest step, the largest span `chrono::Duration` converted
-/// (`i64::MAX` milliseconds) and the first span past it, the longest span
-/// `axess_clock::SignedDuration` holds (`i64::MAX` seconds and a fraction)
-/// and the first span past it, and [`Duration::MAX`].
+/// Zero, one nanosecond, `i64::MAX` milliseconds (the range of
+/// `chrono::Duration`) and one past it, the longest
+/// `axess_clock::SignedDuration` (`i64::MAX` seconds and a fraction) and
+/// one past it, and [`Duration::MAX`].
 ///
-/// Each of the two "largest" values converts to its signed span and still
-/// runs past the range of a reading when added to one, which is the shape
-/// of bug a clamp that only handles the failed conversion misses.
+/// Both largest values convert to a signed span but overflow when added to
+/// a reading, which a clamp on the conversion alone misses.
 pub fn extreme_durations() -> Vec<ExtremeDuration> {
     vec![
         ExtremeDuration {

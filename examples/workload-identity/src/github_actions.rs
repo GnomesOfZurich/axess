@@ -14,15 +14,21 @@
 //!     github_actions_mapper, GitHubActionsClaims, GitHubAllowlist,
 //! };
 //! use axess_factors::federation::workload::WorkloadResolver;
+//! use axess::profile::SecurityProfile;
 //! use axess_factors::jwt::verifier::JwtVerifier;
 //! use axess_identity::{Issuer, TrustDomain};
 //! use std::sync::Arc;
 //!
 //! // Startup wiring (cache the verifier; reuse across requests):
+//! // Under the strict profile's clock-skew tolerance. Not
+//! // `access_token_verifier`: these tokens are not access tokens and carry
+//! // no `at+jwt` type.
 //! let verifier = Arc::new(
-//!     JwtVerifier::new(github_jwks_handle)
-//!         .with_issuer("https://token.actions.githubusercontent.com")
-//!         .with_audience("axess-platform"),
+//!     SecurityProfile::Strict.values().jwt_leeway_only(
+//!         JwtVerifier::new(github_jwks_handle)
+//!             .with_issuer("https://token.actions.githubusercontent.com")
+//!             .with_audience("axess-platform"),
+//!     ),
 //! );
 //! let trust_domain = TrustDomain::new("github.actions").unwrap();
 //!

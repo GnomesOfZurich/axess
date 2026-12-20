@@ -12,7 +12,10 @@
 //!
 //! - [`MemoryJtiReplayStore`] keeps the record in the process. It protects
 //!   one process: behind a load balancer the same token is accepted once
-//!   per node.
+//!   per node. It holds at most a share of its capacity for one sender, so
+//!   one issuer or one registered device cannot fill it for every other. A
+//!   DPoP proof's key is the client's choice, so there the share bounds one
+//!   key, not one client.
 //! - `ValkeyJtiReplayStore` (with the `valkey` feature) keeps it in Valkey
 //!   or Redis, where every node sees it.
 
@@ -20,6 +23,8 @@ mod memory;
 #[cfg(feature = "valkey")]
 mod valkey;
 
-pub use memory::{DEFAULT_MEMORY_JTI_CAPACITY, MemoryJtiReplayStore};
+pub use memory::{
+    DEFAULT_MEMORY_JTI_CAPACITY, DEFAULT_MEMORY_JTI_SENDER_CAPACITY, MemoryJtiReplayStore,
+};
 #[cfg(feature = "valkey")]
 pub use valkey::{DEFAULT_JTI_PREFIX, EvictionPolicyError, SetOnce, ValkeyJtiReplayStore};

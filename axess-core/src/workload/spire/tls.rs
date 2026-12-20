@@ -10,7 +10,8 @@
 //!   peer's X.509 SVID against the bundle of the trust domain its SPIFFE ID
 //!   names, read from the source at every handshake, and only for the trust
 //!   domains the deployment admits. A federated trust domain's bundle being
-//!   served by the agent does not admit it.
+//!   served by the agent does not admit it. Either can be narrowed to the
+//!   peers it names by SPIFFE ID.
 //! - [`ClockTimeProvider`] gives rustls the client's injected clock, so a
 //!   certificate's validity is judged by the same clock as everything else.
 //!
@@ -30,8 +31,15 @@
 //! server, the `session_storage` field set to rustls's `NoServerSessionStorage`,
 //! `send_tls13_tickets` set to zero, and no ticketer.
 //!
-//! The pieces need a `CryptoProvider`, as every rustls configuration does;
-//! [`installed_provider`] reads the one the process installed.
+//! The configurations [`X509Source`] builds speak TLS 1.3 only, as client
+//! and as server: both ends of the connection are SPIFFE workloads, and a
+//! peer that offers only TLS 1.2 is refused in the handshake. A
+//! configuration built by hand around the pieces chooses its own versions.
+//!
+//! The pieces need a `CryptoProvider`, as every rustls configuration does.
+//! Each takes it as an argument, and none reads the one the process
+//! installed: [`crate::tls::default_provider`] is aws-lc-rs, with the
+//! post-quantum hybrid key exchange groups first.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -61,16 +69,9 @@ use super::svid::{X509Svid, read_leaf};
 use super::transport::TARGET;
 use crate::workload::outbound::mtls_client::{MtlsClientError, OutboundMtlsClient};
 
-/// The `CryptoProvider` the process installed as its default (rustls's
-/// `install_default`, called once at process start), or an error saying
-/// none was.
-pub fn installed_provider() -> Result<Arc<CryptoProvider>, SpireError> {
-    CryptoProvider::get_default().cloned().ok_or_else(|| {
-        SpireError::Tls(
-            "no rustls CryptoProvider is installed; install one at process start".to_owned(),
-        )
-    })
-}
+/// The protocol versions of the configurations [`X509Source`] builds: TLS
+/// 1.3 alone.
+const SPIFFE_VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 /// The injected [`Clock`] as rustls's source of time.
 #[derive(Clone)]
@@ -123,18 +124,20 @@ impl X509Bundle {
     }
 }
 
-/// Load `pkcs8` as the TLS stack will, and compare the public key it
-/// derives with the leaf's `SubjectPublicKeyInfo`. `Ok(true)` when they are
-/// the same, `Ok(false)` when the provider derives none; bytes that load as
-/// no key, and a key that is another certificate's, are refused.
+/// Load `pkcs8` with `provider`, the one the SPIRE client was given, and
+/// compare the public key it derives with the leaf's
+/// `SubjectPublicKeyInfo`. `Ok(true)` when they are the same, `Ok(false)`
+/// when the provider derives none; bytes that load as no key, and a key
+/// that is another certificate's, are refused.
 ///
-/// The provider is the one the process installed, which is the one that
-/// will sign with the key; before any is installed, the one this crate's
-/// rustls is built with.
-pub(crate) fn derived_key_is(pkcs8: &[u8], leaf_public_key: &[u8]) -> Result<bool, SpireError> {
-    let provider = CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+/// What the process installed is not read. A configuration whose own
+/// provider cannot load a key admitted here presents no certificate and
+/// says so ([`SvidCertResolver`]).
+pub(crate) fn derived_key_is(
+    pkcs8: &[u8],
+    leaf_public_key: &[u8],
+    provider: &CryptoProvider,
+) -> Result<bool, SpireError> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.to_vec()));
     let loaded = provider
         .key_provider
@@ -211,10 +214,10 @@ impl SvidCertResolver {
         {
             return held.key.clone();
         }
-        // An SVID is admitted only with a key the process's provider loads
-        // as the certificate's. This resolver's provider may be another one;
-        // what it cannot load is reported once for the SVID, and nothing is
-        // presented until the source holds the next.
+        // An SVID is admitted only with a key the SPIRE client's provider
+        // loads as the certificate's. This resolver's provider may be
+        // another one; what it cannot load is reported once for the SVID,
+        // and nothing is presented until the source holds the next.
         let key = match CertifiedKey::from_der(
             svid.cert_chain().to_vec(),
             PrivateKeyDer::Pkcs8(svid.private_key()),
@@ -268,10 +271,32 @@ struct PeerPolicy {
     bundles: Arc<dyn X509BundleProvider>,
     provider: Arc<CryptoProvider>,
     admitted: Vec<TrustDomain>,
-    peer_id: Option<WorkloadId>,
+    /// The SPIFFE IDs admitted, once the verifier was given a list; `None`
+    /// admits every workload of an admitted trust domain.
+    peers: Option<Vec<WorkloadId>>,
 }
 
 impl PeerPolicy {
+    /// A policy admitting every workload of the `admitted` trust domains.
+    fn new(
+        bundles: Arc<dyn X509BundleProvider>,
+        provider: Arc<CryptoProvider>,
+        admitted: impl IntoIterator<Item = TrustDomain>,
+    ) -> Self {
+        Self {
+            bundles,
+            provider,
+            admitted: admitted.into_iter().collect(),
+            peers: None,
+        }
+    }
+
+    /// Admit only the workloads of `spiffe_ids`, in place of any list given
+    /// before.
+    fn admit_only(&mut self, spiffe_ids: impl IntoIterator<Item = WorkloadId>) {
+        self.peers = Some(spiffe_ids.into_iter().collect());
+    }
+
     /// The roots to verify `end_entity` against: the bundle of the trust
     /// domain its SPIFFE ID names, when the peer is one this policy admits.
     fn roots_for(
@@ -292,11 +317,11 @@ impl PeerPolicy {
             return Err(refuse("the trust domain is not admitted"));
         }
         if self
-            .peer_id
+            .peers
             .as_ref()
-            .is_some_and(|wanted| *wanted != spiffe_id)
+            .is_some_and(|peers| !peers.contains(&spiffe_id))
         {
-            return Err(refuse("the SPIFFE ID is not the peer expected"));
+            return Err(refuse("the SPIFFE ID is not one of the peers admitted"));
         }
         // A source whose bundle set is stale, or whose SVID has expired,
         // answers an error here, and the handshake fails saying so.
@@ -381,20 +406,17 @@ impl SpiffeServerCertVerifier {
         admitted: impl IntoIterator<Item = TrustDomain>,
     ) -> Self {
         Self {
-            policy: PeerPolicy {
-                bundles,
-                provider,
-                admitted: admitted.into_iter().collect(),
-                peer_id: None,
-            },
+            policy: PeerPolicy::new(bundles, provider, admitted),
         }
     }
 
-    /// Admit only the server with this SPIFFE ID, whose trust domain must
-    /// be one of those admitted.
+    /// Admit only the servers whose SPIFFE ID is one of `spiffe_ids`, for a
+    /// client that calls known services. Each must also be of an admitted
+    /// trust domain, and an empty list admits no server. A second call
+    /// replaces the list.
     #[must_use]
-    pub fn with_peer_id(mut self, spiffe_id: WorkloadId) -> Self {
-        self.policy.peer_id = Some(spiffe_id);
+    pub fn with_peer_ids(mut self, spiffe_ids: impl IntoIterator<Item = WorkloadId>) -> Self {
+        self.policy.admit_only(spiffe_ids);
         self
     }
 }
@@ -403,7 +425,7 @@ impl std::fmt::Debug for SpiffeServerCertVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpiffeServerCertVerifier")
             .field("admitted", &self.policy.admitted)
-            .field("peer_id", &self.policy.peer_id)
+            .field("peers", &self.policy.peers)
             .finish_non_exhaustive()
     }
 }
@@ -476,13 +498,18 @@ impl SpiffeClientCertVerifier {
         admitted: impl IntoIterator<Item = TrustDomain>,
     ) -> Self {
         Self {
-            policy: PeerPolicy {
-                bundles,
-                provider,
-                admitted: admitted.into_iter().collect(),
-                peer_id: None,
-            },
+            policy: PeerPolicy::new(bundles, provider, admitted),
         }
+    }
+
+    /// Admit only the clients whose SPIFFE ID is one of `spiffe_ids`, for a
+    /// service that answers known callers. Each must also be of an admitted
+    /// trust domain, and an empty list admits no client. A second call
+    /// replaces the list.
+    #[must_use]
+    pub fn with_peer_ids(mut self, spiffe_ids: impl IntoIterator<Item = WorkloadId>) -> Self {
+        self.policy.admit_only(spiffe_ids);
+        self
     }
 }
 
@@ -490,6 +517,7 @@ impl std::fmt::Debug for SpiffeClientCertVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpiffeClientCertVerifier")
             .field("admitted", &self.policy.admitted)
+            .field("peers", &self.policy.peers)
             .finish_non_exhaustive()
     }
 }
@@ -548,7 +576,9 @@ impl X509Source {
     ///
     /// Built once: a rotated SVID and a changed bundle are picked up by the
     /// handshakes that follow. Sessions are not resumed, so every
-    /// connection is one of those handshakes.
+    /// connection is one of those handshakes. It speaks TLS 1.3 only, so a
+    /// `provider` with no TLS 1.3 cipher suite is refused with
+    /// [`SpireError::UnusableProvider`].
     pub fn rustls_client_config(
         &self,
         provider: Arc<CryptoProvider>,
@@ -560,9 +590,9 @@ impl X509Source {
     }
 
     /// As [`rustls_client_config`](Self::rustls_client_config), with a
-    /// verifier of the caller's making: one that admits a single SPIFFE ID
-    /// ([`SpiffeServerCertVerifier::with_peer_id`]), or one built on another
-    /// source of bundles.
+    /// verifier of the caller's making: one that admits only the servers it
+    /// names ([`SpiffeServerCertVerifier::with_peer_ids`]), or one built on
+    /// another source of bundles.
     pub fn rustls_client_config_with(
         &self,
         provider: Arc<CryptoProvider>,
@@ -571,8 +601,8 @@ impl X509Source {
         let time = Arc::new(ClockTimeProvider::new(self.clock()));
         let resolver = SvidCertResolver::new(self.clone(), provider.clone());
         let mut config = ClientConfig::builder_with_details(provider, time)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| SpireError::Tls(error.to_string()))?
+            .with_protocol_versions(SPIFFE_VERSIONS)
+            .map_err(|error| SpireError::UnusableProvider(error.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_client_cert_resolver(Arc::new(resolver));
@@ -586,19 +616,33 @@ impl X509Source {
     /// trust domains, verified against that trust domain's bundle as the
     /// source holds it at the handshake. Certificate validity is judged by
     /// the client's clock. Sessions are not resumed and no session ticket
-    /// is sent, so every connection is one of those handshakes.
+    /// is sent, so every connection is one of those handshakes. It speaks
+    /// TLS 1.3 only, so a `provider` with no TLS 1.3 cipher suite is
+    /// refused with [`SpireError::UnusableProvider`].
     pub fn rustls_server_config(
         &self,
         provider: Arc<CryptoProvider>,
         admitted: impl IntoIterator<Item = TrustDomain>,
     ) -> Result<ServerConfig, SpireError> {
-        let time = Arc::new(ClockTimeProvider::new(self.clock()));
         let verifier =
             SpiffeClientCertVerifier::new(Arc::new(self.clone()), provider.clone(), admitted);
+        self.rustls_server_config_with(provider, verifier)
+    }
+
+    /// As [`rustls_server_config`](Self::rustls_server_config), with a
+    /// verifier of the caller's making: one that admits only the clients it
+    /// names ([`SpiffeClientCertVerifier::with_peer_ids`]), or one built on
+    /// another source of bundles.
+    pub fn rustls_server_config_with(
+        &self,
+        provider: Arc<CryptoProvider>,
+        verifier: SpiffeClientCertVerifier,
+    ) -> Result<ServerConfig, SpireError> {
+        let time = Arc::new(ClockTimeProvider::new(self.clock()));
         let resolver = SvidCertResolver::new(self.clone(), provider.clone());
         let mut config = ServerConfig::builder_with_details(provider, time)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| SpireError::Tls(error.to_string()))?
+            .with_protocol_versions(SPIFFE_VERSIONS)
+            .map_err(|error| SpireError::UnusableProvider(error.to_string()))?
             .with_client_cert_verifier(Arc::new(verifier))
             .with_cert_resolver(Arc::new(resolver));
         // A resumed session skips the verifier: see the module's notes.

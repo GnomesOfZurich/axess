@@ -11,20 +11,12 @@ The feature flag is `outbound-mtls` (off by default).
 
 ## When to use it
 
-Outbound mTLS is the right pattern for service-to-service traffic
-within a federation that uses mTLS as the standard authentication
-mechanism (a SPIFFE-based service mesh, an intra-organisation
-network where everything speaks mTLS, a partner integration where
-both sides have agreed to mTLS). The application's certificate
-identifies it as a workload to the downstream; no bearer token
-travels with the request.
-
-The pattern is operationally simpler than outbound OAuth because
-the authentication happens once at connection setup rather than
-per request. A long-lived TLS connection handles many requests
-without re-authenticating; each new connection authenticates again
-in its handshake. The cost is the TLS handshake's CPU and
-round-trip; the benefit is no per-request authentication state.
+Outbound mTLS suits service-to-service traffic where mTLS is the
+standard: a SPIFFE-based mesh, an internal network where everything
+speaks mTLS, a partner integration that agreed on it. The certificate
+identifies the application to the downstream; no bearer token travels
+with the request. Authentication happens once per connection, in the
+handshake, so there is no per-request authentication state.
 
 ## Configuration
 
@@ -73,10 +65,11 @@ use reqwest::Client;
 
 let mtls = OutboundMtlsClient::new_from_pem(&cert_chain_pem, &private_key_pem)?
     .with_server_roots_pem(&ca_bundle_pem)?;
-let config = mtls.rustls_client_config()?; // Arc<rustls::ClientConfig>
+// Arc<rustls::ClientConfig>, built with the provider passed
+let config = mtls.rustls_client_config(axess::tls::default_provider())?;
 
 let http_client = Client::builder()
-    .use_preconfigured_tls(Arc::unwrap_or_clone(config))
+    .tls_backend_preconfigured(Arc::unwrap_or_clone(config))
     .build()?;
 
 let response = http_client
@@ -86,8 +79,23 @@ let response = http_client
 ```
 
 `rustls_client_config` returns an `Arc<ClientConfig>` with the
-certificate, key, and trust anchor configured. `use_preconfigured_tls`
-on `reqwest` takes the `ClientConfig` itself, not the `Arc` (with an
+certificate, key, and trust anchor configured, built with the rustls
+`CryptoProvider` it is passed. `axess::tls::default_provider()` is
+aws-lc-rs, the provider axess is built and tested with, offering the
+post-quantum hybrid key exchange groups X25519MLKEM768 and
+SecP256r1MLKEM768, then SECP384R1 (see
+[Security posture](../production/security-posture.md#key-exchange));
+a process that runs on another passes that one, and a deployment held
+to CNSA 2.0 passes `axess::tls::cnsa_transition_provider()`. The
+configuration offers the groups and cipher suites of the provider it is
+passed, over TLS 1.2 or 1.3 as its cipher suites allow: the downstream
+server need not be a SPIFFE
+workload. The provider the process installed is
+not read, so building the configuration neither panics when none is
+installed (as rustls does when its crate features name both aws-lc-rs
+and ring) nor installs one. A provider that serves no TLS version is
+refused with `MtlsClientError::ClientConfig`. `tls_backend_preconfigured`
+on `reqwest` 0.13 takes the `ClientConfig` itself, not the `Arc` (with an
 `Arc`, `build` fails), so the example unwraps it; other HTTP clients
 have similar integration points.
 
@@ -101,11 +109,6 @@ the certificate, the handshake succeeds and the certificate is
 ignored.
 
 ## Certificate rotation
-
-Certificate rotation makes outbound mTLS sustainable in production.
-A static certificate provisioned at deployment time expires, and
-replacing it takes a redeploy; a rotated certificate is replaced while
-the deployment keeps running.
 
 SPIRE rotates X.509-SVIDs on a schedule the operator configures
 (typically every few hours). An `OutboundMtlsClient` holds the
@@ -132,19 +135,11 @@ name.
 
 ## When the downstream is also axess
 
-A common shape is two axess-instrumented services calling each
-other over mTLS. The calling side presents its X.509-SVID through
-the `outbound-mtls` machinery; the receiving side validates it
-through the `mtls` resolver from *Inbound: mTLS-SVID*. The two
-sides compose without any further integration: the same SPIFFE
-identity flows through the TLS handshake, the receiving resolver
-extracts it, and the resulting principal is the calling service's
-identity.
-
-This gives a SPIFFE-based deployment an identity-aware service
-mesh at the application layer without a sidecar proxy. The mesh's identity is the
-application's identity; the audit trail records the same
-identity at every hop.
+The calling side presents its X.509-SVID through `outbound-mtls`; the
+receiving side validates it with the `mtls` resolver of *Inbound:
+mTLS-SVID*, and its principal is the calling service's identity. No
+further integration and no sidecar proxy is needed, and the audit
+trail records the same identity at every hop.
 
 ## Threat model
 
@@ -157,10 +152,8 @@ in a TPM, HSM, or KMS is much harder to compromise.
 The additional concern for outbound is the downstream's trust
 configuration. A misconfigured downstream that accepts any
 client certificate from any CA (or that does not require client
-certificates at all) defeats the authentication. The defence is
-operational: ensure the downstream's trust configuration is
-correct, monitor for unexpected accepted connections, audit the
-configuration on a schedule.
+certificates at all) defeats the authentication. That configuration is
+the downstream's to keep correct.
 
 ## Troubleshooting
 

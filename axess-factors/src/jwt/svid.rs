@@ -20,23 +20,20 @@
 //!
 //! # SPIFFE path shape
 //!
-//! The first cut requires the platform shape
-//! `spiffe://<trust_domain>/<service>/<tenant_slug>` so the
-//! resolver can return a typed `(service_name, tenant_slug)` pair on
-//! the [`WorkloadPrincipal`]. Adopters that use a deeper SPIFFE path
-//! (`spiffe://td/region/svc/tenant`) need a different resolver shape
-//! today; the trait is open to additional impls. This one reads the
-//! two-segment shape.
+//! The `sub` must have the shape
+//! `spiffe://<trust_domain>/<service>/<tenant_slug>`, which the resolver
+//! returns as the service and tenant slug of the [`WorkloadPrincipal`]. A
+//! deeper path (`spiffe://td/region/svc/tenant`) is refused; implement
+//! [`PrincipalResolver`] for it.
 //!
 //! # Tenant id source
 //!
 //! The SPIFFE path carries the tenant *slug*; the
 //! [`WorkloadPrincipal`] also requires a typed [`TenantId`] (UUID-
 //! backed). The JWT must carry a custom `tid` claim with the
-//! UUID-string value. An IdP that sets this claim from the same
-//! tenant registry the `CliResolver` consults at startup makes the two
-//! paths produce byte-identical principals for the same
-//! `(service, tenant)` pair.
+//! UUID-string value. An IdP that sets it from the registry `CliResolver`
+//! reads gives the same principal as `CliResolver` for the same service
+//! and tenant.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -160,7 +157,7 @@ impl<R: JtiReplayStore> JwtSvidResolver<R> {
 impl<R: JtiReplayStore + 'static> PrincipalResolver for JwtSvidResolver<R> {
     async fn resolve(&self) -> Result<Principal, IdentityError> {
         // 1. JWT signature + standard claims (iss, aud, exp, nbf,
-        //    allowed algorithm allowlist, replay-store check if
+        //    the verifier's JWS policy, replay-store check if
         //    configured). Failure is mapped to NotAuthenticated; the
         //    underlying JwtError detail is logged for operators but
         //    not surfaced to callers; the trait surface is
@@ -175,8 +172,9 @@ impl<R: JtiReplayStore + 'static> PrincipalResolver for JwtSvidResolver<R> {
         }
         // The JWT-SVID standard (section 2.1) names the algorithms an SVID
         // may be signed with, and a validator rejects a token with any
-        // other, whatever the verifier's own allowlist admits: the verifier
-        // takes only those of its algorithms the standard names. The
+        // other, whatever the verifier's own policy admits: the verifier
+        // takes only those of its policy's algorithms the standard names,
+        // under the policy's RSA floor. The
         // header is read once, by the verifier, after the token's length:
         // every step from the header on costs in proportion to the token.
         // Without a `kid` the token is tried against each key of the trust
@@ -268,10 +266,11 @@ impl<R: JtiReplayStore + 'static> PrincipalResolver for JwtSvidResolver<R> {
 /// The most bytes of a part of a SPIFFE identifier that a log line quotes.
 const SPIFFE_ID_LOG_BYTES: usize = 128;
 
-/// The signature algorithms a JWT-SVID may carry: RSASSA-PKCS1-v1_5, ECDSA
-/// and RSASSA-PSS (JWT-SVID standard, section 2.1). The standard lists
-/// `ES512` as well; the JOSE library has no such algorithm, so a token
-/// signed with it is refused where its header is read.
+/// The signature algorithms a JWT-SVID may carry that the JOSE library has:
+/// RSASSA-PKCS1-v1_5, ECDSA and RSASSA-PSS (JWT-SVID standard, section 2.1).
+/// The standard lists `ES512` and ML-DSA-44, ML-DSA-65 and ML-DSA-87 as
+/// well; the JOSE library has none of them, so a token signed with one is
+/// refused where its header is read.
 const JWT_SVID_ALGORITHMS: [Algorithm; 8] = [
     Algorithm::RS256,
     Algorithm::RS384,

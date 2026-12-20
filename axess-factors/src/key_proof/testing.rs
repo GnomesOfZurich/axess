@@ -1,4 +1,5 @@
-//! A software device key for tests: a P-256 key that signs both proof shapes.
+//! A software device key for tests: a P-256 or P-384 key that signs both
+//! proof shapes.
 //!
 //! A real device key lives in a TPM or a platform key store and cannot be
 //! read. This one is derived from a seed, so a test under a seeded
@@ -10,14 +11,20 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey};
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::EncodePrivateKey;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
-use super::{APP_PROOF_TYP, KEY_PROOF_ALG, KeyProofShape, P256Key, ProofTarget, browser_draft};
+use super::{APP_PROOF_TYP, EcCurve, EcPublicKey, KeyProofShape, ProofTarget, browser_draft};
 
-/// A P-256 key pair held in memory, for tests.
+/// A P-256 or P-384 key pair held in memory, for tests.
 #[derive(Clone)]
 pub struct SoftwareKey {
-    secret: p256::SecretKey,
+    secret: Secret,
+}
+
+#[derive(Clone)]
+enum Secret {
+    P256(p256::SecretKey),
+    P384(p384::SecretKey),
 }
 
 impl std::fmt::Debug for SoftwareKey {
@@ -27,43 +34,78 @@ impl std::fmt::Debug for SoftwareKey {
 }
 
 impl SoftwareKey {
-    /// Draw a key from `rng`.
+    /// Draw a P-256 key from `rng`.
     pub fn generate(rng: &dyn SecureRng) -> Self {
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
         Self::from_seed(seed)
     }
 
-    /// The key a seed stands for. A seed that is not a valid scalar (zero,
-    /// or at least the group order) is hashed until it is one.
+    /// Draw a P-384 key from `rng`.
+    pub fn generate_p384(rng: &dyn SecureRng) -> Self {
+        let mut seed = [0u8; 48];
+        rng.fill_bytes(&mut seed);
+        Self::p384_from_seed(seed)
+    }
+
+    /// The P-256 key a seed stands for. A seed that is not a valid scalar
+    /// (zero, or at least the group order) is hashed until it is one.
     pub fn from_seed(mut seed: [u8; 32]) -> Self {
         loop {
             if let Ok(secret) = p256::SecretKey::from_slice(&seed) {
-                return Self { secret };
+                return Self {
+                    secret: Secret::P256(secret),
+                };
             }
             seed = Sha256::digest(seed).into();
         }
     }
 
-    /// The public half.
-    pub fn public(&self) -> P256Key {
-        let point = self.secret.public_key().to_sec1_point(false);
-        let coordinate = |bytes: Option<&p256::FieldBytes>| -> [u8; 32] {
-            let mut out = [0u8; 32];
-            if let Some(bytes) = bytes {
-                out.copy_from_slice(bytes);
+    /// The P-384 key a seed stands for, hashed until it is a valid scalar
+    /// as [`from_seed`](Self::from_seed) does.
+    pub fn p384_from_seed(mut seed: [u8; 48]) -> Self {
+        loop {
+            if let Ok(secret) = p384::SecretKey::from_slice(&seed) {
+                return Self {
+                    secret: Secret::P384(secret),
+                };
             }
-            out
-        };
-        P256Key {
-            x: coordinate(point.x()),
-            y: coordinate(point.y()),
+            seed = Sha384::digest(seed).into();
         }
+    }
+
+    /// The curve the key is on.
+    pub fn curve(&self) -> EcCurve {
+        match self.secret {
+            Secret::P256(_) => EcCurve::P256,
+            Secret::P384(_) => EcCurve::P384,
+        }
+    }
+
+    /// The public half.
+    pub fn public(&self) -> EcPublicKey {
+        let (x, y) = match &self.secret {
+            Secret::P256(secret) => {
+                let point = secret.public_key().to_sec1_point(false);
+                (point.x().map(|x| x.to_vec()), point.y().map(|y| y.to_vec()))
+            }
+            Secret::P384(secret) => {
+                let point = secret.public_key().to_sec1_point(false);
+                (point.x().map(|x| x.to_vec()), point.y().map(|y| y.to_vec()))
+            }
+        };
+        EcPublicKey::from_coordinates(self.curve(), &x.unwrap_or_default(), &y.unwrap_or_default())
+            .expect("the public key of a secret key is a point of its curve")
+    }
+
+    /// The JWS algorithm of the key's curve: `ES256` or `ES384`.
+    pub fn algorithm(&self) -> &'static str {
+        self.curve().jws_algorithm()
     }
 
     /// The header and claims of a well-formed proof in `shape` for `target`
     /// over `challenge`, carrying the public key when `with_key` is set (a
-    /// registration) and not otherwise.
+    /// registration) and not otherwise. The `alg` is the key's.
     pub fn proof_parts(
         &self,
         shape: KeyProofShape,
@@ -72,9 +114,10 @@ impl SoftwareKey {
         with_key: bool,
     ) -> (serde_json::Value, serde_json::Value) {
         let jwk = self.public().to_jwk();
+        let alg = self.algorithm();
         match shape {
             KeyProofShape::App => {
-                let mut header = serde_json::json!({ "alg": KEY_PROOF_ALG, "typ": APP_PROOF_TYP });
+                let mut header = serde_json::json!({ "alg": alg, "typ": APP_PROOF_TYP });
                 if with_key {
                     header["jwk"] = jwk;
                 }
@@ -86,8 +129,7 @@ impl SoftwareKey {
                 (header, claims)
             }
             KeyProofShape::Browser => {
-                let mut header =
-                    serde_json::json!({ "alg": KEY_PROOF_ALG, "typ": browser_draft::PROOF_TYP });
+                let mut header = serde_json::json!({ "alg": alg, "typ": browser_draft::PROOF_TYP });
                 let mut claims =
                     serde_json::json!({ (browser_draft::PROOF_CHALLENGE_CLAIM): challenge });
                 if let Some(audience) = browser_draft::PROOF_AUDIENCE_CLAIM {
@@ -113,7 +155,7 @@ impl SoftwareKey {
     /// `htu`, `iat` and `jti`, with no challenge.
     pub fn sign_request(&self, target: ProofTarget<'_>, iat: i64, jti: &str) -> String {
         let header = serde_json::json!({
-            "alg": KEY_PROOF_ALG,
+            "alg": self.algorithm(),
             "typ": APP_PROOF_TYP,
             "jwk": self.public().to_jwk(),
         });
@@ -138,8 +180,9 @@ impl SoftwareKey {
         self.sign_parts(&header, &claims)
     }
 
-    /// Sign any header and claims as a compact JWS with `ES256`, whatever
-    /// the header says: how a test builds the proofs a verifier must refuse.
+    /// Sign any header and claims as a compact JWS with the algorithm of the
+    /// key's curve, whatever the header says: how a test builds the proofs a
+    /// verifier must refuse.
     pub fn sign_parts(&self, header: &serde_json::Value, claims: &serde_json::Value) -> String {
         let signing_input = format!(
             "{}.{}",
@@ -150,13 +193,15 @@ impl SoftwareKey {
         format!("{signing_input}.{signature}")
     }
 
-    /// The base64url `ES256` signature of `message`.
+    /// The base64url signature of `message`, `ES256` for a P-256 key and
+    /// `ES384` for a P-384 one.
     pub fn sign_bytes(&self, message: &[u8]) -> String {
-        let pkcs8 = self
-            .secret
-            .to_pkcs8_der()
-            .expect("a P-256 secret key always encodes as PKCS#8");
+        let (pkcs8, algorithm) = match &self.secret {
+            Secret::P256(secret) => (secret.to_pkcs8_der(), Algorithm::ES256),
+            Secret::P384(secret) => (secret.to_pkcs8_der(), Algorithm::ES384),
+        };
+        let pkcs8 = pkcs8.expect("an EC secret key always encodes as PKCS#8");
         let key = EncodingKey::from_ec_der(pkcs8.as_bytes());
-        crate::jwt::sign(message, &key, Algorithm::ES256).expect("an EC key signs with ES256")
+        crate::jwt::sign(message, &key, algorithm).expect("an EC key signs with its algorithm")
     }
 }

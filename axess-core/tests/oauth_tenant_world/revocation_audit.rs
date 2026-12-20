@@ -7,6 +7,7 @@
 
 use super::world::*;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEvent, AuthEventStatus, AuthEventType};
 use axess_core::authn::factor::{FactorKind, FederatedProvider};
 use axess_core::authn::service::OAUTH_REVOCATION_REQUESTED_REASON;
@@ -238,11 +239,13 @@ async fn the_revocation_rows_carry_the_session_and_request_ids_of_their_audit_co
     let w = world().await;
     let a = tenant_login(&w.authn, &w.acme, "acme", "alice").await;
     let session_id = a.session.session_key().await;
-    let authn = w.authn.with_audit_context(AuditContext {
-        session_id: Some(session_id),
-        request_id: Some("req-7f3a".into()),
-        ..AuditContext::default()
-    });
+    let authn = w
+        .authn
+        .with_audit_context(RequestAudit::for_test(AuditContext {
+            session_key: Some(session_id),
+            request_id: Some("req-7f3a".into()),
+            ..AuditContext::default()
+        }));
 
     authn
         .oauth_for_session(&a.session)
@@ -254,7 +257,7 @@ async fn the_revocation_rows_carry_the_session_and_request_ids_of_their_audit_co
     let rows = revocation_rows(&w.identity);
     assert_request_then_outcome(&rows, AuthEventStatus::Success, "");
     for row in &rows {
-        assert_eq!(row.session_id, Some(session_id));
+        assert_eq!(row.session_key, Some(session_id));
         assert_eq!(row.request_id.as_deref(), Some("req-7f3a"));
     }
 }

@@ -1,35 +1,47 @@
-//! `X-Request-Id` (or custom-header) middleware for axum/tower stacks.
+//! Request ids on every request the edge serves.
 //!
-//! Generates an ID per inbound request (UUID v4 by default), propagates
-//! it via [`RequestIdExt`] to handler code, and mirrors it on the outbound
-//! response. With the `accept-client-id` feature activated, valid
-//! client-supplied IDs are preserved (invalid ones are replaced); without
-//! it, every request gets a fresh server-generated ID.
+//! The edge's request-id layer
+//! ([`Edge::request_ids`](crate::stack::Edge::request_ids)) generates an id
+//! per inbound request (UUID v4 by default), writes it to the generator's
+//! header on the request and the response, and hands it to handler code as
+//! [`AssignedRequestId`]. With the `accept-client-id` feature activated, a
+//! valid client-supplied id is preserved (an invalid one is replaced);
+//! without it, every request gets a fresh server-generated id.
 //!
 //! ## When to use this vs `tower-http`
 //!
 //! [`tower_http::request_id`](https://docs.rs/tower-http/latest/tower_http/request_id/)
 //! ships `SetRequestId` + `PropagateRequestId` with the same default
-//! shape; reach for it first if you don't need the
-//! validation-of-client-supplied-IDs path. This crate's
-//! [`RequestIdLayer`] adds that path behind the `accept-client-id`
-//! feature.
+//! shape. This layer also validates client-supplied ids, behind the
+//! `accept-client-id` feature, and its id reaches the audit context and
+//! [`AssignedRequestId`], which a header read by name cannot give a reader
+//! that does not know the header.
 //!
 //! ## Wiring
 //!
 //! ```rust,no_run
-//! use axess_core::middleware::request_id::RequestIdLayer;
+//! use axess_core::client_address::TrustedProxies;
+//! use axess_core::middleware::request_id::{AssignedRequestId, RequestIdConfig};
+//! use axess_core::middleware::request_id::UuidGenerator;
+//! use axess_core::stack::{AuthStack, Edge, Sessionless, Stacked};
 //! use axum::{Router, routing::get};
 //!
-//! async fn hello() -> &'static str { "hi" }
+//! type Ids = RequestIdConfig<UuidGenerator>;
 //!
-//! let app: Router = Router::new()
-//!     .route("/", get(hello))
-//!     .layer(RequestIdLayer::default());
+//! async fn hello(id: AssignedRequestId) -> String {
+//!     format!("request {id}")
+//! }
+//!
+//! let edge = Edge::new(TrustedProxies::loopback_only()).request_ids(RequestIdConfig::default());
+//! let stack = AuthStack::new((), edge);
+//! let routes: Router<Stacked<Sessionless, (), Edge<std::net::SocketAddr, Ids>>> =
+//!     Router::new().route("/", get(hello));
+//! let served = stack.edge(routes).serve();
+//! # let _ = served;
 //! ```
 //!
-//! Custom header or generator: implement [`RequestIdGenerator`] and
-//! construct [`RequestIdLayer`] with the custom generator type.
+//! Custom header or generator: implement [`RequestIdGenerator`] and build
+//! [`RequestIdConfig`] with the custom generator.
 //! `HEADER_NAME` must be lowercase per HTTP/2 + HTTP/3.
 
 use axess_rng::SecureRng;
@@ -40,7 +52,9 @@ use axum::{
     response::Response,
 };
 use std::{
+    cell::Cell,
     future::Future,
+    marker::PhantomData,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -50,16 +64,62 @@ use uuid::Uuid;
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
-/// The request id this layer settled on, in the request extensions.
+/// The request id the layer settled on, in the request extensions, where
+/// axess's own readers (the audit context, [`AssignedRequestId`]) find it.
 ///
-/// The layer also writes it to
-/// [`RequestIdGenerator::HEADER_NAME`],
-/// so a reader that knows the header name can find it there. Anything that
-/// does not, such as the audit context, reads this instead: the header is
-/// whatever the generator chose to call it, and `x-request-id` is only the
-/// default.
+/// The layer also writes it to [`RequestIdGenerator::HEADER_NAME`], so a
+/// reader that knows the header name can find it there. Anything that does
+/// not reads this instead: the header is whatever the generator chose to
+/// call it, and `x-request-id` is only the default.
 #[derive(Clone, Debug)]
-pub struct RequestId(pub String);
+pub(crate) struct AssignedId(pub(crate) String);
+
+/// The request id the edge assigned this request: an extractor under an
+/// edge built with [`request_ids`](crate::stack::Edge::request_ids), and
+/// under no other.
+///
+/// It is not a value of the request's extensions (it is not `Sync`), so a
+/// read of it there does not compile. `Display` writes the id, so
+/// `to_string()` gives it as a `String`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssignedRequestId {
+    id: String,
+    not_sync: PhantomData<Cell<()>>,
+}
+
+impl std::fmt::Display for AssignedRequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.id)
+    }
+}
+
+impl<S> axum::extract::FromRequestParts<S> for AssignedRequestId
+where
+    S: crate::stack::StackState,
+    S::Edge: crate::stack::HasRequestIds,
+{
+    type Rejection = axum::http::StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<AssignedId>() {
+            Some(id) => Ok(Self {
+                id: id.0.clone(),
+                not_sync: PhantomData,
+            }),
+            None => {
+                tracing::error!(
+                    target: "axess::request_id",
+                    "a request reached an AssignedRequestId reader without the id the edge \
+                     assigns; a layer rebuilt it without its extensions; answering 500"
+                );
+                Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
+    }
+}
 
 /// Pluggable strategy for producing request IDs and selecting the header
 /// name they are written under.
@@ -75,9 +135,8 @@ pub trait RequestIdGenerator {
     /// Produce a fresh request ID as a [`HeaderValue`].
     ///
     /// Implementations MUST return a value whose bytes are valid ASCII
-    /// (so `HeaderValue::to_str` never fails on it): the layer mirrors
-    /// the generated value into a `String` extension for downstream
-    /// tracing without further validation.
+    /// (so `HeaderValue::to_str` never fails on it); the layer replaces a
+    /// value that is not with a UUID.
     fn generate(&self) -> HeaderValue;
 }
 
@@ -141,11 +200,11 @@ impl RequestIdGenerator for RngUuidGenerator {
     }
 }
 
-/// Tower [`Service`] that ensures every request and response carries a
-/// stable request ID under [`RequestIdGenerator::HEADER_NAME`]. With the
-/// `accept-client-id` feature, a well-formed inbound ID is preserved.
+/// The request-id layer's service: every request and response carries a
+/// stable request id under [`RequestIdGenerator::HEADER_NAME`]. With the
+/// `accept-client-id` feature, a well-formed inbound id is preserved.
 #[derive(Clone, Debug)]
-pub struct RequestIdService<S, G> {
+pub(crate) struct RequestIdService<S, G> {
     inner: S,
     generator: Arc<G>,
 }
@@ -157,7 +216,8 @@ where
 {
     /// Wrap `inner` so that incoming requests are tagged with a request ID
     /// produced by `generator`.
-    pub fn new(inner: S, generator: G) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(inner: S, generator: G) -> Self {
         Self {
             inner,
             generator: generator.into(),
@@ -165,8 +225,8 @@ where
     }
 
     /// Ensure a request ID is set in the request headers and mirrored in
-    /// the `RequestId` extension. Returns the header value that downstream
-    /// layers should echo back on the response.
+    /// the request's [`AssignedId`]. Returns the header value that
+    /// downstream layers should echo back on the response.
     fn ensure_request_id(&self, req: &mut Request<Body>) -> HeaderValue {
         #[cfg(feature = "accept-client-id")]
         if let Some(existing_id) = req.headers().get(&G::HEADER_NAME) {
@@ -177,10 +237,10 @@ where
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             {
-                match req.extensions().get::<RequestId>() {
+                match req.extensions().get::<AssignedId>() {
                     Some(ext) if ext.0 == id_str => return existing_id,
                     _ => {
-                        req.extensions_mut().insert(RequestId(id_str.to_string()));
+                        req.extensions_mut().insert(AssignedId(id_str.to_string()));
                         return existing_id;
                     }
                 }
@@ -202,7 +262,7 @@ where
         let request_id_str = String::from_utf8_lossy(header_val.as_bytes()).into_owned();
         req.headers_mut()
             .insert(&G::HEADER_NAME, header_val.clone());
-        req.extensions_mut().insert(RequestId(request_id_str));
+        req.extensions_mut().insert(AssignedId(request_id_str));
         header_val
     }
 }
@@ -235,31 +295,52 @@ where
     }
 }
 
-/// Tower [`Layer`] that wraps inner services with [`RequestIdService`].
+/// The request ids of an edge: its generator, given to
+/// [`Edge::request_ids`](crate::stack::Edge::request_ids). Not a tower
+/// layer: the edge applies its layer, inside the edge slot and outside the
+/// routes.
 #[derive(Clone, Debug)]
-pub struct RequestIdLayer<G> {
+pub struct RequestIdConfig<G = UuidGenerator> {
     generator: G,
 }
 
-impl<G> RequestIdLayer<G>
+impl<G> RequestIdConfig<G>
 where
     G: RequestIdGenerator,
 {
-    /// Construct a layer that uses `generator` to produce request IDs.
+    /// Request ids produced by `generator`.
     pub fn new(generator: G) -> Self {
         Self { generator }
     }
 }
 
-impl Default for RequestIdLayer<UuidGenerator> {
+impl Default for RequestIdConfig<UuidGenerator> {
     fn default() -> Self {
-        RequestIdLayer {
+        Self {
             generator: UuidGenerator,
         }
     }
 }
 
-impl<S, G> Layer<S> for RequestIdLayer<G>
+impl<G> RequestIdConfig<G>
+where
+    G: RequestIdGenerator + Clone,
+{
+    /// The layer the edge applies.
+    pub(crate) fn layer(&self) -> IdLayer<G> {
+        IdLayer {
+            generator: self.generator.clone(),
+        }
+    }
+}
+
+/// The tower layer of a [`RequestIdConfig`], which the edge applies.
+#[derive(Clone, Debug)]
+pub(crate) struct IdLayer<G> {
+    generator: G,
+}
+
+impl<S, G> Layer<S> for IdLayer<G>
 where
     G: RequestIdGenerator + Clone,
 {
@@ -270,18 +351,6 @@ where
             inner: service,
             generator: Arc::new(self.generator.clone()),
         }
-    }
-}
-
-/// Extension trait to easily retrieve the request ID from a request.
-pub trait RequestIdExt {
-    /// Return the request ID stored in the request extensions, if any.
-    fn request_id(&self) -> Option<&str>;
-}
-
-impl RequestIdExt for Request<Body> {
-    fn request_id(&self) -> Option<&str> {
-        self.extensions().get::<RequestId>().map(|id| id.0.as_str())
     }
 }
 

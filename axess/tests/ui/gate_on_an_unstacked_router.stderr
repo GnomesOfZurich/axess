@@ -1,0 +1,19 @@
+error[E0599]: the method `gate` exists for struct `Router`, but its trait bounds were not satisfied
+  --> tests/ui/gate_on_an_unstacked_router.rs:14:33
+   |
+14 |     let _ = Router::<()>::new().gate(axess::gate_fn(pass));
+   |                                 ^^^^ method cannot be called on `Router` due to unsatisfied trait bounds
+   |
+  ::: $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | pub struct Router<S = ()> {
+   | ------------------------- doesn't satisfy `Router: Handler<_, Stacked<_, _, _>>` or `Router: HandlerGates<_, _, _, _>`
+   |
+   = note: the following trait bounds were not satisfied:
+           `Router: Handler<_, Stacked<_, _, _>>`
+           which is required by `Router: HandlerGates<_, _, _, _>`
+           `&Router: Handler<_, Stacked<_, _, _>>`
+           which is required by `&Router: HandlerGates<_, _, _, _>`
+           `&mut Router: Handler<_, Stacked<_, _, _>>`
+           which is required by `&mut Router: HandlerGates<_, _, _, _>`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message

@@ -1,0 +1,9 @@
+error[E0451]: fields `app` and `seal` of struct `Stacked` are private
+  --> tests/ui/stacked_written_out.rs:9:9
+   |
+ 8 |     let _ = Stacked::<Sessionless> {
+   |             ---------------------- in this type
+ 9 |         app: (),
+   |         ^^^ private field
+10 |         seal: PhantomData,
+   |         ^^^^ private field

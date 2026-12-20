@@ -14,6 +14,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::factor::{FactorKind, FederatedProvider};
 use axess_core::authn::factor_secret::FactorSecretCipher;
@@ -49,6 +50,8 @@ fn record(
         credential: TenantClientCredential::Secret(FactorSecret::Plain(String::new().into())),
         dpop: TenantDpop::Advertised,
         kind,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -90,7 +93,7 @@ async fn an_attestation_row_names_the_records_kind() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let google = record("acme", "sso", "public-app", Some(FederatedProvider::Google));
     request
@@ -135,7 +138,7 @@ async fn a_hand_overs_rows_name_each_records_kind() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let store = Arc::new(MemoryTenantOAuthProviderStore::new());
     let directory = directory_over(&clock, store.clone());
     store
@@ -291,4 +294,40 @@ async fn a_credential_sealed_before_the_record_named_a_kind_still_opens() {
         serde_json::to_value(&stored.credential).unwrap(),
         "the sealed credential is stored as it was"
     );
+}
+
+/// An attestation covers the credential the write carries, so the record
+/// is attested as the write hands it to the directory: one whose credential
+/// is already sealed is refused, with a failure row, and no attestation is
+/// made.
+#[tokio::test]
+async fn a_record_whose_credential_is_sealed_is_not_attested() {
+    let clock = common::test_clock();
+    let identity = identity(&clock);
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock.clone())
+        .build();
+    let cipher = FactorSecretCipher::new(KEY).with_clock(Arc::new(clock.clone()));
+    let mut sealed = record("acme", "sso", "public-app", None);
+    sealed.seal(&cipher).expect("sealed");
+
+    let refused = service
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
+        .attest_tenant_oauth_client_as(&uid("operator-1"), &sealed, OwnershipPurpose::Register)
+        .await
+        .expect_err("a sealed credential is not attested");
+
+    assert!(
+        matches!(refused, ProviderChangeError::SealedCredential),
+        "{refused}"
+    );
+    let rows = identity.events();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].event_status, AuthEventStatus::Failure);
+    let reason = rows[0]
+        .error
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(reason.contains("sealed"), "{reason}");
 }

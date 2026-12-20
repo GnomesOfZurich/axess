@@ -4,16 +4,25 @@
 //! presents; `AuthHumanPrincipal` and `AuthWorkloadPrincipal` narrow to a
 //! specific variant and reject the other.
 //!
-//! # Resolution chain
+//! # Resolution
 //!
-//! The extractors resolve through the [`PrincipalResolverChain`] the
-//! application installs in the request's extensions: session, workload, or
-//! both, in the order it states. A request with no chain resolves through
-//! [`SessionResolver`] over the request's [`AuthSession`] alone. Every
-//! extractor runs every step of the chain the same way: a credential a step
-//! refuses refuses the request in each, and so do two credentials that
-//! resolve to different principals. The chain's documentation says what
-//! each rejection means.
+//! Under `workloads(..)` the extractors resolve through the
+//! [`WorkloadSteps`](super::WorkloadSteps) it holds, whose answer is kept for
+//! the request in the level's check: each credential is presented to its
+//! resolver once however many extractors and limiters ask, and not at all
+//! when none does. There is no session there, so no person.
+//!
+//! At a session level the extractors resolve through the
+//! [`SessionPrincipals`](super::SessionPrincipals) the session assembly was
+//! given: the request's session, read afresh by each extractor through
+//! [`SessionResolver`], then the workload steps, whose answer is kept for
+//! the request, so each credential is presented to its resolver once
+//! however many extractors ask, and not at all when none does. A request
+//! the session step refuses presents no workload credential. A credential
+//! a step refuses refuses the request in each extractor, and so do two
+//! credentials that resolve to different principals. A later extractor
+//! takes the answer the steps gave the first: a credential a gate rewrote
+//! after that is not presented again.
 //!
 //! # Naming
 //!
@@ -34,10 +43,9 @@ use axum::extract::FromRequestParts;
 use axum::http::{StatusCode, request::Parts};
 use axum::response::IntoResponse;
 
-use super::chain::{PrincipalResolverChain, Step};
 use super::session_resolver::SessionResolver;
 use crate::AuthSession;
-use crate::session::extractor::SessionMissing;
+use crate::stack::{HasPrincipals, InSession, Level, StackState};
 
 /// Axum extractor that resolves the calling [`Principal`] (human or
 /// workload) for the current request.
@@ -69,7 +77,7 @@ impl Deref for AuthPrincipal {
 }
 
 /// Axum extractor that narrows to a human principal: it runs the
-/// [`PrincipalResolverChain`] as [`AuthPrincipal`] does, and admits the
+/// principal steps as [`AuthPrincipal`] does, and admits the
 /// principal the request resolves to when it is a human. A request that
 /// resolves to a workload is rejected with [`PrincipalRejection::WrongKind`].
 #[derive(Debug, Clone)]
@@ -91,7 +99,7 @@ impl Deref for AuthHumanPrincipal {
 }
 
 /// Axum extractor that narrows to a workload principal: it runs the
-/// [`PrincipalResolverChain`] as [`AuthPrincipal`] does, and admits the
+/// principal steps as [`AuthPrincipal`] does, and admits the
 /// principal the request resolves to when it is a workload. A request that
 /// resolves to a human is rejected with [`PrincipalRejection::WrongKind`].
 #[derive(Debug, Clone)]
@@ -113,11 +121,17 @@ impl Deref for AuthWorkloadPrincipal {
 }
 
 /// Reason a principal extractor refused the request.
-#[derive(Debug)]
+///
+/// `Clone`, so the refusal the workload steps gave a request is handed to
+/// every extractor that reads it.
+#[derive(Debug, Clone)]
 pub enum PrincipalRejection {
-    /// The session layer is not installed; adopter wiring error, not a
-    /// caller fault. Surfaces as 500 to match
-    /// [`crate::session::extractor::SessionMissing`].
+    /// The request carries no session from the stack's session layer, no
+    /// workload check under `workloads(..)`, or an edge with a certificate
+    /// source left no certificate slot: a layer rebuilt it without its
+    /// extensions. An adopter wiring error, not a caller fault: logged at
+    /// `error`, and surfaces as 500, as
+    /// [`crate::session::extractor::SessionMissing`] does.
     SessionLayerMissing,
 
     /// No principal could be resolved for this request; typically the
@@ -135,7 +149,7 @@ pub enum PrincipalRejection {
     /// Surfaces as 401 to fail closed.
     Identity(IdentityError),
 
-    /// Two steps of the chain resolved the credentials the request
+    /// Two steps resolved the credentials the request
     /// presented to different principals: a signed-in session and a
     /// workload credential, or two workload credentials of different
     /// workloads. The request is not admitted as either. Surfaces as 401.
@@ -179,65 +193,11 @@ impl Wanted {
     }
 }
 
-/// The chain the request carries, or the session alone.
-fn chain_of(parts: &Parts) -> PrincipalResolverChain {
-    parts
-        .extensions
-        .get::<PrincipalResolverChain>()
-        .cloned()
-        .unwrap_or_else(|| PrincipalResolverChain::new().session())
-}
-
-/// What one step answers: the principal it resolved, `None` when the
-/// request presents nothing it reads, or the refusal that refuses the
-/// request.
-async fn resolve_step<S>(
-    parts: &mut Parts,
-    state: &S,
-    step: &Step,
-) -> Result<Option<Principal>, PrincipalRejection>
-where
-    S: Send + Sync,
-{
-    match step {
-        Step::Session => {
-            let session = AuthSession::from_request_parts(parts, state)
-                .await
-                .map_err(|_: SessionMissing| PrincipalRejection::SessionLayerMissing)?;
-            match SessionResolver::new(session).resolve().await {
-                Ok(principal) => Ok(Some(principal)),
-                // A session that is not authenticated presents no one; the
-                // next step may.
-                Err(IdentityError::NotAuthenticated) => Ok(None),
-                Err(other) => Err(PrincipalRejection::Identity(other)),
-            }
-        }
-        Step::Workload(source) => {
-            let Some(resolution) = source.begin(parts) else {
-                return Ok(None);
-            };
-            // The request presented a credential: the resolver's answer
-            // decides, and a refusal is never passed on to a later step.
-            match resolution.await {
-                Ok(Principal::Workload(workload)) => Ok(Some(Principal::Workload(workload))),
-                Ok(Principal::Human(_)) => {
-                    tracing::error!(
-                        "a workload step of the principal chain resolved a human; refused"
-                    );
-                    Err(PrincipalRejection::WrongKind)
-                }
-                Err(IdentityError::NotAuthenticated) => Err(PrincipalRejection::NotAuthenticated),
-                Err(other) => Err(PrincipalRejection::Identity(other)),
-            }
-        }
-    }
-}
-
 /// Whether two resolved principals are the same principal: the same user
 /// of the same tenant, or the same workload of the same tenant. Attributes
 /// are not compared, as two resolvers of one workload may read different
 /// ones.
-fn same_principal(a: &Principal, b: &Principal) -> bool {
+pub(super) fn same_principal(a: &Principal, b: &Principal) -> bool {
     match (a, b) {
         (Principal::Human(a), Principal::Human(b)) => {
             a.user_id == b.user_id && a.tenant_id == b.tenant_id
@@ -249,38 +209,19 @@ fn same_principal(a: &Principal, b: &Principal) -> bool {
     }
 }
 
-/// Every step of the chain, in its order, the same for every extractor:
-/// each step that reads a credential the request presents runs, whatever
-/// an earlier step resolved. A credential a step refuses refuses the
-/// request; two steps that resolve different principals refuse it as
-/// [`PrincipalRejection::ConflictingCredentials`]. The principal the steps
-/// agree on is admitted when `wanted` admits its kind, and
-/// [`PrincipalRejection::WrongKind`] otherwise.
-async fn resolve_principal<S>(
-    parts: &mut Parts,
-    state: &S,
+/// The principal of a request at level `L`, admitted when `wanted` admits
+/// its kind and refused as [`PrincipalRejection::WrongKind`] otherwise: at
+/// a session level what [`session_principal`] answers, at the workload
+/// level what the workload check's steps answered for the request.
+async fn resolve_principal<L: Level>(
+    parts: &Parts,
     wanted: Wanted,
-) -> Result<Principal, PrincipalRejection>
-where
-    S: Send + Sync,
-{
-    let chain = chain_of(parts);
-    let mut resolved: Option<Principal> = None;
-    for step in chain.steps() {
-        let Some(principal) = resolve_step(parts, state, step).await? else {
-            continue;
-        };
-        match &resolved {
-            None => resolved = Some(principal),
-            Some(first) if same_principal(first, &principal) => {}
-            Some(_) => {
-                tracing::warn!(
-                    "two credentials of one request resolved to different principals; refused"
-                );
-                return Err(PrincipalRejection::ConflictingCredentials);
-            }
-        }
-    }
+) -> Result<Principal, PrincipalRejection> {
+    let resolved = if crate::stack::in_session::<L>() {
+        session_principal(parts).await?
+    } else {
+        super::checked_workload(parts).await?
+    };
     match resolved {
         Some(principal) if wanted.admits(&principal) => Ok(principal),
         Some(_) => Err(PrincipalRejection::WrongKind),
@@ -288,14 +229,59 @@ where
     }
 }
 
+/// The principal of a request at a session level: the session step, read
+/// afresh, its refusal returned before the workload steps are asked; then
+/// the workload steps' answer, kept for the request in the session handle,
+/// so each credential is presented once however many readers ask, and not
+/// at all when none does. Two different principals refuse the request as
+/// [`PrincipalRejection::ConflictingCredentials`].
+async fn session_principal(parts: &Parts) -> Result<Option<Principal>, PrincipalRejection> {
+    // The type guarantees the session layer at a session level; a request
+    // without its handle is the defensive branch, and no workload step can
+    // run without the handle either, since their answer is kept in it.
+    let Ok(session) = AuthSession::from_carrier(parts) else {
+        tracing::error!(
+            target: "axess::principal",
+            "a principal reader found no session from the stack's session layer: a layer \
+             rebuilt the request without its extensions; answering 500"
+        );
+        return Err(PrincipalRejection::SessionLayerMissing);
+    };
+    let handle = session.handle().clone();
+    let from_session = match SessionResolver::new(session).resolve().await {
+        Ok(principal) => Some(principal),
+        // A session that is not authenticated presents no one; a workload
+        // step may.
+        Err(IdentityError::NotAuthenticated) => None,
+        Err(other) => return Err(PrincipalRejection::Identity(other)),
+    };
+    let shared = handle.shared().await;
+    let steps = &shared.principals;
+    let from_workloads = if steps.has_workloads() {
+        handle.workload_answer(|| steps.resolve(parts)).await?
+    } else {
+        None
+    };
+    match (from_session, from_workloads) {
+        (Some(first), Some(second)) if !same_principal(&first, &second) => {
+            tracing::warn!(
+                "two credentials of one request resolved to different principals; refused"
+            );
+            Err(PrincipalRejection::ConflictingCredentials)
+        }
+        (Some(principal), _) | (None, Some(principal)) => Ok(Some(principal)),
+        (None, None) => Ok(None),
+    }
+}
+
 impl<S> FromRequestParts<S> for AuthPrincipal
 where
-    S: Send + Sync,
+    S: StackState<Level: HasPrincipals>,
 {
     type Rejection = PrincipalRejection;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        resolve_principal(parts, state, Wanted::Any)
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        resolve_principal::<S::Level>(parts, Wanted::Any)
             .await
             .map(AuthPrincipal)
     }
@@ -303,12 +289,12 @@ where
 
 impl<S> FromRequestParts<S> for AuthHumanPrincipal
 where
-    S: Send + Sync,
+    S: StackState<Level: InSession>,
 {
     type Rejection = PrincipalRejection;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        match resolve_principal(parts, state, Wanted::Human).await? {
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        match resolve_principal::<S::Level>(parts, Wanted::Human).await? {
             Principal::Human(h) => Ok(AuthHumanPrincipal(h)),
             Principal::Workload(_) => Err(PrincipalRejection::WrongKind),
         }
@@ -317,12 +303,12 @@ where
 
 impl<S> FromRequestParts<S> for AuthWorkloadPrincipal
 where
-    S: Send + Sync,
+    S: StackState<Level: HasPrincipals>,
 {
     type Rejection = PrincipalRejection;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        match resolve_principal(parts, state, Wanted::Workload).await? {
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        match resolve_principal::<S::Level>(parts, Wanted::Workload).await? {
             Principal::Workload(w) => Ok(AuthWorkloadPrincipal(w)),
             Principal::Human(_) => Err(PrincipalRejection::WrongKind),
         }
@@ -333,4 +319,7 @@ where
 mod tests;
 
 #[cfg(test)]
-mod chain_tests;
+mod steps_tests;
+
+#[cfg(all(test, feature = "jwt-svid", feature = "local-idp", feature = "memory"))]
+mod presentation_tests;

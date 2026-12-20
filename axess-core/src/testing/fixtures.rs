@@ -180,8 +180,9 @@ pub async fn session_for(user: &User) -> AuthSession {
     session
 }
 
-/// A session pending signup for `user` since [`start`], as `begin_signup`
-/// leaves it.
+/// A session pending signup for `user` since [`start`], with no
+/// verification secret and no pending record: the state machine's view of a
+/// pending signup, which no secret completes.
 pub async fn signup_session_for(user: &User) -> AuthSession {
     use crate::session::data::{WorkflowKind, WorkflowState};
     let session = super::test_session();
@@ -193,4 +194,139 @@ pub async fn signup_session_for(user: &User) -> AuthSession {
         )
         .await;
     session
+}
+
+// ── The stack ────────────────────────────────────────────────────────────────
+
+/// The peer a test stack's requests carry unless they set their own
+/// `ConnectInfo`.
+pub const TEST_PEER: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40_000);
+
+/// `routes`, inside `sessions` with CSRF opted out by name, served for a
+/// test on [`test_edge`](super::test_edge) with [`TEST_PEER`].
+///
+/// # Panics
+///
+/// When the session settings are refused: a test's settings stand.
+pub fn serve_session_only<St, D>(
+    routes: axum::Router<crate::stack::Stacked<crate::stack::SessionOnly>>,
+    sessions: crate::session::Sessions<St, D>,
+) -> axum::Router
+where
+    St: crate::session::store::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+{
+    let stack = crate::stack::AuthStack::new((), super::test_edge());
+    let routes = stack
+        .session_without_csrf(routes)
+        .sessions(sessions, crate::principal::SessionPrincipals::session())
+        .expect("the test's session settings stand");
+    stack.edge(routes).serve().into_test_router(TEST_PEER)
+}
+
+/// `routes`, inside `csrf` and `sessions`, served for a test on
+/// [`test_edge`](super::test_edge) with [`TEST_PEER`]: a request presents
+/// its own token, as a browser's would.
+///
+/// # Panics
+///
+/// When the session or CSRF settings are refused: a test's settings stand.
+pub fn serve_guarded<St, D>(
+    routes: axum::Router<crate::stack::Stacked<crate::stack::Guarded>>,
+    csrf: crate::middleware::csrf::CsrfConfig,
+    sessions: crate::session::Sessions<St, D>,
+) -> axum::Router
+where
+    St: crate::session::store::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+{
+    let stack = crate::stack::AuthStack::new((), super::test_edge());
+    let routes = stack
+        .guarded(routes)
+        .csrf(csrf)
+        .sessions(sessions, crate::principal::SessionPrincipals::session())
+        .expect("the test's settings stand");
+    stack.edge(routes).serve().into_test_router(TEST_PEER)
+}
+
+/// [`serve_guarded`] with the test presenter outside CSRF
+/// (`csrf_with_test_presenter`): an unsafe request that carries no token
+/// is given one for the session it runs under.
+///
+/// # Panics
+///
+/// When the session or CSRF settings are refused: a test's settings stand.
+pub fn serve_presented<St, D>(
+    routes: axum::Router<crate::stack::Stacked<crate::stack::Guarded>>,
+    csrf: crate::middleware::csrf::CsrfConfig,
+    sessions: crate::session::Sessions<St, D>,
+) -> axum::Router
+where
+    St: crate::session::store::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+{
+    let stack = crate::stack::AuthStack::new((), super::test_edge());
+    let routes = stack
+        .guarded(routes)
+        .csrf_with_test_presenter(csrf)
+        .sessions(sessions, crate::principal::SessionPrincipals::session())
+        .expect("the test's settings stand");
+    stack.edge(routes).serve().into_test_router(TEST_PEER)
+}
+
+/// [`serve_session_only`] with the key routes of `keys` mounted among
+/// `routes` and the sessions held to it, with no rate limit in front of the
+/// key routes, which a test does not want.
+///
+/// # Panics
+///
+/// When the session settings are refused: a test's settings stand.
+#[cfg(feature = "device-keys")]
+pub fn serve_session_only_with_keys<St, Ds>(
+    routes: axum::Router<crate::stack::Stacked<crate::stack::SessionOnly>>,
+    keys: crate::device_key::DeviceKeyService<Ds>,
+    sessions: crate::session::Sessions<St, crate::session::Devices>,
+) -> axum::Router
+where
+    St: crate::session::store::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+    Ds: crate::device::store::DeviceStore,
+{
+    let stack = crate::stack::AuthStack::new((), super::test_edge());
+    let routes = stack
+        .session_without_csrf(routes)
+        .device_keys_without_rate_limit(keys)
+        .sessions(sessions, crate::principal::SessionPrincipals::session())
+        .expect("the test's session settings stand");
+    stack.edge(routes).serve().into_test_router(TEST_PEER)
+}
+
+/// [`serve_guarded`] with the key routes of `keys` mounted among `routes`,
+/// inside CSRF, and the sessions held to it, with no rate limit in front of
+/// the key routes, which a test does not want.
+///
+/// # Panics
+///
+/// When the session or CSRF settings are refused: a test's settings stand.
+#[cfg(feature = "device-keys")]
+pub fn serve_guarded_with_keys<St, Ds>(
+    routes: axum::Router<crate::stack::Stacked<crate::stack::Guarded>>,
+    csrf: crate::middleware::csrf::CsrfConfig,
+    keys: crate::device_key::DeviceKeyService<Ds>,
+    sessions: crate::session::Sessions<St, crate::session::Devices>,
+) -> axum::Router
+where
+    St: crate::session::store::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+    Ds: crate::device::store::DeviceStore,
+{
+    let stack = crate::stack::AuthStack::new((), super::test_edge());
+    let routes = stack
+        .guarded(routes)
+        .device_keys_without_rate_limit(keys)
+        .csrf(csrf)
+        .sessions(sessions, crate::principal::SessionPrincipals::session())
+        .expect("the test's settings stand");
+    stack.edge(routes).serve().into_test_router(TEST_PEER)
 }

@@ -4,10 +4,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Counters reported by [`ClockTtlCache::stats`](crate::ClockTtlCache::stats).
-/// Monotonic since construction (or the most recent `reset_stats` call);
-/// returned by value so callers own a snapshot, not a reference into the
-/// live atomics.
+/// Counters reported by [`ClockTtlCache::stats`](crate::ClockTtlCache::stats),
+/// counted since construction or the last `reset_stats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     /// Successful `get` hits. TTL-expired entries evicted on access count
@@ -20,16 +18,13 @@ pub struct CacheStats {
     pub inserts: u64,
     /// Entries evicted by LRU capacity pressure during inserts.
     pub capacity_evictions: u64,
-    /// Entries removed by explicit `invalidate` / `invalidate_by` /
-    /// `invalidate_all` / `cleanup_expired` calls.
+    /// Entries removed by `invalidate`, `invalidate_by`,
+    /// `invalidate_entries_by`, `invalidate_all` and `cleanup_expired`.
     pub invalidations: u64,
-    /// Concurrent `get_or_try_insert_with` calls that joined an in-flight
-    /// load instead of starting their own. High values mean duplicate
-    /// fetches successfully avoided.
+    /// `get_or_try_insert_with` calls that joined an in-flight load
+    /// instead of starting their own.
     pub single_flight_joins: u64,
-    /// `get_or_try_insert_with` fetcher invocations that returned an
-    /// error. The cell is removed on error so subsequent callers retry
-    /// rather than re-await a known-failing future.
+    /// `get_or_try_insert_with` fetchers that returned an error.
     pub single_flight_errors: u64,
 }
 

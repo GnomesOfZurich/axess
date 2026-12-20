@@ -21,7 +21,10 @@ async fn frontchannel_logout_invalidates_by_sid() {
     let session_id = SessionKey::of(&SessionId::new(&rng));
     let user_id = axess_identity::testing::user("user-1");
 
-    registry.register(&user_id, &session_id).await.unwrap();
+    registry
+        .register(&user_id, &session_id, crate::Admission::immediate())
+        .await
+        .unwrap();
     let key: SidKey = (
         "https://idp.example.com".to_string(),
         "oidc-sid-123".to_string(),
@@ -125,7 +128,10 @@ async fn handle_frontchannel_logout_drives_registry_and_gates_issuer() {
     let rng = MockRng::new(7);
     let session_id = SessionKey::of(&SessionId::new(&rng));
     let user_id = axess_identity::testing::user("u1");
-    registry.register(&user_id, &session_id).await.unwrap();
+    registry
+        .register(&user_id, &session_id, crate::Admission::immediate())
+        .await
+        .unwrap();
     let key: SidKey = (
         "https://idp.example.com".to_string(),
         "oidc-sid-XYZ".to_string(),
@@ -208,7 +214,10 @@ async fn a_bound_logout_ends_only_the_callers_own_session() {
     let (victim_cookie, attacker_cookie) = (test_session(), test_session());
     let victim_session = victim_cookie.session_key().await;
     let victim = axess_identity::testing::user("victim");
-    registry.register(&victim, &victim_session).await.unwrap();
+    registry
+        .register(&victim, &victim_session, crate::Admission::immediate())
+        .await
+        .unwrap();
     let key: SidKey = ("https://idp.example.com".to_string(), "sid-1".to_string());
     sid_map.insert(
         key.clone(),
@@ -220,12 +229,7 @@ async fn a_bound_logout_ends_only_the_callers_own_session() {
     );
     let bound = bound_handler(&registry, &sid_map);
 
-    let response = BoundFrontChannelLogoutHandler::handle_frontchannel_logout(
-        State(bound.clone()),
-        attacker_cookie,
-        sid_params("sid-1"),
-    )
-    .await;
+    let response = bound.handle(&attacker_cookie, &sid_params("sid-1").0).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -237,12 +241,7 @@ async fn a_bound_logout_ends_only_the_callers_own_session() {
     );
     assert!(sid_map.contains_key(&key), "the mapping is untouched");
 
-    let response = BoundFrontChannelLogoutHandler::handle_frontchannel_logout(
-        State(bound),
-        victim_cookie,
-        sid_params("sid-1"),
-    )
-    .await;
+    let response = bound.handle(&victim_cookie, &sid_params("sid-1").0).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!registry.is_valid(&victim, &victim_session).await.unwrap());
     assert!(!sid_map.contains_key(&key));
@@ -253,15 +252,15 @@ async fn a_bound_logout_ends_only_the_callers_own_session() {
 #[tokio::test]
 async fn the_bound_route_refuses_an_unknown_issuer() {
     let registry = MemorySessionRegistry::new();
-    let response = BoundFrontChannelLogoutHandler::handle_frontchannel_logout(
-        State(bound_handler(&registry, &SidMap::new())),
-        test_session(),
-        Query(FrontChannelLogoutParams {
-            sid: Some("s".to_string()),
-            iss: Some("https://evil.example.com".to_string()),
-        }),
-    )
-    .await;
+    let response = bound_handler(&registry, &SidMap::new())
+        .handle(
+            &test_session(),
+            &FrontChannelLogoutParams {
+                sid: Some("s".to_string()),
+                iss: Some("https://evil.example.com".to_string()),
+            },
+        )
+        .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -315,7 +314,10 @@ async fn end_by_sid_removes_only_the_mapping_it_matched() {
         SessionKey::of(&SessionId::new(&rng)),
     );
     let user = axess_identity::testing::user("re-mapped");
-    registry.register(&user, &new).await.unwrap();
+    registry
+        .register(&user, &new, crate::Admission::immediate())
+        .await
+        .unwrap();
     let key: SidKey = ("https://idp.example.com".to_string(), "sid-r".to_string());
     sid_map.insert(
         key.clone(),

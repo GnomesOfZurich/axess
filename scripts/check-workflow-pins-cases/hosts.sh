@@ -72,7 +72,7 @@ case_ "the API URL in the env of an action is refused" 1 "line 8: GITHUB_API_URL
     permissions:
       contents: write
     steps:
-      - uses: softprops/action-gh-release@$SHA # v3.0.4
+      - uses: actions/upload-artifact@$SHA # v7.0.2
         env:
           GITHUB_API_URL: https://example.invalid/api"
 

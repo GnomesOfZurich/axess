@@ -21,16 +21,18 @@ fn as_user(
         DefaultFingerprintExtractor::new(fixed_pepper()),
         lifecycle.clone(),
         MockClock::at(Timestamp::from_utc(2026, 1, 1, 0, 0, 0).unwrap()),
+        TenantSource::Session,
     )
     .with_user_fn(move |_| who.map(crate::authn::ids::testing::user))
 }
 
 /// A request of the profile, sending `cookie` (a `Set-Cookie` value it was
 /// handed) when there is one.
-fn request(cookie: Option<&str>) -> Parts {
+fn request(cookie: Option<&str>) -> Req {
     let mut parts = req_with(Some("UA"), Some(tenant()), None);
     if let Some(cookie) = cookie {
         parts
+            .head
             .headers
             .insert(axum::http::header::COOKIE, cookie_header(cookie));
     }
@@ -52,13 +54,23 @@ async fn an_account_switch_reuses_the_accounts_own_device() {
 
     // Alice signs in first: a device and a one-entry cookie.
     let first = request(None);
-    let alices = alice.resolve(&first).await.unwrap().expect("created").id();
+    let alices = alice
+        .resolve(&first.cx())
+        .await
+        .unwrap()
+        .expect("created")
+        .id();
     let cookie = issued_cookie(&first).expect("the cookie is issued");
 
     // Bob signs in on the same profile: his own device, and the cookie keeps
     // Alice's entry behind his.
     let second = request(Some(&cookie));
-    let bobs = bob.resolve(&second).await.unwrap().expect("created").id();
+    let bobs = bob
+        .resolve(&second.cx())
+        .await
+        .unwrap()
+        .expect("created")
+        .id();
     assert_ne!(bobs, alices);
     let cookie = issued_cookie(&second).expect("the cookie is rewritten");
     let held: Vec<DeviceId> = entries(&cookie).iter().map(|e| e.id).collect();
@@ -68,7 +80,11 @@ async fn an_account_switch_reuses_the_accounts_own_device() {
     // and mints nothing.
     for (resolver, own) in [(&alice, alices), (&bob, bobs), (&alice, alices)] {
         let parts = request(Some(&cookie));
-        let resolved = resolver.resolve(&parts).await.unwrap().expect("a device");
+        let resolved = resolver
+            .resolve(&parts.cx())
+            .await
+            .unwrap()
+            .expect("a device");
         assert!(matches!(resolved, BoundDevice::Proven(_)), "{resolved:?}");
         assert_eq!(resolved.id(), own);
         assert!(
@@ -92,16 +108,24 @@ async fn a_guest_is_recognised_only_by_a_cookie_that_proves_one_device() {
     let guest = as_user(&lifecycle, None);
 
     let first = request(None);
-    let alices = alice.resolve(&first).await.unwrap().expect("created").id();
+    let alices = alice
+        .resolve(&first.cx())
+        .await
+        .unwrap()
+        .expect("created")
+        .id();
     let one = issued_cookie(&first).unwrap();
     let parts = request(Some(&one));
     assert_eq!(
-        guest.resolve(&parts).await.unwrap().map(|d| d.id()),
+        guest.resolve(&parts.cx()).await.unwrap().map(|d| d.id()),
         Some(alices)
     );
 
     let second = request(Some(&one));
-    bob.resolve(&second).await.unwrap().expect("created");
+    bob.resolve(&second.cx()).await.unwrap().expect("created");
     let two = issued_cookie(&second).unwrap();
-    assert_eq!(guest.resolve(&request(Some(&two))).await.unwrap(), None);
+    assert_eq!(
+        guest.resolve(&request(Some(&two)).cx()).await.unwrap(),
+        None
+    );
 }

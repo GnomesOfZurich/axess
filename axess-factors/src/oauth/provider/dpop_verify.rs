@@ -1,10 +1,8 @@
 //! Server-side DPoP proof verification (RFC 9449).
 //!
-//! `generate_dpop_proof` handles the
-//! signing side; this module is the verifier the *resource server* uses to
-//! validate a `DPoP` header on an inbound request.
-//!
-//! Per RFC 9449 §11.1 a complete verifier must check:
+//! The verifier a resource server uses for the `DPoP` header of a request;
+//! `generate_dpop_proof` is the signing side. It checks, as RFC 9449
+//! section 4.3 lists:
 //!
 //! 1. JWT structure (3 segments) and `typ: dpop+jwt` header.
 //! 2. Embedded `jwk` header parses into a supported algorithm public key,
@@ -12,8 +10,10 @@
 //!    signing input.
 //! 3. `htm` claim equals the request method, exactly (HTTP methods are
 //!    case-sensitive).
-//! 4. `htu` claim equals the request URL (scheme + host + path, no
-//!    query/fragment per spec recommendation).
+//! 4. `htu` claim names the request URL as RFC 9449 section 4.3 compares
+//!    them: an exact repetition always matches, the query and fragment are
+//!    ignored, and the case of the scheme and the host, a written default
+//!    port and the case of a percent-escape's hex digits do not matter.
 //! 5. `iat` claim is within `max_iat_skew` of now.
 //! 6. `jti` claim is 1 to [`MAX_JTI_BYTES`] bytes and not present in the
 //!    replay cache; insert it on success. A full cache refuses the proof
@@ -26,26 +26,31 @@
 //! sender-constrained to the same key the DPoP proof signs with) is a
 //! separate step the application performs against its access-token cache.
 //!
-//! # One algorithm
+//! # Algorithms
 //!
-//! A proof is accepted only when it is signed with `ES256` over a P-256
-//! key ([`DPOP_SIGNING_ALG`]). That is a policy, not a gap to be filled:
+//! A proof is accepted only when its `alg` is one of the request's
+//! [`algorithms`](DpopVerifyRequest::algorithms) and its key is on the curve
+//! that algorithm signs over: `ES256` over P-256, `ES384` over P-384
+//! ([`DpopAlgorithm`]). The default set is `ES256` alone; a server names
+//! `ES384` to take P-384 proofs as well, or alone.
 //!
 //! - RFC 9449 names no mandatory algorithm. It requires an asymmetric one
 //!   and leaves the accepted set to the server, which announces it (the
 //!   `algs` parameter of a `WWW-Authenticate: DPoP` challenge, or
 //!   `dpop_signing_alg_values_supported` for an authorization server).
-//!   `ES256` is in every set FAPI 2.0 allows.
-//! - The key travels in the proof and is the sender's to choose, so a second
-//!   algorithm adds nothing a server can rely on. It adds a second parser
-//!   for a key an anonymous caller supplies: an RSA modulus of the caller's
-//!   chosen size, another curve, another key type.
-//! - The client half of this crate signs `ES256` and nothing else, so the
-//!   two halves agree, and the thumbprint that binds a token (`cnf.jkt`) has
-//!   one canonical form.
+//!   `ES256` is in every set FAPI 2.0 allows; `ES384` is the curve CNSA 2.0
+//!   names.
+//! - The key travels in the proof and is the sender's to choose, so every
+//!   algorithm accepted is a parser for a key an anonymous caller supplies.
+//!   The verifier reads EC keys on these two curves and nothing else: no RSA
+//!   modulus of the caller's chosen size, no other curve, no other key type.
+//! - The key's `crv` must be the curve of the proof's `alg`, so one key has
+//!   one algorithm, and the thumbprint that binds a token (`cnf.jkt`) has one
+//!   canonical form for it.
 //!
 //! A resource server that challenges with `WWW-Authenticate: DPoP` sends
-//! `algs="ES256"`.
+//! the set it verifies with as `algs`, spelt by
+//! [`DpopAlgorithms::challenge_algs`]: `algs="ES256"` at the default.
 
 use axess_clock::{SignedDuration, Timestamp};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -55,7 +60,8 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::super::types::OAuthError;
+use super::super::types::{DpopAlgorithm, DpopAlgorithms, OAuthError};
+use crate::jwk_ec::{EcPublicKey, JwkRefusal};
 
 /// The most bytes a refusal quotes of one value the proof's sender chose: a
 /// header value, a claim, or the method or URL of the request the proof came
@@ -70,11 +76,6 @@ const REMOTE_VALUE_LOG_BYTES: usize = 64;
 fn quoted(value: &str) -> String {
     crate::log_text::log_safe(value, REMOTE_VALUE_LOG_BYTES)
 }
-
-/// The one JWS algorithm [`verify_dpop_proof`] accepts, and the value a
-/// resource server sends as `algs` in a `WWW-Authenticate: DPoP` challenge
-/// (RFC 9449 section 7.1). See the module documentation for why there is one.
-pub const DPOP_SIGNING_ALG: &str = super::dpop::DPOP_SIGNING_ALG;
 
 /// Outcome of verifying a single DPoP proof.
 #[derive(Debug)]
@@ -328,8 +329,11 @@ pub struct DpopVerifyRequest<'a> {
     pub proof_jwt: &'a str,
     /// HTTP method of the request being protected (e.g. `"POST"`).
     pub htm: &'a str,
-    /// Canonical request URL: scheme + authority + path, no query, no
-    /// fragment. RFC 9449 §4.3 requires this normalisation.
+    /// The request URL: scheme, authority and path. It is compared with the
+    /// proof's `htu` as RFC 9449 §4.3 says: an exact repetition always
+    /// matches, a query or fragment on either side is ignored, and the
+    /// scheme's and the host's case, a written default port and the case of
+    /// a percent-escape's hex digits do not matter.
     pub htu: &'a str,
     /// When the request carries an access token, supply it here so the
     /// verifier enforces the optional `ath` claim. `None` skips the
@@ -344,23 +348,28 @@ pub struct DpopVerifyRequest<'a> {
     pub max_iat_skew: Duration,
     /// Replay cache instance.
     pub jti_cache: &'a dyn DpopJtiCache,
-}
-
-/// RFC 9449 §4.2: the proof's key is public. A header that carries the
-/// private half has handed it to everyone who can read the request.
-fn refuse_private_key_material(jwk_value: &serde_json::Value) -> Result<(), OAuthError> {
-    crate::jwk_p256::refuse_private_members(jwk_value).map_err(jwk_refusal)
+    /// The algorithms a proof may be signed with.
+    /// [`DpopAlgorithms::default()`] is `ES256` alone; name `ES384` to accept
+    /// proofs over P-384 as well. A proof's key must be on the curve of its
+    /// `alg`.
+    pub algorithms: DpopAlgorithms,
 }
 
 /// The words this verifier puts around a refused key.
-fn jwk_refusal(refusal: crate::jwk_p256::JwkRefusal) -> OAuthError {
-    use crate::jwk_p256::JwkRefusal;
+fn jwk_refusal(refusal: JwkRefusal) -> OAuthError {
     OAuthError::IdTokenValidation(match refusal {
         JwkRefusal::NotAnObject => "DPoP `jwk` must be a JSON object".to_string(),
         JwkRefusal::PrivateMaterial => {
             "DPoP `jwk` must not contain private key material".to_string()
         }
         JwkRefusal::Member { member, why } => format!("DPoP `jwk` member `{member}` {why}"),
+        JwkRefusal::NotOnCurve => "DPoP `jwk` is no point of the curve it names".to_string(),
+        JwkRefusal::OtherCurve { found, expected } => format!(
+            "DPoP `jwk` is a {} key, and `alg` {} signs over {}",
+            found.jwk_name(),
+            expected.jws_algorithm(),
+            expected.jwk_name()
+        ),
     })
 }
 
@@ -372,8 +381,9 @@ fn verify_proof_signature(
     proof_jwt: &str,
     parts: &[&str],
     jwk_value: &serde_json::Value,
+    algorithm: DpopAlgorithm,
 ) -> Result<(), OAuthError> {
-    use jsonwebtoken::{Algorithm, DecodingKey};
+    use jsonwebtoken::DecodingKey;
 
     let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_value(jwk_value.clone()).map_err(|e| {
         OAuthError::IdTokenValidation(format!(
@@ -392,7 +402,7 @@ fn verify_proof_signature(
         parts[2],
         signing_input.as_bytes(),
         &decoding_key,
-        Algorithm::ES256,
+        algorithm.jws(),
     )
     .map_err(|e| {
         OAuthError::IdTokenValidation(format!(
@@ -425,7 +435,7 @@ fn check_method_and_url(
         )));
     }
     let claim_htu = claims.get("htu").and_then(|v| v.as_str()).unwrap_or("");
-    if claim_htu != htu {
+    if !crate::htu::htu_names(claim_htu, htu) {
         return Err(OAuthError::IdTokenValidation(format!(
             "DPoP `htu` mismatch; proof says `{}`, request is `{}`",
             quoted(claim_htu),
@@ -491,24 +501,27 @@ pub fn verify_dpop_proof(
         )));
     }
     let alg_str = header.get("alg").and_then(|v| v.as_str()).unwrap_or("");
-    if alg_str != DPOP_SIGNING_ALG {
-        return Err(OAuthError::IdTokenValidation(format!(
-            "DPoP `alg` must be {DPOP_SIGNING_ALG}, the only algorithm this verifier accepts; \
-             got `{}`",
-            quoted(alg_str)
-        )));
-    }
+    let algorithm = DpopAlgorithm::from_name(alg_str)
+        .filter(|algorithm| req.algorithms.contains(*algorithm))
+        .ok_or_else(|| {
+            OAuthError::IdTokenValidation(format!(
+                "DPoP `alg` must be one of {}, the algorithms this verifier accepts; got `{}`",
+                req.algorithms.challenge_algs(),
+                quoted(alg_str)
+            ))
+        })?;
     let jwk_value = header.get("jwk").ok_or_else(|| {
         OAuthError::IdTokenValidation("DPoP header missing required `jwk`".to_string())
     })?;
 
-    refuse_private_key_material(jwk_value)?;
+    // 2. The key is the sender's to choose, so it is held to the rules of a
+    // public EC key (no private member, a curve read here, a point of that
+    // curve) before a key is built from it. Its `crv` must name the curve
+    // its `alg` signs over, and is checked before the coordinates are read:
+    // a verifier reads keys only of the curves its algorithms name.
+    let key = EcPublicKey::from_jwk_on(jwk_value, algorithm.curve()).map_err(jwk_refusal)?;
 
-    // 2. The key is the sender's to choose, so it is checked to be what this
-    // verifier signs over (ES256) before a key is built from it.
-    let (x, y) = p256_coordinates(jwk_value)?;
-
-    verify_proof_signature(req.proof_jwt, &parts, jwk_value)?;
+    verify_proof_signature(req.proof_jwt, &parts, jwk_value, algorithm)?;
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(parts[1])
         .map_err(|e| OAuthError::IdTokenValidation(format!("DPoP payload b64 decode: {e}")))?;
@@ -572,21 +585,16 @@ pub fn verify_dpop_proof(
 
     // 6. RFC 7638 JWK thumbprint of the signing key, returned for the
     //    application's `cnf.jkt` cross-check against the access token.
-    let thumbprint = crate::jwk_p256::thumbprint_text(&x, &y);
+    let thumbprint = key.thumbprint_text();
 
     Ok(DpopVerified { thumbprint })
-}
-
-/// The coordinates of an EC P-256 public key given as a JWK, under the rules
-/// every self-contained key is held to (`crate::jwk_p256`), refused in this
-/// verifier's words.
-fn p256_coordinates(jwk_value: &serde_json::Value) -> Result<([u8; 32], [u8; 32]), OAuthError> {
-    crate::jwk_p256::coordinates(jwk_value).map_err(jwk_refusal)
 }
 
 mod shared;
 pub use shared::{DpopProofRequest, verify_dpop_proof_with_store};
 
+#[cfg(test)]
+mod curve_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]

@@ -3,7 +3,9 @@
 //! [`AfterLoad`] wraps any store and runs a hook once, right after a
 //! `load` has read its row and before it returns: the exact window in
 //! which a concurrent request can revoke the device the caller is about
-//! to promote or bind to.
+//! to promote or bind to. It also counts the loads made through it, can
+//! hand back a user's devices in the reverse of the documented order, and
+//! can refuse a delete.
 
 use super::*;
 use crate::device::store::{
@@ -14,6 +16,7 @@ use axess_clock::Timestamp;
 use axess_clock::testing::Shift;
 use std::pin::Pin;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The operation name and `now` of one store write.
 pub(crate) type WriteTime = (&'static str, Timestamp);
@@ -21,7 +24,6 @@ pub(crate) type WriteTime = (&'static str, Timestamp);
 pub(crate) type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
 /// Delegates every operation to `inner`; the hook fires once after a load.
-#[derive(Clone)]
 pub(crate) struct AfterLoad<S: DeviceStore> {
     pub(crate) inner: S,
     hook: Arc<Mutex<Option<Hook>>>,
@@ -33,6 +35,30 @@ pub(crate) struct AfterLoad<S: DeviceStore> {
     /// The `now` each write (`save`, `replace_bindings`, `claim_owner`) was
     /// given, in call order.
     pub(crate) write_times: Arc<Mutex<Vec<WriteTime>>>,
+    /// How many `load` calls were made through this store.
+    pub(crate) loads: Arc<AtomicUsize>,
+    /// Whether `find_for_user` answers oldest-sighted first, the reverse of
+    /// the order the trait documents.
+    reversed_windows: Arc<AtomicBool>,
+    /// The error the next `delete` answers with, in place of deleting.
+    refused_delete: Arc<Mutex<Option<S::Error>>>,
+}
+
+/// Written out because a derive would require `S::Error: Clone`: every
+/// field but `inner` is shared state behind an `Arc`, so a clone sees the
+/// same hooks, counters and refused delete as the original.
+impl<S: DeviceStore> Clone for AfterLoad<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            hook: Arc::clone(&self.hook),
+            find_hook: Arc::clone(&self.find_hook),
+            write_times: Arc::clone(&self.write_times),
+            loads: Arc::clone(&self.loads),
+            reversed_windows: Arc::clone(&self.reversed_windows),
+            refused_delete: Arc::clone(&self.refused_delete),
+        }
+    }
 }
 
 impl<S: DeviceStore> AfterLoad<S> {
@@ -42,7 +68,21 @@ impl<S: DeviceStore> AfterLoad<S> {
             hook: Arc::new(Mutex::new(None)),
             find_hook: Arc::new(Mutex::new(None)),
             write_times: Arc::new(Mutex::new(Vec::new())),
+            loads: Arc::new(AtomicUsize::new(0)),
+            reversed_windows: Arc::new(AtomicBool::new(false)),
+            refused_delete: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The next `delete` deletes nothing and answers `error`.
+    pub(crate) fn refuse_next_delete(&self, error: S::Error) {
+        *self.refused_delete.lock().unwrap() = Some(error);
+    }
+
+    /// From now on `find_for_user` answers oldest-sighted first: a store
+    /// that does not keep the order the trait documents.
+    pub(crate) fn reverse_windows(&self) {
+        self.reversed_windows.store(true, Ordering::SeqCst);
     }
 
     /// Arm the hook that runs after the next fingerprint lookup's answer.
@@ -114,6 +154,7 @@ impl<S: DeviceStore> DeviceStore for AfterLoad<S> {
     }
 
     async fn load(&self, t: &TenantId, id: &DeviceId) -> Result<Option<Device>, Self::Error> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
         let row = self.inner.load(t, id).await?;
         let hook = self.hook.lock().unwrap().take();
         if let Some(h) = hook {
@@ -146,13 +187,17 @@ impl<S: DeviceStore> DeviceStore for AfterLoad<S> {
         }
         Ok(row)
     }
-    fn find_for_user(
+    async fn find_for_user(
         &self,
         t: &TenantId,
         u: &UserId,
         limit: usize,
-    ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
-        self.inner.find_for_user(t, u, limit)
+    ) -> Result<Vec<Device>, Self::Error> {
+        let mut rows = self.inner.find_for_user(t, u, limit).await?;
+        if self.reversed_windows.load(Ordering::SeqCst) {
+            rows.reverse();
+        }
+        Ok(rows)
     }
     fn find_by_refresh_family(
         &self,
@@ -236,7 +281,14 @@ impl<S: DeviceStore> DeviceStore for AfterLoad<S> {
         t: &TenantId,
         id: &DeviceId,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        self.inner.delete(t, id)
+        let refused = self.refused_delete.lock().unwrap().take();
+        let delete = self.inner.delete(t, id);
+        async move {
+            match refused {
+                Some(error) => Err(error),
+                None => delete.await,
+            }
+        }
     }
     fn sweep(
         &self,
@@ -257,6 +309,16 @@ fn tenant() -> TenantId {
 
 fn device_id() -> DeviceId {
     crate::authn::ids::testing::device("device-1")
+}
+
+/// Device `id` of tenant-1, proven by its owner, user-1.
+#[cfg(feature = "fido2")]
+fn owned(id: DeviceId) -> UserDevice {
+    UserDevice::for_tests(
+        tenant(),
+        crate::authn::ids::testing::user("user-1"),
+        ProvenDevice::for_tests(id),
+    )
 }
 
 /// An Unknown device owned by a user, with its fingerprint.
@@ -344,8 +406,7 @@ async fn webauthn_writes_never_undo_a_revocation<S: DeviceStore>(store: S) {
     let svc = DeviceLifecycleService::new(racing.clone());
     assert!(
         svc.bind_webauthn_credential(
-            &tenant(),
-            &device_id(),
+            &owned(device_id()),
             "cred-1".into(),
             AttestationClass::None,
             at()
@@ -359,8 +420,7 @@ async fn webauthn_writes_never_undo_a_revocation<S: DeviceStore>(store: S) {
     racing.revoke_after_next_load(tenant(), device_id(), revoked_at);
     let added = svc
         .bind_webauthn_credential(
-            &tenant(),
-            &device_id(),
+            &owned(device_id()),
             "cred-2".into(),
             AttestationClass::None,
             at(),
@@ -392,8 +452,7 @@ async fn webauthn_writes_never_undo_a_revocation<S: DeviceStore>(store: S) {
     racing.save(&d2, crate::device::test_now()).await.unwrap();
     racing.revoke_after_next_load(fresh, id2, revoked_at);
     svc.record_webauthn_usage(
-        &fresh,
-        &id2,
+        &owned(id2),
         "cred-1",
         at().plus(axess_clock::SignedDuration::minutes(9)),
     )
@@ -439,8 +498,7 @@ async fn concurrent_binding_edits_both_survive<S: DeviceStore>(store: S) {
     let svc = DeviceLifecycleService::new(racing.clone());
     let added = svc
         .bind_webauthn_credential(
-            &tenant(),
-            &device_id(),
+            &owned(device_id()),
             "cred-1".into(),
             AttestationClass::None,
             at(),

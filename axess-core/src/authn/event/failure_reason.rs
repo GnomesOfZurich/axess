@@ -21,6 +21,12 @@ use std::{fmt, str::FromStr};
 /// The wire form is the string from [`as_str`](Self::as_str), in both
 /// serde and database columns, so this is a Rust-level type change only.
 ///
+/// Under the `rkyv` feature an archived reason is numbered by its place in
+/// this declaration, so no variant moves and a new one is declared last.
+/// An archive written by an earlier release then reads back as the reason it
+/// was written as; one carrying a variant the reader does not know fails
+/// validation rather than reading back as another reason.
+///
 /// Two reasons are equal when their tags are: `Other("unknown_tenant")` is
 /// equal to [`UnknownTenant`](Self::UnknownTenant), since the string form
 /// cannot tell them apart and reads either back as `UnknownTenant`. A round
@@ -52,13 +58,17 @@ pub enum AuthFailureReason {
     TokenRefresh,
     /// A refresh was attempted with no refresh token stored.
     TokenRefreshNoToken,
-    /// A refresh named a provider that is not registered.
+    /// A refresh named a provider its
+    #[cfg_attr(feature = "oauth", doc = "[scope](crate::authn::service::ScopedOAuth)")]
+    #[cfg_attr(not(feature = "oauth"), doc = "scope")]
+    /// cannot resolve.
     TokenRefreshUnknownProvider,
     /// The identity provider rejected the refresh token.
     TokenRefreshProviderRejected,
     /// A refresh for a provider that binds tokens to a DPoP key was asked
-    /// without the key, and refused before anything was sent: a caller
-    /// fault, not an identity provider's verdict on the token.
+    /// without the key, or with a key on a curve the provider's profile does
+    /// not permit, and refused before anything was sent: a caller fault, not
+    /// an identity provider's verdict on the token.
     TokenRefreshDpopKeyMissing,
     /// The OAuth ceremony outlived its timeout before the callback.
     CeremonyExpired,
@@ -121,6 +131,37 @@ pub enum AuthFailureReason {
     /// Prefer a variant where one fits: `Other` is not queryable as a
     /// class, which is the problem this type exists to solve.
     Other(String),
+    // Variants added since 0.20.0. A new one goes at the end, after `Other`,
+    // so that every earlier variant keeps its archived tag.
+    /// A UserInfo request was attempted with no access token.
+    UserinfoNoToken,
+    /// A UserInfo request named a provider its
+    #[cfg_attr(feature = "oauth", doc = "[scope](crate::authn::service::ScopedOAuth)")]
+    #[cfg_attr(not(feature = "oauth"), doc = "scope")]
+    /// cannot resolve.
+    UserinfoUnknownProvider,
+    /// The UserInfo response named another subject than the one expected,
+    /// so its claims were not returned.
+    UserinfoSubjectMismatch,
+    /// The identity provider rejected the UserInfo request, or its answer
+    /// could not be used.
+    UserinfoProviderRejected,
+    /// The stored password hash is not one this deployment verifies: another
+    /// algorithm or version, a hash that does not parse, or Argon2id version
+    /// 19 at parameters that are neither the current cost nor a named earlier
+    /// one. The password was not checked against it, and the attempt was
+    /// answered as for an unknown user; the user cannot sign in with that
+    /// password until it is reset or, for an Argon2id version 19 hash, its
+    /// cost is named.
+    PasswordHashUnusable,
+    /// A passkey registration finished with a user handle other than the one
+    /// stored for the user, and was refused.
+    UserHandleMismatch,
+    /// A UserInfo request for a provider that binds tokens to a DPoP key was
+    /// asked without the key, or with a key on a curve the provider's
+    /// profile does not permit, and refused before anything was sent: a
+    /// caller fault, not an identity provider's verdict on the token.
+    UserinfoDpopKeyMissing,
 }
 
 impl PartialEq for AuthFailureReason {
@@ -151,6 +192,10 @@ impl AuthFailureReason {
             Self::TokenRefreshUnknownProvider => "token_refresh_unknown_provider",
             Self::TokenRefreshProviderRejected => "token_refresh_provider_rejected",
             Self::TokenRefreshDpopKeyMissing => "token_refresh_dpop_key_missing",
+            Self::UserinfoNoToken => "userinfo_no_token",
+            Self::UserinfoUnknownProvider => "userinfo_unknown_provider",
+            Self::UserinfoSubjectMismatch => "userinfo_subject_mismatch",
+            Self::UserinfoProviderRejected => "userinfo_provider_rejected",
             Self::CeremonyExpired => "ceremony_expired",
             Self::CsrfMismatch => "csrf_mismatch",
             Self::MissingIssuer => "missing_issuer",
@@ -172,6 +217,9 @@ impl AuthFailureReason {
             Self::ProviderUnavailable => "provider_unavailable",
             Self::DpopKeyInvalid => "dpop_key_invalid",
             Self::Throttled => "throttled",
+            Self::PasswordHashUnusable => "password_hash_unusable",
+            Self::UserHandleMismatch => "user_handle_mismatch",
+            Self::UserinfoDpopKeyMissing => "userinfo_dpop_key_missing",
             Self::Other(s) => s,
         }
     }
@@ -192,6 +240,10 @@ impl From<&str> for AuthFailureReason {
             "token_refresh_unknown_provider" => Self::TokenRefreshUnknownProvider,
             "token_refresh_provider_rejected" => Self::TokenRefreshProviderRejected,
             "token_refresh_dpop_key_missing" => Self::TokenRefreshDpopKeyMissing,
+            "userinfo_no_token" => Self::UserinfoNoToken,
+            "userinfo_unknown_provider" => Self::UserinfoUnknownProvider,
+            "userinfo_subject_mismatch" => Self::UserinfoSubjectMismatch,
+            "userinfo_provider_rejected" => Self::UserinfoProviderRejected,
             "ceremony_expired" => Self::CeremonyExpired,
             "csrf_mismatch" => Self::CsrfMismatch,
             "missing_issuer" => Self::MissingIssuer,
@@ -213,6 +265,9 @@ impl From<&str> for AuthFailureReason {
             "provider_unavailable" => Self::ProviderUnavailable,
             "dpop_key_invalid" => Self::DpopKeyInvalid,
             "throttled" => Self::Throttled,
+            "password_hash_unusable" => Self::PasswordHashUnusable,
+            "user_handle_mismatch" => Self::UserHandleMismatch,
+            "userinfo_dpop_key_missing" => Self::UserinfoDpopKeyMissing,
             other => Self::Other(other.to_owned()),
         }
     }

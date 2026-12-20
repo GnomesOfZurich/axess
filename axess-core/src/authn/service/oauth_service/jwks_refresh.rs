@@ -74,6 +74,10 @@ where
     /// # Arguments
     ///
     /// * `interval`: how often to refresh (e.g. `Duration::from_secs(3600)` for hourly).
+    ///   An interval shorter than
+    ///   [`MIN_JWKS_REFRESH_INTERVAL`](axess_factors::oidc::MIN_JWKS_REFRESH_INTERVAL),
+    ///   the refresh debounce of each provider, is raised to it with a
+    ///   warning.
     ///
     /// # Example
     ///
@@ -121,16 +125,24 @@ pub(crate) fn live_providers(
 
 /// The refresh loop: one pass over the providers `current` yields per
 /// `interval`, the first pass one interval after the start. `current` is
-/// called at the start of every pass, so the loop follows the live registry. A zero interval falls back to the
-/// 60 s debounce window, because a zero period would panic inside the task
-/// and end the loop silently.
+/// called at the start of every pass, so the loop follows the live registry.
+/// An interval shorter than the providers' refresh debounce
+/// ([`MIN_JWKS_REFRESH_INTERVAL`](axess_factors::oidc::MIN_JWKS_REFRESH_INTERVAL))
+/// is raised to it with a warning: a pass inside that window fetches
+/// nothing, so a shorter interval only spins the loop, and a zero period
+/// would panic inside the task and end the loop silently.
 fn spawn_refresh_loop(
     current: impl Fn() -> Vec<std::sync::Arc<dyn axess_factors::oauth::OAuthProvider>> + Send + 'static,
     interval: std::time::Duration,
 ) -> tokio::task::JoinHandle<()> {
-    let interval = if interval.is_zero() {
-        tracing::warn!("spawn_jwks_refresh: zero interval; using 60 s");
-        axess_factors::oidc::MIN_JWKS_REFRESH_INTERVAL
+    let floor = axess_factors::oidc::MIN_JWKS_REFRESH_INTERVAL;
+    let interval = if interval < floor {
+        tracing::warn!(
+            requested_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+            floor_secs = floor.as_secs(),
+            "JWKS refresh interval below the floor; using the floor"
+        );
+        floor
     } else {
         interval
     };

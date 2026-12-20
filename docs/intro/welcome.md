@@ -15,8 +15,7 @@ allow it.
 expiry all go through a `Clock` or `SecureRng` trait: the system in
 production, a controlled sequence in tests. A whole login flow, side
 effects included, runs in a unit test with no infrastructure and no
-flakes. That is what makes a token-issuance race a failing test rather
-than a postmortem.
+flakes.
 
 **Authorisation is Cedar policy, not scattered role checks.** Policies are
 declarative, schema-validated and deny-by-default, and live in policy files
@@ -24,11 +23,11 @@ rather than handlers. Your code asks and gets an `AuthzDecision`, so
 reviewing the rules means reading the policy files, not hunting across
 handlers.
 
-Axess is eleven small crates, so an adapter you do not use is an adapter you
-do not compile. The split also draws the line that matters most: per-credential
-verifiers, the OAuth, OIDC, LDAP and FIDO2 ones included, in `axess-factors`;
-the state machine and the orchestration that composes them in `axess-core`.
-The next chapter covers it.
+Axess is ten crates, and each store backend and protocol sits behind a
+feature flag, so an adapter you do not use is not compiled. Per-credential
+verifiers, OAuth, OIDC, LDAP and FIDO2 included, live in `axess-factors`;
+the state machine and the orchestration that composes them live in
+`axess-core`. The next chapter covers that line.
 
 ## What axess is not
 
@@ -41,8 +40,9 @@ The next chapter covers it.
   use RP and OP for those two roles. The `local-idp` feature does mint
   workload JWTs in-process, but that is service-to-service issuance, not
   a user-facing OP.
-- **Not an HTTP server.** Axum is; axess is a Tower layer plus
-  extractors, and your code owns the lifecycle.
+- **Not an HTTP server.** Axum is; axess is a typed stack around your
+  routers (the edge, the session assemblies, the gates) plus extractors,
+  and your code owns the lifecycle. *The stack* says how the pieces fit.
 - **Not a general-purpose session library.** The session machinery serves
   the authentication state machine. If you want HTTP sessions without
   authentication or authorisation, smaller libraries do it better.
@@ -56,7 +56,7 @@ depending on the orchestrator.
 | Crate | Role |
 |---|---|
 | `axess` | Facade. Re-exports the public API. Application code depends on this. |
-| `axess-core` | Session state machine, `AuthnService`, `AuthzStore`, federation orchestration (OAuth provider registry, per-tenant providers, back- and front-channel logout), workload identity, device identity, OBO/delegated access, middleware, storage backends. The orchestrator. |
+| `axess-core` | Session state machine, `AuthnService`, `AuthzStore`, federation orchestration (OAuth provider registry, per-tenant providers, back- and front-channel logout), workload identity, device identity, OBO/delegated access, middleware, storage backends, the gates (`AuthGate`, and the authorization gate `require_authz!` builds, routed with `route_gate!` when its resource is a path placeholder), and the stack they attach to. The orchestrator. |
 | `axess-factors` | Per-credential verifiers: Argon2id, TOTP, HOTP, email OTP, recovery codes, FIDO2, LDAP, mTLS, OAuth and OIDC, JWT, bearer tokens, and a generic resolver for JWT-bearer workload tokens. Composable on their own. |
 | `axess-identity` | Typed IDs (`UserId`, `TenantId`, `WorkloadId`) and the `Principal { Human, Workload }` enum. |
 | `axess-events` | Audit event payloads and async sinks. |
@@ -64,7 +64,6 @@ depending on the orchestrator.
 | `axess-clock` | `Clock` trait, `SystemClock`, `MockClock`. The time foundation for deterministic simulation testing (DST). |
 | `axess-rng` | `SecureRng` trait, `SystemRng`, `MockRng`. The DST entropy foundation. |
 | `axess-strings` | `ShortString`, an immutable identifier: inline to 22 bytes, `&'static str` in place, or shared behind an `Arc`. |
-| `axess-macros` | `require_authn!`, `require_partial_authn!`, `require_authz!` guard macros (declarative, `macro_rules!`). |
 | `axess-testing` | Test fixtures for adopters: a tracing capture and an OIDC identity provider fixture. A dev-dependency only. |
 
 ## When to reach for axess

@@ -1,7 +1,8 @@
-//! SPIFFE X509-SVID resolver over rustls peer-cert chain.
+//! mTLS SPIFFE X509-SVID resolver over a rustls peer-cert chain (`mtls`
+//! feature).
 //!
-//! Implements [`PrincipalResolver`](axess_identity::PrincipalResolver) over the leaf client certificate
-//! presented during the mTLS handshake. Returns [`Principal::Workload`](axess_identity::Principal::Workload)
+//! Implements [`PrincipalResolver`] over the leaf client certificate
+//! presented during the mTLS handshake. Returns [`Principal::Workload`]
 //! when the certificate's `Subject Alternative Name` contains a SPIFFE
 //! URI (`spiffe://<trust_domain>/...`) and the trust domain matches the
 //! pinned expectation.
@@ -20,46 +21,37 @@
 //!
 //! # Wiring expectations
 //!
-//! axess does not terminate TLS; adopters do, in front of axess. The
-//! standard pattern under tokio-rustls is:
+//! The chain reaches this resolver from the edge of the axess stack, which
+//! takes it from one of two sources: the connect info of a TLS acceptor in
+//! process (`Edge::peer_certificates`), or the header of a terminator in
+//! front (`Edge::supplied_certificates`). A handler or a gate reads it as
+//! `PeerCertificates`, and a certificate workload step receives it as a
+//! slice. Per request, build an [`MtlsResolver`] from that chain (the
+//! expected trust domain and a slug → [`TenantId`]
+//! lookup beside it) with [`MtlsResolver::from_chain`], and call
+//! `resolve().await`.
 //!
-//! 1. Configure the rustls `ServerConfig` to request (or require) a
-//!    client certificate.
-//! 2. After the TLS handshake, read
-//!    `ServerConnection::peer_certificates()` to get the presented
-//!    chain.
-//! 3. Insert a [`PeerCertChain`] into every Axum request's extensions
-//!    via adopter-side middleware. The chain is request-scoped; axess
-//!    does not own its lifetime.
-//! 4. Per request, build an [`MtlsResolver`] (peer cert + expected
-//!    trust domain + a slug → [`TenantId`](axess_identity::TenantId) lookup) and call
-//!    `resolve().await`.
-//!
-//! axess provides the request-extension type and the SPIFFE-ID parse;
-//! the rustls plumbing stays in the adopter so axess remains
-//! transport-agnostic.
+//! This module parses the SPIFFE id; the TLS plumbing stays with the
+//! transport, so the resolver takes the chain and nothing else.
 //!
 //! # SPIFFE path shape
 //!
-//! Mirrors `axess_core::authn::jwt::svid::JwtSvidResolver`'s platform
-//! shape `spiffe://<trust_domain>/<service>/<tenant_slug>`. The cert's
-//! SAN URI must parse against this shape; deeper paths (e.g.
-//! `spiffe://td/region/svc/tenant`) are rejected today and would need
-//! a different resolver impl.
+//! The certificate's URI SAN must have the shape
+//! `spiffe://<trust_domain>/<service>/<tenant_slug>`, as for the JWT-SVID
+//! resolver; a deeper path (`spiffe://td/region/svc/tenant`) is refused.
 //!
 //! # TenantId source
 //!
 //! Unlike the JWT-SVID flow (where a custom `tid` claim carries the
-//! typed [`TenantId`](axess_identity::TenantId) UUID), an X509-SVID has no JWT claims. The
+//! typed [`TenantId`] UUID), an X509-SVID has no JWT claims. The
 //! resolver takes a `slug → TenantId` lookup (typically a cached
 //! `HashMap<String, TenantId>` populated at startup) and calls it on the
 //! `tenant_slug` of the certificate it parses, so the tenant always follows
 //! from the certificate. A slug the lookup does not know refuses the
-//! request. The registry stays the adopter's: baking a tenant registry trait
-//! into axess would couple this module to adopter data shapes.
+//! request.
 //!
-//! See `axess_core::authn::jwt::svid::JwtSvidResolver` for the JWT-SVID
-//! cousin (federation feature in axess-core).
+//! The JWT-SVID resolver is `axess_factors::jwt::svid::JwtSvidResolver`
+//! (`jwt-svid` feature).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -72,38 +64,6 @@ use rustls_pki_types::CertificateDer;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::*;
 
-/// Per-request wrapper around the rustls peer-certificate chain.
-///
-/// Inserted by adopter middleware after the mTLS handshake completes.
-/// `Arc` so the wrapper is cheap to clone into request extensions and
-/// across resolver constructions.
-#[derive(Clone, Debug)]
-pub struct PeerCertChain {
-    chain: Arc<[CertificateDer<'static>]>,
-}
-
-impl PeerCertChain {
-    /// Wrap a peer-cert chain (leaf first, as presented by the client).
-    /// Cloning is cheap; the inner storage is `Arc<[..]>`.
-    pub fn new(chain: Vec<CertificateDer<'static>>) -> Self {
-        Self {
-            chain: Arc::from(chain.into_boxed_slice()),
-        }
-    }
-
-    /// Borrow the chain as a slice (leaf first).
-    pub fn as_slice(&self) -> &[CertificateDer<'static>] {
-        &self.chain
-    }
-
-    /// Borrow the leaf (client) certificate. `None` only if the chain
-    /// is empty; the wiring middleware should reject the request
-    /// before this gets called with an empty chain.
-    pub fn leaf(&self) -> Option<&CertificateDer<'static>> {
-        self.chain.first()
-    }
-}
-
 /// Errors specific to the mTLS resolver layer.
 ///
 /// Distinct from [`IdentityError`] so callers wiring the middleware can
@@ -114,9 +74,9 @@ impl PeerCertChain {
 /// mirroring the JWT-SVID resolver's user-enumeration discipline.
 #[derive(Debug, thiserror::Error)]
 pub enum MtlsError {
-    /// The peer-cert chain in the request extension was empty.
-    /// Adopter middleware should have rejected the request earlier;
-    /// this is a defense-in-depth path.
+    /// The chain handed to [`MtlsResolver::from_chain`] was empty. The
+    /// edge's readers treat an empty chain as none, so this is a
+    /// defense-in-depth path.
     #[error("peer certificate chain is empty")]
     EmptyChain,
     /// The leaf certificate failed DER parsing.
@@ -276,21 +236,19 @@ impl MtlsResolver {
         }
     }
 
-    /// Construct a resolver from the peer-cert chain the TLS
-    /// terminator recorded, taking its leaf. Returns
-    /// [`MtlsError::EmptyChain`] when the chain holds no certificate:
-    /// the terminator did not request a client certificate, or the
-    /// wiring middleware inserted an empty [`PeerCertChain`].
+    /// Construct a resolver from the chain the client presented, taking
+    /// its leaf: `MtlsResolver::from_chain(&certificates.chain(), ..)` over
+    /// the `PeerCertificates` a handler read, or over the slice a
+    /// certificate step receives. Returns [`MtlsError::EmptyChain`] when the
+    /// chain holds no certificate.
     ///
-    /// Prefer this over [`new`](Self::new) when what is in the request
-    /// extensions is the chain rather than a leaf. `tenant_lookup` is as
-    /// for [`new`](Self::new).
+    /// `tenant_lookup` is as for [`new`](Self::new).
     pub fn from_chain(
-        chain: &PeerCertChain,
+        chain: &[CertificateDer<'static>],
         expected_trust_domain: TrustDomain,
         tenant_lookup: impl Fn(&str) -> Option<TenantId> + Send + Sync + 'static,
     ) -> Result<Self, MtlsError> {
-        let leaf = chain.leaf().ok_or(MtlsError::EmptyChain)?;
+        let leaf = chain.first().ok_or(MtlsError::EmptyChain)?;
         Ok(Self::new(
             leaf.clone(),
             expected_trust_domain,

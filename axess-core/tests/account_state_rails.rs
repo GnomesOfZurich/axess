@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::Actor;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, ZeroizedString};
 use axess_core::authn::types::{EntityState, StatusDetail};
 use axess_core::authn::{
@@ -31,7 +32,7 @@ fn service(
     AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 fn suspended_user(id: &str, identifier: &str) -> axess_core::authn::types::User {
@@ -152,7 +153,7 @@ async fn login_whose_authenticated_row_cannot_be_written_leaves_no_live_session(
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();

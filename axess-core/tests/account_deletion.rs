@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::Clock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{Actor, AuthnService};
@@ -43,7 +44,7 @@ async fn deleting_a_user_ends_their_sessions_and_tokens_then_audits() {
         .with_session_store(rows.clone())
         .with_refresh_store(refresh.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     // Signed in: a registered session with a stored row, and a refresh token.
     let session = test_session();
@@ -51,7 +52,10 @@ async fn deleting_a_user_ends_their_sessions_and_tokens_then_audits() {
         .set_authenticated(uid("u1"), tid("t1"), clock.now())
         .await;
     let sid = session.session_key().await;
-    registry.register(&uid("u1"), &sid).await.unwrap();
+    registry
+        .register(&uid("u1"), &sid, axess_core::Admission::immediate())
+        .await
+        .unwrap();
     rows.save(&sid, &SessionData::default(), Duration::from_secs(600))
         .await
         .unwrap();
@@ -62,7 +66,6 @@ async fn deleting_a_user_ends_their_sessions_and_tokens_then_audits() {
             user_id: &uid("u1"),
             tenant_id: &tid("t1"),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -119,7 +122,7 @@ async fn deleting_across_the_tenant_rail_is_refused_and_deletes_nothing() {
         .with_clock(clock.clone())
         .with_registry(MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone())))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let res = svc
         .delete_user(Actor::Admin(&uid("admin")), &uid("u1"), &tid("other"))

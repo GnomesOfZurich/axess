@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 mod contention;
+mod p384;
 
 const ORIGIN: &str = "https://app.example";
 const OFFER: &str = "v1.offer";
@@ -153,7 +154,7 @@ async fn a_registration_adds_the_key_and_hands_out_the_first_challenge() {
         assert_eq!(stored.thumbprint, registered.thumbprint);
         assert_eq!(stored.challenge, &registered.challenge);
         assert_eq!(stored.challenge_issued_at, at(10));
-        assert_eq!(stored.public_key.x, key().public().x);
+        assert_eq!(*stored.public_key, DevicePublicKey::from(key().public()));
         assert_eq!(
             service
                 .key_thumbprint(&tenant(), &dev_id("laptop"))
@@ -531,6 +532,76 @@ async fn a_secret_holder_is_judged_by_signature_before_challenge() {
     );
 }
 
+/// A browser proof names no endpoint, so one made for the refresh path
+/// would stand anywhere its challenge is taken. A secret holder proves its
+/// key only in the app's shape: a browser-shaped proof, sound as it is, is
+/// refused as the wrong shape, recorded as the theft signal it is, and the
+/// challenge it answers is still the one to sign.
+#[tokio::test]
+async fn a_secret_holder_is_refused_a_browser_shaped_proof() {
+    let (service, sink) = service().await;
+    let challenge = register(&service, KeyProofShape::Browser)
+        .await
+        .unwrap()
+        .challenge;
+    let url = service.config().refresh_url(ORIGIN);
+    let (t, d) = (tenant(), dev_id("laptop"));
+
+    let browser = signed(
+        &key(),
+        KeyProofShape::Browser,
+        &url,
+        &challenge.to_text(),
+        false,
+    );
+    let refused = service
+        .prove_key_of_secret_holder(
+            &t,
+            &d,
+            Some(proof(&browser, KeyProofShape::Browser, &url)),
+            at(20),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(DeviceKeyError::Proof(KeyProofError::Shape))),
+        "{refused:?}"
+    );
+    // The browser proof's `typ` is the one its shape requires: what the
+    // refusal says is the shape, not the `typ`.
+    let said = std::error::Error::source(&refused.unwrap_err())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(said.contains("shape"), "{said}");
+    assert_eq!(
+        sink.count(
+            AuthEventType::DeviceKeyProofRefused,
+            AuthEventStatus::Suspicious
+        ),
+        1
+    );
+
+    let token_url = "https://app.example/token";
+    let app = signed(
+        &key(),
+        KeyProofShape::App,
+        token_url,
+        &challenge.to_text(),
+        false,
+    );
+    assert!(
+        service
+            .prove_key_of_secret_holder(
+                &t,
+                &d,
+                Some(proof(&app, KeyProofShape::App, token_url)),
+                at(21)
+            )
+            .await
+            .is_ok(),
+        "the challenge was not spent"
+    );
+}
+
 #[tokio::test]
 async fn a_device_without_a_key_is_keyless_and_forgetting_a_key_makes_it_so() {
     let (service, _) = service().await;
@@ -593,8 +664,9 @@ async fn the_service_reports_to_the_device_key_concern() {
     assert_eq!(recorder.calls().len(), 5, "{:?}", recorder.calls());
 }
 
-/// A replay store of the tests' own: each `jti` once, with the window it was
-/// asked to keep it for, or, when down, no answer at all.
+/// A replay store of the tests' own: each record, its sender and its `jti`
+/// joined, once, with the window it was asked to keep it for, or, when down,
+/// no answer at all.
 #[derive(Clone, Default)]
 struct Jtis {
     seen: Arc<Mutex<Vec<(String, Duration)>>>,
@@ -604,6 +676,7 @@ struct Jtis {
 impl axess_factors::jwt::verifier::JtiReplayStore for Jtis {
     async fn check_and_record(
         &self,
+        sender: &str,
         jti: &str,
         ttl: Duration,
     ) -> Result<(), axess_factors::jwt::verifier::JtiReplayError> {
@@ -611,11 +684,12 @@ impl axess_factors::jwt::verifier::JtiReplayStore for Jtis {
         if self.down {
             return Err(JtiReplayError::Backend("down".to_string()));
         }
+        let record = format!("{sender}{jti}");
         let mut seen = self.seen.lock().unwrap();
-        if seen.iter().any(|(held, _)| held == jti) {
-            return Err(JtiReplayError::already_used(jti));
+        if seen.iter().any(|(held, _)| *held == record) {
+            return Err(JtiReplayError::already_used(&record));
         }
-        seen.push((jti.to_string(), ttl));
+        seen.push((record, ttl));
         Ok(())
     }
 }
@@ -633,12 +707,13 @@ const QUOTED_TAIL: usize = 600;
 impl axess_factors::jwt::verifier::JtiReplayStore for QuotingJtis {
     async fn check_and_record(
         &self,
+        sender: &str,
         jti: &str,
         _: Duration,
     ) -> Result<(), axess_factors::jwt::verifier::JtiReplayError> {
         Err(axess_factors::jwt::verifier::JtiReplayError::Backend(
             format!(
-                "SET {jti} failed\n\u{7}WARN forged line\u{202E}{}",
+                "SET {sender}{jti} failed\n\u{7}WARN forged line\u{202E}{}",
                 "x".repeat(QUOTED_TAIL)
             ),
         ))
@@ -1095,13 +1170,16 @@ async fn the_layers_rows_go_to_the_services_sink() {
     );
 }
 
-/// The router holds the two configured paths, for `POST` only, and nothing
-/// else.
+/// The key routes a session assembly mounts hold the two configured paths,
+/// for `POST` only, and nothing else.
 #[tokio::test]
-async fn the_router_holds_the_two_configured_paths() {
+async fn the_key_routes_hold_the_two_configured_paths() {
     use tower::ServiceExt;
     let (service, _) = service().await;
-    let router: axum::Router = service.router();
+    let router: axum::Router = crate::session::layer::device_keys::routes(
+        service.config().registration_path(),
+        service.config().refresh_path(),
+    );
     let status = |path: &str| {
         let request = axum::http::Request::get(path)
             .body(axum::body::Body::empty())
@@ -1181,4 +1259,67 @@ async fn a_keyless_device_is_keyless_whatever_its_secret_holder_sends() {
         0
     );
     assert!(recorder.calls().is_empty(), "{:?}", recorder.calls());
+}
+
+/// One device that sends request proofs until the in-process replay store
+/// refuses it has filled only its own share: another device of the tenant,
+/// with a key of its own, still proves on the same store.
+#[tokio::test]
+async fn one_device_filling_the_in_process_replay_store_leaves_another_able_to_prove() {
+    const CAPACITY: usize = 64;
+    let (plain, _) = service().await;
+    plain
+        .store()
+        .save(&device("phone", 2, DeviceTrustLevel::Seen, at(0)), at(0))
+        .await
+        .unwrap();
+    let replay = crate::replay::MemoryJtiReplayStore::new().with_capacity(CAPACITY);
+    let service = plain
+        .with_request_proofs(replay, Duration::from_secs(60))
+        .unwrap();
+    register(&service, KeyProofShape::App).await.unwrap();
+    let url = service.config().registration_url(ORIGIN);
+    let jws = signed(&other_key(), KeyProofShape::App, &url, OFFER, true);
+    service
+        .register_device_key(
+            &tenant(),
+            &dev_id("phone"),
+            &user(),
+            proof(&jws, KeyProofShape::App, &url),
+            OFFER,
+            at(10),
+        )
+        .await
+        .unwrap();
+
+    let mut recorded = 0;
+    loop {
+        match ask(&service, &riding(&key(), 20, &format!("flood-{recorded}"))).await {
+            Ok(_) => recorded += 1,
+            Err(DeviceKeyError::ReplayStore(_)) => break,
+            Err(other) => panic!("a flood proof is refused only by the full store: {other:?}"),
+        }
+        assert!(
+            recorded <= CAPACITY,
+            "the store holds more than its capacity"
+        );
+    }
+    assert!(
+        recorded < CAPACITY,
+        "one device took the whole store: {recorded} of {CAPACITY}"
+    );
+    let phone = service
+        .prove_request(
+            &tenant(),
+            &dev_id("phone"),
+            RequestProofSender::BoundSession,
+            RequestProof {
+                jws: &riding(&other_key(), 20, "phone-1"),
+                method: "GET",
+                url: REQUEST_URL,
+            },
+            at(20),
+        )
+        .await;
+    assert!(phone.is_ok(), "the other device is refused: {phone:?}");
 }

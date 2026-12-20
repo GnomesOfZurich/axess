@@ -12,6 +12,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::ids::TenantId;
 use axess_core::authn::service::OAuthCallbackRoute;
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
@@ -26,8 +27,8 @@ use axess_core::testing::{
 use axess_factors::FactorSecret;
 use axess_factors::client_assertion::ClientAssertionSigner;
 use axess_factors::oauth::{
-    DpopKey, FapiConfig, OAuthClaims, OAuthError, OAuthLoginOptions, OAuthProvider as _,
-    OAuthProviderBuilder, OAuthProviderConfig, SenderConstraint,
+    DpopAlgorithm, DpopKey, FapiConfig, OAuthClaims, OAuthError, OAuthLoginOptions,
+    OAuthProvider as _, OAuthProviderBuilder, OAuthProviderConfig, SenderConstraint,
 };
 use axess_testing::oauth_wiremock::{oauth_discovery_document, oauth_generate_rsa_keypair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -187,6 +188,7 @@ impl Idp {
 
     /// The builder of a provider discovered with a client secret.
     async fn builder(&self, clock: &MockClock) -> OAuthProviderBuilder {
+        axess_core::tls::install_default_provider().expect("the default provider is in force");
         OAuthProviderConfig::discover_screened(
             "test",
             &self.issuer,
@@ -261,7 +263,7 @@ fn service(clock: &MockClock, provider: OAuthProviderConfig) -> Authn {
     .with_clock(clock.clone())
     .with_oauth_provider(provider)
     .build()
-    .with_audit_context(AuditContext::default())
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 /// Log in through `provider` against `idp`, whose token endpoint answers as
@@ -518,13 +520,99 @@ async fn with_dpop_requires_the_idp_to_advertise_it() {
     assert!(provider.binds_to_dpop(), "the later setting wins");
 }
 
+// ── The algorithm the client signs with ──────────────────────────────────────
+
+/// Log in through `provider` and check that the token request's proof and
+/// the key the claims return are both on the curve of `algorithm`.
+async fn assert_login_signs(
+    clock: &MockClock,
+    idp: &Idp,
+    provider: OAuthProviderConfig,
+    algorithm: DpopAlgorithm,
+) {
+    assert_eq!(provider.dpop_algorithm(), algorithm);
+    let (authn, claims) = login(clock, idp, provider, None).await;
+    let key = claims.expect("login").dpop_key.expect("a DPoP key");
+    assert_eq!(key.algorithm(), algorithm);
+    let exchange = &idp.requests_to("/token")[0];
+    let header = segment(exchange.dpop.as_deref().expect("a DPoP header"), 0);
+    assert_eq!(header["alg"], algorithm.name());
+    assert_eq!(header["jwk"]["crv"], algorithm.curve().jwk_name());
+    assert_eq!(header_thumbprint(&header), key.thumbprint().unwrap());
+    drop(authn);
+}
+
+/// Outside the FAPI profile the client signs `ES384` wherever the IdP lists
+/// it, whether beside `ES256` or alone, and `ES256` where it lists only
+/// that.
+#[tokio::test]
+async fn the_client_signs_es384_when_the_server_advertises_it_outside_fapi() {
+    let clock = common::test_clock();
+    for (advertised, algorithm) in [
+        (json!(["ES256", "ES384"]), DpopAlgorithm::Es384),
+        (json!(["ES384"]), DpopAlgorithm::Es384),
+        (json!(["ES256", "PS256"]), DpopAlgorithm::Es256),
+    ] {
+        let idp = Idp::start(json!({ "dpop_signing_alg_values_supported": advertised })).await;
+        let provider = idp.provider(&clock).await;
+        assert!(provider.binds_to_dpop(), "on by default for {advertised}");
+        assert_login_signs(&clock, &idp, provider, algorithm).await;
+    }
+}
+
+/// `with_dpop` takes an IdP that advertises `ES384` alone, and signs with
+/// it.
+#[tokio::test]
+async fn with_dpop_accepts_an_idp_that_advertises_only_es384() {
+    let clock = common::test_clock();
+    let idp = Idp::start(json!({ "dpop_signing_alg_values_supported": ["ES384"] })).await;
+    let provider = idp
+        .builder(&clock)
+        .await
+        .with_dpop()
+        .build()
+        .expect("with_dpop");
+    assert_login_signs(&clock, &idp, provider, DpopAlgorithm::Es384).await;
+}
+
+/// `with_dpop_algorithm` keeps `ES256`, for resource servers that verify
+/// only that, where the IdP lists `ES384` as well; a pin the IdP does not
+/// list is refused at build.
+#[tokio::test]
+async fn with_dpop_algorithm_keeps_es256_where_the_idp_also_lists_es384() {
+    let clock = common::test_clock();
+    let idp = Idp::start(json!({ "dpop_signing_alg_values_supported": ["ES384", "ES256"] })).await;
+    let provider = idp
+        .builder(&clock)
+        .await
+        .with_dpop_algorithm(DpopAlgorithm::Es256)
+        .build()
+        .expect("a pin the IdP lists");
+    assert_login_signs(&clock, &idp, provider, DpopAlgorithm::Es256).await;
+
+    let idp = Idp::start(json!({ "dpop_signing_alg_values_supported": ["ES384"] })).await;
+    let err = idp
+        .builder(&clock)
+        .await
+        .with_dpop_algorithm(DpopAlgorithm::Es256)
+        .build()
+        .err()
+        .expect("a pin the IdP does not list");
+    assert!(
+        matches!(&err, OAuthError::Config(m) if m.contains("ES256")),
+        "{err:?}"
+    );
+}
+
 /// The FAPI profile binds tokens to a DPoP key through the same switch, and
 /// `without_dpop` is refused under it whichever comes first.
 #[tokio::test]
 async fn the_fapi_profile_keeps_dpop_on_whatever_the_order() {
     let clock = common::test_clock();
-    let idp = Idp::start(json!({})).await;
-    let client_key = rcgen::KeyPair::generate().unwrap();
+    // The profile's ID tokens are signed `PS256`, `ES256` or `EdDSA`.
+    let idp =
+        Idp::start(json!({ "id_token_signing_alg_values_supported": ["RS256", "PS256"] })).await;
+    let client_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let signer = || {
         ClientAssertionSigner::new(
             CLIENT_ID,
@@ -567,11 +655,16 @@ async fn the_fapi_profile_keeps_dpop_on_whatever_the_order() {
 #[tokio::test]
 async fn the_fapi_profile_with_mtls_turns_dpop_off() {
     let clock = common::test_clock();
-    let idp = Idp::advertising_dpop().await;
+    // DPoP advertised, and ID tokens signed `PS256` as the profile permits.
+    let idp = Idp::start(json!({
+        "dpop_signing_alg_values_supported": ["ES256", "PS256"],
+        "id_token_signing_alg_values_supported": ["RS256", "PS256"],
+    }))
+    .await;
     // Removed on drop, whether or not the assertions below pass.
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec!["client.example".to_string()])
         .unwrap()
         .self_signed(&key)
@@ -615,18 +708,34 @@ async fn the_fapi_profile_with_mtls_turns_dpop_off() {
 
 // ── Refresh with the bound key ───────────────────────────────────────────────
 
-/// The key is the adopter's to keep: stored as its seed beside the refresh
-/// token, restored with `DpopKey::from_seed` by another process (a new
-/// provider and service here), and presented on the refresh. Without it the
-/// refresh is refused before anything is sent.
+/// The key is the adopter's to keep: stored with `DpopKey::to_bytes` beside
+/// the refresh token, restored with `DpopKey::from_bytes` by another process
+/// (a new provider and service here), and presented on the refresh. A login
+/// against an IdP that lists `ES384` makes a P-384 key, which stores and
+/// restores the same way. Without the key the refresh is refused before
+/// anything is sent.
 #[tokio::test]
-async fn a_refresh_after_a_restart_presents_the_key_restored_from_its_seed() {
+async fn a_refresh_after_a_restart_presents_the_key_restored_from_its_stored_bytes() {
+    for (advertised, algorithm) in [
+        (json!(["ES256", "PS256"]), DpopAlgorithm::Es256),
+        (json!(["ES384"]), DpopAlgorithm::Es384),
+    ] {
+        let idp = Idp::start(json!({ "dpop_signing_alg_values_supported": advertised })).await;
+        refresh_after_a_restart(&idp, algorithm).await;
+    }
+}
+
+/// The restart and refresh of
+/// `a_refresh_after_a_restart_presents_the_key_restored_from_its_stored_bytes`
+/// against `idp`, whose logins make a key for `algorithm`.
+async fn refresh_after_a_restart(idp: &Idp, algorithm: DpopAlgorithm) {
     let clock = common::test_clock();
-    let idp = Idp::advertising_dpop().await;
-    let (first_process, claims) = login(&clock, &idp, idp.provider(&clock).await, None).await;
+    let (first_process, claims) = login(&clock, idp, idp.provider(&clock).await, None).await;
     let claims = claims.expect("login");
-    let seed = claims.dpop_key.expect("key").to_seed_bytes();
-    let thumbprint = DpopKey::from_seed(*seed).thumbprint().unwrap();
+    let key = claims.dpop_key.expect("key");
+    assert_eq!(key.algorithm(), algorithm);
+    let stored = key.to_bytes();
+    let thumbprint = key.thumbprint().unwrap();
 
     // The first process ends before the restarted one begins.
     drop(first_process);
@@ -639,7 +748,7 @@ async fn a_refresh_after_a_restart_presents_the_key_restored_from_its_seed() {
     assert!(matches!(err, OAuthError::DpopKeyRequired), "{err:?}");
     assert_eq!(idp.requests_to("/token").len(), 1, "nothing was sent");
 
-    let key = DpopKey::from_seed(*seed);
+    let key = DpopKey::from_bytes(&stored).expect("reads back");
     let outcome = restarted
         .oauth_global()
         .refresh_oauth_token("test", "rt1", "alice-subject", None, Some(&key))
@@ -649,7 +758,9 @@ async fn a_refresh_after_a_restart_presents_the_key_restored_from_its_seed() {
     let refresh = &idp.requests_to("/token")[1];
     assert_eq!(refresh.form("grant_type"), Some("refresh_token"));
     assert!(authenticated_by_secret(refresh));
-    let (header, payload) = proof_of(refresh);
+    let proof = refresh.dpop.as_deref().expect("a DPoP header");
+    let (header, payload) = (segment(proof, 0), segment(proof, 1));
+    assert_eq!(header["alg"], algorithm.name());
     assert_eq!(header_thumbprint(&header), thumbprint);
     assert_eq!(payload["htm"], "POST");
     let access = segment(&outcome.access_token, 1);
@@ -677,6 +788,8 @@ fn tenant_record(idp: &Idp, dpop: TenantDpop) -> TenantOAuthProviderRecord {
         credential: TenantClientCredential::Secret(FactorSecret::Plain(SECRET.into())),
         dpop,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -685,6 +798,9 @@ async fn tenant_directory(
     clock: &MockClock,
     record: TenantOAuthProviderRecord,
 ) -> Arc<StoredTenantOAuthProviders<MemoryTenantOAuthProviderStore>> {
+    // The directory discovers its providers with an HTTP client, which needs
+    // a process-wide rustls provider that no other test is relied on for.
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let directory = Arc::new(
         StoredTenantOAuthProviders::new_unencrypted(
             MemoryTenantOAuthProviderStore::new(),
@@ -719,7 +835,7 @@ async fn a_tenant_record_set_to_off_sends_bearer_requests() {
     .with_clock(clock.clone())
     .with_tenant_oauth_providers(directory.clone())
     .build()
-    .with_audit_context(AuditContext::default());
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     authn
         .begin_oauth_login_with_tenant_provider(
@@ -825,7 +941,7 @@ async fn a_refresh_without_the_key_is_audited_as_a_missing_key() {
         .with_clock(clock.clone())
         .with_oauth_provider(idp.provider(&clock).await)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let err = authn
         .oauth_global()
         .refresh_oauth_token("test", "rt1", "alice-subject", None, None)
@@ -855,7 +971,7 @@ async fn a_ceremony_without_its_dpop_key_is_refused_and_restarts() {
         .with_clock(clock.clone())
         .with_oauth_provider(idp.provider(&clock).await)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     authn
         .begin_oauth_login("test", &OAuthLoginOptions::default(), &session)
@@ -913,7 +1029,7 @@ async fn a_tenant_bound_ceremony_keeps_one_binding() {
     .with_oauth_provider(idp.provider(&clock).await)
     .with_tenant_oauth_providers(directory.clone())
     .build()
-    .with_audit_context(AuditContext::default());
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let options = OAuthLoginOptions::default();
     let binding = |session: axess_core::session::extractor::AuthSession| async move {
         session.get_custom("axess.oauth.expected_tenant").await

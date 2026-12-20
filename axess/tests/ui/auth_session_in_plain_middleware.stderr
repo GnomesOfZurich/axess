@@ -1,0 +1,212 @@
+error[E0277]: `()` is not a state the axess stack gives
+  --> tests/ui/auth_session_in_plain_middleware.rs:17:13
+   |
+17 |     let _ = AuthSession::from_request_parts(&mut parts, &()).await;
+   |             ^^^^^^^^^^^ the trait `StackState` is not implemented for `()`
+   |
+   = note: this extractor reads what an axess layer wrote, so it is taken under a router of `Stacked<..>` state, or by a gate attached with `.gate(..)`
+help: the following other types implement trait `StackState`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | / impl<L, A, E> StackState for Stacked<L, A, E>
+   | | where
+   | |     L: Level,
+   | |     A: Clone + Send + Sync + 'static,
+   | |     E: EdgeProfile,
+   | |___________________^ `Stacked<L, A, E>`
+   |
+  ::: $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | / impl<L, A, E> StackState for LoginCtx<L, A, E>
+   | | where
+   | |     L: Level,
+   | |     A: Clone + Send + Sync + 'static,
+   | |     E: EdgeProfile,
+   | |___________________^ `axess_core::middleware::ratelimit::login::LoginCtx<L, A, E>`
+   |
+  ::: $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | /     impl<L, E, T> StackState for GateCtx<L, E, T>
+   | |     where
+   | |         L: Level,
+   | |         E: EdgeProfile,
+   | |         T: Clone + Send + Sync + 'static,
+   | |_________________________________________^ `axess_core::stack::gate::ctx::GateCtx<L, E, T>`
+   = note: required for `()` to implement `SessionState`
+   = note: required for `AuthSession` to implement `FromRequestParts<()>`
+
+error[E0277]: `()` is not a state the axess stack gives
+  --> tests/ui/auth_session_in_plain_middleware.rs:17:13
+   |
+17 |     let _ = AuthSession::from_request_parts(&mut parts, &()).await;
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `StackState` is not implemented for `()`
+   |
+   = note: this extractor reads what an axess layer wrote, so it is taken under a router of `Stacked<..>` state, or by a gate attached with `.gate(..)`
+help: the following other types implement trait `StackState`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | / impl<L, A, E> StackState for Stacked<L, A, E>
+   | | where
+   | |     L: Level,
+   | |     A: Clone + Send + Sync + 'static,
+   | |     E: EdgeProfile,
+   | |___________________^ `Stacked<L, A, E>`
+   |
+  ::: $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | / impl<L, A, E> StackState for LoginCtx<L, A, E>
+   | | where
+   | |     L: Level,
+   | |     A: Clone + Send + Sync + 'static,
+   | |     E: EdgeProfile,
+   | |___________________^ `axess_core::middleware::ratelimit::login::LoginCtx<L, A, E>`
+   |
+  ::: $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | /     impl<L, E, T> StackState for GateCtx<L, E, T>
+   | |     where
+   | |         L: Level,
+   | |         E: EdgeProfile,
+   | |         T: Clone + Send + Sync + 'static,
+   | |_________________________________________^ `axess_core::stack::gate::ctx::GateCtx<L, E, T>`
+   = note: required for `()` to implement `SessionState`
+note: required by a bound in `<AuthSession as FromRequestParts<S>>`
+  --> $WORKSPACE/axess-core/src/session/extractor.rs
+   |
+   | impl<S: SessionState> FromRequestParts<S> for AuthSession {
+   |         ^^^^^^^^^^^^ required by this bound in `<AuthSession as FromRequestParts<S>>`
+
+error[E0277]: `()` is not a state the axess stack gives
+  --> tests/ui/auth_session_in_plain_middleware.rs:17:62
+   |
+17 |     let _ = AuthSession::from_request_parts(&mut parts, &()).await;
+   |                                                              ^^^^^ the trait `StackState` is not implemented for `()`
+   |
+   = note: this extractor reads what an axess layer wrote, so it is taken under a router of `Stacked<..>` state, or by a gate attached with `.gate(..)`
+help: the following other types implement trait `StackState`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | / impl<L, A, E> StackState for Stacked<L, A, E>
+   | | where
+   | |     L: Level,
+   | |     A: Clone + Send + Sync + 'static,
+   | |     E: EdgeProfile,
+   | |___________________^ `Stacked<L, A, E>`
+   |
+  ::: $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | / impl<L, A, E> StackState for LoginCtx<L, A, E>
+   | | where
+   | |     L: Level,
+   | |     A: Clone + Send + Sync + 'static,
+   | |     E: EdgeProfile,
+   | |___________________^ `axess_core::middleware::ratelimit::login::LoginCtx<L, A, E>`
+   |
+  ::: $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | /     impl<L, E, T> StackState for GateCtx<L, E, T>
+   | |     where
+   | |         L: Level,
+   | |         E: EdgeProfile,
+   | |         T: Clone + Send + Sync + 'static,
+   | |_________________________________________^ `axess_core::stack::gate::ctx::GateCtx<L, E, T>`
+   = note: required for `()` to implement `SessionState`
+note: required by a bound in `<AuthSession as FromRequestParts<S>>`
+  --> $WORKSPACE/axess-core/src/session/extractor.rs
+   |
+   | impl<S: SessionState> FromRequestParts<S> for AuthSession {
+   |         ^^^^^^^^^^^^ required by this bound in `<AuthSession as FromRequestParts<S>>`
+
+error[E0277]: the trait bound `axum::middleware::FromFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {signed_in}, (), Route, _>: tower_service::Service<axum::http::Request<axum::body::Body>>` is not satisfied
+  --> tests/ui/auth_session_in_plain_middleware.rs:21:41
+   |
+21 |     let _: Router = Router::new().layer(from_fn(signed_in));
+   |                                   ----- ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                   |
+   |                                   required by a bound introduced by this call
+   |
+   = help: the trait `tower_service::Service<axum::http::Request<axum::body::Body>>` is not implemented for `axum::middleware::FromFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {signed_in}, (), Route, _>`
+   = help: the following other types implement trait `tower_service::Service<Request>`:
+             axum::middleware::FromFn<F, S, I, (T1, T2)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7, T8)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7, T8, T9)>
+           and $N others
+note: required by a bound in `Router::<S>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | impl<S> Router<S>
+...
+   |     pub fn layer<L>(self, layer: L) -> Router<S>
+...
+   |         L::Service: Service<Request> + Clone + Send + Sync + 'static,
+   |                     ^^^^^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `axum::middleware::FromFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {signed_in}, (), Route, _>: tower_service::Service<axum::http::Request<axum::body::Body>>` is not satisfied
+  --> tests/ui/auth_session_in_plain_middleware.rs:21:21
+   |
+21 |     let _: Router = Router::new().layer(from_fn(signed_in));
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `tower_service::Service<axum::http::Request<axum::body::Body>>` is not implemented for `axum::middleware::FromFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {signed_in}, (), Route, _>`
+   = help: the following other types implement trait `tower_service::Service<Request>`:
+             axum::middleware::FromFn<F, S, I, (T1, T2)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7, T8)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7, T8, T9)>
+           and $N others
+
+error[E0277]: the trait bound `axum::middleware::FromFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {signed_in}, (), Route, _>: tower_service::Service<axum::http::Request<axum::body::Body>>` is not satisfied
+  --> tests/ui/auth_session_in_plain_middleware.rs:22:41
+   |
+22 |     let _: Router = Router::new().layer(from_fn_with_state((), signed_in));
+   |                                   ----- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                   |
+   |                                   required by a bound introduced by this call
+   |
+   = help: the trait `tower_service::Service<axum::http::Request<axum::body::Body>>` is not implemented for `axum::middleware::FromFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {signed_in}, (), Route, _>`
+   = help: the following other types implement trait `tower_service::Service<Request>`:
+             axum::middleware::FromFn<F, S, I, (T1, T2)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7, T8)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7, T8, T9)>
+           and $N others
+note: required by a bound in `Router::<S>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | impl<S> Router<S>
+...
+   |     pub fn layer<L>(self, layer: L) -> Router<S>
+...
+   |         L::Service: Service<Request> + Clone + Send + Sync + 'static,
+   |                     ^^^^^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `axum::middleware::FromFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {signed_in}, (), Route, _>: tower_service::Service<axum::http::Request<axum::body::Body>>` is not satisfied
+  --> tests/ui/auth_session_in_plain_middleware.rs:22:21
+   |
+22 |     let _: Router = Router::new().layer(from_fn_with_state((), signed_in));
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `tower_service::Service<axum::http::Request<axum::body::Body>>` is not implemented for `axum::middleware::FromFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {signed_in}, (), Route, _>`
+   = help: the following other types implement trait `tower_service::Service<Request>`:
+             axum::middleware::FromFn<F, S, I, (T1, T2)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7, T8)>
+             axum::middleware::FromFn<F, S, I, (T1, T2, T3, T4, T5, T6, T7, T8, T9)>
+           and $N others

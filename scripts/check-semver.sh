@@ -35,7 +35,9 @@
 #
 # The tool reads rustdoc JSON and supports a narrow range of format
 # versions: "unsupported rustdoc format vNN" means cargo-semver-checks is
-# older than the pinned toolchain, not that the code broke.
+# older than the stable release that built the JSON, not that the code
+# broke: a stable release can move the format before the pinned tool
+# reads it, and the fix is a newer cargo-semver-checks.
 #
 # Mirrors the "SemVer Checks" job in .github/workflows/ci.yml, which runs
 # this script.
@@ -50,6 +52,11 @@ set -euo pipefail
 
 AXESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$AXESS_DIR"
+
+# The compiler the results come from, at their head: rust-toolchain.toml
+# names the stable channel, which moves, so a failure that a new release
+# causes reads as one.
+echo "Toolchain: $(rustc --version 2>&1); $(cargo --version 2>&1)"
 
 pinned="$(grep -oE 'cargo-semver-checks@[0-9]+\.[0-9]+\.[0-9]+' .github/workflows/ci.yml | sort -u)"
 if [ "$(printf '%s\n' "$pinned" | grep -c .)" -ne 1 ]; then
@@ -91,10 +98,12 @@ published='.packages[] | select(.publish == null or (.publish | length) > 0)'
 # A crate that did not exist at the baseline has no semver to keep; it is
 # named and skipped, and the published crates the baseline holds are checked.
 pkgs=()
+names=()
 while IFS=$'\t' read -r name dir; do
   rel="${dir#"$AXESS_DIR"/}"
   if git cat-file -e "${baseline}:${rel}/Cargo.toml" 2>/dev/null; then
     pkgs+=(-p "$name")
+    names+=("$name")
   else
     echo "note: $name is new since $baseline and has no semver baseline; skipped"
   fi
@@ -124,4 +133,7 @@ cargo semver-checks check-release "${pkgs[@]}" --baseline-rev "$baseline" --rele
   | tee "$report" || status="${PIPESTATUS[0]}"
 echo "cargo-semver-checks exited $status"
 
-python3 -I -B "$AXESS_DIR/scripts/lib/semver_inventory.py" --report "$report" --page "$SEMVER_PAGE" --status "$status"
+# Every crate asked for must reach its Summary: one the tool errored on prints
+# none, and the inventory refuses the run rather than read it as complete.
+python3 -I -B "$AXESS_DIR/scripts/lib/semver_inventory.py" --report "$report" --page "$SEMVER_PAGE" --status "$status" \
+  --crates "$(IFS=,; printf '%s' "${names[*]}")"

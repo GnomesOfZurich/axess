@@ -1,0 +1,221 @@
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/csrf_values_are_not_map_values.rs:10:40
+   |
+10 |     let _ = request.extensions().get::<CsrfFormToken>();
+   |                                  ---   ^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = help: within `CsrfFormToken`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `CsrfFormToken`
+  --> $WORKSPACE/axess-core/src/middleware/csrf/issuer.rs
+   |
+   | pub struct CsrfFormToken {
+   |            ^^^^^^^^^^^^^
+note: required by a bound in `Extensions::get`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+   |                          ^^^^ required by this bound in `Extensions::get`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/csrf_values_are_not_map_values.rs:11:40
+   |
+11 |     let _ = request.extensions().get::<CsrfTokenIssuer>();
+   |                                  ---   ^^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = help: within `CsrfTokenIssuer`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `CsrfTokenIssuer`
+  --> $WORKSPACE/axess-core/src/middleware/csrf/issuer.rs
+   |
+   | pub struct CsrfTokenIssuer {
+   |            ^^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::get`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+   |                          ^^^^ required by this bound in `Extensions::get`
+
+error[E0277]: the trait bound `CsrfFormToken: Clone` is not satisfied
+  --> tests/ui/csrf_values_are_not_map_values.rs:12:37
+   |
+12 |     request.extensions_mut().insert(token);
+   |                              ------ ^^^^^ the trait `Clone` is not implemented for `CsrfFormToken`
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                      ^^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/csrf_values_are_not_map_values.rs:12:37
+   |
+12 |     request.extensions_mut().insert(token);
+   |                              ------ ^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+   = help: within `CsrfFormToken`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `CsrfFormToken`
+  --> $WORKSPACE/axess-core/src/middleware/csrf/issuer.rs
+   |
+   | pub struct CsrfFormToken {
+   |            ^^^^^^^^^^^^^
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                                     ^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: the trait bound `CsrfTokenIssuer: Clone` is not satisfied
+  --> tests/ui/csrf_values_are_not_map_values.rs:13:37
+   |
+13 |     request.extensions_mut().insert(issuer);
+   |                              ------ ^^^^^^ the trait `Clone` is not implemented for `CsrfTokenIssuer`
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                      ^^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/csrf_values_are_not_map_values.rs:13:37
+   |
+13 |     request.extensions_mut().insert(issuer);
+   |                              ------ ^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+   = help: within `CsrfTokenIssuer`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `CsrfTokenIssuer`
+  --> $WORKSPACE/axess-core/src/middleware/csrf/issuer.rs
+   |
+   | pub struct CsrfTokenIssuer {
+   |            ^^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                                     ^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: the trait bound `fn(Extension<CsrfFormToken>) -> impl Future<Output = ()> {form_token}: Handler<_, _>` is not satisfied
+  --> tests/ui/csrf_values_are_not_map_values.rs:25:65
+   |
+25 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(form_token);
+   |                                              ------------------ ^^^^^^^^^^ the trait `Handler<_, _>` is not implemented for fn item `fn(Extension<CsrfFormToken>) -> impl Future<Output = ()> {form_token}`
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<Extension<CsrfFormToken>>) -> impl Future<Output = ()> {maybe_form_token}: Handler<_, _>` is not satisfied
+  --> tests/ui/csrf_values_are_not_map_values.rs:26:65
+   |
+26 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(maybe_form_token);
+   |                                              ------------------ ^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Option<Extension<CsrfFormToken>>) -> impl Future<Output = ()> {maybe_form_token}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Extension<CsrfTokenIssuer>) -> impl Future<Output = ()> {token_issuer}: Handler<_, _>` is not satisfied
+  --> tests/ui/csrf_values_are_not_map_values.rs:27:65
+   |
+27 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(token_issuer);
+   |                                              ------------------ ^^^^^^^^^^^^ the trait `Handler<_, _>` is not implemented for fn item `fn(Extension<CsrfTokenIssuer>) -> impl Future<Output = ()> {token_issuer}`
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<Extension<CsrfTokenIssuer>>) -> impl Future<Output = ()> {maybe_token_issuer}: Handler<_, _>` is not satisfied
+  --> tests/ui/csrf_values_are_not_map_values.rs:28:65
+   |
+28 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(maybe_token_issuer);
+   |                                              ------------------ ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Option<Extension<CsrfTokenIssuer>>) -> impl Future<Output = ()> {maybe_token_issuer}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -5,6 +5,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{EmailOtpConfig, FactorConfig, FactorKind},
     service::{AuthnService, PrepareOutcome, RequestAuthnService},
@@ -46,7 +47,7 @@ fn world(ttl: std::time::Duration, kdf: Arc<KdfExecutor>) -> (Svc, MockFactorSto
         .with_rng(MockRng::new(7))
         .with_kdf_executor(kdf)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (svc, factors)
 }
 

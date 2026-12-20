@@ -4,7 +4,9 @@
 //! A device-bound session rests on one statement, "this request comes from
 //! the holder of the key registered for this device", and this module is the
 //! verifier of it. A proof is a compact JWS signed with `ES256` over a P-256
-//! key. It comes in two shapes that differ only in where the claims sit:
+//! key or, in the app shape, with `ES384` over a P-384 key
+//! ([`KeyProofShape::algorithms`]). It comes in two shapes that differ only
+//! in where the claims sit:
 //!
 //! | Shape | `typ` | Key | Challenge | What it is for |
 //! |---|---|---|---|---|
@@ -28,9 +30,19 @@
 //!   carries its key ([`ProofKey::Embedded`]) and proves possession of it.
 //!   Every later proof is verified under the key the server stored
 //!   ([`ProofKey::Stored`]); a key the proof carries is then ignored.
-//! - **One algorithm.** `ES256`, for the reasons the DPoP verifier gives: the
-//!   key is the client's choice, so a second algorithm buys a server nothing
-//!   and costs it a second parser for a key a stranger supplies.
+//! - **A request proof under the key it carries stands for nothing yet.**
+//!   [`ParsedKeyProof::verify_request_carried`] checks the signature without
+//!   a store read and answers a [`CarriedKeyProof`]: proof that the sender
+//!   holds some key, which becomes a [`VerifiedRequestProof`] only once
+//!   [`CarriedKeyProof::for_key`] or [`CarriedKeyProof::for_thumbprint`] has
+//!   compared it with the key held for the device.
+//! - **Two curves, one algorithm each.** An app signs `ES384` over P-384,
+//!   the curve CNSA 2.0 names, or `ES256` over P-256; a browser signs the
+//!   `ES256` the server offers it. The key's curve must be the one the
+//!   proof's `alg` signs over, and a stored key of one curve verifies no
+//!   proof of the other. No RSA key and no other curve is read: the key is
+//!   the client's choice, so each one more would cost the server a parser
+//!   for a key a stranger supplies.
 //!
 //! # Two steps
 //!
@@ -42,7 +54,9 @@
 //! names no target in the constants' revision of the draft
 //! ([`browser_draft::PROOF_AUDIENCE_CLAIM`] is `None`), so for that shape
 //! the target is not compared and the challenge alone binds the proof to its
-//! endpoint; an app-shaped proof is held to `htm` and `htu`.
+//! endpoint: the caller makes each challenge single-use and takes a browser
+//! proof over it at one endpoint only. An app-shaped proof is held to `htm`
+//! and `htu`.
 //!
 //! # Example
 //!
@@ -74,13 +88,12 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 pub mod browser_draft;
+#[cfg(test)]
+mod curve_tests;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 #[cfg(test)]
 mod tests;
-
-/// The one JWS algorithm a device-key proof may be signed with.
-pub const KEY_PROOF_ALG: &str = "ES256";
 
 /// Longest proof read, in bytes. A real one (a header with an EC key, three
 /// claims, a signature) is under 1 KiB; anything past this is refused before
@@ -93,53 +106,15 @@ pub const APP_PROOF_TYP: &str = "dpop+jwt";
 /// Longest `jti` a request proof may carry, in bytes. A UUID is 36.
 pub const MAX_REQUEST_JTI_BYTES: usize = 256;
 
-/// A P-256 public key as its two affine coordinates.
-///
-/// Built from a JWK only when the JWK names `EC` and `P-256`, holds a 32-byte
-/// `x` and `y` that are a point of the curve, and carries no private member.
-/// The fields are public, so a key read back from storage can hold any pair:
-/// a proof verified under a pair that is no point of the curve is refused as
-/// [`KeyProofError::Key`] before its signature is checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct P256Key {
-    /// The x coordinate, big-endian.
-    pub x: [u8; 32],
-    /// The y coordinate, big-endian.
-    pub y: [u8; 32],
-}
+pub use crate::jwk_ec::{EcCurve, EcPublicKey};
 
-impl P256Key {
-    /// Read a public key from a JWK its sender chose.
-    pub fn from_jwk(jwk: &serde_json::Value) -> Result<Self, KeyProofError> {
-        crate::jwk_p256::refuse_private_members(jwk).map_err(|_| KeyProofError::Key)?;
-        let (x, y) = crate::jwk_p256::coordinates(jwk).map_err(|_| KeyProofError::Key)?;
-        // The point is checked where the key enters, so a pair of
-        // coordinates that is no point of the curve is never stored.
-        let key = Self { x, y };
-        key.check_point()?;
-        Ok(key)
-    }
-
-    /// Refuse a pair of coordinates that is no point of the curve.
-    fn check_point(&self) -> Result<(), KeyProofError> {
-        let mut sec1 = [0u8; 65];
-        sec1[0] = 0x04;
-        sec1[1..33].copy_from_slice(&self.x);
-        sec1[33..].copy_from_slice(&self.y);
-        p256::PublicKey::from_sec1_bytes(&sec1)
-            .map(drop)
-            .map_err(|_| KeyProofError::Key)
-    }
-
-    /// The key as a public JWK with exactly `crv`, `kty`, `x` and `y`.
-    pub fn to_jwk(&self) -> serde_json::Value {
-        crate::jwk_p256::public_jwk(&self.x, &self.y)
-    }
-
-    /// The RFC 7638 SHA-256 thumbprint of the key.
-    pub fn thumbprint(&self) -> [u8; 32] {
-        crate::jwk_p256::thumbprint(&self.x, &self.y)
-    }
+/// Read a public key from a JWK its sender chose: `kty` `EC`, a `crv` of
+/// `P-256` or `P-384`, an `x` and a `y` of that curve's length that are a
+/// point of the curve, and no private member. The point is checked where the
+/// key enters, so a pair of coordinates that is no point of its curve is
+/// never stored.
+pub fn key_from_jwk(jwk: &serde_json::Value) -> Result<EcPublicKey, KeyProofError> {
+    EcPublicKey::from_jwk(jwk).map_err(|_| KeyProofError::Key)
 }
 
 /// Which front-end made a proof, and so where its claims sit.
@@ -151,6 +126,20 @@ pub enum KeyProofShape {
     App,
 }
 
+impl KeyProofShape {
+    /// The JWS algorithms a proof in this shape may be signed with, the
+    /// stronger first: `ES384` and `ES256` for an app, which signs with a
+    /// key it made itself, and `ES256` for a browser, which signs with the
+    /// algorithm the server's registration header offers it
+    /// ([`browser_draft::registration_header_value`]).
+    pub const fn algorithms(self) -> &'static [&'static str] {
+        match self {
+            Self::App => &["ES384", "ES256"],
+            Self::Browser => &["ES256"],
+        }
+    }
+}
+
 /// The key a proof is verified under.
 #[derive(Debug, Clone, Copy)]
 pub enum ProofKey<'a> {
@@ -159,7 +148,7 @@ pub enum ProofKey<'a> {
     Embedded,
     /// The key the server stored for the device: every later proof. A key
     /// the proof carries is not read.
-    Stored(&'a P256Key),
+    Stored(&'a EcPublicKey),
 }
 
 /// The request a proof must have been made for.
@@ -171,7 +160,12 @@ pub struct ProofTarget<'a> {
     /// Scheme, host and path, with no query or fragment: `htu` in the
     /// [`App`](KeyProofShape::App) shape, the audience claim in the
     /// [`Browser`](KeyProofShape::Browser) shape when
-    /// [`browser_draft::PROOF_AUDIENCE_CLAIM`] names one.
+    /// [`browser_draft::PROOF_AUDIENCE_CLAIM`] names one. The app shape's
+    /// `htu` is compared with it as RFC 9449 section 4.3 says: an exact
+    /// repetition always matches, the query and fragment are ignored, and
+    /// the scheme's and the host's case, a written default port and the case
+    /// of a percent-escape's hex digits do not matter. The browser shape's
+    /// audience is compared exactly.
     pub url: &'a str,
 }
 
@@ -185,16 +179,19 @@ pub enum KeyProofError {
     /// Not three base64url segments holding two JSON objects and a signature.
     #[error("the key proof is not a compact JWS of two JSON objects")]
     Malformed,
-    /// `alg` is not [`KEY_PROOF_ALG`].
-    #[error("the key proof is not signed with ES256")]
+    /// `alg` is not one of its shape's [`algorithms`](KeyProofShape::algorithms),
+    /// or is not the algorithm of the curve of the key it is verified under.
+    #[error(
+        "the key proof is not signed with ES256 or, in the app shape, ES384, over its key's curve"
+    )]
     Algorithm,
     /// `typ` is not the one its shape requires.
     #[error("the key proof has the wrong `typ`")]
     Type,
-    /// The key it carries is missing, is not a P-256 public key, or holds a
-    /// private member, or the stored key it is verified under is no point of
-    /// the curve.
-    #[error("the key proof has no usable P-256 public key")]
+    /// The key it carries is missing, is not a P-256 or P-384 public key, or
+    /// holds a private member, or the stored key it is verified under is no
+    /// point of its curve.
+    #[error("the key proof has no usable P-256 or P-384 public key")]
     Key,
     /// It was made for another method or URL.
     #[error("the key proof was made for another request")]
@@ -212,6 +209,11 @@ pub enum KeyProofError {
     /// [`MAX_REQUEST_JTI_BYTES`].
     #[error("the key proof carries no usable `jti`")]
     Identifier,
+    /// The proof is in a [`KeyProofShape`] the endpoint it was sent to does
+    /// not take, whatever its `typ`: a browser-shaped proof sent beside a
+    /// device's secret, which names no endpoint.
+    #[error("the key proof is in a shape this endpoint does not take")]
+    Shape,
 }
 
 /// A proof whose structure, algorithm and type hold. Nothing in it is
@@ -223,6 +225,8 @@ pub struct ParsedKeyProof<'a> {
     header: serde_json::Value,
     claims: serde_json::Value,
     shape: KeyProofShape,
+    /// The curve the proof's `alg` signs over.
+    curve: EcCurve,
 }
 
 /// Check a proof's size, structure, algorithm and type.
@@ -251,9 +255,12 @@ pub fn parse_key_proof(
     if header.get("crit").is_some() {
         return Err(KeyProofError::Malformed);
     }
-    if header.get("alg").and_then(|v| v.as_str()) != Some(KEY_PROOF_ALG) {
-        return Err(KeyProofError::Algorithm);
-    }
+    let curve = header
+        .get("alg")
+        .and_then(|v| v.as_str())
+        .filter(|alg| shape.algorithms().contains(alg))
+        .and_then(EcCurve::from_jws_algorithm)
+        .ok_or(KeyProofError::Algorithm)?;
     let typ = match shape {
         KeyProofShape::Browser => browser_draft::PROOF_TYP,
         KeyProofShape::App => APP_PROOF_TYP,
@@ -267,6 +274,7 @@ pub fn parse_key_proof(
         header,
         claims,
         shape,
+        curve,
     })
 }
 
@@ -316,7 +324,7 @@ impl ParsedKeyProof<'_> {
             ProofKey::Stored(key) => *key,
             ProofKey::Embedded => self.embedded_key()?,
         };
-        if !signature_holds(self.signing_input, self.signature, &key)? {
+        if !signature_holds(self.signing_input, self.signature, &key, self.curve)? {
             return Err(KeyProofError::Signature);
         }
         Ok(VerifiedKeyProof {
@@ -332,7 +340,8 @@ impl ParsedKeyProof<'_> {
                 audience_holds(browser_draft::PROOF_AUDIENCE_CLAIM, claim, target.url)
             }
             KeyProofShape::App => {
-                claim("htm") == Some(target.method) && claim("htu") == Some(target.url)
+                claim("htm") == Some(target.method)
+                    && claim("htu").is_some_and(|htu| crate::htu::htu_names(htu, target.url))
             }
         };
         if holds {
@@ -343,7 +352,7 @@ impl ParsedKeyProof<'_> {
     }
 
     /// The public key the proof carries, where its shape puts it.
-    fn embedded_key(&self) -> Result<P256Key, KeyProofError> {
+    fn embedded_key(&self) -> Result<EcPublicKey, KeyProofError> {
         let jwk = match self.shape {
             KeyProofShape::App => self.header.get("jwk"),
             KeyProofShape::Browser => match browser_draft::PROOF_KEY_PLACE {
@@ -351,7 +360,16 @@ impl ParsedKeyProof<'_> {
                 browser_draft::KeyPlace::Claims => self.claims.get(browser_draft::PROOF_KEY_MEMBER),
             },
         };
-        P256Key::from_jwk(jwk.ok_or(KeyProofError::Key)?)
+        // The key is read on the curve the proof's `alg` signs over: a `crv`
+        // naming the other is refused before its coordinates are read, so a
+        // proof reaches no parser of a curve its `alg` does not name.
+        EcPublicKey::from_jwk_on(jwk.ok_or(KeyProofError::Key)?, self.curve).map_err(|refusal| {
+            if matches!(refusal, crate::jwk_ec::JwkRefusal::OtherCurve { .. }) {
+                KeyProofError::Algorithm
+            } else {
+                KeyProofError::Key
+            }
+        })
     }
 }
 
@@ -366,18 +384,32 @@ fn audience_holds<'c>(
     audience.is_none_or(|name| claim(name) == Some(url))
 }
 
-/// Whether `signature` is `key`'s over `signing_input`.
+/// Whether `signature` is `key`'s over `signing_input`, made with the
+/// algorithm of `curve`, the curve the proof's `alg` names.
 fn signature_holds(
     signing_input: &str,
     signature: &str,
-    key: &P256Key,
+    key: &EcPublicKey,
+    curve: EcCurve,
 ) -> Result<bool, KeyProofError> {
     use jsonwebtoken::{Algorithm, DecodingKey};
     // `DecodingKey::from_jwk` joins the coordinates and checks no point, so
-    // every key is checked here, as `from_jwk` checks one where it enters: a
-    // stored pair, which anyone can write into the public fields, that is no
-    // point of the curve is a key fault, never a signature that fails.
-    key.check_point()?;
+    // every key is checked here, as `key_from_jwk` checks one where it
+    // enters: a stored pair, which anyone can write into the public fields,
+    // that is no point of its curve is a key fault, never a signature that
+    // fails.
+    if !key.is_on_curve() {
+        return Err(KeyProofError::Key);
+    }
+    // One key, one algorithm: a proof whose `alg` signs over another curve
+    // than the key's is not this key's proof.
+    if key.curve() != curve {
+        return Err(KeyProofError::Algorithm);
+    }
+    let algorithm = match curve {
+        EcCurve::P256 => Algorithm::ES256,
+        EcCurve::P384 => Algorithm::ES384,
+    };
     let jwk: jsonwebtoken::jwk::Jwk =
         serde_json::from_value(key.to_jwk()).map_err(|_| KeyProofError::Key)?;
     let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|_| KeyProofError::Key)?;
@@ -385,13 +417,16 @@ fn signature_holds(
         signature,
         signing_input.as_bytes(),
         &decoding_key,
-        Algorithm::ES256,
+        algorithm,
     )
     .map_err(|_| KeyProofError::Signature)
 }
 
 /// What a proof that rides on an ordinary request is checked against: the
-/// request, the time, and the key stored for the device.
+/// request and the time. The key is named apart, by the method that verifies
+/// ([`ParsedKeyProof::verify_request`] under a stored key,
+/// [`ParsedKeyProof::verify_request_carried`] under the one the proof
+/// carries).
 #[derive(Debug, Clone, Copy)]
 pub struct RequestProofCheck<'a> {
     /// The request the proof must have been made for (`htm`, `htu`).
@@ -406,27 +441,80 @@ pub struct RequestProofCheck<'a> {
     /// clock may run ahead by, and no more, since a proof dated ahead is one
     /// made before it is used. Counted in whole seconds, as `max_age` is.
     pub max_ahead: Duration,
-    /// The key the signature is checked under: the one the proof carries in
-    /// its `jwk` header ([`ProofKey::Embedded`]), which shows the sender
-    /// holds that key and costs the server no read, or one the server
-    /// stored ([`ProofKey::Stored`]).
-    pub key: ProofKey<'a>,
 }
 
-/// A request proof that verified. Its `jti` is the caller's to record, so
-/// the same proof is not accepted twice.
+/// A request proof that verified under the key expected for the device. Its
+/// `jti` is the caller's to record, so the same proof is not accepted twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedRequestProof {
     /// The key the signature held under: the stored one, or the one the
-    /// proof carried. A caller that verified under the carried key compares
-    /// it with the key it holds for the device before it trusts the proof.
-    pub key: P256Key,
+    /// proof carried once it was compared with the expected key.
+    pub key: EcPublicKey,
     /// The thumbprint of that key.
     pub thumbprint: [u8; 32],
     /// The proof's `jti`.
     pub jti: String,
     /// The proof's `iat`, in Unix seconds.
     pub iat: i64,
+}
+
+/// A request proof whose signature holds under the key the proof carries
+/// ([`ParsedKeyProof::verify_request_carried`]).
+///
+/// That shows the sender holds the key and nothing about whose key it is:
+/// anybody can make a key and sign with it. It becomes a
+/// [`VerifiedRequestProof`] only through [`for_key`](Self::for_key) or
+/// [`for_thumbprint`](Self::for_thumbprint), which compare its key with the
+/// one expected for the device, and it hands out no `jti` before then, so
+/// nothing is recorded for a proof by a key that is not the device's.
+///
+/// It is no verified proof and does not pass for one. The crate's ui test
+/// (`tests/carried_key_proof_unverified.rs`) holds this case to its recorded
+/// compiler error, which this toolchain's rustdoc does not check:
+///
+/// ```compile_fail
+/// use axess_factors::key_proof::{CarriedKeyProof, VerifiedRequestProof};
+///
+/// fn trusted(carried: CarriedKeyProof) -> VerifiedRequestProof {
+///     carried
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedKeyProof {
+    proof: VerifiedRequestProof,
+}
+
+impl CarriedKeyProof {
+    /// The key the proof carries and its signature holds under.
+    pub fn key(&self) -> &EcPublicKey {
+        &self.proof.key
+    }
+
+    /// The RFC 7638 SHA-256 thumbprint of [`key`](Self::key).
+    pub fn thumbprint(&self) -> &[u8; 32] {
+        &self.proof.thumbprint
+    }
+
+    /// The verified proof, when the key it carries is `expected`; otherwise
+    /// [`KeyProofError::Signature`], since the proof is then not signed by
+    /// the expected key.
+    pub fn for_key(self, expected: &EcPublicKey) -> Result<VerifiedRequestProof, KeyProofError> {
+        self.for_thumbprint(&expected.thumbprint())
+    }
+
+    /// The verified proof, when the thumbprint of the key it carries is
+    /// `expected`, compared in constant time; otherwise
+    /// [`KeyProofError::Signature`].
+    pub fn for_thumbprint(
+        self,
+        expected: &[u8; 32],
+    ) -> Result<VerifiedRequestProof, KeyProofError> {
+        if bool::from(self.proof.thumbprint.ct_eq(expected)) {
+            Ok(self.proof)
+        } else {
+            Err(KeyProofError::Signature)
+        }
+    }
 }
 
 /// The whole seconds of a span, the largest count for one past it.
@@ -439,8 +527,8 @@ impl ParsedKeyProof<'_> {
     /// an ordinary request rather than answering a challenge: RFC 9449's
     /// `htm` and `htu`, an `iat` no more than `max_age` before now and
     /// no more than `max_ahead` after it, a `jti` of at most
-    /// [`MAX_REQUEST_JTI_BYTES`], and the signature under the key
-    /// [`RequestProofCheck::key`] names.
+    /// [`MAX_REQUEST_JTI_BYTES`], and the signature under `key`, the key the
+    /// server stored for the device. A key the proof carries is not read.
     ///
     /// Freshness here comes from the `iat` and the single use of the `jti`,
     /// so the caller must record the returned `jti` in a replay store for
@@ -449,7 +537,34 @@ impl ParsedKeyProof<'_> {
     pub fn verify_request(
         &self,
         check: RequestProofCheck<'_>,
+        key: &EcPublicKey,
     ) -> Result<VerifiedRequestProof, KeyProofError> {
+        let (jti, iat) = self.request_claims(check)?;
+        self.signed_request(*key, jti, iat)
+    }
+
+    /// The checks of [`verify_request`](Self::verify_request), with the
+    /// signature under the key the proof carries in its `jwk` header, which
+    /// costs the server no read.
+    ///
+    /// That shows only that the sender holds the key it presents, so the
+    /// answer is a [`CarriedKeyProof`]: compare its key with the one held for
+    /// the device ([`CarriedKeyProof::for_key`] or
+    /// [`CarriedKeyProof::for_thumbprint`]) before the proof stands and its
+    /// `jti` is recorded.
+    pub fn verify_request_carried(
+        &self,
+        check: RequestProofCheck<'_>,
+    ) -> Result<CarriedKeyProof, KeyProofError> {
+        let (jti, iat) = self.request_claims(check)?;
+        let key = self.embedded_key()?;
+        self.signed_request(key, jti, iat)
+            .map(|proof| CarriedKeyProof { proof })
+    }
+
+    /// A request proof's shape, target, `iat` and `jti`, checked against
+    /// `check`: the `jti` and the `iat` when they hold.
+    fn request_claims(&self, check: RequestProofCheck<'_>) -> Result<(&str, i64), KeyProofError> {
         if self.shape != KeyProofShape::App {
             return Err(KeyProofError::Type);
         }
@@ -474,11 +589,17 @@ impl ParsedKeyProof<'_> {
             .and_then(|v| v.as_str())
             .filter(|jti| !jti.is_empty() && jti.len() <= MAX_REQUEST_JTI_BYTES)
             .ok_or(KeyProofError::Identifier)?;
-        let key = match check.key {
-            ProofKey::Stored(key) => *key,
-            ProofKey::Embedded => self.embedded_key()?,
-        };
-        if !signature_holds(self.signing_input, self.signature, &key)? {
+        Ok((jti, iat))
+    }
+
+    /// The request proof, when its signature is `key`'s.
+    fn signed_request(
+        &self,
+        key: EcPublicKey,
+        jti: &str,
+        iat: i64,
+    ) -> Result<VerifiedRequestProof, KeyProofError> {
+        if !signature_holds(self.signing_input, self.signature, &key, self.curve)? {
             return Err(KeyProofError::Signature);
         }
         Ok(VerifiedRequestProof {
@@ -510,13 +631,20 @@ pub struct KeyProofRequest<'a> {
 pub struct VerifiedKeyProof {
     /// The key the signature is by: the stored one, or at a registration the
     /// one the proof carried.
-    pub key: P256Key,
+    pub key: EcPublicKey,
     /// The key's RFC 7638 SHA-256 thumbprint.
     pub thumbprint: [u8; 32],
 }
 
 /// Verify a proof: structure, then the challenge, then the target and the
 /// signature. Reads no clock.
+///
+/// A [`Browser`](KeyProofShape::Browser) proof names no target
+/// ([`browser_draft::PROOF_AUDIENCE_CLAIM`] is `None`), so the challenge is
+/// all that binds it to an endpoint. The caller must make each challenge
+/// single-use, and accept a browser proof over it at one endpoint only: a
+/// challenge taken at two places lets a proof made for one be spent at the
+/// other.
 pub fn verify_key_proof(request: KeyProofRequest<'_>) -> Result<VerifiedKeyProof, KeyProofError> {
     let parsed = parse_key_proof(request.jws, request.shape)?;
     if !parsed.answers(request.challenge) {

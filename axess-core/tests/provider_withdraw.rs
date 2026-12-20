@@ -9,6 +9,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::{AuthnService, ProviderChangeKind, ProviderReloadError};
 use axess_core::metrics::MetricSinks;
 #[cfg(feature = "fido2")]
@@ -54,7 +55,7 @@ async fn removing_fido2_refuses_its_ceremony_counts_and_announces() {
     assert!(service.begin_discoverable_login(&session).await.is_ok());
 
     let change = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .remove_fido2_as(&provider_admin())
         .await
         .unwrap();
@@ -69,7 +70,7 @@ async fn removing_fido2_refuses_its_ceremony_counts_and_announces() {
     assert_eq!(notices.recv().await.unwrap().digest, "fido2");
 
     let again = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .remove_fido2_as(&provider_admin())
         .await
         .map_err(reload_refusal)
@@ -98,7 +99,7 @@ async fn removing_ldap_detaches_the_directory_counts_and_refuses_a_second_remova
     assert!(service.has_ldap());
 
     let change = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .remove_ldap_as(&provider_admin())
         .await
         .unwrap();
@@ -108,7 +109,7 @@ async fn removing_ldap_detaches_the_directory_counts_and_refuses_a_second_remova
     assert_eq!(metrics.count("provider_removed:ldap"), 1);
 
     let again = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .remove_ldap_as(&provider_admin())
         .await
         .map_err(reload_refusal)

@@ -1,12 +1,11 @@
 [package]
 name = "axess-example-fapi"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 rust-version.workspace = true
 publish = false
 resolver = "3"
 description = "FAPI 2.0 example for the Axess library: private_key_jwt, PAR, DPoP, form_post."
-authors = ["Gnomes"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/GnomesOfZurich/axess"
 
@@ -15,20 +14,20 @@ workspace = true
 
 [dependencies]
 # Demo built on the mock stores and mock provider of `testing`: a debug demo, so a release build of it is refused by the guard.
-axess = { path = "../../axess", version = "=0.20.0", features = ["oauth", "fapi", "jwt-rust-crypto", "testing"] }
+axess = { path = "../../axess", version = "=0.21.0", features = ["oauth", "fapi", "jwt-rust-crypto", "testing"] }
+# What the examples share (`examples/dev-env`).
+axess-example-dev-env = { path = "../dev-env", version = "=0.21.0" }
 # `Algorithm` names the signing algorithm of the `private_key_jwt` key. No
 # crypto backend here: `axess`'s `jwt-rust-crypto` feature picks the one
 # provider, and a second one makes `jsonwebtoken` refuse to choose.
-# Held at 11: jsonwebtoken 12 requires rsa ^0.10, which openidconnect and
-# crypto-glue keep out of the lock (see rsa).
-jsonwebtoken = { version = "11.1.0", default-features = false }
+jsonwebtoken = { version = "12.0.0", default-features = false }
 axum = { version = "0.8.9", features = ["json", "form"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
 # Parses the issuer to judge its host: `is_local_issuer`.
-url = "2.5.8"
+url = "2.5.9"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]

@@ -656,3 +656,27 @@ async fn a_row_under_a_session_id_is_not_read_and_one_statement_removes_it() {
     assert_eq!(row_names(&store).await, [key.to_string()]);
     assert!(store.load(&key).await.unwrap().is_some());
 }
+
+/// The health check answers `Healthy` from a server that is up, whatever
+/// type the server gives the literal of its `SELECT 1` (CockroachDB's is
+/// `INT8`, which a 32-bit decode refuses).
+#[tokio::test]
+#[ignore = "requires a running Postgres (POSTGRES_URL)"]
+async fn a_live_server_is_healthy() {
+    assert_eq!(store().await.check().await, HealthStatus::Healthy);
+}
+
+/// A crash between the two statements of `init_schema` leaves the table
+/// without its expiry index; the next `init_schema` creates it.
+#[tokio::test]
+#[ignore = "requires a running Postgres (POSTGRES_URL)"]
+async fn init_schema_finishes_a_schema_a_crash_left_partial() {
+    use crate::testing::schema_repair::{PostgresCatalog, init_finishes_every_partial_schema};
+    let store = PostgresSessionStore::plaintext_insecure(sql_live::postgres_pool(1).await);
+    init_finishes_every_partial_schema(
+        &PostgresCatalog(&store.pool),
+        &["sessions", "idx_sessions_expires_at"],
+        || store.init_schema(),
+    )
+    .await;
+}

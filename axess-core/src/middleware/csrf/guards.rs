@@ -9,16 +9,53 @@ use url::Url;
 /// Canonicalize an origin string ("scheme://host[:port]") to a form suitable
 /// for exact-match comparison against the allow-list.
 ///
+/// Only an `http` or `https` URL has an origin here: any other scheme is
+/// refused before its origin is read. A browser sends no other scheme in
+/// `Origin` or `Referer`, and the origin of a `blob:` URL is the origin of
+/// the URL it wraps. `url` releases before 2.5.9 read that origin by
+/// recursing once per `blob:` prefix, so a header of nested prefixes, which
+/// a client with no session can send, exhausts the stack.
+///
 /// Delegates to [`url::Url::origin`] so the comparison honours RFC 6454:
 /// scheme + host are compared case-insensitively, `userinfo@` is stripped,
-/// and the default port is dropped for `http` / `https`. Tuple origins
-/// serialize to `"scheme://host[:port]"`; opaque origins (`"null"`,
-/// non-tuple-origin schemes) are rejected.
+/// and the default port is dropped. Origins serialize to
+/// `"scheme://host[:port]"`; an opaque origin (`"null"`) is rejected.
 pub(crate) fn normalize_origin(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
     match parsed.origin() {
         url::Origin::Tuple(..) => Some(parsed.origin().ascii_serialization()),
         url::Origin::Opaque(_) => None,
+    }
+}
+
+impl super::CsrfConfig {
+    /// An allow-list entry as the comparison holds it, or `None` when the
+    /// entry is not an origin.
+    ///
+    /// Stricter than [`normalize_origin`], which reads the origin of any
+    /// `http` or `https` URL: an entry is refused when it names a username
+    /// or a password, a path other than `/`, a query or a fragment, even an
+    /// empty one. Such an entry is not the origin it reduces to, and
+    /// userinfo hides what it reduces to: `https://app.example@evil.example`
+    /// is the origin `https://evil.example`. What [`normalize_origin`]
+    /// folds is still folded: the scheme and host compare without regard to
+    /// case, and the scheme's default port is dropped, so
+    /// `HTTPS://App.Example:443` is the entry `https://app.example`.
+    pub(crate) fn strict_origin(raw: &str) -> Option<String> {
+        let parsed = Url::parse(raw).ok()?;
+        let origin_only = parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none();
+        if origin_only {
+            normalize_origin(raw)
+        } else {
+            None
+        }
     }
 }
 
@@ -55,8 +92,10 @@ pub(crate) fn origin_matches_allowed(req: &Request<Body>, allowed: &[Arc<str>]) 
 
 /// Whether the request's `Origin`, when it has one, is the request's own
 /// host under an expected scheme: `https` alone when the deployment's
-/// cookies are `Secure`, `http` or `https` otherwise. The host is the `Host`
-/// header, or the request target's authority (HTTP/2 carries it there).
+/// cookies are `Secure`, `http` or `https` otherwise. The host is read
+/// through [`RequestHost`](crate::request_target::RequestHost): the `Host`
+/// header and the request target's authority (HTTP/2 carries it there),
+/// which must agree when both are present.
 ///
 /// A request with no `Origin` passes: a browser sends one on every
 /// WebSocket upgrade, so its absence means a non-browser client, which has
@@ -69,24 +108,20 @@ pub(crate) fn origin_is_own_host(req: &Request<Body>, secure: bool) -> bool {
     let Some(origin) = header.to_str().ok().and_then(normalize_origin) else {
         return false;
     };
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()));
-    let Some(host) = host else {
+    // Two hosts that disagree, or two `Host` values, name no host.
+    let Some(host) = crate::request_target::RequestHost::from_target(req.uri(), req.headers())
+    else {
         return false;
     };
-    let schemes: &[&str] = if secure {
-        &["https"]
+    let schemes: &[axum::http::uri::Scheme] = if secure {
+        &[axum::http::uri::Scheme::HTTPS]
     } else {
-        &["http", "https"]
+        &[
+            axum::http::uri::Scheme::HTTP,
+            axum::http::uri::Scheme::HTTPS,
+        ]
     };
-    schemes
-        .iter()
-        .filter_map(|scheme| normalize_origin(&format!("{scheme}://{host}")))
-        .any(|own| own == origin)
+    schemes.iter().any(|scheme| host.origin(scheme) == origin)
 }
 
 /// Whether `req` asks to upgrade to a WebSocket: `Upgrade: websocket` with
@@ -103,39 +138,45 @@ pub(crate) fn is_websocket_upgrade(req: &Request<Body>) -> bool {
     names(header::UPGRADE, "websocket") && names(header::CONNECTION, "upgrade")
 }
 
-/// Refuse cookie attributes no browser stores. A browser drops a `__Host-`
-/// or `__Secure-` cookie set without `Secure` (and a `__Host-` one with a
-/// path other than `/`), and a `SameSite=None` cookie without `Secure`, so
-/// the CSRF cookie would never arrive and every state-changing request
-/// would fail.
-///
-/// # Panics
-///
-/// On such a combination, as `SessionConfigBuilder::build` does for the
-/// session cookie.
-pub(super) fn check_cookie_rules(name: &str, secure: bool, path: &str, same_site: SameSite) {
-    assert!(
-        crate::session::config::is_valid_cookie_path(path),
-        "CsrfConfig: path must start with '/' and contain no ';' or control characters"
-    );
-    assert!(
-        same_site != SameSite::None || secure,
-        "CsrfConfig: `SameSite=None` requires `secure = true` (browsers reject the cookie otherwise)"
-    );
+/// The cookie attributes no browser stores, named: a browser drops a
+/// `__Host-` or `__Secure-` cookie set without `Secure` (and a `__Host-` one
+/// with a path other than `/`), and a `SameSite=None` cookie without
+/// `Secure`, so the CSRF cookie would never arrive and every state-changing
+/// request would fail. `None` when the attributes stand.
+pub(super) fn cookie_rules_refusal(
+    name: &str,
+    secure: bool,
+    path: &str,
+    same_site: SameSite,
+) -> Option<String> {
     use crate::session::config::has_prefix_ignoring_case;
-    if has_prefix_ignoring_case(name, "__Host-") {
-        assert!(
-            secure,
-            "CsrfConfig: cookie name `{name}` requires `secure = true`"
-        );
-        assert!(
-            path == "/",
-            "CsrfConfig: cookie name `{name}` requires `path = \"/\"`"
-        );
-    } else if has_prefix_ignoring_case(name, "__Secure-") {
-        assert!(
-            secure,
-            "CsrfConfig: cookie name `{name}` requires `secure = true`"
+    if !crate::session::config::is_valid_cookie_path(path) {
+        return Some(
+            "CsrfConfig: path must start with '/' and contain no ';' or control characters"
+                .to_owned(),
         );
     }
+    if same_site == SameSite::None && !secure {
+        return Some(
+            "CsrfConfig: `SameSite=None` requires `secure = true` (browsers reject the cookie otherwise)"
+                .to_owned(),
+        );
+    }
+    if has_prefix_ignoring_case(name, "__Host-") {
+        if !secure {
+            return Some(format!(
+                "CsrfConfig: cookie name `{name}` requires `secure = true`"
+            ));
+        }
+        if path != "/" {
+            return Some(format!(
+                "CsrfConfig: cookie name `{name}` requires `path = \"/\"`"
+            ));
+        }
+    } else if has_prefix_ignoring_case(name, "__Secure-") && !secure {
+        return Some(format!(
+            "CsrfConfig: cookie name `{name}` requires `secure = true`"
+        ));
+    }
+    None
 }

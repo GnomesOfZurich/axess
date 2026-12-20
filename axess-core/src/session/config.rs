@@ -159,19 +159,28 @@ impl SessionConfig {
     /// Resolve a cookie name nobody chose against `secure` and `path`, then
     /// check the invariants every config must satisfy.
     ///
-    /// Returns the resolved config. Runs from the builder's `build` and from
-    /// the layer when it is turned into a service, after every setter, so the
-    /// order the setters were called in does not matter.
+    /// Returns the resolved config. Runs from the builder's `build`, after
+    /// every setter, so the order the setters were called in does not
+    /// matter.
     ///
     /// # Panics
     ///
-    /// Panics (with a message naming the setting) if `ttl` is zero, the
-    /// cookie name is empty or not a valid cookie token, a `__Host-` or
-    /// `__Secure-` name is used without `Secure`, a `__Host-` name is used
-    /// with a `Path` other than `/`, `SameSite=None` is used without
-    /// `Secure` (browsers reject that combination), or the path does not
-    /// start with `/` or holds `;` or a control character.
-    pub(crate) fn finalize(mut self) -> Self {
+    /// Panics with the message of [`checked`](Self::checked)'s refusal.
+    pub(crate) fn finalize(self) -> Self {
+        match self.checked() {
+            Ok(config) => config,
+            Err(refusal) => panic!("{refusal}"),
+        }
+    }
+
+    /// [`finalize`](Self::finalize) without the panic: the resolved config,
+    /// or the refusal naming the setting. A refusal is a `ttl` of zero, a
+    /// cookie name that is empty or not a valid cookie token, a `__Host-` or
+    /// `__Secure-` name without `Secure`, a `__Host-` name with a `Path`
+    /// other than `/`, `SameSite=None` without `Secure` (browsers reject that
+    /// combination), a path that does not start with `/` or holds `;` or a
+    /// control character, or an age cap of zero.
+    pub(crate) fn checked(mut self) -> Result<Self, String> {
         if !self.cookie_name_explicit {
             self.cookie_name = if self.secure && self.path.as_ref() == "/" {
                 DEFAULT_COOKIE_NAME.into()
@@ -179,55 +188,64 @@ impl SessionConfig {
                 FALLBACK_COOKIE_NAME.into()
             };
         }
-        self.validate();
-        self
+        match self.refusal() {
+            Some(refusal) => Err(refusal),
+            None => Ok(self),
+        }
     }
 
-    fn validate(&self) {
-        assert!(
-            !self.ttl.is_zero(),
-            "SessionConfig: ttl must be > 0 (sessions would expire immediately)"
-        );
-        let name: &str = &self.cookie_name;
-        assert!(
-            !name.is_empty(),
-            "SessionConfig: cookie_name must not be empty"
-        );
-        assert!(
-            name.bytes().all(is_cookie_token_byte),
-            "SessionConfig: cookie name `{name}` contains characters that are not valid in a cookie name"
-        );
-        if has_prefix_ignoring_case(name, "__Host-") {
-            assert!(
-                self.secure,
-                "SessionConfig: cookie name `{name}` requires `secure = true`"
-            );
-            assert!(
-                self.path.as_ref() == "/",
-                "SessionConfig: cookie name `{name}` requires `path = \"/\"`"
-            );
-        } else if has_prefix_ignoring_case(name, "__Secure-") {
-            assert!(
-                self.secure,
-                "SessionConfig: cookie name `{name}` requires `secure = true`"
+    fn refusal(&self) -> Option<String> {
+        if self.ttl.is_zero() {
+            return Some(
+                "SessionConfig: ttl must be > 0 (sessions would expire immediately)".to_owned(),
             );
         }
-        assert!(
-            is_valid_cookie_path(&self.path),
-            "SessionConfig: path must start with '/' and contain no ';' or control characters"
-        );
-        assert!(
-            self.max_authenticated_age.is_none_or(|a| !a.is_zero()),
-            "SessionConfig: max_authenticated_age must be > 0 (every session would end at once)"
-        );
-        assert!(
-            self.max_impersonation_age.is_none_or(|a| !a.is_zero()),
-            "SessionConfig: max_impersonation_age must be > 0 (every impersonation would end at once)"
-        );
-        assert!(
-            self.same_site != SameSite::None || self.secure,
-            "SessionConfig: `SameSite=None` requires `secure = true` (browsers reject the cookie otherwise)"
-        );
+        let name: &str = &self.cookie_name;
+        if name.is_empty() {
+            return Some("SessionConfig: cookie_name must not be empty".to_owned());
+        }
+        if !name.bytes().all(is_cookie_token_byte) {
+            return Some(format!(
+                "SessionConfig: cookie name `{name}` contains characters that are not valid in a cookie name"
+            ));
+        }
+        let needs_secure = has_prefix_ignoring_case(name, "__Host-")
+            || has_prefix_ignoring_case(name, "__Secure-");
+        if needs_secure && !self.secure {
+            return Some(format!(
+                "SessionConfig: cookie name `{name}` requires `secure = true`"
+            ));
+        }
+        if has_prefix_ignoring_case(name, "__Host-") && self.path.as_ref() != "/" {
+            return Some(format!(
+                "SessionConfig: cookie name `{name}` requires `path = \"/\"`"
+            ));
+        }
+        if !is_valid_cookie_path(&self.path) {
+            return Some(
+                "SessionConfig: path must start with '/' and contain no ';' or control characters"
+                    .to_owned(),
+            );
+        }
+        if self.max_authenticated_age.is_some_and(|a| a.is_zero()) {
+            return Some(
+                "SessionConfig: max_authenticated_age must be > 0 (every session would end at once)"
+                    .to_owned(),
+            );
+        }
+        if self.max_impersonation_age.is_some_and(|a| a.is_zero()) {
+            return Some(
+                "SessionConfig: max_impersonation_age must be > 0 (every impersonation would end at once)"
+                    .to_owned(),
+            );
+        }
+        if self.same_site == SameSite::None && !self.secure {
+            return Some(
+                "SessionConfig: `SameSite=None` requires `secure = true` (browsers reject the cookie otherwise)"
+                    .to_owned(),
+            );
+        }
+        None
     }
 }
 

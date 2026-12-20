@@ -130,6 +130,7 @@ impl JwtBundleSource {
     ///
     /// ```no_run
     /// use std::sync::Arc;
+    /// use std::time::Duration;
     ///
     /// use axess_core::workload::spire::{Endpoint, SpireClient};
     /// use axess_factors::jwt::verifier::JwtVerifier;
@@ -139,7 +140,9 @@ impl JwtBundleSource {
     /// let trust_domain = TrustDomain::new("prod.example.com")?;
     /// let client = SpireClient::builder(Endpoint::from_env()?, trust_domain.clone()).build();
     /// let bundles = client.watch_jwt_bundles()?;
-    /// bundles.ready().await;
+    /// // A bounded wait: on a node whose agent never comes up, the start
+    /// // fails with the source's error rather than hang.
+    /// bundles.ready_within(Duration::from_secs(30)).await?;
     ///
     /// let verifier = Arc::new(
     ///     JwtVerifier::new(bundles.key_set(&trust_domain))

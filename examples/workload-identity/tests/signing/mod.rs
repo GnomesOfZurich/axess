@@ -7,7 +7,7 @@ use axess_clock::testing::MockClock;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 
@@ -16,7 +16,7 @@ use rsa::traits::PublicKeyParts;
 /// The DER bytes feed `jsonwebtoken::EncodingKey::from_rsa_der`; the
 /// `JwkSet` is what `JwtVerifier` consults to verify signatures.
 pub fn rsa_keypair(kid: &str) -> (Vec<u8>, JwkSet) {
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("RSA key generation");
     let public_key = private_key.to_public_key();
     let private_der = private_key
@@ -24,8 +24,8 @@ pub fn rsa_keypair(kid: &str) -> (Vec<u8>, JwkSet) {
         .expect("PKCS1 DER encode")
         .as_bytes()
         .to_vec();
-    let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+    let n = URL_SAFE_NO_PAD.encode(public_key.n_bytes());
+    let e = URL_SAFE_NO_PAD.encode(public_key.e_bytes());
     let jwk_json = serde_json::json!({
         "keys": [{
             "kty": "RSA",

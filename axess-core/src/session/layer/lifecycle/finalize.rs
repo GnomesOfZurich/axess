@@ -24,10 +24,11 @@ use super::{FinalizeOutcome, Reporting, Rotation};
 /// already minted safely by `load_session` (never the client's cookie
 /// id). Its data is *saved* under that same id; the response cookie
 /// carries it unchanged. This is deliberate: a CSRF token minted during
-/// the request is HMAC-bound to this id, so minting a *second*, different
-/// id for the response cookie here would invalidate that token and 403
-/// the next state-changing request (the login POST). Only `guard.regenerate`
-/// (handler-side `rotate_id`, or binding invalidation) forces an id change.
+/// the request is HMAC-bound to the key derived from this id, so minting a
+/// *second*, different id for the response cookie here would invalidate
+/// that token and 403 the next state-changing request (the login POST).
+/// Only `guard.regenerate` (handler-side `rotate_id`, or binding
+/// invalidation) forces an id change.
 ///
 /// Cycle order matters: the handler-side state-transition methods
 /// already minted the new id and stashed the old session in
@@ -65,6 +66,10 @@ where
     // No row is written with a key binding made for, or a device resolved
     // for, another person than the one at the session's browser now.
     guard.drop_not_in_force();
+    // A write that leaves no custom data where the request left some was
+    // cleared by the cap (here, or in a merge with a concurrent write): it
+    // did not store the session as the request left it.
+    let held_custom = !guard.data.custom.is_null();
 
     // A request without a trusted session persists the fresh guest and sets a
     // cookie only when something needs it (a modification, a CSRF token bound
@@ -100,7 +105,9 @@ where
         m.session.session_created();
     }
 
-    let (mut rotation, mut released) = (None, Vec::new());
+    // Whether the session stands stored as the request left it; a request
+    // that writes nothing leaves the stored state as it is.
+    let (mut rotation, mut released, mut landed) = (None, Vec::new(), true);
     let session = if session_changed {
         if guard.regenerate {
             let turn = Turn {
@@ -112,51 +119,15 @@ where
             rotation = cycled.rotation;
             released = cycled.released;
             session_changed = cycled.cookie;
+            landed = cycled.written;
             cycled.session
         } else if stored {
-            // The request ran under a stored session: replace it only while
-            // it is still stored, and only from the revision it loaded. A
-            // delete that landed while the request ran (logout, administrator
-            // revocation) is final, and the response does not re-issue a
-            // cookie for the ended session. A write that landed meanwhile is
-            // merged with this request's changes (see `write_changes`); the
-            // idle refresh writes nothing in that case, since the concurrent
-            // write re-armed the row.
-            let written = if touch_due {
-                store
-                    .update_if_revision(
-                        guard.session.key(),
-                        loaded_revision,
-                        &guard.data,
-                        config.ttl,
-                    )
-                    .await
-                    .map_err(StoreError::from)
-            } else {
-                write_changes(store, config, &mut guard, loaded_revision).await
+            let write = StoredWrite {
+                touch_due,
+                loaded_revision,
             };
-            match written {
-                Ok(ConditionalUpdate::Written) => {}
-                Ok(ConditionalUpdate::Conflict) if touch_due => {}
-                Ok(ConditionalUpdate::Conflict) => {
-                    tracing::warn!(
-                        "concurrent requests kept writing the session; this request's changes are discarded"
-                    );
-                    session_changed = false;
-                }
-                Ok(ConditionalUpdate::Gone) => {
-                    tracing::info!("session was ended while its request ran; changes discarded");
-                    guard.data = SessionData::default();
-                    session_changed = false;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "session store update failed; session changes may be lost"
-                    );
-                    session_changed = false;
-                }
-            }
+            session_changed = write_stored(store, config, &mut guard, write).await;
+            landed = session_changed;
             guard.session
         } else {
             // A fresh guest: `stored` is `false`, so its id was minted
@@ -179,12 +150,16 @@ where
                 );
                 // No row names this id, so no cookie does either.
                 session_changed = false;
+                landed = false;
             }
             guard.session
         }
     } else {
         guard.session
     };
+    if landed && (!held_custom || !guard.data.custom.is_null()) {
+        handle.note_persisted();
+    }
 
     FinalizeOutcome {
         session,
@@ -212,13 +187,81 @@ where
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
     let loaded = guard.consume.as_ref().and_then(|c| c.loaded.as_ref());
-    let entries = loaded.map_or_else(Vec::new, |row| entries_left(row, owed.session_id));
+    let entries = loaded.map_or_else(Vec::new, |row| entries_left(row, owed.session_key));
     let ended = end_stored_session(store, audit, owed, now, ttl).await == RowEnding::Ended;
     FinalizeOutcome {
         session: guard.session,
         session_changed: ended,
         rotation: None,
         released: if ended { entries } else { Vec::new() },
+    }
+}
+
+/// What [`write_stored`] writes: the idle refresh of a session the request
+/// only read, or the request's changes, from the revision it loaded.
+struct StoredWrite {
+    touch_due: bool,
+    loaded_revision: u64,
+}
+
+/// Write the stored session a request ran under, and answer whether it
+/// stands stored as the request left it (and the response sets its cookie).
+///
+/// The row is replaced only while it is still stored, and only from the
+/// revision the request loaded. A delete that landed while the request ran
+/// (logout, administrator revocation) is final, and the response does not
+/// re-issue a cookie for the ended session. A write that landed meanwhile is
+/// merged with this request's changes (see `write_changes`); the idle
+/// refresh writes nothing in that case, since the concurrent write re-armed
+/// the row.
+async fn write_stored<S>(
+    store: &S,
+    config: &SessionConfig,
+    guard: &mut tokio::sync::RwLockWriteGuard<'_, crate::session::layer::handle::SessionInner>,
+    write: StoredWrite,
+) -> bool
+where
+    S: SessionStore + Send + Sync + 'static,
+    S::Error: std::fmt::Display + Send + Sync + 'static,
+{
+    let StoredWrite {
+        touch_due,
+        loaded_revision,
+    } = write;
+    let written = if touch_due {
+        store
+            .update_if_revision(
+                guard.session.key(),
+                loaded_revision,
+                &guard.data,
+                config.ttl,
+            )
+            .await
+            .map_err(StoreError::from)
+    } else {
+        write_changes(store, config, guard, loaded_revision).await
+    };
+    match written {
+        Ok(ConditionalUpdate::Written) => true,
+        Ok(ConditionalUpdate::Conflict) if touch_due => true,
+        Ok(ConditionalUpdate::Conflict) => {
+            tracing::warn!(
+                "concurrent requests kept writing the session; this request's changes are discarded"
+            );
+            false
+        }
+        Ok(ConditionalUpdate::Gone) => {
+            tracing::info!("session was ended while its request ran; changes discarded");
+            guard.data = SessionData::default();
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "session store update failed; session changes may be lost"
+            );
+            false
+        }
     }
 }
 
@@ -343,6 +386,9 @@ struct Cycled {
     /// client's cookie must be replaced so a retired id is never presented
     /// again.
     cookie: bool,
+    /// Whether the session was stored under its new id as the request left
+    /// it.
+    written: bool,
 }
 
 /// What a rotation is told of the request it finishes.
@@ -436,6 +482,7 @@ where
                 rotation,
                 released: Vec::new(),
                 cookie: true,
+                written: true,
             }
         }
         Ok(CycleOutcome::Conflict) => {
@@ -461,6 +508,7 @@ where
                 rotation: None,
                 released: Vec::new(),
                 cookie: false,
+                written: false,
             }
         }
         Err(e) => {
@@ -623,6 +671,7 @@ where
         released: if stored_ended { entries } else { Vec::new() },
         // A stored session that was not ended keeps its cookie.
         cookie: stored_ended,
+        written: false,
     }
 }
 
@@ -664,7 +713,7 @@ where
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
     // The record names the session by the key of its row.
-    match super::load_current(store, &ended.session_id).await {
+    match super::load_current(store, &ended.session_key).await {
         // Another request is ending it already: the ending is its to make.
         Ok(Some(row)) if row.ending.is_some() => RowEnding::Kept,
         Ok(Some(row)) => {
@@ -715,3 +764,6 @@ fn touch_is_due(
     };
     now.since(touched_at) >= half
 }
+
+#[cfg(test)]
+mod required_write_tests;

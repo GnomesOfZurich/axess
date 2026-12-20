@@ -53,7 +53,7 @@ async fn the_entry_points_spans_carry_the_tenant_identifier_escaped_and_cut() {
         .login_with_password("alice", &tenant, "hunter2", &test_session())
         .await;
     let _ = svc
-        .begin_signup(test_user("u2", "bob"), &tenant, &test_session())
+        .begin_signup(test_user("u2", "bob"), None, &tenant, &test_session())
         .await;
     let _ = svc
         .begin_password_reset("alice", &tenant, std::time::Duration::from_secs(300))

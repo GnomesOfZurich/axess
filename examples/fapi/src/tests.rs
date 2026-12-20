@@ -86,8 +86,10 @@ fn the_realm_signs_id_tokens_with_an_algorithm_the_profile_accepts() {
         .expect("the client names its ID token algorithm")
         .to_string();
     assert!(
-        FapiConfig::default().allowed_id_token_algs.contains(&alg),
-        "{alg} is outside the profile's list"
+        FapiConfig::default()
+            .jws_policy
+            .allows(alg.parse().expect("a JOSE algorithm name")),
+        "{alg} is outside the profile's policy"
     );
     assert_eq!(realm["defaultSignatureAlgorithm"], alg.as_str());
     let (provider, curve) = match alg.as_str() {
@@ -199,6 +201,19 @@ fn the_dpop_key_round_trips_through_the_session_value() {
     );
 }
 
+/// A P-384 key survives the session too, still on its curve.
+#[test]
+fn a_p384_dpop_key_round_trips_through_the_session_value() {
+    use axess::federation::oauth::DpopAlgorithm;
+    let key = DpopKey::generate_for(DpopAlgorithm::Es384, &SystemRng);
+    let restored = dpop_key_from_json(dpop_key_to_json(&key)).expect("restored");
+    assert_eq!(restored.algorithm(), DpopAlgorithm::Es384);
+    assert_eq!(
+        restored.thumbprint().expect("thumbprint"),
+        key.thumbprint().expect("thumbprint")
+    );
+}
+
 /// The mock IdP accepts any code, so it runs only when asked for.
 #[test]
 fn the_mock_idp_runs_only_when_asked_for() {
@@ -257,9 +272,16 @@ fn test_app() -> Router {
             AuthnService::builder(identity.clone(), MockFactorStore::new())
                 .with_clock(clock.clone()),
         )
-        .with_registry(registry.clone())
+        .with_registry(registry)
         .with_oauth_provider(provider)
         .build();
+    let sessions = authn
+        .sessions(
+            MemorySessionStore::new().with_clock(clock.clone()),
+            axess::testing::test_signing_key(42),
+        )
+        .expect("the service is built with a registry")
+        .with_secure(false);
     let state = AppState {
         authn: Arc::new(authn),
         identity,
@@ -269,15 +291,15 @@ fn test_app() -> Router {
         post_logout_redirect: format!("{APP_ORIGIN}/"),
         clock: clock.clone(),
     };
-    let layer = SessionLayer::new(
-        MemorySessionStore::new().with_clock(clock.clone()),
-        *b"0123456789abcdef0123456789abcdeF",
-        registry.handle(),
-        state.authn.session_end_audit(),
-    )
-    .with_clock(clock.clone())
-    .with_secure(false);
-    routes(clock).with_state(state).layer(layer)
+    let stack = AuthStack::new(state, axess::testing::test_edge());
+    let app = stack
+        .session_without_csrf(routes(clock))
+        .sessions(sessions, axess::SessionPrincipals::session())
+        .expect("the test's session settings stand");
+    stack
+        .edge(app)
+        .serve()
+        .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)))
 }
 
 async fn send(

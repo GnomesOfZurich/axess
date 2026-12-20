@@ -56,7 +56,10 @@ async fn valid_logout_token_invalidates_user_sessions() {
     let sid = SessionKey::of(&SessionId::new(&rng));
     let user = axess_identity::testing::user("user-123");
     let user_sub = user.to_string();
-    registry.register(&user, &sid).await.unwrap();
+    registry
+        .register(&user, &sid, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert!(registry.is_valid(&user, &sid).await.unwrap());
 
     // Create a valid logout token.
@@ -310,7 +313,10 @@ async fn sid_only_logout_invalidates_session() {
     let user_id = axess_identity::testing::user("user-123");
 
     // Register in registry and sid map.
-    registry.register(&user_id, &session_id).await.unwrap();
+    registry
+        .register(&user_id, &session_id, crate::Admission::immediate())
+        .await
+        .unwrap();
     let key: SidKey = (
         "https://test-idp.example.com".to_string(),
         "oidc-sid-abc".to_string(),
@@ -459,7 +465,10 @@ async fn handler_invalidates_session_and_rejects_jti_replay() {
     let rng = MockRng::new(42);
     let session_id = SessionKey::of(&SessionId::new(&rng));
     let user_id = axess_identity::testing::user("user-123");
-    registry.register(&user_id, &session_id).await.unwrap();
+    registry
+        .register(&user_id, &session_id, crate::Admission::immediate())
+        .await
+        .unwrap();
     sid_map.insert(
         (ISS.to_string(), "some-sid".to_string()),
         &user_id.to_string(),
@@ -580,7 +589,10 @@ async fn sub_does_not_log_out_a_user_who_never_signed_in_through_the_issuer() {
     let rng = MockRng::new(7);
     let session_id = SessionKey::of(&SessionId::new(&rng));
     let victim = axess_identity::testing::user("user-123");
-    registry.register(&victim, &session_id).await.unwrap();
+    registry
+        .register(&victim, &session_id, crate::Admission::immediate())
+        .await
+        .unwrap();
     // The victim signed in through a different issuer.
     sid_map.insert(
         ("https://other-idp.example.com".to_string(), "s".to_string()),
@@ -606,7 +618,10 @@ async fn non_uuid_sub_does_not_block_sid_logout() {
     let rng = MockRng::new(8);
     let session_id = SessionKey::of(&SessionId::new(&rng));
     let user = axess_identity::testing::user("user-123");
-    registry.register(&user, &session_id).await.unwrap();
+    registry
+        .register(&user, &session_id, crate::Admission::immediate())
+        .await
+        .unwrap();
     sid_map.insert(
         (ISS.to_string(), "sid-1".to_string()),
         "idp-subject",
@@ -645,7 +660,10 @@ async fn sub_ends_only_the_sessions_the_issuer_established() {
     let via_password = SessionKey::of(&SessionId::new(&rng));
     let user = axess_identity::testing::user("user-123");
     for id in [&via_issuer, &via_other_issuer, &via_password] {
-        registry.register(&user, id).await.unwrap();
+        registry
+            .register(&user, id, crate::Admission::immediate())
+            .await
+            .unwrap();
     }
     let now = axess_clock::testing::MockClock::reference_time();
     sid_map.insert(

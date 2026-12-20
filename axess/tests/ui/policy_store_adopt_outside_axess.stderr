@@ -1,0 +1,18 @@
+error[E0407]: method `adopt` is not a member of trait `PolicyEvaluator`
+  --> tests/ui/policy_store_adopt_outside_axess.rs:32:5
+   |
+32 | /     fn adopt(&self, next: Arc<PolicyStore>) -> Result<(), Arc<PolicyStore>> {
+33 | |         Err(next)
+34 | |     }
+   | |_____^ not a member of trait `PolicyEvaluator`
+
+error[E0624]: method `adopt` is private
+  --> tests/ui/policy_store_adopt_outside_axess.rs:11:19
+   |
+11 |     let _ = store.adopt(next);
+   |                   ^^^^^ private method
+   |
+  ::: $WORKSPACE/axess-core/src/authz/store/interlock.rs
+   |
+   |     pub(crate) fn adopt(&self, next: Arc<PolicyStore>) -> Result<(), AuthzError> {
+   |     ---------------------------------------------------------------------------- private method defined here

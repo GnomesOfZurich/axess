@@ -11,6 +11,7 @@ use axess_core::testing::fixtures as common;
 use std::sync::{Arc, Mutex};
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{
     FactorConfig, FactorCredential, FactorKind, FactorStep, Fido2Config, Fido2Credential,
 };
@@ -205,7 +206,7 @@ fn service() -> (
         })
         .with_clock(clock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (service, used)
 }
 

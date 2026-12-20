@@ -12,6 +12,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventType, AuthFailureReason};
 use axess_core::authn::factor::{FactorKind, FederatedProvider};
 use axess_core::authn::service::{AuthnService, OAuthCallbackRoute, RequestAuthnService};
@@ -41,6 +42,7 @@ struct Rig {
 /// A service whose provider `test` is registered with `kind`, or without
 /// one when `kind` is `None`.
 async fn rig(kind: Option<FederatedProvider>) -> Rig {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let (private_der, jwk, kid) = oauth_generate_rsa_keypair();
@@ -72,7 +74,9 @@ async fn rig(kind: Option<FederatedProvider>) -> Rig {
         server,
         private_der,
         kid,
-        authn: builder.build().with_audit_context(AuditContext::default()),
+        authn: builder
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default())),
         identity,
     }
 }

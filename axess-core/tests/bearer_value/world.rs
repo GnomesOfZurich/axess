@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axess_clock::{Clock, testing::MockClock};
-use axess_core::authn::AuditContext;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::ids::TenantId;
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
+use axess_core::authn::{AuditContext, RequestAudit};
 use axess_core::device_key::{DeviceKeyConfig, DeviceKeyService};
 use axess_core::federation::backchannel_logout::{BackChannelLogoutHandler, LogoutParams};
 use axess_core::federation::frontchannel_logout::BoundFrontChannelLogoutHandler;
@@ -19,10 +19,11 @@ use axess_core::federation::sid_map::SidMap;
 use axess_core::federation::sid_store::SidStore;
 use axess_core::metrics::MetricSinks;
 use axess_core::session::extractor::AuthSession;
-use axess_core::session::layer::SessionLayer;
+use axess_core::session::layer::Sessions;
 use axess_core::session::store::{
     SessionRegistry, SessionRegistryAdapter, SessionRegistryHandle, SessionStore,
 };
+use axess_core::stack::{SessionOnly, Stacked};
 use axess_core::testing::RecordingMetrics;
 use axess_core::testing::fixtures as common;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
@@ -120,7 +121,8 @@ where
         inner: service.backchannel_logout_audit(),
         seen: logouts.clone(),
     });
-    let authn = Arc::new(service.with_audit_context(AuditContext::default()));
+    let authn =
+        Arc::new(service.with_audit_context(RequestAudit::for_test(AuditContext::default())));
     let service = Arc::new(service);
     let revoker = Arc::new(SessionRegistryAdapter(registry.clone()));
     let providers: Vec<Arc<dyn OAuthProvider>> = vec![provider.clone()];
@@ -148,25 +150,22 @@ where
         DefaultFingerprintExtractor::new(Arc::new(|_: &TenantId| [9u8; 32])),
         DeviceLifecycleService::new(devices),
         clock.clone(),
+        axess_core::TenantSource::Session,
     );
     let handle: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(registry));
-    let layer = SessionLayer::new(store, axess_core::testing::test_key(42), handle, end_audit)
-        .with_clock(clock.clone())
-        .with_max_session_age(Some(MAX_AGE))
-        .with_metrics(MetricSinks::all(metrics.clone()))
-        .with_device_resolver(resolver)
-        .with_device_keys(keys.clone());
+    let layer = Sessions::new(
+        store,
+        axess_core::testing::test_signing_key(42),
+        handle,
+        end_audit,
+    )
+    .with_clock(clock.clone())
+    .with_max_session_age(Some(MAX_AGE))
+    .with_metrics(MetricSinks::all(metrics.clone()))
+    .with_device_resolver(resolver);
     let app = routes(&service, &clock)
-        .merge(
-            Router::new()
-                .route(
-                    "/frontchannel",
-                    get(BoundFrontChannelLogoutHandler::handle_frontchannel_logout),
-                )
-                .with_state(frontchannel),
-        )
-        .merge(keys.router())
-        .layer(layer);
+        .merge(Router::new().route("/frontchannel", frontchannel.method_router()));
+    let app = axess_core::testing::fixtures::serve_session_only_with_keys(app, keys, layer);
     World {
         app,
         clock,
@@ -230,10 +229,10 @@ async fn stash_claim_lock(session: &AuthSession, claims: &OAuthClaims) {
 /// request's own context held.
 type Service = AuthnService<MockIdentityStore, MockFactorStore>;
 
-fn routes(service: &Arc<Service>, clock: &MockClock) -> Router {
+fn routes(service: &Arc<Service>, clock: &MockClock) -> Router<Stacked<SessionOnly>> {
     let login = {
         let (service, clock) = (service.clone(), clock.clone());
-        move |audit: AuditContext, session: AuthSession| {
+        move |audit: RequestAudit, session: AuthSession| {
             let (authn, clock) = (service.with_audit_context(audit), clock.clone());
             async move {
                 authn
@@ -256,7 +255,7 @@ fn routes(service: &Arc<Service>, clock: &MockClock) -> Router {
     };
     let step_up = {
         let service = service.clone();
-        move |audit: AuditContext, session: AuthSession| {
+        move |audit: RequestAudit, session: AuthSession| {
             let authn = service.with_audit_context(audit);
             async move {
                 authn
@@ -274,7 +273,7 @@ fn routes(service: &Arc<Service>, clock: &MockClock) -> Router {
     };
     let rotate = {
         let service = service.clone();
-        move |audit: AuditContext, session: AuthSession| {
+        move |audit: RequestAudit, session: AuthSession| {
             let authn = service.with_audit_context(audit);
             async move {
                 match authn.rotate_session(&session).await {
@@ -286,7 +285,7 @@ fn routes(service: &Arc<Service>, clock: &MockClock) -> Router {
     };
     let cut_off = {
         let service = service.clone();
-        move |audit: AuditContext, session: AuthSession| {
+        move |audit: RequestAudit, session: AuthSession| {
             let authn = service.with_audit_context(audit);
             async move {
                 let user = session.user_id().await.expect("signed in");
@@ -305,7 +304,7 @@ fn routes(service: &Arc<Service>, clock: &MockClock) -> Router {
     };
     let oauth = {
         let service = service.clone();
-        move |audit: AuditContext,
+        move |audit: RequestAudit,
               session: AuthSession,
               axum::extract::Path(sid): axum::extract::Path<String>| {
             let authn = service.with_audit_context(audit);
@@ -322,7 +321,7 @@ fn routes(service: &Arc<Service>, clock: &MockClock) -> Router {
     };
     let logout = {
         let service = service.clone();
-        move |audit: AuditContext, session: AuthSession| {
+        move |audit: RequestAudit, session: AuthSession| {
             let authn = service.with_audit_context(audit);
             async move {
                 authn.logout(&session).await.expect("logout");

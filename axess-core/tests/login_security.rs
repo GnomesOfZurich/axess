@@ -12,6 +12,7 @@ use totp_code::generate_totp_code;
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{AuthnService, FactorOutcome, LoginOutcome, RequestAuthnService};
 use axess_core::authn::{
@@ -71,7 +72,7 @@ fn rig_with(clock: &MockClock, user_status: EntityState, totp: bool) -> Rig {
         .with_kdf_executor(kdf.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Rig {
         svc,
         identity,
@@ -104,7 +105,7 @@ async fn attempt(r: &Rig, password: &str) -> String {
     }
 }
 
-// ── D3: lockout derived from the counter ────────────────────────────────────
+// ── lockout derived from the counter ────────────────────────────────────────
 
 #[tokio::test]
 async fn lockout_is_enforced_before_the_verifier_and_expires() {
@@ -162,7 +163,7 @@ async fn a_zero_max_attempts_policy_does_not_lock_everyone() {
         .with_kdf_executor(Arc::new(KdfExecutor::inline()))
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let begun = svc.begin_login("alice", "default", &session).await.unwrap();
     assert!(
@@ -210,7 +211,7 @@ fn derived_lockout_rules() {
     );
 }
 
-// ── W7: a non-active account answers like an unknown identifier ─────────────
+// ── a non-active account answers like an unknown identifier ─────────────────
 
 #[tokio::test]
 async fn a_pending_account_is_not_distinguishable_at_begin_login() {
@@ -231,7 +232,7 @@ async fn a_pending_account_is_not_distinguishable_at_begin_login() {
     );
 }
 
-// ── W34: a barred known user makes the unknown identifier's store calls ─────
+// ── a barred known user makes the unknown identifier's store calls ──────────
 
 #[tokio::test]
 async fn a_locked_known_user_makes_the_same_store_calls_as_an_unknown_one() {
@@ -253,7 +254,7 @@ async fn a_locked_known_user_makes_the_same_store_calls_as_an_unknown_one() {
             .with_kdf_executor(Arc::new(KdfExecutor::inline()))
             .allow_plaintext_factor_secrets()
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let _ = svc
             .begin_login(identifier, "default", &test_session())
             .await;
@@ -265,7 +266,7 @@ async fn a_locked_known_user_makes_the_same_store_calls_as_an_unknown_one() {
     );
 }
 
-// ── D17 / F52: the flow dies with a credential change, and with time ────────
+// ── the flow dies with a credential change, and with time ───────────────────
 
 #[tokio::test]
 async fn a_flow_at_the_second_factor_does_not_survive_a_password_reset() {
@@ -337,7 +338,7 @@ async fn a_flow_started_by_an_earlier_release_has_no_stamp_and_is_refused() {
     assert!(matches!(res, Err(AuthnError::NoFlow)), "{res:?}");
 }
 
-// ── D4: a password reset revokes refresh tokens ─────────────────────────────
+// ── a password reset revokes refresh tokens ─────────────────────────────────
 
 #[tokio::test]
 async fn a_password_reset_revokes_the_users_refresh_tokens() {
@@ -355,7 +356,6 @@ async fn a_password_reset_revokes_the_users_refresh_tokens() {
             user_id: &user,
             tenant_id: &tenant,
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -379,7 +379,7 @@ async fn a_password_reset_revokes_the_users_refresh_tokens() {
         .with_refresh_store(store.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let token = svc
         .begin_password_reset("alice", "default", Duration::from_secs(300))
@@ -402,7 +402,7 @@ async fn a_password_reset_revokes_the_users_refresh_tokens() {
     );
 }
 
-// ── E5 / W2 / E20 / W29: password reset refusals ────────────────────────────
+// ── password reset refusals ─────────────────────────────────────────────────
 
 #[tokio::test]
 async fn a_refused_reset_leaves_a_failed_audit_row() {
@@ -438,7 +438,7 @@ async fn an_unknown_user_is_resolved_before_the_status_is_read() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let res = svc
         .complete_password_reset(&uid("ghost"), "t", "A-long-new-passphrase-9!")
         .await
@@ -480,7 +480,7 @@ async fn a_reset_in_another_tenant_answers_like_an_unknown_user() {
     );
 }
 
-// ── D21 / F49: one hash on every path of the combined entry point ───────────
+// ── one hash on every path of the combined entry point ──────────────────────
 
 #[tokio::test]
 async fn login_with_password_spends_exactly_one_hash_on_every_path() {
@@ -532,7 +532,7 @@ async fn login_with_password_spends_exactly_one_hash_on_every_path() {
     assert!(matches!(ok, FactorOutcome::Authenticated), "{ok:?}");
 }
 
-// ── D19: step-up ────────────────────────────────────────────────────────────
+// ── step-up ─────────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn step_up_asks_an_authenticated_session_for_another_factor() {
@@ -793,7 +793,7 @@ async fn step_up_requires_an_authenticated_session() {
     assert!(matches!(res, Err(AuthnError::NoFlow)), "{res:?}");
 }
 
-// ── E3 / E26: impersonation ─────────────────────────────────────────────────
+// ── impersonation ───────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn impersonation_requires_the_session_to_be_the_admin_and_marks_the_result() {
@@ -809,7 +809,7 @@ async fn impersonation_requires_the_session_to_be_the_admin_and_marks_the_result
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     // An unauthenticated session is refused and audited with the actor.
     let anon = test_session();
@@ -854,7 +854,7 @@ async fn impersonation_requires_the_session_to_be_the_admin_and_marks_the_result
     assert_eq!(session.impersonator().await, None);
 }
 
-// ── F1: signup does not hand over somebody else's half-made account ────────
+// ── signup does not hand over somebody else's half-made account ────────────
 
 #[tokio::test]
 async fn a_candidate_is_not_resumed_by_a_different_session() {
@@ -870,10 +870,10 @@ async fn a_candidate_is_not_resumed_by_a_different_session() {
         .with_signup_conflicts_revealed()
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let stranger = test_session();
     let outcome = svc
-        .begin_signup(candidate.clone(), "default", &stranger)
+        .begin_signup(candidate.clone(), None, "default", &stranger)
         .await
         .unwrap();
     assert!(
@@ -896,7 +896,7 @@ async fn a_candidate_is_not_resumed_by_a_different_session() {
     );
 }
 
-// ── W3: a token store outage answers like an unknown identifier ─────────────
+// ── a token store outage answers like an unknown identifier ─────────────────
 
 #[tokio::test]
 async fn a_token_store_outage_answers_none_for_a_known_identifier_too() {
@@ -915,7 +915,7 @@ async fn a_token_store_outage_answers_none_for_a_known_identifier_too() {
     assert!(matches!(unknown, Ok(None)), "{unknown:?}");
 }
 
-// ── E63: oversized identifiers are refused like unknown ones ────────────────
+// ── oversized identifiers are refused like unknown ones ─────────────────────
 
 #[tokio::test]
 async fn an_oversized_reset_identifier_is_answered_as_unknown() {
@@ -948,13 +948,16 @@ async fn a_logout_cancelled_during_the_audit_write_leaves_a_guest() {
         .with_registry(registry.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(uid("u1"), common::tid("t1"), common::start())
         .await;
     let sid = session.session_key().await;
-    registry.register(&uid("u1"), &sid).await.unwrap();
+    registry
+        .register(&uid("u1"), &sid, axess_core::Admission::immediate())
+        .await
+        .unwrap();
     assert!(session.is_authenticated().await);
 
     identity.arm_record_event_hang();
@@ -1031,7 +1034,7 @@ async fn a_stored_method_named_as_a_step_up_is_labelled_is_an_ordinary_login_met
         .with_clock(clock.clone())
         .with_kdf_executor(Arc::new(KdfExecutor::inline()))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let begun = svc.begin_login("alice", "default", &session).await.unwrap();

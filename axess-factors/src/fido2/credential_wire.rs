@@ -1,5 +1,5 @@
-//! The stored shape of a [`Fido2Credential`]: a passkey under `passkey`, as
-//! earlier releases wrote and read it, and any other key under `key`.
+//! The stored shape of a [`Fido2Credential`]: a passkey under `passkey`,
+//! and any other key under `key`.
 
 use super::{Fido2Credential, Fido2Key};
 use axess_clock::Timestamp;

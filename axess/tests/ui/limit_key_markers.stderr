@@ -1,0 +1,154 @@
+error[E0603]: tuple struct constructor `Peer` is private
+ --> tests/ui/limit_key_markers.rs:8:24
+  |
+8 |     let _ = limit_key::Peer(());
+  |                        ^^^^ private tuple struct constructor
+  |
+ ::: $WORKSPACE/axess-core/src/middleware/ratelimit/limiter.rs
+  |
+  |     pub struct Peer(pub(crate) Private);
+  |                     ------------------ a constructor is private if any of the fields is private
+  |
+note: the tuple struct constructor `Peer` is defined here
+ --> $WORKSPACE/axess-core/src/middleware/ratelimit/limiter.rs
+  |
+  |     pub struct Peer(pub(crate) Private);
+  |     ^^^^^^^^^^^^^^^
+
+error[E0603]: tuple struct constructor `Guarded` is private
+ --> tests/ui/limit_key_markers.rs:9:20
+  |
+9 |     let _ = level::Guarded(());
+  |                    ^^^^^^^ private tuple struct constructor
+  |
+ ::: $WORKSPACE/axess-core/src/stack.rs
+  |
+  |     pub struct Guarded(pub(crate) super::Private);
+  |                        ------------------------- a constructor is private if any of the fields is private
+  |
+note: the tuple struct constructor `Guarded` is defined here
+ --> $WORKSPACE/axess-core/src/stack.rs
+  |
+  |     pub struct Guarded(pub(crate) super::Private);
+  |     ^^^^^^^^^^^^^^^^^^
+
+error[E0603]: tuple struct constructor `Authenticating` is private
+  --> tests/ui/limit_key_markers.rs:10:24
+   |
+10 |     let _ = gate_kind::Authenticating(());
+   |                        ^^^^^^^^^^^^^^ private tuple struct constructor
+   |
+  ::: $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   |     pub struct Authenticating(pub(crate) super::super::Private);
+   |                               -------------------------------- a constructor is private if any of the fields is private
+   |
+note: the tuple struct constructor `Authenticating` is defined here
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   |     pub struct Authenticating(pub(crate) super::super::Private);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+ --> tests/ui/limit_key_markers.rs:8:29
+  |
+8 |     let _ = limit_key::Peer(());
+  |             --------------- ^^ expected `Private`, found `()`
+  |             |
+  |             arguments to this struct are incorrect
+  |
+note: tuple struct defined here
+ --> $WORKSPACE/axess-core/src/middleware/ratelimit/limiter.rs
+  |
+  |     pub struct Peer(pub(crate) Private);
+  |                ^^^^
+
+error[E0308]: mismatched types
+ --> tests/ui/limit_key_markers.rs:9:28
+  |
+9 |     let _ = level::Guarded(());
+  |             -------------- ^^ expected `Private`, found `()`
+  |             |
+  |             arguments to this struct are incorrect
+  |
+note: tuple struct defined here
+ --> $WORKSPACE/axess-core/src/stack.rs
+  |
+  |     pub struct Guarded(pub(crate) super::Private);
+  |                ^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/limit_key_markers.rs:10:39
+   |
+10 |     let _ = gate_kind::Authenticating(());
+   |             ------------------------- ^^ expected `Private`, found `()`
+   |             |
+   |             arguments to this struct are incorrect
+   |
+note: tuple struct defined here
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   |     pub struct Authenticating(pub(crate) super::super::Private);
+   |                ^^^^^^^^^^^^^^
+
+error[E0277]: `Sessionless` is not a level inside the session
+  --> tests/ui/limit_key_markers.rs:11:44
+   |
+11 |       let _ = AuthGate::authenticated().then(RateLimiter::by_key(
+   |  _______________________________________----_^
+   | |                                       |
+   | |                                       required by a bound introduced by this call
+12 | |         RateLimitConfig::builder().clock(clock.clone()).build(),
+13 | |         |_: &KeyRequest<'_, level::Sessionless>| None,
+14 | |     ));
+   | |_____^ the trait `InSession` is not implemented for `Sessionless`
+   |
+   = note: the session is read under the routes of `guarded(..)` or `session_without_csrf(..)`, and in the guarded assembly's slot; a sessionless router has none
+help: the following other types implement trait `InSession`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl InSession for BeforeCsrf {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BeforeCsrf`
+   | impl InSession for SessionOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SessionOnly`
+   | impl InSession for Guarded {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `Guarded`
+   = note: required for `axess::limit_key::Custom<Sessionless>` to implement `InsideGate`
+note: required by a bound in `AuthGate::<PATH>::then`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<const PATH: bool> AuthGate<PATH, gate_kind::Authenticating> {
+...
+   |     pub fn then<Key: crate::middleware::ratelimit::limit_key::InsideGate>(
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `AuthGate::<PATH>::then`
+
+error[E0277]: `Bearer` is not a level inside the session
+  --> tests/ui/limit_key_markers.rs:15:44
+   |
+15 |       let _ = AuthGate::authenticated().then(RateLimiter::by_key(
+   |  _______________________________________----_^
+   | |                                       |
+   | |                                       required by a bound introduced by this call
+16 | |         RateLimitConfig::builder().clock(clock).build(),
+17 | |         |_: &KeyRequest<'_, level::Bearer>| None,
+18 | |     ));
+   | |_____^ the trait `InSession` is not implemented for `Bearer`
+   |
+   = note: the session is read under the routes of `guarded(..)` or `session_without_csrf(..)`, and in the guarded assembly's slot; a sessionless router has none
+help: the following other types implement trait `InSession`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl InSession for BeforeCsrf {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BeforeCsrf`
+   | impl InSession for SessionOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SessionOnly`
+   | impl InSession for Guarded {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `Guarded`
+   = note: required for `axess::limit_key::Custom<Bearer>` to implement `InsideGate`
+note: required by a bound in `AuthGate::<PATH>::then`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<const PATH: bool> AuthGate<PATH, gate_kind::Authenticating> {
+...
+   |     pub fn then<Key: crate::middleware::ratelimit::limit_key::InsideGate>(
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `AuthGate::<PATH>::then`

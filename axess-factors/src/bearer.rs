@@ -1,8 +1,9 @@
-//! Bearer JWT workload authentication middleware.
+//! Bearer JWT workload authentication: the check of axess-core's bearer
+//! level (`bearer` feature).
 //!
 //! Validates JWT bearer tokens from the `Authorization: Bearer <token>` header
 //! against configured issuers and JWKS endpoints. Maps verified claims to a
-//! `WorkloadIdentity` that downstream handlers and Cedar policies can inspect.
+//! [`BearerWorkload`] that handlers and Cedar policies can inspect.
 //! Co-located with the JWT validation primitives it depends on.
 //!
 //! # Use cases
@@ -14,21 +15,26 @@
 //!
 //! # Architecture
 //!
-//! `BearerTokenLayer` is a Tower layer that wraps any Axum service. On each
-//! request it:
+//! [`BearerTokenCheck`] is the check of the bearer level of axess-core's
+//! stack, which `stack.bearer_tokens(check, routes)` applies to the routes
+//! it covers. On each request it:
 //!
 //! 1. Extracts the `Authorization: Bearer <token>` header.
 //! 2. Decodes the JWT header to find the `kid`.
 //! 3. Verifies the signature against the key set configured for the issuer
-//!    (a snapshot the caller refreshes; the layer does not fetch or cache).
+//!    (a snapshot the caller refreshes; the check does not fetch or cache),
+//!    under the issuer's [JWS policy](crate::jwt::policy::JwsPolicy): its
+//!    algorithms, and RSA keys of at least its floor.
 //! 4. Validates standard claims (`exp`, `nbf` against the configured
-//!    [`Clock`](axess_clock::Clock), `iss`, `aud`).
-//! 5. Inserts a [`WorkloadIdentity`] into request extensions.
+//!    [`Clock`], `iss`, `aud`) and, for an issuer that
+//!    names one, the JOSE `typ` header.
+//! 5. Leaves the token's [`BearerWorkload`] for the routes to read.
 //!
-//! Requests without a bearer token pass through unchanged (the layer is
-//! non-rejecting). Downstream handlers use the presence/absence of
-//! `WorkloadIdentity` in extensions to decide whether workload auth was
-//! provided. Cedar policies can require it via a `Workload` entity type.
+//! A token the check does not accept is answered `401`. A request without a
+//! bearer token passes on: a handler that takes `Option<BearerWorkload>`
+//! reads `None` for it, and one that takes `BearerWorkload` answers it `401`
+//! ([`MissingBearerToken`]). Cedar policies can require a workload through
+//! a `Workload` entity type.
 //!
 //! # No sessions
 //!
@@ -36,52 +42,93 @@
 //! need cookie-based session state; the JWT *is* the credential on every
 //! request. There is no session store interaction.
 
-use crate::jwt::validation::{self, ALLOWED_ALGORITHMS, JwtError, ValidationConfig};
+use crate::jwt::validation::{self, JwsPolicy, JwtError, ValidationConfig};
 use axess_clock::{Clock, SystemClock};
 use jsonwebtoken::jwk::JwkSet;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-// ── WorkloadIdentity ─────────────────────────────────────────────────────────
+// ── BearerWorkload ───────────────────────────────────────────────────────────
 
-/// Verified workload identity extracted from a bearer JWT.
+/// The workload a verified bearer JWT names.
 ///
-/// Inserted into Axum request extensions by [`BearerTokenLayer`] after
-/// successful validation. Handlers access it via:
+/// Under axess-core's stack it is an extractor of the bearer level, the
+/// routes of `stack.bearer_tokens(..)`, and of no other level, where it does
+/// not compile; `Option<BearerWorkload>` reads `None` for a request that
+/// carried no token. [`validate_bearer_token`] answers it too.
+///
+/// It is not a value of the request's extensions (it is not `Sync`), so a
+/// read of it there does not compile. Hold it by value, across an `.await`
+/// included: its accessors hand out owned values.
 ///
 /// ```ignore
-/// use axess_core::authn::bearer::WorkloadIdentity;
-///
-/// async fn handler(Extension(workload): Extension<WorkloadIdentity>) {
-///     println!("request from: {}", workload.subject);
+/// async fn handler(workload: BearerWorkload) -> String {
+///     format!("request from {}", workload.subject())
 /// }
 /// ```
 ///
-/// For Cedar integration, map `subject` → `Workload::"{subject}"` entity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkloadIdentity {
-    /// The `sub` claim: identifies the workload (e.g. SPIFFE ID,
-    /// Kubernetes service account, GitHub repo slug).
-    pub subject: String,
+/// It serialises as its subject, issuer, audiences and claims, for an audit
+/// record or a forwarded context. It does not deserialise: a workload comes
+/// only from a token that verified.
+///
+/// For Cedar integration, map the subject to a `Workload::"{subject}"`
+/// entity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BearerWorkload {
+    subject: String,
+    issuer: String,
+    audiences: Vec<String>,
+    claims: HashMap<String, String>,
+    #[serde(skip)]
+    not_sync: PhantomData<Cell<()>>,
+}
+
+impl BearerWorkload {
+    /// The `sub` claim: identifies the workload (a SPIFFE ID, a Kubernetes
+    /// service account, a GitHub repository slug).
+    pub fn subject(&self) -> String {
+        self.subject.clone()
+    }
+
     /// The `iss` claim: which identity provider minted the token.
-    pub issuer: String,
-    /// The `aud` claim(s): intended recipient(s).
-    pub audiences: Vec<String>,
-    /// Additional claims from the JWT payload that the application
-    /// may want for policy decisions (e.g. `github.repository`,
-    /// `kubernetes.namespace`). Only string-valued claims are captured;
-    /// nested objects are flattened with dot-notation keys.
-    pub claims: std::collections::HashMap<String, String>,
+    pub fn issuer(&self) -> String {
+        self.issuer.clone()
+    }
+
+    /// The `aud` claim's values: the intended recipients.
+    pub fn audiences(&self) -> Vec<String> {
+        self.audiences.clone()
+    }
+
+    /// The claims of the token the issuer's configuration names in
+    /// [`BearerIssuerConfig::with_extra_claims`] that are strings (for
+    /// policy decisions: `github.repository`, `kubernetes.namespace`).
+    pub fn claims(&self) -> HashMap<String, String> {
+        self.claims.clone()
+    }
+
+    /// The issuer and the subject, lent to `f`: what a key per workload,
+    /// such as a rate limiter's, is formatted from with no copy of either.
+    /// The loan ends when `f` returns, so nothing borrowed from the
+    /// workload is held across an `.await`.
+    pub fn with_issuer_and_subject<R>(&self, f: impl FnOnce(&str, &str) -> R) -> R {
+        f(&self.issuer, &self.subject)
+    }
 }
 
 // ── Audience ─────────────────────────────────────────────────────────────────
 
-/// The `aud` an issuer's tokens must name.
+/// The `aud` an issuer's tokens must name, as
+/// [`BearerIssuerConfig::audience`] reads it back.
 ///
 /// There is no silent way to skip the audience check: a token minted for
 /// any other service of the same issuer verifies against the same JWKS, so
-/// without a pin that service's token is accepted here. Skipping it is
-/// spelled [`Audience::AnyDangerous`] and nothing else.
+/// without a pin that service's token is accepted here. An issuer pins one
+/// through [`BearerIssuerConfig::new`]; skipping it is spelled
+/// [`BearerIssuerConfig::any_audience_dangerous`] and nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Audience {
     /// The token's `aud` must contain exactly this value.
@@ -89,8 +136,8 @@ pub enum Audience {
     /// Accept a token for any audience. Dangerous: every token the issuer
     /// mints for any of its relying parties is accepted here, so a service
     /// that can obtain one can act as the workload it names. Only for an
-    /// issuer that mints tokens for this application alone, and
-    /// [`BearerConfig::new`] warns for every issuer configured this way.
+    /// issuer that mints tokens for this application alone, and every call
+    /// that adds such an issuer to a [`BearerConfig`] warns about it.
     AnyDangerous,
 }
 
@@ -121,43 +168,66 @@ impl From<&str> for Audience {
 /// Configuration for a single trusted JWT issuer.
 ///
 /// Multiple issuers can be configured (e.g. one for SPIFFE, one for GitHub
-/// Actions). The layer tries each issuer whose `issuer` claim matches
-/// the token's `iss`.
+/// Actions). The check tries each issuer whose `issuer` matches the token's
+/// `iss`.
+///
+/// The audience is private: an issuer pins one ([`new`](Self::new)) or is
+/// built to accept any ([`any_audience_dangerous`](Self::any_audience_dangerous)),
+/// and it cannot be switched to any audience after it was built. An issuer
+/// joins a [`BearerConfig`] only through calls that warn about one with no
+/// pin.
 #[derive(Debug, Clone)]
 pub struct BearerIssuerConfig {
     /// Expected `iss` claim value. Tokens whose `iss` doesn't match
     /// are skipped (tried against the next issuer).
     pub issuer: String,
-    /// Expected `aud` value. Under [`Audience::Exact`] the token's `aud`
-    /// must contain the value. [`Audience::AnyDangerous`] skips the check
-    /// and accepts a token minted for any service of the same issuer;
-    /// [`BearerConfig::new`](crate::bearer::BearerConfig::new) logs a
-    /// warning for such an issuer.
-    /// [`BearerIssuerConfig::new`](crate::bearer::BearerIssuerConfig::new)
-    /// pins one.
-    pub audience: Audience,
+    /// Expected `aud` value; see [`audience`](Self::audience).
+    audience: Audience,
     /// JWKS key set for this issuer. Typically fetched at startup and
     /// refreshed periodically via a background task.
     pub jwks: Arc<JwkSet>,
-    /// Additional claim names to extract into `WorkloadIdentity.claims`.
+    /// Additional claim names to capture into [`BearerWorkload::claims`].
     /// Only top-level string-valued claims are captured.
     pub extra_claims: Vec<String>,
+    /// The JOSE `typ` a token must carry; `None` does not read it.
+    expected_typ: Option<String>,
+    /// Whether the issuer's tokens are access tokens, whose `typ` a profile
+    /// assigns ([`BearerConfig::with_access_token_typ`]).
+    access_tokens: bool,
+    /// The algorithms the issuer's tokens may be signed with, and the
+    /// smallest RSA key they verify under; see [`with_policy`](Self::with_policy).
+    policy: JwsPolicy,
 }
 
 impl BearerIssuerConfig {
     /// A trusted issuer whose tokens must name `audience`, verified against
-    /// `jwks`, with no extra claims captured.
+    /// `jwks` under [`JwsPolicy::default()`], with no extra claims captured
+    /// and no `typ` required.
     pub fn new(issuer: impl Into<String>, audience: impl Into<String>, jwks: Arc<JwkSet>) -> Self {
-        Self {
-            issuer: issuer.into(),
-            audience: Audience::Exact(audience.into()),
-            jwks,
-            extra_claims: Vec::new(),
-        }
+        issuer_config(issuer.into(), Audience::Exact(audience.into()), jwks)
+    }
+
+    /// A trusted issuer whose tokens are accepted for any audience.
+    ///
+    /// Dangerous: every token the issuer mints for any of its relying
+    /// parties is accepted here, so a service that can obtain one can act as
+    /// the workload it names. Only for an issuer that mints tokens for this
+    /// application alone. [`BearerConfig::new`], [`BearerConfig::with_issuer`]
+    /// and [`BearerConfig::push_issuer`] each log a warning for such an
+    /// issuer.
+    pub fn any_audience_dangerous(issuer: impl Into<String>, jwks: Arc<JwkSet>) -> Self {
+        issuer_config(issuer.into(), Audience::AnyDangerous, jwks)
+    }
+
+    /// The `aud` the issuer's tokens must name. Under [`Audience::Exact`] the
+    /// token's `aud` must contain the value; [`Audience::AnyDangerous`] skips
+    /// the check.
+    pub fn audience(&self) -> &Audience {
+        &self.audience
     }
 
     /// Capture these top-level string claims into
-    /// [`WorkloadIdentity::claims`].
+    /// [`BearerWorkload::claims`].
     #[must_use]
     pub fn with_extra_claims(
         mut self,
@@ -166,41 +236,183 @@ impl BearerIssuerConfig {
         self.extra_claims = claims.into_iter().map(Into::into).collect();
         self
     }
+
+    /// Require the token's JOSE `typ` header to be `typ`, compared as RFC
+    /// 7515 compares media types (without regard to case, with or without
+    /// the `application/` prefix). A token of another type, or of none, is
+    /// refused.
+    ///
+    /// An issuer of access tokens names `at+jwt` (RFC 9068), so an ID token
+    /// or another token the issuer signs for the same audience is not
+    /// accepted as one. A workload token, such as a JWT-SVID, carries `JWT`
+    /// or no `typ` at all; leave its issuer without one.
+    #[must_use]
+    pub fn with_typ(mut self, typ: impl Into<String>) -> Self {
+        self.expected_typ = Some(typ.into());
+        self
+    }
+
+    /// The `typ` the issuer's tokens must carry, or `None` when it is not
+    /// read.
+    pub fn expected_typ(&self) -> Option<&str> {
+        self.expected_typ.as_deref()
+    }
+
+    /// Mark the issuer as one whose tokens are access tokens, so the `typ`
+    /// an access token carries is assigned to it by
+    /// [`BearerConfig::with_access_token_typ`] (which the strict security
+    /// profile calls with `at+jwt`), whether it joins the configuration
+    /// before that call or after it. An issuer left unmarked, such as a
+    /// workload issuer, keeps the `typ` it was given, or none.
+    #[must_use]
+    pub fn issues_access_tokens(mut self) -> Self {
+        self.access_tokens = true;
+        self
+    }
+
+    /// Whether the issuer was marked with
+    /// [`issues_access_tokens`](Self::issues_access_tokens).
+    pub fn is_access_token_issuer(&self) -> bool {
+        self.access_tokens
+    }
+
+    /// Verify the issuer's tokens under `policy` in place of
+    /// [`JwsPolicy::default()`]: its algorithms alone, and RSA keys of at
+    /// least its floor. A token signed otherwise, or by a smaller RSA key of
+    /// the issuer's set, is refused.
+    ///
+    /// The default holds `RS256`, `RS384`, `RS512`, `PS256`, `PS384`,
+    /// `PS512`, `ES256` and `ES384`, with RSA keys of at least 2048 bits.
+    /// Narrow it to what the issuer signs with
+    /// ([`JwsPolicy::restrict_to`]), to the CNSA transition set
+    /// ([`JwsPolicy::cnsa_transition`]), or name `EdDSA` for an issuer that
+    /// signs with Ed25519.
+    #[must_use]
+    pub fn with_policy(mut self, policy: JwsPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The policy the issuer's tokens verify under, set by
+    /// [`with_policy`](Self::with_policy).
+    pub fn policy(&self) -> &JwsPolicy {
+        &self.policy
+    }
+}
+
+/// An issuer of `audience` under the default JWS policy, with no extra claims
+/// captured, no `typ` required and not marked as issuing access tokens: what
+/// both constructors build.
+fn issuer_config(issuer: String, audience: Audience, jwks: Arc<JwkSet>) -> BearerIssuerConfig {
+    BearerIssuerConfig {
+        issuer,
+        audience,
+        jwks,
+        extra_claims: Vec::new(),
+        expected_typ: None,
+        access_tokens: false,
+        policy: JwsPolicy::default(),
+    }
 }
 
 // ── BearerConfig ─────────────────────────────────────────────────────────────
 
-/// Configuration for the bearer token middleware.
+/// Configuration for the bearer-token check.
+///
+/// The issuer list is private, so every issuer joins it through
+/// [`new`](Self::new), [`with_issuer`](Self::with_issuer) or
+/// [`push_issuer`](Self::push_issuer), each of which warns about an issuer
+/// with no audience pin.
 #[derive(Clone)]
 pub struct BearerConfig {
     /// Trusted issuers. A token is accepted if its `iss` matches any
     /// issuer in this list AND the signature verifies against that
     /// issuer's JWKS.
-    pub issuers: Vec<BearerIssuerConfig>,
+    issuers: Vec<BearerIssuerConfig>,
     /// Clock `exp` and `nbf` are judged against. [`SystemClock`] unless
     /// replaced through [`with_clock`](Self::with_clock).
     clock: Arc<dyn Clock>,
+    /// The `typ` required of every issuer marked as issuing access tokens,
+    /// those added later included; see
+    /// [`with_access_token_typ`](Self::with_access_token_typ).
+    access_token_typ: Option<String>,
+}
+
+/// Warn about an issuer that accepts a token for any audience, as every
+/// call that adds one to a [`BearerConfig`] does.
+fn warn_if_unpinned(issuer: &BearerIssuerConfig) {
+    if issuer.audience == Audience::AnyDangerous {
+        tracing::warn!(
+            target: "axess::factors::bearer",
+            issuer = %issuer.issuer,
+            "bearer issuer has no audience pin: a token minted for any other service \
+             of this issuer is accepted"
+        );
+    }
 }
 
 impl BearerConfig {
     /// Configuration trusting `issuers`, judging token lifetimes on the
-    /// system clock.
+    /// system clock. Logs a warning for every issuer with no audience pin.
     pub fn new(issuers: Vec<BearerIssuerConfig>) -> Self {
-        for issuer in issuers
-            .iter()
-            .filter(|i| i.audience == Audience::AnyDangerous)
-        {
-            tracing::warn!(
-                target: "axess::factors::bearer",
-                issuer = %issuer.issuer,
-                "bearer issuer has no audience pin: a token minted for any other service \
-                 of this issuer is accepted"
-            );
-        }
+        issuers.iter().for_each(warn_if_unpinned);
         Self {
             issuers,
             clock: Arc::new(SystemClock),
+            access_token_typ: None,
         }
+    }
+
+    /// Also trust `issuer`, after those already configured. Logs a warning
+    /// when it has no audience pin, as [`new`](Self::new) does. An issuer
+    /// marked with [`BearerIssuerConfig::issues_access_tokens`] is assigned
+    /// the access-token `typ` when one was set
+    /// ([`with_access_token_typ`](Self::with_access_token_typ)).
+    #[must_use]
+    pub fn with_issuer(mut self, issuer: BearerIssuerConfig) -> Self {
+        self.push_issuer(issuer);
+        self
+    }
+
+    /// [`with_issuer`](Self::with_issuer) in place, for a configuration
+    /// built up in a loop.
+    pub fn push_issuer(&mut self, mut issuer: BearerIssuerConfig) {
+        warn_if_unpinned(&issuer);
+        if let (true, Some(typ)) = (issuer.access_tokens, &self.access_token_typ) {
+            issuer.expected_typ = Some(typ.clone());
+        }
+        self.issuers.push(issuer);
+    }
+
+    /// Stop trusting every issuer for which `keep` returns `false`, leaving
+    /// the others in their order and the clock and the access-token `typ` as
+    /// they were. To change an issuer, remove it here and add the changed
+    /// one through [`push_issuer`](Self::push_issuer), which warns about it
+    /// and assigns it the `typ` as for any issuer added.
+    pub fn retain_issuers(&mut self, keep: impl FnMut(&BearerIssuerConfig) -> bool) {
+        self.issuers.retain(keep);
+    }
+
+    /// The trusted issuers, in the order they are tried.
+    pub fn issuers(&self) -> &[BearerIssuerConfig] {
+        &self.issuers
+    }
+
+    /// Require `typ` of the tokens of every issuer marked with
+    /// [`BearerIssuerConfig::issues_access_tokens`], over any `typ` it named
+    /// (two types have no order, so the later one is taken): of those
+    /// already configured, and of those added later through
+    /// [`with_issuer`](Self::with_issuer) or
+    /// [`push_issuer`](Self::push_issuer). Unmarked issuers are left as they
+    /// are. The strict security profile applies it with `at+jwt`.
+    #[must_use]
+    pub fn with_access_token_typ(mut self, typ: impl Into<String>) -> Self {
+        let typ = typ.into();
+        for issuer in self.issuers.iter_mut().filter(|i| i.access_tokens) {
+            issuer.expected_typ = Some(typ.clone());
+        }
+        self.access_token_typ = Some(typ);
+        self
     }
 
     /// Judge `exp` and `nbf` against `clock`. Pass a `MockClock` to drive
@@ -216,6 +428,7 @@ impl std::fmt::Debug for BearerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BearerConfig")
             .field("issuers", &self.issuers)
+            .field("access_token_typ", &self.access_token_typ)
             .finish_non_exhaustive()
     }
 }
@@ -230,7 +443,7 @@ impl std::fmt::Debug for BearerConfig {
 pub fn validate_bearer_token(
     authorization_header: Option<&str>,
     config: &BearerConfig,
-) -> Result<Option<WorkloadIdentity>, BearerError> {
+) -> Result<Option<BearerWorkload>, BearerError> {
     let token = match extract_bearer_token(authorization_header)? {
         Some(t) => t,
         None => return Ok(None),
@@ -261,12 +474,13 @@ pub fn validate_bearer_token(
         // checked by the same code path as every other verifier, rather than a
         // string compared once above.
         validation_config.issuer = Some(issuer_cfg.issuer.clone());
-        match validation::verify_jwt(
+        match validation::verify_jwt_with_typ(
             token,
             &issuer_cfg.jwks,
             &validation_config,
-            ALLOWED_ALGORITHMS,
+            &issuer_cfg.policy,
             &*config.clock,
+            issuer_cfg.expected_typ.as_deref(),
         ) {
             Ok(claims) => {
                 verified = Some((issuer_cfg, claims));
@@ -301,18 +515,19 @@ pub fn validate_bearer_token(
     };
 
     // Capture extra claims.
-    let mut extra = std::collections::HashMap::new();
+    let mut extra = HashMap::new();
     for key in &issuer_cfg.extra_claims {
         if let Some(serde_json::Value::String(v)) = claims.get(key.as_str()) {
             extra.insert(key.clone(), v.clone());
         }
     }
 
-    Ok(Some(WorkloadIdentity {
+    Ok(Some(BearerWorkload {
         subject,
         issuer: iss.to_string(),
         audiences,
         claims: extra,
+        not_sync: PhantomData,
     }))
 }
 
@@ -400,21 +615,22 @@ pub enum BearerError {
     Jwt(#[from] JwtVerificationError),
 }
 
-// ── Tower Layer + Service ────────────────────────────────────────────────────
+// ── The check ────────────────────────────────────────────────────────────────
 
-/// Tower layer that validates bearer JWTs and inserts [`WorkloadIdentity`]
-/// into request extensions.
+/// The bearer-token check of axess-core's stack: `stack.bearer_tokens(check,
+/// routes)` applies it to the routes it covers, which then read the token's
+/// [`BearerWorkload`].
 ///
-/// Non-rejecting: requests without a bearer token pass through without
-/// a `WorkloadIdentity` extension. Requests with an invalid token get
-/// a 401 response.
-#[derive(Clone)]
-pub struct BearerTokenLayer {
+/// A token it does not accept is answered `401` with a fixed body and the
+/// RFC 6750 challenge, the same whatever the reason ([`BearerError`]'s
+/// response). A request without a bearer token passes on.
+#[derive(Clone, Debug)]
+pub struct BearerTokenCheck {
     config: Arc<BearerConfig>,
 }
 
-impl BearerTokenLayer {
-    /// Create a new bearer token layer with the given configuration.
+impl BearerTokenCheck {
+    /// A check trusting the issuers of `config`.
     pub fn new(config: BearerConfig) -> Self {
         Self {
             config: Arc::new(config),
@@ -430,103 +646,67 @@ impl BearerTokenLayer {
             config: Arc::new(config),
         }
     }
-}
 
-impl<S> tower::Layer<S> for BearerTokenLayer {
-    type Service = BearerTokenService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        BearerTokenService {
-            inner,
-            config: self.config.clone(),
-        }
+    /// What the check makes of a request's headers: the workload of the
+    /// token it accepts, `None` when the request carries no bearer token,
+    /// or why it refuses the token. An `Authorization` header that is not
+    /// text carries a credential nobody can read, and is refused, not taken
+    /// for an absent one.
+    ///
+    /// # Errors
+    ///
+    /// [`BearerError`] for a token the check does not accept.
+    pub fn verify(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Option<BearerWorkload>, BearerError> {
+        let header = match headers.get(axum::http::header::AUTHORIZATION) {
+            None => None,
+            Some(value) => Some(value.to_str().map_err(|_| {
+                BearerError::InvalidToken("the Authorization header is not text".to_string())
+            })?),
+        };
+        validate_bearer_token(header, &self.config)
     }
 }
 
 /// The `401` for a bearer token that did not validate: a fixed body and the
-/// RFC 6750 challenge, the same whatever the reason.
-fn invalid_token_response() -> axum::response::Response {
-    let mut response =
-        axum::response::Response::new(axum::body::Body::from(r#"{"error":"invalid_token"}"#));
-    *response.status_mut() = axum::http::StatusCode::UNAUTHORIZED;
-    let headers = response.headers_mut();
-    headers.insert(
-        axum::http::header::WWW_AUTHENTICATE,
-        axum::http::HeaderValue::from_static(r#"Bearer error="invalid_token""#),
-    );
-    headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-    response
-}
-
-/// The service produced by [`BearerTokenLayer`].
-#[derive(Clone)]
-pub struct BearerTokenService<S> {
-    inner: S,
-    config: Arc<BearerConfig>,
-}
-
-impl<S> tower::Service<axum::http::Request<axum::body::Body>> for BearerTokenService<S>
-where
-    S: tower::Service<axum::http::Request<axum::body::Body>, Response = axum::response::Response>
-        + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
-{
-    type Response = axum::response::Response;
-    type Error = S::Error;
-    type Future = std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
-    >;
-
-    fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
+/// RFC 6750 challenge, the same whatever the reason, which stays in the log:
+/// a body that said which check failed (an unknown `kid`, the audience, the
+/// lifetime) would be a probe for an attacker.
+impl axum::response::IntoResponse for BearerError {
+    fn into_response(self) -> axum::response::Response {
+        let mut response =
+            axum::response::Response::new(axum::body::Body::from(r#"{"error":"invalid_token"}"#));
+        *response.status_mut() = axum::http::StatusCode::UNAUTHORIZED;
+        let headers = response.headers_mut();
+        headers.insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static(r#"Bearer error="invalid_token""#),
+        );
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        response
     }
+}
 
-    fn call(&mut self, mut req: axum::http::Request<axum::body::Body>) -> Self::Future {
-        let config = self.config.clone();
-        let mut inner = self.inner.clone();
-        // Swap `self.inner` with the clone to satisfy Tower's poll_ready contract.
-        std::mem::swap(&mut self.inner, &mut inner);
+/// The answer a reader of [`BearerWorkload`] gives a request that carried no
+/// bearer token: `401` with the RFC 6750 challenge `Bearer`, which names no
+/// error, as a request with no credential gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MissingBearerToken;
 
-        Box::pin(async move {
-            // A header that is not text carries a credential nobody can
-            // read: refused, not passed on as if there were none.
-            let auth_header = match req.headers().get(axum::http::header::AUTHORIZATION) {
-                None => None,
-                Some(value) => match value.to_str() {
-                    Ok(text) => Some(text.to_string()),
-                    Err(_) => {
-                        tracing::debug!("Bearer token rejected: Authorization is not text");
-                        return Ok(invalid_token_response());
-                    }
-                },
-            };
-
-            match validate_bearer_token(auth_header.as_deref(), &config) {
-                Ok(Some(identity)) => {
-                    req.extensions_mut().insert(identity);
-                    inner.call(req).await
-                }
-                Ok(None) => {
-                    // No bearer token; pass through without workload identity.
-                    inner.call(req).await
-                }
-                Err(e) => {
-                    // The reason stays in the log: a body that says which
-                    // check failed (unknown `kid`, wrong audience, expired)
-                    // is a probe for an attacker.
-                    tracing::debug!("Bearer token rejected: {e}");
-                    Ok(invalid_token_response())
-                }
-            }
-        })
+impl axum::response::IntoResponse for MissingBearerToken {
+    fn into_response(self) -> axum::response::Response {
+        let mut response =
+            axum::response::IntoResponse::into_response(axum::http::StatusCode::UNAUTHORIZED);
+        response.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer"),
+        );
+        response
     }
 }
 

@@ -1,91 +1,74 @@
-//! The strict security profile: one named value for each setting a
-//! high-assurance deployment tightens, readable, overridable, and applied
-//! to the configuration types it belongs to.
+//! The security profiles: one named value for each setting a high-assurance
+//! deployment tightens, applied to the configuration types it belongs to.
 //!
-//! [`SecurityProfile::Standard`] is the library's own defaults, restated as
-//! values; [`SecurityProfile::Strict`] is the tightened set. Choosing the
-//! profile changes nothing by itself: [`values`](crate::profile::SecurityProfile::values)
-//! returns a [`ProfileValues`] whose public fields an adopter reads, changes
-//! and then applies through the `apply`-style methods, each of which takes
-//! the configuration it adjusts and hands it back.
+//! [`SecurityProfile::Standard`] is the library's defaults as values;
+//! [`SecurityProfile::Strict`] is the tightened set.
+//! [`values`](crate::profile::SecurityProfile::values) returns a
+//! [`ProfileValues`] whose public fields can be read and changed, then
+//! applied with its `apply`-style methods. Each takes a configuration and
+//! hands it back. Choosing a profile changes nothing by itself.
 //!
 //! # Applying a profile never loosens
 //!
-//! Where a method takes a configuration that already holds a value, and one
-//! value of the setting is tighter than another, the result is the tighter
-//! of the two: the configuration's own and the profile's. A value the
-//! adopter tightened before applying survives the profile, applying a
-//! profile twice is applying it once, and the order of "configure" and
-//! "apply" does not matter for a tightening. What "tighter" means:
+//! Where a setting has an order, the result is the tighter of the
+//! configuration's value and the profile's, so applying twice is applying
+//! once and the order of configure and apply does not matter:
 //!
-//! - a lifetime, a window or a clock-skew tolerance: the shorter one
-//!   (refresh lifetimes, the device-trust cookie, the device-key proof and
-//!   challenge lifetimes, the JWT leeway, the password reset lifetime and
-//!   its cap);
-//! - a limit that may be absent, where `None` means no limit: any limit is
-//!   tighter than none, and of two limits the shorter (the refresh family's
-//!   absolute lifetime, the passkey-change recency, the socket lifetime,
-//!   the impersonation recency);
-//! - a requirement that is on or off: on (the logout-token `typ`, the CSRF
-//!   origin check);
-//! - the Argon2id cost: the larger memory and the larger number of passes
-//!   of the two, with the configuration's own lanes, so neither component
-//!   comes out lower than either side had it.
+//! - a lifetime, window or clock-skew tolerance: the shorter;
+//! - an optional limit: any limit over none, else the shorter;
+//! - a count (refresh tokens per user, failed attempts before lockout):
+//!   the smaller;
+//! - a delay a guesser waits (the throttle's delays): the longer, and a
+//!   throttle over none;
+//! - an on/off requirement (logout-token `typ`, CSRF origin check,
+//!   refresh-token rotation): on;
+//! - a device trust level's step-up: a list of factors over none;
+//! - the Argon2id cost: the larger memory and passes, with the
+//!   configuration's own lanes.
 //!
-//! Two settings have no order and are assigned from the profile: the `typ`
-//! an access-token verifier requires (two different types are neither
-//! tighter; `access_token_verifier` is named for the retyping) and the CSRF
-//! origin list, which the caller names at the call. A default password
-//! reset lifetime is a convenience that is either configured or not, so the
-//! profile's is taken where the builder has none, and it is never left above
-//! the cap in force. The methods that build a configuration from nothing
+//! The `typ` that an access-token verifier, and a bearer issuer marked as
+//! issuing access tokens, require and the CSRF origin list have no order and
+//! are assigned. The default password reset lifetime is taken
+//! from the profile where the builder has none, and never left above the
+//! cap. Methods that build a configuration from nothing
 //! ([`session_config_builder`](crate::profile::ProfileValues::session_config_builder),
 //! [`auth_rate_limit_builder`](crate::profile::ProfileValues::auth_rate_limit_builder),
-//! `cached_device_store`, `egress_policy`) have no earlier value to compare
-//! with and carry the profile's.
+//! `cached_device_store`, `egress_policy`) carry the profile's values.
 //!
 //! # The authentication service holds its profile
 //!
 //! [`authn_service_builder`](crate::profile::ProfileValues::authn_service_builder)
-//! also records the profile on the builder, and from then on the profile is
-//! a property of the service, not of that one call. The service holds five
-//! of the profile's settings itself
-//! ([`ProfileSetting`]: the Argon2id cost,
-//! the password reset lifetime and its cap, the impersonation recency and
-//! the passkey-change recency), and `AuthnServiceBuilder::try_build` refuses
-//! any of them looser than the value of the profile the values came from
-//! ([`SecurityProfile::values`](crate::profile::SecurityProfile::values),
-//! whatever was assigned on a `ProfileValues` field since), whichever setter
-//! wrote it and whether it ran before or after the profile was applied. The
-//! refusal names the setting
-//! ([`AuthnBuildError::BelowProfileFloor`]).
+//! records the profile on the builder. `AuthnServiceBuilder::try_build` then
+//! refuses, with [`AuthnBuildError::BelowProfileFloor`], any of five
+//! settings ([`ProfileSetting`]) looser than the profile's value, whichever
+//! setter wrote it and when. Three lockout settings are held at run time:
+//! a tenant store's looser lockout policy is served at the profile's bounds
+//! (a store's `throttle: None` gets the profile's throttle), and the fault is
+//! logged once per service.
 //!
-//! The one way below a profile's value is a waiver the caller writes out,
-//! per setting: `AuthnServiceBuilder::waive_profile_floor`. A waived setting
-//! that is below the profile's value is logged once at `warn` when the
-//! service is built and listed by `AuthnService::profile_deviations`, beside
-//! `AuthnService::security_profile`: a service that says it runs a profile
-//! either holds it or says exactly where it does not.
+//! `AuthnServiceBuilder::waive_profile_floor` waives one setting by name. A
+//! waived setting below the profile's value is logged at `warn` when the
+//! service is built and listed by `AuthnService::profile_deviations`.
 //!
-//! The other settings a profile names are applied to values the service
-//! never sees (the session layer's configuration, the refresh configuration
-//! handed to each refresh, the CSRF and rate-limit layers, a JWT verifier,
-//! the device cookie, a socket's options). For those the guarantee is the
-//! one above: the method leaves the tighter of the two at the call, and what
-//! the caller writes on the returned value afterwards is the caller's own.
+//! Settings the service never sees (session, refresh, step-up, CSRF, rate
+//! limit, JWT verifier, device cookie, socket options) are tightened at the
+//! call only; what the caller writes on the returned value afterwards is its
+//! own.
 //!
-//! The profile is additive: it adds no default and removes none. See
-//! `docs/production/strict-profile.md` for the value of each setting, why it
-//! is that value, and what the profile leaves to the adopter.
+//! The profile adds no default and removes none. The book chapter
+//! `docs/production/strict-profile.md` lists each value, why it is that
+//! value, and what the profile leaves to the adopter.
 
 use std::time::Duration;
 
 use axess_factors::Argon2Cost;
 
 pub use crate::authn::service::{AuthnBuildError, ProfileSetting};
+pub(crate) use lockout::LockoutFloor;
 
 use crate::authn::service::AuthnServiceBuilder;
 use crate::authn::store::{FactorStore, IdentityStore};
+use crate::authn::types::LockoutPolicy;
 use crate::middleware::csrf::CsrfConfig;
 use crate::middleware::ratelimit::RateLimitConfigBuilder;
 use crate::session::config::{SessionConfig, SessionConfigBuilder};
@@ -111,9 +94,15 @@ pub enum ProfileError {
     /// origins, and an empty list leaves the check off.
     #[error("the profile requires CSRF origin checking: name the application's own origins")]
     CsrfOriginsRequired,
-    /// An origin named for CSRF checking is not a scheme, host and optional
-    /// port. Every entry is checked, so none is dropped silently.
-    #[error("a CSRF origin is not a valid origin (needs scheme and host): {0}")]
+    /// An origin named for CSRF checking is not an `http` or `https`
+    /// scheme, a host and an optional port: it does not parse, or it names
+    /// a username or a password, a path other than `/`, a query or a
+    /// fragment. Every entry is checked, so none is reduced to an origin it
+    /// does not spell and none is dropped silently.
+    #[error(
+        "a CSRF origin is not a valid origin (needs http or https, a host and an optional port, \
+         and nothing else): {0}"
+    )]
     CsrfOriginInvalid(String),
 }
 
@@ -141,34 +130,63 @@ pub struct ProfileValues {
     /// Absolute lifetime of a refresh-token family
     /// ([`RefreshTokenConfig::max_lifetime`](crate::session::refresh::RefreshTokenConfig)).
     pub refresh_max_lifetime: Option<Duration>,
+    /// How long after a rotation a second presentation of the rotated-out
+    /// token is read as a parallel refresh rather than as theft
+    /// ([`RefreshTokenConfig::reuse_grace`](crate::session::refresh::RefreshTokenConfig)).
+    /// Zero under both profiles: any reuse revokes the family.
+    pub refresh_reuse_grace: Duration,
+    /// Most live refresh tokens one user may hold
+    /// ([`RefreshTokenConfig::max_per_user`](crate::session::refresh::RefreshTokenConfig)).
+    pub refresh_max_per_user: usize,
+    /// Whether every refresh rotates its token
+    /// ([`RefreshTokenConfig::rotation`](crate::session::refresh::RefreshTokenConfig)).
+    pub refresh_rotation_required: bool,
+    /// Most failed attempts before the lockout
+    /// ([`LockoutPolicy::max_attempts`](crate::authn::types::LockoutPolicy::max_attempts)).
+    pub lockout_max_attempts: u32,
+    /// Shortest delay after the first consecutive wrong guess
+    /// ([`Throttle::first_delay`](crate::authn::types::Throttle::first_delay)).
+    pub lockout_throttle_first_delay: Duration,
+    /// Shortest delay the doubling may stop at
+    /// ([`Throttle::max_delay`](crate::authn::types::Throttle::max_delay)).
+    pub lockout_throttle_max_delay: Duration,
+    /// The step-up each device trust level asks for, applied by
+    /// [`step_up_policy`](Self::step_up_policy): a level with a list asks a
+    /// policy that has none for this one.
+    #[cfg(feature = "device")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "device")))]
+    pub step_up: crate::authn::service::StepUpPolicy,
     /// How recently a session must have authenticated to change a passkey
     /// (`Fido2Options::max_authn_age`). Five minutes under both profiles.
-    /// `None` names no limit and leaves the one the options hold, the
-    /// library's five minutes included. A service under a profile is held
-    /// to the profile's five minutes when it is built; the opt-out that
-    /// applies no limit is `max_authn_age: None` on the builder's options
-    /// together with the named waiver,
+    /// `None` leaves the limit the options hold. A service under a profile
+    /// is built only with at most the profile's five minutes; no limit needs
+    /// `max_authn_age: None` on the options and
     /// `waive_profile_floor(ProfileSetting::Fido2MaxAuthnAge)`.
     pub fido2_max_authn_age: Option<Duration>,
     /// Clock-skew tolerance of a JWT verifier
     /// (`JwtVerifier::with_clock_skew`).
     pub jwt_leeway: Duration,
     /// The `typ` header a JWT verifier should require of an access token,
-    /// applied by [`access_token_verifier`](Self::access_token_verifier)
-    /// through `JwtVerifier::with_typ`; `None` requires none.
+    /// applied by
+    #[cfg_attr(
+        feature = "jwt",
+        doc = "[`access_token_verifier`](Self::access_token_verifier)"
+    )]
+    #[cfg_attr(not(feature = "jwt"), doc = "`access_token_verifier`")]
+    /// through `JwtVerifier::with_typ`, and by
+    #[cfg_attr(feature = "bearer", doc = "[`bearer_config`](Self::bearer_config)")]
+    #[cfg_attr(not(feature = "bearer"), doc = "`bearer_config`")]
+    /// to the bearer issuers marked as
+    /// issuing access tokens; `None` requires none.
     pub jwt_expected_typ: Option<String>,
     /// Whether a back-channel logout token must carry `typ: logout+jwt`
     /// (`OAuthProviderBuilder::with_required_logout_typ`).
     pub logout_typ_required: bool,
     /// Whether the server screens the URLs it fetches for discovery and key
-    /// sets: HTTPS only and no connection to a reserved address. Under a
-    /// screened policy the egress client never follows a proxy named in the
-    /// environment. `egress_policy` turns it into the
-    /// policy a provider is discovered under and a fetching client is built
-    /// from. `true` under both
-    /// profiles, as it is the library's default; `false`, assigned before
-    /// applying, is the opt-out for an identity provider on the
-    /// deployment's own network.
+    /// sets: HTTPS only, no connection to a reserved address, and no proxy
+    /// named in the environment. `egress_policy` turns it into a policy.
+    /// `true` under both profiles, as by default; assign `false` for an
+    /// identity provider on the deployment's own network.
     pub egress_screened: bool,
     /// Time-to-live of a cached device row
     /// (`CachedDeviceStore::with_ttl`): how long another process keeps
@@ -230,6 +248,14 @@ impl ProfileValues {
             session_max_authenticated_age: Some(Duration::from_secs(7 * DAY)),
             refresh_ttl: Duration::from_secs(30 * DAY),
             refresh_max_lifetime: Some(Duration::from_secs(90 * DAY)),
+            refresh_reuse_grace: Duration::ZERO,
+            refresh_max_per_user: 10,
+            refresh_rotation_required: true,
+            lockout_max_attempts: 5,
+            lockout_throttle_first_delay: Duration::from_secs(1),
+            lockout_throttle_max_delay: Duration::from_secs(64),
+            #[cfg(feature = "device")]
+            step_up: crate::authn::service::StepUpPolicy::default(),
             fido2_max_authn_age: Some(Duration::from_secs(5 * MINUTE)),
             jwt_leeway: Duration::from_secs(MINUTE),
             jwt_expected_typ: None,
@@ -258,6 +284,14 @@ impl ProfileValues {
             session_max_authenticated_age: Some(Duration::from_secs(8 * HOUR)),
             refresh_ttl: Duration::from_secs(DAY),
             refresh_max_lifetime: Some(Duration::from_secs(7 * DAY)),
+            refresh_reuse_grace: Duration::ZERO,
+            refresh_max_per_user: 5,
+            refresh_rotation_required: true,
+            lockout_max_attempts: 5,
+            lockout_throttle_first_delay: Duration::from_secs(2),
+            lockout_throttle_max_delay: Duration::from_secs(5 * MINUTE),
+            #[cfg(feature = "device")]
+            step_up: crate::authn::service::StepUpPolicy::default(),
             fido2_max_authn_age: Some(Duration::from_secs(5 * MINUTE)),
             jwt_leeway: Duration::from_secs(30),
             jwt_expected_typ: Some("at+jwt".to_owned()),
@@ -299,13 +333,45 @@ impl ProfileValues {
     }
 
     /// `base` with each refresh lifetime the shorter of its own and the
-    /// profile's; a family with no absolute lifetime takes the profile's.
-    /// Peppers, per-user limit and rotation stay as `base` has them.
+    /// profile's, a family with no absolute lifetime taking the profile's;
+    /// the reuse grace the shorter of the two, the per-user limit the
+    /// smaller, and rotation on when either side has it on. Peppers and the
+    /// unkeyed-hash choice stay as `base` has them.
     #[must_use]
     pub fn refresh_config(&self, mut base: RefreshTokenConfig) -> RefreshTokenConfig {
         base.ttl = base.ttl.min(self.refresh_ttl);
         base.max_lifetime = tighter_limit(base.max_lifetime, self.refresh_max_lifetime);
+        base.reuse_grace = base.reuse_grace.min(self.refresh_reuse_grace);
+        base.max_per_user = base.max_per_user.min(self.refresh_max_per_user);
+        base.rotation = base.rotation || self.refresh_rotation_required;
         base
+    }
+
+    /// `base` with the failed attempts before the lockout the fewer of its
+    /// own and the profile's, and its throttle's first and largest delay
+    /// each the longer of the two; a policy with no throttle takes the
+    /// profile's, with the default key. The lockout's duration, its attempt
+    /// window, what a counter outage does and the throttle's key stay as
+    /// `base` has them.
+    ///
+    /// For a store that builds its policy from configuration. A service
+    /// built from these values by
+    /// [`authn_service_builder`](Self::authn_service_builder) holds the same
+    /// three settings on every policy its store gives it, at run time, each
+    /// at the tighter of the value here and the profile's own: a value
+    /// assigned looser than the profile's does not lower that bar, as at
+    /// build, so a store that applies such values is still raised and the
+    /// fault logged. See the [module documentation](self).
+    ///
+    /// The failure counter reads the policy the service holds:
+    /// [`IdentityAuthnLog::failed_attempts`](crate::authn::store::IdentityAuthnLog::failed_attempts)
+    /// and
+    /// [`IdentityAuthnLog::record_failed_attempt`](crate::authn::store::IdentityAuthnLog::record_failed_attempt)
+    /// are handed it, so a store whose own policy allows more attempts does
+    /// not end a lockout the service imposed.
+    #[must_use]
+    pub fn lockout_policy(&self, base: LockoutPolicy) -> LockoutPolicy {
+        self.lockout_floor().hold(base, &[]).0
     }
 
     /// `base` with the passkey-change recency the shorter of its own and
@@ -361,6 +427,33 @@ impl ProfileValues {
     ) -> axess_factors::jwt::verifier::JwtVerifier<R> {
         let leeway = verifier.clock_skew().min(self.jwt_leeway);
         verifier.with_clock_skew(leeway)
+    }
+
+    /// `base` with the JOSE `typ` an access token must carry
+    /// ([`jwt_expected_typ`](Self::jwt_expected_typ), `at+jwt` under
+    /// `Strict`) required of every issuer marked as issuing access tokens
+    /// (`BearerIssuerConfig::issues_access_tokens`), through
+    /// `BearerConfig::with_access_token_typ`: those in `base`, and those
+    /// added to the returned configuration later through `with_issuer` or
+    /// `push_issuer`. A workload issuer, whose tokens
+    /// carry `JWT` or no `typ` (a JWT-SVID, a Kubernetes service account
+    /// token), is left unmarked and keeps the `typ` it was given, or none. A
+    /// profile that names no `typ` leaves `base` as it is.
+    ///
+    /// The `typ` is assigned over the one a marked issuer had, two types
+    /// having no order, as [`access_token_verifier`](Self::access_token_verifier)
+    /// assigns it to a verifier.
+    #[cfg(feature = "bearer")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bearer")))]
+    #[must_use]
+    pub fn bearer_config(
+        &self,
+        base: axess_factors::bearer::BearerConfig,
+    ) -> axess_factors::bearer::BearerConfig {
+        match &self.jwt_expected_typ {
+            Some(typ) => base.with_access_token_typ(typ.clone()),
+            None => base,
+        }
     }
 
     /// The egress policy for discovery: pass it to
@@ -454,8 +547,12 @@ impl ProfileValues {
 
     /// `base` with the application's own origins as the allow-list.
     ///
-    /// When the profile requires origin checking, an empty `own_origins`
-    /// and any entry that is not an origin are refused; when it does not,
+    /// Any entry that is not an origin is refused: one that does not parse,
+    /// whose scheme is not `http` or `https`, or that names a username or a
+    /// password, a path other than `/`, a query or a fragment, so
+    /// `https://app.example@evil.example` is refused rather than allow
+    /// `https://evil.example`. When the profile requires origin checking,
+    /// an empty `own_origins` is refused too; when it does not,
     /// an empty list returns `base` unchanged, so a check `base` already
     /// makes is never turned off. A list `base` already had is replaced by
     /// `own_origins`, not merged: two lists of origins have no order, and
@@ -479,10 +576,7 @@ impl ProfileValues {
         }
         for origin in own_origins {
             let origin = origin.as_ref();
-            let valid = url::Url::parse(origin)
-                .map(|u| u.origin().is_tuple())
-                .unwrap_or(false);
-            if !valid {
+            if CsrfConfig::strict_origin(origin).is_none() {
                 return Err(ProfileError::CsrfOriginInvalid(origin.to_owned()));
             }
         }
@@ -503,7 +597,8 @@ impl ProfileValues {
     }
 
     /// A rate-limit builder with the profile's request budget and window,
-    /// for the authentication routes; the caller sets the key and builds.
+    /// for the authentication routes; the caller builds it and passes it to
+    /// the constructor that fixes the key.
     /// The builder is new, so it carries the profile's values; another
     /// budget is set on it, after the profile.
     #[must_use]
@@ -528,7 +623,8 @@ impl ProfileValues {
     ///
     /// The FIDO2 options the builder already holds (ceremonies, ceremony
     /// timeout) are kept: only `max_authn_age` changes, through
-    /// [`fido2_options`](Self::fido2_options).
+    #[cfg_attr(feature = "fido2", doc = "[`fido2_options`](Self::fido2_options).")]
+    #[cfg_attr(not(feature = "fido2"), doc = "`fido2_options`.")]
     ///
     /// The builder remembers the profile ([`profile`](Self::profile), the
     /// stricter one when two are applied) and is held to it when the
@@ -570,7 +666,7 @@ impl ProfileValues {
             let current = builder.fido2_options().clone();
             builder = builder.with_fido2_options(self.fido2_options(current));
         }
-        builder.under_profile(self.profile)
+        builder.under_profile(self.profile, self.lockout_floor())
     }
 }
 
@@ -599,6 +695,11 @@ fn strict_argon2_cost() -> Argon2Cost {
     )
     .expect("the strict Argon2id cost is a constant above the floor and within range")
 }
+
+mod lockout;
+
+#[cfg(feature = "device")]
+mod step_up;
 
 #[cfg(all(test, feature = "device-keys"))]
 mod tests;

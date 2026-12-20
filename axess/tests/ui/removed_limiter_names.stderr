@@ -1,0 +1,87 @@
+error[E0432]: unresolved import `axess::KeyExtractor`
+ --> tests/ui/removed_limiter_names.rs:5:5
+  |
+5 | use axess::KeyExtractor;
+  |     ^^^^^^^------------
+  |            |
+  |            no `KeyExtractor` in the root
+
+error[E0432]: unresolved import `axess::RateLimitLayer`
+ --> tests/ui/removed_limiter_names.rs:6:5
+  |
+6 | use axess::RateLimitLayer;
+  |     ^^^^^^^--------------
+  |            |
+  |            no `RateLimitLayer` in the root
+  |
+help: a similar name exists in the module
+  |
+6 - use axess::RateLimitLayer;
+6 + use axess::RateLimiter;
+  |
+
+error[E0432]: unresolved import `axess::RateLimitLoginIdentifier`
+ --> tests/ui/removed_limiter_names.rs:7:5
+  |
+7 | use axess::RateLimitLoginIdentifier;
+  |     ^^^^^^^------------------------
+  |            |
+  |            no `RateLimitLoginIdentifier` in the root
+
+error[E0432]: unresolved import `axess::RateLimitService`
+ --> tests/ui/removed_limiter_names.rs:8:5
+  |
+8 | use axess::RateLimitService;
+  |     ^^^^^^^----------------
+  |            |
+  |            no `RateLimitService` in the root
+  |
+help: a similar name exists in the module
+  |
+8 - use axess::RateLimitService;
+8 + use axess::RateLimiter;
+  |
+
+error[E0432]: unresolved import `axess::RateLimitTenantId`
+ --> tests/ui/removed_limiter_names.rs:9:5
+  |
+9 | use axess::RateLimitTenantId;
+  |     ^^^^^^^-----------------
+  |            |
+  |            no `RateLimitTenantId` in the root
+
+error[E0432]: unresolved import `axess::RateLimitUserId`
+  --> tests/ui/removed_limiter_names.rs:10:5
+   |
+10 | use axess::RateLimitUserId;
+   |     ^^^^^^^---------------
+   |            |
+   |            no `RateLimitUserId` in the root
+   |
+help: a similar name exists in the module
+   |
+10 - use axess::RateLimitUserId;
+10 + use axess::RateLimited;
+   |
+
+error[E0432]: unresolved import `axess::LoginKey`
+  --> tests/ui/removed_limiter_names.rs:11:5
+   |
+11 | use axess::LoginKey;
+   |     ^^^^^^^--------
+   |            |
+   |            no `LoginKey` in the root
+
+error[E0432]: unresolved import `axess::inject_login_identifier`
+  --> tests/ui/removed_limiter_names.rs:12:5
+   |
+12 | use axess::inject_login_identifier;
+   |     ^^^^^^^-----------------------
+   |            |
+   |            no `inject_login_identifier` in the root
+
+error[E0432]: unresolved import `axess_core::middleware::ratelimit::KeyExtractor`
+  --> tests/ui/removed_limiter_names.rs:13:40
+   |
+13 | use axess_core::middleware::ratelimit::KeyExtractor::UserId;
+   |                                        ^^^^^^^^^^^^ could not find `KeyExtractor` in `ratelimit`

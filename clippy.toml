@@ -1,0 +1,4 @@
+# Methods the workspace does not call, each with the reason clippy prints.
+disallowed-methods = [
+    { path = "rcgen::KeyPair::generate", reason = "its algorithm is rcgen's default, which a patch release may change (0.14.11 moved it from P-256 to P-384); name the algorithm with KeyPair::generate_for" },
+]

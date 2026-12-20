@@ -1,16 +1,52 @@
-//! FIDO2/WebAuthn factor data types: config, credential metadata,
-//! options, the ceremony vocabulary, and re-exports of the `webauthn-rs`
-//! primitives the orchestrator persists alongside them.
+#![cfg_attr(
+    feature = "fido2",
+    doc = "FIDO2/WebAuthn factor data types (`fido2` feature): config, credential
+ metadata, options, the ceremony vocabulary, and re-exports of the
+ `webauthn-rs` primitives the orchestrator persists alongside them."
+)]
+#![cfg_attr(
+    not(feature = "fido2"),
+    doc = "FIDO2/WebAuthn factor data types without the `fido2` feature: config and
+ the ceremony vocabulary, as plain data."
+)]
 //!
 //! [`Fido2Config`], [`Fido2Ceremony`] and [`SecurityKeyVerification`] are
 //! plain data and compile without the `fido2` feature, so admin tooling and
-//! policy code can name them without `webauthn-rs`. Everything else is
-//! gated on `fido2`: the stored credential ([`Fido2Credential`] holding a
-//! typed [`Fido2Key`]), the ceremony state ([`Fido2Registration`],
-//! [`Fido2Authentication`]), the prompt of a discoverable login
-//! ([`DiscoverablePrompt`]) and whether a registration makes a discoverable
-//! credential ([`DiscoverableCredential`]), the [`Fido2Provider`] trait and its
-//! [`DefaultFido2Provider`].
+//! policy code can name them, and round-trip factor rows that hold FIDO2
+//! data, without `webauthn-rs`. Without the feature this module holds them
+//! alone, under the same path.
+#![cfg_attr(
+    feature = "fido2",
+    doc = "Everything else is gated on `fido2`: the stored credential
+ ([`Fido2Credential`] holding a typed [`Fido2Key`]), the ceremony state
+ ([`Fido2Registration`], [`Fido2Authentication`]), the prompt of a
+ discoverable login ([`DiscoverablePrompt`]) and whether a registration
+ makes a discoverable credential ([`DiscoverableCredential`]), the
+ [`Fido2Provider`] trait and its [`DefaultFido2Provider`]."
+)]
+#![cfg_attr(
+    not(feature = "fido2"),
+    doc = "Everything else needs the `fido2` feature: the stored credential, the
+ ceremony state, the prompt of a discoverable login and whether a
+ registration makes a discoverable credential, and the provider."
+)]
+//!
+#![cfg_attr(
+    feature = "fido2",
+    doc = "# A pre-release crate
+
+ The `fido2` feature builds on webauthn-rs 0.6, whose crypto-glue 0.2.3
+ brings one pre-release crate into the build: kbkdf 0.1.0-rc.1, a NIST
+ SP 800-108 key derivation that is compiled and never called. An
+ authenticator's RS256 signature is verified with rsa 0.10.0, a release.
+ The feature requires webauthn-rs 0.6.3, whose crypto-glue requirement,
+ `^0.2.3`, keeps out crypto-glue 0.2.2 and the rsa 0.10.0-rc.19
+ pre-release it depends on.
+
+ kbkdf's requirement, `^0.1.0-rc.1`, admits later candidates. To build
+ with the version axess is tested with, run
+ `cargo update -p kbkdf --precise 0.1.0-rc.1` and build with `--locked`."
+)]
 
 #[cfg(feature = "fido2")]
 use axess_clock::Timestamp;
@@ -21,7 +57,9 @@ use serde::{Deserialize, Serialize};
 /// FIDO2/WebAuthn factor configuration.
 ///
 /// When the `fido2` feature is enabled, credentials are stored as typed
-/// [`Fido2Credential`] values. Without the feature, they round-trip as
+#[cfg_attr(feature = "fido2", doc = " [`Fido2Credential`]")]
+#[cfg_attr(not(feature = "fido2"), doc = " `Fido2Credential`")]
+/// values. Without the feature, they round-trip as
 /// opaque `serde_json::Value` so admin tooling that doesn't pull
 /// `webauthn-rs` can still read and write factor rows.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -42,13 +80,17 @@ pub struct Fido2Config {
 /// challenge, before the ceremony; `webauthn-rs` makes that choice a typed
 /// ceremony, and this names the three axess runs. A credential keeps the type
 /// of the ceremony that registered it, and a login ceremony offers only the
-/// credentials it can authenticate ([`accepts`](Self::accepts), `fido2`
-/// feature).
+/// credentials it can authenticate
+#[cfg_attr(feature = "fido2", doc = " ([`accepts`](Self::accepts),")]
+#[cfg_attr(not(feature = "fido2"), doc = " (`accepts`,")]
+/// `fido2` feature).
 ///
 /// Written and parsed as a string (its [`Display`](std::fmt::Display) form):
 /// `passkey`, `security_key:preferred`, `security_key:discouraged`,
 /// `attested_passkey:<trust anchor>`. The order is from the ceremony that
-/// asks the least to the one that asks the most.
+/// asks the least to the one that asks the most. Two attested-passkey
+/// ceremonies order by the names of their trust anchors alone, which says
+/// nothing of what either anchor trusts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum Fido2Ceremony {
@@ -173,9 +215,8 @@ impl TryFrom<String> for Fido2Ceremony {
 /// friendly name, registration timestamp, and last-used timestamp for
 /// credential management UIs.
 ///
-/// A passkey is stored in the shape earlier releases wrote (its key under
-/// `passkey`), so they still read it; a security key or an attested passkey
-/// is stored under `key`. Both shapes read back.
+/// A passkey is stored with its key under `passkey`, and a security key or
+/// an attested passkey under `key`. Both read back.
 #[cfg(feature = "fido2")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "credential_wire::Fido2CredentialWire")]
@@ -276,7 +317,10 @@ pub struct Fido2Options {
     pub discoverable_credential: DiscoverableCredential,
 }
 
-/// The default [`Fido2Options::max_authn_age`]: a passkey is enrolled or
+/// The default
+#[cfg_attr(feature = "fido2", doc = " [`Fido2Options::max_authn_age`]:")]
+#[cfg_attr(not(feature = "fido2"), doc = " `Fido2Options::max_authn_age`:")]
+/// a passkey is enrolled or
 /// removed within five minutes of authenticating, or after a step-up.
 /// A plain duration, so the stub built without the `fido2` feature carries
 /// it as it carries [`DEFAULT_FIDO2_CEREMONY`].

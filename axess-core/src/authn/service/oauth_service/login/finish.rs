@@ -4,7 +4,7 @@
 //! exchanges the code for OIDC claims, and mints the claim-binding
 //! lock that `complete_oauth_login` will verify.
 
-use super::helpers::{compute_claim_lock, is_valid_pkce_verifier, normalize_issuer};
+use super::helpers::{compute_claim_lock, is_valid_pkce_verifier};
 use super::route::OAuthCallbackRoute;
 use crate::authn::service::RequestAuthnService;
 use crate::authn::{
@@ -72,6 +72,18 @@ where
 {
     /// Complete an OAuth/OIDC login flow at the callback route `route`.
     ///
+    /// The callback's `state` is compared with the ceremony's first, before
+    /// anything else the callback carries is looked at. A callback with
+    /// another state is refused as
+    /// [`OAuthError::CsrfMismatch`](axess_factors::oauth::OAuthError::CsrfMismatch)
+    /// with a `csrf_mismatch` audit row, on any callback route, and the
+    /// ceremony stays in the session for the real callback: anyone can send
+    /// a browser to the callback (a planted link, a top-level navigation the
+    /// session cookie goes along with), and such a request must not end the
+    /// login its user is still finishing at the identity provider. Every
+    /// refusal after that ends the ceremony, as the callback it refuses
+    /// carries the ceremony's own state.
+    ///
     /// `route` is the redirect URI the callback arrived on, named by the
     /// registration it belongs to ([`OAuthCallbackRoute`]): the global
     /// registration's provider (the `{provider}` of a `/callback/{provider}`
@@ -99,6 +111,14 @@ where
     /// provider's metadata advertises
     /// `authorization_response_iss_parameter_supported`, and accepted when it
     /// does not.
+    ///
+    /// On success the ceremony is cleared, the login attempt is recorded,
+    /// and only then is a claim lock bound to the provider, the subject and
+    /// this session left for
+    /// [`complete_oauth_login`](Self::complete_oauth_login): a finish whose
+    /// audit row cannot be written fails with
+    /// [`OAuthError::AuditStore`](axess_factors::oauth::OAuthError::AuditStore)
+    /// and leaves no lock.
     #[tracing::instrument(
         skip(self, route, code, state, iss, session),
         fields(
@@ -161,6 +181,12 @@ where
 
         let (stored_csrf, stored_nonce, stored_verifier, provider_name) =
             read_stashed_ceremony(session).await?;
+        // The state first: until it matches, the callback is a request anyone
+        // can have the browser send, and nothing it carries may end the
+        // ceremony. A mix-up carries the ceremony's own state, so the route
+        // check that follows still refuses it, and ends the ceremony.
+        self.refuse_another_state(state, &stored_csrf, &provider_name, session)
+            .await?;
         self.refuse_another_registrations_callback(route, &provider_name, session)
             .await?;
         // The provider the ceremony began with, resolved once: the expiry
@@ -184,16 +210,6 @@ where
             )
             .await?;
             return Err(OAuthError::Expired);
-        }
-
-        if !bool::from(state.as_bytes().ct_eq(stored_csrf.as_bytes())) {
-            self.record_oauth_failure_and_clear(
-                AuthFailureReason::CsrfMismatch,
-                &provider_name,
-                session,
-            )
-            .await?;
-            return Err(OAuthError::CsrfMismatch);
         }
 
         // Cycle session ID immediately after successful CSRF/nonce validation
@@ -263,6 +279,32 @@ where
                 Err(e)
             }
         }
+    }
+
+    /// Refuse a callback whose `state` is not the ceremony's, recording the
+    /// failure as a CSRF mismatch and leaving the ceremony in place. Until
+    /// the state matches, the callback is a request anyone can have the
+    /// browser send (a planted link, a top-level navigation the session
+    /// cookie goes along with), and ending the ceremony on it would cancel
+    /// the login its user is still finishing at the identity provider. The
+    /// state is compared in constant time.
+    async fn refuse_another_state(
+        &self,
+        state: &str,
+        stored_csrf: &str,
+        provider_name: &str,
+        session: &AuthSession,
+    ) -> Result<(), axess_factors::oauth::OAuthError> {
+        if bool::from(state.as_bytes().ct_eq(stored_csrf.as_bytes())) {
+            return Ok(());
+        }
+        tracing::warn!(
+            provider = %super::super::logged_provider_name(provider_name),
+            "the callback's state is not this ceremony's; refusing and keeping the ceremony"
+        );
+        self.record_oauth_failure(AuthFailureReason::CsrfMismatch, provider_name, session)
+            .await?;
+        Err(axess_factors::oauth::OAuthError::CsrfMismatch)
     }
 
     /// Refuse a callback that arrived on another registration's redirect URI
@@ -485,35 +527,23 @@ where
         }
     }
 
-    /// After a successful exchange: clear the ceremony state, stash the
-    /// claim-binding lock, and audit the login attempt.
+    /// After a successful exchange: clear the ceremony state, audit the
+    /// login attempt, and only then stash the claim-binding lock, so a
+    /// finish whose row could not be written leaves no lock that
+    /// `complete_oauth_login` would accept. A lock that does not fit in the
+    /// session's custom data is refused as
+    /// [`OAuthError::NoFlow`](axess_factors::oauth::OAuthError::NoFlow):
+    /// the login could not be completed without it.
     async fn seal_finished_login(
         &self,
         provider_name: &str,
         claims: &axess_factors::oauth::OAuthClaims,
         session: &AuthSession,
     ) -> Result<(), axess_factors::oauth::OAuthError> {
-        use axess_factors::oauth::keys as oauth_keys;
+        use axess_factors::oauth::{OAuthError, keys as oauth_keys};
         // Keep the expected-tenant binding: `complete_oauth_login` checks
         // it against the resolved user and removes it afterwards.
         self.clear_oauth_state_except_tenant(session).await;
-
-        // Stash a claim-binding lock in the session AFTER the
-        // OAuth ceremony state is cleared so it survives into the
-        // application's claims→user resolver call and the subsequent
-        // `complete_oauth_login`. The lock is
-        // SHA-256(provider || ":" || subject || ":" || session_id); a
-        // value computed exclusively from data the IdP just attested to,
-        // bound to this session. `complete_oauth_login` recomputes the
-        // same hash from its argument claims and the current session id,
-        // and refuses if the lock is missing or doesn't match. Defends
-        // against a misbehaving handler that bypasses `finish_oauth_login`
-        // and calls `complete_oauth_login` directly with attacker-supplied
-        // `User`/`OAuthClaims`.
-        let lock = compute_claim_lock(provider_name, &claims.subject, session).await;
-        session
-            .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-            .await;
 
         // Attribution: the local user is not resolved until
         // `complete_oauth_login`, whose row names it; the IdP subject is the
@@ -524,15 +554,37 @@ where
         // a platform row that every tenant's `include_unscoped` query sees.
         let binding = super::state::ceremony_tenant(session).await.ok().flatten();
         let tenant = binding.map(|binding| binding.tenant);
-        let kind = self.ceremony_provider_kind(binding, provider_name).await;
+        let kind = self
+            .ceremony_provider_kind(session, binding, provider_name)
+            .await;
         self.emit_audit(
             AuthEventBuilder::success(AuthEventType::LoginAttempt)
                 .maybe_attributed_to(None, tenant.as_ref())
                 .with_factor(FactorKind::Federated(kind)),
         )
         .await
-        .map_err(|e| axess_factors::oauth::OAuthError::AuditStore(e.to_string()))?;
+        .map_err(|e| OAuthError::AuditStore(e.to_string()))?;
 
+        // The claim-binding lock, after the ceremony state is cleared so it
+        // survives into the application's claims-to-user resolver and the
+        // `complete_oauth_login` that follows, and after the row above, so
+        // only a recorded finish leaves one. It binds the provider, the
+        // subject the IdP attested and this session (`compute_claim_lock`);
+        // `complete_oauth_login` recomputes it from its own arguments and
+        // refuses a missing or different lock, which defeats a handler that
+        // skips this method and passes claims of its own making.
+        let lock = compute_claim_lock(provider_name, &claims.subject, session).await;
+        if !session
+            .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
+            .await
+        {
+            tracing::warn!(
+                provider = %super::super::logged_provider_name(provider_name),
+                "the claim lock does not fit in the session's custom data; \
+                 the login cannot be completed"
+            );
+            return Err(OAuthError::NoFlow);
+        }
         Ok(())
     }
 
@@ -576,8 +628,10 @@ where
     /// the begin-side stash of `(provider, csrf_state)` survives
     /// across providers because the session is the same. We pin the
     /// callback's provider to the begin-side issuer URL so a
-    /// cross-provider `state` replay reaches a normalised-issuer
-    /// inequality and is rejected as `CsrfMismatch`.
+    /// cross-provider `state` replay reaches an issuer inequality and is
+    /// rejected as `CsrfMismatch`. The two are compared exactly as
+    /// configured, as the ID token's `iss` is: a trailing slash, a default
+    /// port written out or the host's case make another issuer.
     ///
     /// **Fails closed** when the issuer is missing from the session
     /// (old session, mid-flow library upgrade that didn't stash the
@@ -600,8 +654,7 @@ where
             .and_then(|v| v.as_str().map(|s| s.to_string()));
         match stored_provider_issuer {
             Some(stored_issuer) => {
-                let current_issuer = provider.issuer().map(normalize_issuer).unwrap_or_default();
-                if stored_issuer != current_issuer {
+                if provider.issuer() != Some(stored_issuer.as_str()) {
                     self.record_oauth_failure_and_clear(
                         AuthFailureReason::ProviderMismatch,
                         provider_name,
@@ -659,6 +712,9 @@ async fn read_stashed_ceremony(
         .ok_or(OAuthError::NoFlow)?;
     Ok((stored_csrf, stored_nonce, stored_verifier, provider_name))
 }
+
+#[cfg(test)]
+mod seal_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,4 @@
-//! `AuthSession::authenticating_state`: its three branches (Authenticating,
+//! `ReadOnlySession::authenticating_state`: its three branches (Authenticating,
 //! Guest, Authenticated).
 
 use super::*;

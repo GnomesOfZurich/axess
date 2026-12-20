@@ -52,8 +52,8 @@ pub struct OAuthClaims {
     /// that [binds to DPoP](crate::oauth::OAuthProvider::binds_to_dpop)
     /// (by default, one whose IdP advertises DPoP); `None` otherwise.
     ///
-    /// Keep it for the tokens' life (`DpopKey::to_seed_bytes` exports the
-    /// scalar, `DpopKey::from_seed` restores it) and hand it back on every
+    /// Keep it for the tokens' life (`DpopKey::to_bytes` exports it with
+    /// its curve, `DpopKey::from_bytes` restores it) and hand it back on every
     /// refresh and userinfo call, since the authorization server bound the
     /// access token to its thumbprint. axess does not store it: a process
     /// that refreshes the tokens without it is refused. Never serialised.

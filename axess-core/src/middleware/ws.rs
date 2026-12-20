@@ -8,7 +8,7 @@
 //!
 //! HTTP requests check session validity on every request via
 //! `SessionRegistry::is_valid`, so request-time revocation is already
-//! handled by `SessionLayer`. WebSocket
+//! handled by `Sessions`. WebSocket
 //! upgrades pass through the same middleware once, but subsequent messages
 //! on the open connection do not; the session can be revoked while the
 //! socket is open and no enforcement fires until the next message attempt
@@ -55,16 +55,16 @@
 //! A page on any site can open a WebSocket to this server, and the browser
 //! sends the session cookie with the upgrade: the CSRF token never travels
 //! on it. The gate is the `Origin` header, which the
-//! [`SessionLayer`](crate::session::SessionLayer) checks on every upgrade it
+//! [`Sessions`](crate::session::Sessions) checks on every upgrade it
 //! sees, before it reads the session: against the allow-list
-//! ([`SessionLayer::with_websocket_origins`](crate::session::SessionLayer::with_websocket_origins))
+//! ([`Sessions::with_websocket_origins`](crate::session::Sessions::with_websocket_origins))
 //! when one is configured, and otherwise against the request's own `Host`
-//! and scheme. A socket route is covered wherever it is mounted, with or
-//! without the [`CsrfLayer`](crate::middleware::csrf::CsrfLayer), which
-//! applies the same rule to the upgrades it sees (its own allow-list, from
+//! and scheme. A socket route is covered under every session assembly,
+//! guarded or not; the guarded assembly's CSRF step applies the same rule
+//! to the upgrades it sees (its own allow-list, from
 //! [`CsrfConfig::require_origin`](crate::middleware::csrf::CsrfConfig::require_origin)).
 //! When the page that opens the socket is on another host than the socket,
-//! name its origin on the session layer.
+//! name its origin on the sessions.
 //!
 //! # Example
 //!
@@ -72,9 +72,11 @@
 //! use axum::extract::ws::WebSocketUpgrade;
 //! use axess_core::ws::RevocationAwareSocket;
 //!
+//! // A handler of a session assembly's routes: `ReadOnlySession` is read
+//! // at every level inside the session.
 //! async fn ws_handler(
 //!     ws: WebSocketUpgrade,
-//!     auth: axess_core::AuthSession,
+//!     auth: axess_core::ReadOnlySession,
 //!     Extension(registry): Extension<MyRegistry>,
 //! ) -> impl IntoResponse {
 //!     // `snapshot` is `None` unless the session is fully authenticated.
@@ -394,7 +396,7 @@ impl RevocationAwareSocket {
     /// Wrap a `WebSocket` with revocation supervision.
     ///
     /// The provided `registry`, `user_id`, and `session` (the session's key,
-    /// [`AuthSession::session_key`](crate::session::AuthSession::session_key))
+    /// [`ReadOnlySession::session_key`](crate::session::ReadOnlySession::session_key))
     /// are moved into
     /// a background task that awaits `registry.watch_revocation`. The
     /// task is cancelled when the wrapper is dropped.
@@ -604,7 +606,10 @@ mod supervise_tests {
     async fn the_poll_closes_a_revoked_session_on_a_registry_without_push() {
         let registry = MemorySessionRegistry::new();
         let (user, session) = ids();
-        registry.register(&user, &session).await.expect("register");
+        registry
+            .register(&user, &session, crate::Admission::immediate())
+            .await
+            .expect("register");
         let options = WatchOptions {
             poll_interval: Duration::from_secs(5),
             ..WatchOptions::default()
@@ -669,7 +674,10 @@ mod supervise_tests {
     async fn the_lifetime_ends_a_valid_session() {
         let registry = MemorySessionRegistry::new();
         let (user, session) = ids();
-        registry.register(&user, &session).await.expect("register");
+        registry
+            .register(&user, &session, crate::Admission::immediate())
+            .await
+            .expect("register");
         let options = WatchOptions {
             max_lifetime: Some(Duration::from_secs(60)),
             ..WatchOptions::default()

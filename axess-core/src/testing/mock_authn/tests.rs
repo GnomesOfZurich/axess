@@ -252,7 +252,10 @@ mod lockout_outlives_the_window {
             None,
             "duration None locks until an administrator resets the counter"
         );
-        let (count, last) = store.failed_attempts(&user).await.unwrap();
+        let (count, last) = store
+            .failed_attempts(&user, &crate::authn::types::LockoutPolicy::default())
+            .await
+            .unwrap();
         assert_eq!(count, 3, "the raw count is reported at or above the limit");
         assert!(policy.derived_lockout(count, last, clock.now()).is_some());
     }
@@ -345,6 +348,7 @@ mod throttle {
             &axess_identity::testing::tenant("t"),
             &axess_identity::testing::user("u"),
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last))),
+            crate::client_address::Ipv6Grouping::default(),
         )
     }
 
@@ -568,5 +572,32 @@ async fn a_reset_token_checks_only_by_its_own_hash_and_only_while_live() {
             .await
             .unwrap(),
         "its own hash at the instant it ends"
+    );
+}
+
+#[tokio::test]
+async fn a_webauthn_handle_is_stored_once_and_never_replaced() {
+    use crate::authn::store::IdentityLookup as _;
+    let store = MockIdentityStore::new();
+    let user = user_record_at(
+        "u1",
+        "t1",
+        axess_clock::testing::MockClock::reference_time(),
+    );
+    store.create_user(user.clone()).await.unwrap();
+    let first = uuid::Uuid::from_bytes(*b"first-handle-001");
+    let second = uuid::Uuid::from_bytes(*b"other-handle-002");
+
+    let stored = store.assign_webauthn_id(&user.id, first).await.unwrap();
+    let again = store.assign_webauthn_id(&user.id, second).await.unwrap();
+
+    assert_eq!(stored, Some(first));
+    assert_eq!(again, Some(first), "the first handle stays");
+    let record = store.get_user(&user.id).await.unwrap().unwrap();
+    assert_eq!(record.webauthn_id, Some(first));
+    let unknown = axess_identity::testing::user("nobody");
+    assert_eq!(
+        store.assign_webauthn_id(&unknown, first).await.unwrap(),
+        None
     );
 }

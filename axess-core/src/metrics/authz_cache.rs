@@ -2,10 +2,15 @@
 
 /// Cache hit and miss signals from the Cedar entity-resolution cache on the
 /// authorization decision path, and the policy reload counters of
-/// [`AuthzStore`](crate::authz::AuthzStore).
+#[cfg_attr(feature = "authz", doc = "[`AuthzStore`](crate::authz::AuthzStore).")]
+#[cfg_attr(not(feature = "authz"), doc = "`AuthzStore`.")]
 ///
 /// The default `EntityCache` (and the opt-in Valkey decorator) report through
-/// [`EntityCache::flush_metrics`](crate::authz::cache::EntityCache::flush_metrics)
+#[cfg_attr(
+    feature = "authz",
+    doc = "[`EntityCache::flush_metrics`](crate::authz::cache::EntityCache::flush_metrics)"
+)]
+#[cfg_attr(not(feature = "authz"), doc = "`EntityCache::flush_metrics`")]
 /// so operations dashboards can compute hit rates without reading the
 /// internal `axess_cache::CacheStats` snapshot.
 pub trait AuthzCacheMetrics: Send + Sync + 'static {
@@ -26,7 +31,11 @@ pub trait AuthzCacheMetrics: Send + Sync + 'static {
     fn authz_cache_invalidation(&self) {}
 
     /// The Cedar policy set was replaced on this instance by
-    /// [`AuthzStore::reload_policies`](crate::authz::AuthzStore::reload_policies)
+    #[cfg_attr(
+        feature = "authz",
+        doc = "[`AuthzStore::reload_policies`](crate::authz::AuthzStore::reload_policies)"
+    )]
+    #[cfg_attr(not(feature = "authz"), doc = "`AuthzStore::reload_policies`")]
     /// or by a follower. The digest is in the `axess::authz::reload` event.
     fn authz_policy_reloaded(&self) {}
 
@@ -36,7 +45,11 @@ pub trait AuthzCacheMetrics: Send + Sync + 'static {
     fn authz_policy_reload_refused(&self) {}
 
     /// `count` authz entity lookups were found in cache. Called by
-    /// [`EntityCache::flush_metrics`](crate::authz::cache::EntityCache::flush_metrics)
+    #[cfg_attr(
+        feature = "authz",
+        doc = "[`EntityCache::flush_metrics`](crate::authz::cache::EntityCache::flush_metrics)"
+    )]
+    #[cfg_attr(not(feature = "authz"), doc = "`EntityCache::flush_metrics`")]
     /// with a whole reporting window's total, so a counter backend can add
     /// it in one step. The default calls
     /// [`authz_cache_hit`](Self::authz_cache_hit) `count` times, so

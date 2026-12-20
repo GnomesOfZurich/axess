@@ -9,6 +9,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::Clock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::AuthnService;
@@ -112,10 +113,12 @@ async fn audit_rows_of_an_impersonated_request_name_the_admin_as_actor() {
 
     // What the extractor builds for a request carrying the impersonated
     // session: the context names the impersonator.
-    let svc = r.svc.with_audit_context(AuditContext {
-        impersonator: Some(r.admin.id),
-        ..AuditContext::default()
-    });
+    let svc = r
+        .svc
+        .with_audit_context(RequestAudit::for_test(AuditContext {
+            impersonator: Some(r.admin.id),
+            ..AuditContext::default()
+        }));
     svc.logout(&session).await.unwrap();
 
     let logout = rows(&r.identity, AuthEventType::LogoutAttempt);
@@ -258,7 +261,7 @@ async fn an_impersonated_session_cannot_impersonate_again() {
     let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(admin.id, admin.tenant_id, clock.now())
@@ -321,7 +324,7 @@ async fn an_unknown_target_and_a_foreign_target_are_refused_alike() {
     let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert!(
         identity.get_user(&foreign.id).await.unwrap().is_some(),
         "the foreign user exists"
@@ -375,7 +378,7 @@ async fn an_impersonation_keeps_the_administrators_login_time() {
             axess_core::blocking::KdfExecutor::inline(),
         ))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let login = clock.now().minus(axess_clock::SignedDuration::minutes(50));
     let session = test_session();
     session

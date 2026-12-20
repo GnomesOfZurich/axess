@@ -53,7 +53,7 @@ impl PrincipalResolver for SessionResolver {
         Ok(Principal::Human(HumanPrincipal {
             user_id: snap.user_id,
             tenant_id: snap.tenant_id,
-            session_id: Some(snap.session_key),
+            session_key: Some(snap.session_key),
             impersonator: snap.impersonation.map(|i| i.admin),
             attributes: BTreeMap::new(),
         }))

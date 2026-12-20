@@ -5,14 +5,12 @@
 //! a store, a registry, an audit record or a log line can name the session
 //! without holding a value a cookie could carry.
 //!
-//! There are two ways from a session id to a key, and only two, each a
-//! name a reader can search for: [`SessionKey::of`], and
-//! [`SessionKey::from_recorded`] for a record an earlier release wrote.
-//! The type has no `From` conversion from an id, a UUID, bytes or text, no
-//! default and no view as a string. [`SessionKey::try_from_hex`] cannot
-//! read a session id by accident either: it checks the length first, a key
-//! is 64 characters, the four text forms of an id are 36, 32, 38 and 45
-//! characters, and a cookie value holds a dot.
+//! A session id becomes a key only through [`SessionKey::of`], or
+//! [`SessionKey::from_recorded`] for a stored record that may hold an id.
+//! There is no `From` conversion, no default and no string view.
+//! [`SessionKey::try_from_hex`] cannot read a session id by accident: a key
+//! is 64 characters, the text forms of an id are 32 to 45, and a cookie
+//! value holds a dot.
 
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
@@ -95,16 +93,12 @@ impl SessionKey {
         Ok(Self(bytes))
     }
 
-    /// A key from the text a record holds in a field that names a session:
-    /// the 64 characters of a key, or a session id in any text form, which
-    /// an earlier release wrote there and which reads as the key of that id.
+    /// A key from a stored field that names a session: either a key, or a
+    /// session id, which reads as the key of that id.
     ///
-    /// A text of 64 characters is read as a key and as nothing else (it is
-    /// not lenient there: 64 characters that are not lowercase hexadecimal
-    /// fail). Any other text is read as a UUID, in the hyphenated, simple,
-    /// braced or URN form and in either case, and gives [`SessionKey::of`]
-    /// that id, so a record of an earlier release and a record of this one
-    /// name the same session by the same key.
+    /// 64 characters are read as a key only, and fail unless lowercase
+    /// hexadecimal. Any other text is read as a UUID in any form and case
+    /// and gives [`SessionKey::of`] that id.
     pub fn from_recorded(text: &str) -> Result<Self, SessionKeyError> {
         if text.len() == Self::HEX_LEN {
             return Self::try_from_hex(text);
@@ -245,8 +239,8 @@ impl serde::Serialize for SessionKey {
 }
 
 /// The strict reader: [`SessionKey::try_from_hex`]. A session id is
-/// refused; a field an earlier release wrote names
-/// [`SessionKey::deserialize_recorded`] instead.
+/// refused; for a field that may hold one, use
+/// [`SessionKey::deserialize_recorded`].
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for SessionKey {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

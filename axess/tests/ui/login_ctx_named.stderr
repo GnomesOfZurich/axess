@@ -1,0 +1,15 @@
+error[E0432]: unresolved import `axess::LoginCtx`
+ --> tests/ui/login_ctx_named.rs:3:5
+  |
+3 | use axess::LoginCtx;
+  |     ^^^^^^^--------
+  |            |
+  |            no `LoginCtx` in the root
+
+error[E0432]: unresolved import `axess_core::middleware::ratelimit::LoginCtx`
+ --> tests/ui/login_ctx_named.rs:4:5
+  |
+4 | use axess_core::middleware::ratelimit::LoginCtx as Ctx;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^--------^^^^^^^
+  |                                        |
+  |                                        no `LoginCtx` in `middleware::ratelimit`

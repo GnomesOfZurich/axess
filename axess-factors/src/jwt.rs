@@ -5,8 +5,12 @@
 //! verification (e.g. workload identity, federated OIDC checks, custom
 //! logout flows) can share the same hardened parse-and-verify code paths
 //! used internally by OAuth and backchannel logout.
+//!
+//! [`verifier::JwtVerifier`] is the builder that checks a token's signature
+//! and claims; `svid` adds the SPIFFE JWT-SVID resolver with the `jwt-svid`
+//! feature.
 
-// `jsonwebtoken` 11 takes its crypto provider from a cargo feature, and with
+// `jsonwebtoken` takes its crypto provider from a cargo feature, and with
 // neither compiled in it panics on the first verification. A missing backend
 // is a build-time mistake, so it is stated at build time.
 #[cfg(not(any(feature = "jwt-aws-lc", feature = "jwt-rust-crypto")))]
@@ -36,16 +40,13 @@ compile_error!(
 ///
 /// Installing is best-effort: `install_default` succeeds once per process,
 /// and a provider already installed, by an adopter with a preference or by
-/// an earlier call here, is left alone. Whether axess's own aws-lc install
-/// took is kept: without `client-assertion-rsa`, an RSA client assertion
-/// signs only where it did.
+/// an earlier call here, is left alone.
 ///
-/// The first `jsonwebtoken` operation in a process that signs or verifies
-/// fixes the provider for the rest of it. When no provider is installed by
-/// then and both backends are compiled in, what it fixes is
-/// `jsonwebtoken`'s fallback, which panics on that operation and on every
-/// later one, axess's own verification included, and no install can
-/// replace it. So every operation of axess goes through [`encode`],
+/// `jsonwebtoken` holds one provider for the whole process: the first one
+/// installed, or, where exactly one backend is compiled in, that one at the
+/// first operation that signs or verifies. When no provider is installed
+/// and both backends are compiled in, that operation panics. So every
+/// operation of axess goes through [`encode`],
 /// [`decode`], [`sign`] or [`verify`], which call this first, and
 /// `scripts/check-jwt-provider-sites.sh` refuses any other call in the
 /// repository, its tests and examples included.
@@ -133,18 +134,15 @@ pub fn verify(
     jsonwebtoken::crypto::verify(signature, message, key, algorithm)
 }
 
-/// Whether the provider `jsonwebtoken` signs with is the aws-lc one this
-/// crate installed, after making sure a provider is installed.
+/// Whether this crate's own install of `jsonwebtoken`'s aws-lc provider
+/// took, after making sure a provider is installed: false where another
+/// provider was in place first, and on a build without `jwt-aws-lc`, where
+/// the install, when it takes, is RustCrypto's.
 ///
-/// `jsonwebtoken` gives no public read of the installed provider: its
-/// getter is crate-private, and `install_default` hands back, on refusal,
-/// the provider it was given rather than the one in place. The one fact
-/// this crate can know is whether its own install took: when it did, the
-/// provider is aws-lc for the rest of the process, since a provider once
-/// installed is never replaced. When it did not, another provider was
-/// installed first, by the application or another crate, and nothing here
-/// can tell which: false, the answer that refuses. False also on a build
-/// without `jwt-aws-lc`, where the install, when it takes, is RustCrypto's.
+/// It tells the provider tests that a process's first operation went
+/// through [`ensure_crypto_provider`]: with `jwt-aws-lc` alone compiled in,
+/// an operation that came first would have installed aws-lc itself, without
+/// this crate's install.
 pub(crate) fn axess_installed_aws_lc() -> bool {
     use std::sync::OnceLock;
     static INSTALLED_AWS_LC: OnceLock<bool> = OnceLock::new();
@@ -172,6 +170,7 @@ pub(crate) fn axess_installed_aws_lc() -> bool {
 }
 
 pub mod claims;
+pub mod policy;
 #[cfg(test)]
 pub(crate) mod provider_tests;
 #[cfg(feature = "jwt-svid")]

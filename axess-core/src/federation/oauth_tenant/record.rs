@@ -6,6 +6,8 @@ use crate::authn::ids::TenantId;
 use crate::authn::types::AuthnScope;
 use axess_factors::FactorSecret;
 use axess_factors::client_assertion::SignerSpec;
+use axess_factors::jwt::policy::JwsPolicy;
+use axess_factors::oauth::DpopAlgorithm;
 use axess_factors::secret::ZeroizedString;
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +35,8 @@ pub enum TenantClientCredential {
 /// [`OAuthProviderConfig`](axess_factors::oauth::OAuthProviderConfig).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TenantDpop {
-    /// On when the IdP's discovery document lists `ES256` in
+    /// On when the IdP's discovery document lists an algorithm the client
+    /// signs with (`ES384` or `ES256`) in
     /// `dpop_signing_alg_values_supported`, off when it does not. The
     /// default, and what a stored record without the field reads as.
     #[default]
@@ -46,6 +49,46 @@ pub enum TenantDpop {
     /// DPoP, as [`with_dpop`](axess_factors::oauth::OAuthProviderBuilder::with_dpop):
     /// the login answers `OAuthError::Config` instead of issuing Bearer tokens.
     Required,
+}
+
+/// What a tenant's ID tokens verify under, beside the algorithms its IdP
+/// advertises: the settings of
+/// [`with_id_token_policy`](axess_factors::oauth::OAuthProviderBuilder::with_id_token_policy)
+/// and
+/// [`with_client_secret_id_tokens`](axess_factors::oauth::OAuthProviderBuilder::with_client_secret_id_tokens).
+///
+/// The default, and what a stored record without the field reads as, is
+/// [`JwsPolicy::default()`] narrowed to the advertised algorithms, with no
+/// ID token keyed by the client secret.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantIdTokens {
+    /// The JWS policy the provider's ID tokens, logout tokens and JARM
+    /// responses verify under, as `with_id_token_policy` sets it: name
+    /// `EdDSA` here for an IdP that signs with Ed25519, which no default
+    /// holds. `None`, the default, is [`JwsPolicy::default()`]. Written only
+    /// when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<JwsPolicy>,
+    /// Whether ID tokens the IdP signs with `HS256`, `HS384` or `HS512`,
+    /// keyed by the client secret, verify, as
+    /// `with_client_secret_id_tokens` allows them. Off by default; the
+    /// provider is not built when it is set on a record whose credential is
+    /// not a secret. Written only when set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub client_secret: bool,
+}
+
+/// Whether `value` is `false`, for the fields written only when set.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl TenantIdTokens {
+    /// Whether both settings are the defaults: the record is then written
+    /// without the field, as before it existed.
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// One tenant's provider configuration.
@@ -83,6 +126,29 @@ pub struct TenantOAuthProviderRecord {
     /// records, not where the credential is presented.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<FederatedProvider>,
+    /// What the provider's ID tokens verify under, beside the algorithms the
+    /// IdP advertises: a JWS policy of the tenant's own, and whether ID
+    /// tokens keyed by the client secret verify. The default, and what a
+    /// stored record without the field reads as, is
+    /// [`TenantIdTokens::default()`]; written only when not the default, so a
+    /// record that keeps the defaults is stored as before. Not part of the
+    /// binding a sealed credential is opened under: it decides which ID
+    /// tokens verify, not where the credential is presented.
+    #[serde(default, skip_serializing_if = "TenantIdTokens::is_default")]
+    pub id_tokens: TenantIdTokens,
+    /// The algorithm the provider's DPoP proofs are signed with, as
+    /// [`with_dpop_algorithm`](axess_factors::oauth::OAuthProviderBuilder::with_dpop_algorithm)
+    /// pins it: `ES256` for a tenant whose resource servers verify only
+    /// `ES256` proofs. `None`, the default and what a stored record without
+    /// the field reads as, signs `ES384` where the IdP lists it and `ES256`
+    /// where it lists only that. The provider is not built when the pin
+    /// names an algorithm the IdP does not list; a provider that binds no
+    /// tokens to a DPoP key has no use for it. Written only when set, by its
+    /// JWS name. Not part of the binding a sealed credential is opened
+    /// under: it decides how proofs are signed, not where the credential is
+    /// presented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpop_algorithm: Option<DpopAlgorithm>,
     /// Assigned by the store: 1 for a new record, then one more per update.
     /// Whatever the caller sets is overwritten by
     /// [`put`](super::TenantOAuthProviderStore::put).

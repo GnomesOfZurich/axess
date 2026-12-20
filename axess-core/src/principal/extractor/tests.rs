@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use axum::http::{Request, StatusCode};
-use tokio::sync::RwLock;
 
 use super::*;
 use crate::session::data::SessionData;
@@ -12,9 +11,9 @@ use axess_rng::SystemRng;
 fn make_parts_with_session(data: SessionData) -> Parts {
     let inner = SessionInner {
         data,
-        ..SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng))
+        ..SessionInner::detached(Arc::new(axess_rng::SystemRng))
     };
-    let handle = SessionHandle(Arc::new(RwLock::new(inner)));
+    let handle = SessionHandle::new(inner);
     let request = Request::builder()
         .uri("/")
         .extension(handle)
@@ -24,10 +23,9 @@ fn make_parts_with_session(data: SessionData) -> Parts {
     parts
 }
 
-fn make_parts_without_session() -> Parts {
-    let request = Request::builder().uri("/").body(()).expect("build request");
-    let (parts, _) = request.into_parts();
-    parts
+/// The state of a guarded route, where the principals are read.
+fn guarded() -> crate::stack::Stacked<crate::stack::level::Guarded> {
+    crate::stack::Stacked::new(())
 }
 
 fn authenticated(user_id: UserId, tenant_id: TenantId) -> SessionData {
@@ -53,7 +51,7 @@ async fn auth_principal_resolves_human_from_session() {
     let tenant_id = TenantId::new(&SystemRng);
     let mut parts = make_parts_with_session(authenticated(user_id, tenant_id));
 
-    let extracted = AuthPrincipal::from_request_parts(&mut parts, &()).await;
+    let extracted = AuthPrincipal::from_request_parts(&mut parts, &guarded()).await;
     let principal = extracted.expect("authenticated session must resolve").0;
     match principal {
         Principal::Human(h) => {
@@ -77,14 +75,14 @@ async fn a_principal_carries_the_sessions_key() {
         .get::<SessionHandle>()
         .cloned()
         .expect("handle");
-    let snapshot = crate::AuthSession(handle)
+    let snapshot = crate::AuthSession::from_handle(handle)
         .snapshot()
         .await
         .expect("signed in");
-    let human = AuthHumanPrincipal::from_request_parts(&mut parts, &())
+    let human = AuthHumanPrincipal::from_request_parts(&mut parts, &guarded())
         .await
         .expect("a human");
-    assert_eq!(human.session_id, Some(snapshot.session_key));
+    assert_eq!(human.session_key, Some(snapshot.session_key));
     #[cfg(feature = "authz")]
     {
         use crate::ToCedarEntity as _;
@@ -101,7 +99,7 @@ async fn a_principal_carries_the_sessions_key() {
 #[tokio::test]
 async fn auth_principal_rejects_guest_session() {
     let mut parts = make_parts_with_session(SessionData::default());
-    let err = AuthPrincipal::from_request_parts(&mut parts, &())
+    let err = AuthPrincipal::from_request_parts(&mut parts, &guarded())
         .await
         .expect_err("guest session must reject");
     assert!(
@@ -111,23 +109,6 @@ async fn auth_principal_rejects_guest_session() {
     assert_eq!(err.into_response().status(), StatusCode::UNAUTHORIZED);
 }
 
-/// Missing session layer surfaces 500 (adopter wiring error).
-#[tokio::test]
-async fn auth_principal_rejects_missing_session_layer() {
-    let mut parts = make_parts_without_session();
-    let err = AuthPrincipal::from_request_parts(&mut parts, &())
-        .await
-        .expect_err("no session layer must reject");
-    assert!(
-        matches!(err, PrincipalRejection::SessionLayerMissing),
-        "got {err:?}"
-    );
-    assert_eq!(
-        err.into_response().status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-}
-
 /// Human-narrowing extractor succeeds when a human resolves.
 #[tokio::test]
 async fn auth_human_principal_succeeds_for_session() {
@@ -135,7 +116,7 @@ async fn auth_human_principal_succeeds_for_session() {
     let tenant_id = TenantId::new(&SystemRng);
     let mut parts = make_parts_with_session(authenticated(user_id, tenant_id));
 
-    let human = AuthHumanPrincipal::from_request_parts(&mut parts, &())
+    let human = AuthHumanPrincipal::from_request_parts(&mut parts, &guarded())
         .await
         .expect("human extractor must succeed");
     assert_eq!(human.user_id, user_id);
@@ -149,7 +130,7 @@ async fn auth_workload_principal_rejects_human() {
     let tenant_id = TenantId::new(&SystemRng);
     let mut parts = make_parts_with_session(authenticated(user_id, tenant_id));
 
-    let err = AuthWorkloadPrincipal::from_request_parts(&mut parts, &())
+    let err = AuthWorkloadPrincipal::from_request_parts(&mut parts, &guarded())
         .await
         .expect_err("workload extractor over human session must reject");
     assert!(matches!(err, PrincipalRejection::WrongKind), "got {err:?}");

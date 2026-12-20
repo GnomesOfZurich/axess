@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use axess_clock::Timestamp;
 use axess_factors::jwt::verifier::{JtiReplayError, JtiReplayStore};
-use axess_factors::key_proof::{
-    P256Key, ProofKey, ProofTarget, RequestProofCheck, parse_key_proof,
-};
+use axess_factors::key_proof::{EcPublicKey, ProofTarget, RequestProofCheck, parse_key_proof};
 
 use super::{DeviceKeyError, DeviceKeyService, key_of};
 use crate::authn::ids::{DeviceId, TenantId};
@@ -19,6 +17,7 @@ use crate::device::types::DeviceTrustLevel;
 pub(super) trait ErasedReplay: Send + Sync + 'static {
     fn record<'a>(
         &'a self,
+        sender: &'a str,
         jti: &'a str,
         ttl: std::time::Duration,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JtiReplayError>> + Send + 'a>>;
@@ -27,11 +26,12 @@ pub(super) trait ErasedReplay: Send + Sync + 'static {
 impl<R: JtiReplayStore + 'static> ErasedReplay for R {
     fn record<'a>(
         &'a self,
+        sender: &'a str,
         jti: &'a str,
         ttl: std::time::Duration,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JtiReplayError>> + Send + 'a>>
     {
-        Box::pin(self.check_and_record(jti, ttl))
+        Box::pin(self.check_and_record(sender, jti, ttl))
     }
 }
 
@@ -66,10 +66,11 @@ impl<S: DeviceStore> DeviceKeyService<S> {
     /// bound to the device that row is read past any cache on every such
     /// request, so revoking the device or forgetting its key ends the
     /// session on every node at its next request. The `jti` is recorded in
-    /// `replay` for the whole span over which the proof is accepted, under
-    /// the tenant and the key it belongs to and in a namespace of this
-    /// service's own, so a proof is accepted once and one device's `jti`
-    /// never refuses another's.
+    /// `replay` for the whole span over which the proof is accepted, with
+    /// the tenant and the key it belongs to as its sender and in a namespace
+    /// of this service's own, so a proof is accepted once, one device's `jti`
+    /// never refuses another's, and a store that bounds each sender's share
+    /// (`MemoryJtiReplayStore`) refuses a flooding device alone.
     ///
     /// A request of a session bound to a key names its device by the
     /// binding. Any other request (a guest's, the one that signs a user in)
@@ -174,7 +175,16 @@ impl<S: DeviceStore> DeviceKeyService<S> {
                 tracing::warn!(error = %message, "a request proof was not judged: the replay store did not answer");
                 self.metrics.request_proof_unanswered();
             }
-            Err(refusal) => {
+            Err(
+                refusal @ (DeviceKeyError::Proof(_)
+                | DeviceKeyError::Replayed
+                | DeviceKeyError::Keyless
+                | DeviceKeyError::Ended
+                | DeviceKeyError::Stale { .. }
+                | DeviceKeyError::Contended
+                | DeviceKeyError::Registered
+                | DeviceKeyError::NotOwner),
+            ) => {
                 // Counted apart, so what anybody can send beside a device's
                 // identifier never hides a refusal under a bound session.
                 match sender {
@@ -216,16 +226,14 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             .map_err(DeviceKeyError::Proof)?;
         // The signature first, under the key the proof carries: whoever sent
         // this holds that key, and nothing has been read to learn it.
-        let verified = parsed
-            .verify_request(RequestProofCheck {
+        let carried = parsed
+            .verify_request_carried(RequestProofCheck {
                 target: ProofTarget { method, url },
                 now_unix: now.unix_seconds(),
                 max_age: proofs.max_age,
                 max_ahead: REQUEST_PROOF_CLOCK_ALLOWANCE,
-                key: ProofKey::Embedded,
             })
             .map_err(DeviceKeyError::Proof)?;
-        let carried = crate::device_key::KeyThumbprint::from_bytes(verified.thumbprint);
         let row = match sender {
             // Past any cache, as every key decision for a session is.
             RequestProofSender::BoundSession => self.live_row(tenant, device).await?,
@@ -244,18 +252,10 @@ impl<S: DeviceStore> DeviceKeyService<S> {
         let key = key_of(&row.bindings).ok_or(DeviceKeyError::Keyless)?;
         // The key the device holds, from its coordinates, not the row's word
         // for its name. A proof by any other key is not the device's.
-        let held = crate::device_key::KeyThumbprint::from_bytes(
-            P256Key {
-                x: key.public_key.x,
-                y: key.public_key.y,
-            }
-            .thumbprint(),
-        );
-        if !held.matches(&carried) {
-            return Err(DeviceKeyError::Proof(
-                axess_factors::key_proof::KeyProofError::Signature,
-            ));
-        }
+        let verified = carried
+            .for_key(&EcPublicKey::from(*key.public_key))
+            .map_err(DeviceKeyError::Proof)?;
+        let held = crate::device_key::KeyThumbprint::from_bytes(verified.thumbprint);
         // Kept for the whole span over which the proof is accepted, in the
         // whole seconds the check counts, and a second for the truncation
         // of the request's time to whole seconds.
@@ -264,14 +264,14 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             .as_secs()
             .saturating_add(REQUEST_PROOF_CLOCK_ALLOWANCE.as_secs())
             .saturating_add(1);
-        let record = format!(
-            "{REQUEST_JTI_NAMESPACE}:{tenant}:{}:{}",
-            held.to_text(),
-            verified.jti
-        );
+        let sender = format!("{REQUEST_JTI_NAMESPACE}:{tenant}:{}:", held.to_text());
         match proofs
             .replay
-            .record(&record, std::time::Duration::from_secs(window))
+            .record(
+                &sender,
+                &verified.jti,
+                std::time::Duration::from_secs(window),
+            )
             .await
         {
             Ok(()) => Ok(crate::device_key::ProvenKey {
@@ -303,6 +303,31 @@ fn replay_refusal<E: std::error::Error + Send + Sync + 'static>(
             axess_identity::log_text::log_safe(&message, REPLAY_STORE_TEXT_BYTES),
         ),
     }
+}
+
+/// A proof that rides on an ordinary request, and the request it rides on.
+#[derive(Clone, Copy)]
+pub struct RequestProof<'a> {
+    /// The proof: the compact JWS of the request's `DPoP` header.
+    pub jws: &'a str,
+    /// The request's method.
+    pub method: &'a str,
+    /// The request's URL as the server knows it: the origin it serves the
+    /// request's host at, and the path.
+    pub url: &'a str,
+}
+
+/// What a request that carries a request proof has already shown, which
+/// decides how its device row is read
+/// ([`DeviceKeyService::prove_request`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestProofSender {
+    /// The request presented a session cookie whose row is bound to the
+    /// device the proof is for: it holds a secret of that device's session.
+    BoundSession,
+    /// The request holds no session bound to the device and names the device
+    /// in the identifier header, which is no secret.
+    Unbound,
 }
 
 #[cfg(test)]
@@ -340,29 +365,4 @@ mod replay_refusal_tests {
             DeviceKeyError::Replayed
         ));
     }
-}
-
-/// A proof that rides on an ordinary request, and the request it rides on.
-#[derive(Clone, Copy)]
-pub struct RequestProof<'a> {
-    /// The proof: the compact JWS of the request's `DPoP` header.
-    pub jws: &'a str,
-    /// The request's method.
-    pub method: &'a str,
-    /// The request's URL as the server knows it: the origin it serves the
-    /// request's host at, and the path.
-    pub url: &'a str,
-}
-
-/// What a request that carries a request proof has already shown, which
-/// decides how its device row is read
-/// ([`DeviceKeyService::prove_request`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestProofSender {
-    /// The request presented a session cookie whose row is bound to the
-    /// device the proof is for: it holds a secret of that device's session.
-    BoundSession,
-    /// The request holds no session bound to the device and names the device
-    /// in the identifier header, which is no secret.
-    Unbound,
 }

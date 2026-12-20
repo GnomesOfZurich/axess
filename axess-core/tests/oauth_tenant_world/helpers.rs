@@ -11,6 +11,7 @@
 
 use super::world::*;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{AuthnService, OAUTH_REVOCATION_REQUESTED_REASON};
 use axess_core::federation::backchannel_logout::{BackChannelLogoutHandler, LogoutParams};
@@ -248,6 +249,7 @@ async fn a_tenant_scope_never_reaches_another_tenants_provider_or_the_global_map
 
 #[tokio::test]
 async fn a_session_with_no_tenant_login_reads_the_global_registration() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = super::world::frozen_clock();
     let idp = Idp::start("solo", "client-solo").await;
     let provider = axess_factors::oauth::OAuthProviderConfig::discover_screened(
@@ -268,7 +270,7 @@ async fn a_session_with_no_tenant_login_reads_the_global_registration() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     // No login at all: the scope is the global registration, and the answer

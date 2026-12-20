@@ -8,8 +8,8 @@
 //! # Security
 //!
 //! **Rate limiting is required.** This endpoint accepts POST requests from IdPs
-//! and must be protected against abuse. Wrap the route with [`RateLimitLayer`]
-//! (e.g. 10 requests per minute per IP) or place it behind a reverse proxy with
+//! and must be protected against abuse. Gate the route with a [`RateLimiter`]
+//! (e.g. 10 requests per minute per client address) or place it behind a reverse proxy with
 //! rate limiting enabled.
 //!
 //! Every request is answered before it is authenticated: it reads the issuer
@@ -24,7 +24,7 @@
 //! front-channel route, and keep the limit low: an IdP sends a few tokens a
 //! minute.
 //!
-//! [`RateLimitLayer`]: crate::middleware::ratelimit::RateLimitLayer
+//! [`RateLimiter`]: crate::middleware::ratelimit::RateLimiter
 //!
 //! # Setup
 //!
@@ -475,7 +475,7 @@ impl BackChannelLogoutHandler {
         let ended = IdpSessionEnded {
             iss: iss.to_string(),
             user_id: *user_id,
-            session_id: *session_id,
+            session_key: *session_id,
         };
         if let Err(e) = audit.session_ended(&ended).await {
             tracing::error!(

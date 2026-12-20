@@ -1,4 +1,5 @@
-//! Router construction: SessionLayer + AuthnService in Axum state + routes.
+//! Router construction: the stack, its guarded routes inside CSRF and the
+//! sessions, and the application's state (the `AuthnService` among it).
 
 use crate::{
     models::backend::OurBackend,
@@ -6,19 +7,21 @@ use crate::{
 };
 use axess::authn::BreachedPasswordList;
 use axess::authn::{AuthnService, FactorSecretCipher};
-use axess::csrf::{CsrfConfig, CsrfLayer};
+use axess::csrf::CsrfConfig;
+use axess::prelude::*;
 use axess::profile::SecurityProfile;
 use axess::session::{LegacyBlobs, SessionCrypto};
 use axess::{
     AuditMetrics, AuthFlowMetrics, AuthSession, AuthzCacheMetrics, CompositeHealthCheck,
-    CsrfRefusal, DeviceKeyMetrics, FactorMetrics, KeyExtractor, MemorySessionRegistry, MetricSinks,
-    ProviderCategory, ProviderRegistryMetrics, RateLimitConfig, RateLimitLayer,
-    RequestGuardMetrics, RotationMetrics, SecureRng, SessionLayer, SessionMetrics, SystemClock,
+    CsrfRefusal, DeviceKeyMetrics, FactorMetrics, Guarded, MemorySessionRegistry, MetricSinks,
+    ProviderCategory, ProviderRegistryMetrics, RateLimitConfig, RateLimiter, RequestGuardMetrics,
+    RotationMetrics, SecureRng, Served, SessionMetrics, SigningKey, Stacked, SystemClock,
     SystemRng, backends::sqlite::SessionStore as SqliteSessionStore,
 };
 use axum::response::{IntoResponse, Redirect};
 use axum::{Router, routing::get, routing::post};
 use sqlx::SqlitePool;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{sync::Arc, time::Duration};
 
@@ -245,13 +248,25 @@ pub struct AppState {
     pub factor_cipher: Arc<FactorSecretCipher>,
 }
 
-/// Session limits tighter than the library's defaults (24 hours idle, 7 days
-/// in all), as a bank would set them; the README says why.
-const STRICT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
-const STRICT_MAX_SESSION_AGE: Duration = Duration::from_secs(10 * 60 * 60);
-
-/// Where the example keeps the key its TOTP secrets are sealed under.
+/// The key files, relative to the working directory, beside the database.
+/// Each is created on first start, 32 random bytes in hex readable by the
+/// owner only, and read on every later start, so a restart keeps what was
+/// signed and sealed under it. In production, load the keys from a secrets
+/// manager.
+///
+/// The TOTP secrets are sealed under this one.
 const FACTOR_KEY_FILE: &str = "db/factor-secret.key";
+/// The session cookies are signed under this one, and the CSRF key is
+/// derived from it.
+const SESSION_SIGNING_KEY_FILE: &str = "db/session-signing.key";
+/// The stored session rows are sealed under this one.
+const SESSION_AT_REST_KEY_FILE: &str = "db/session-at-rest.key";
+/// During a rotation, the keys the two above replaced: read when the file is
+/// there, never created. A session signed or sealed under the old key is
+/// still read, and written again under the new one; remove the file after a
+/// full session lifetime.
+const PREVIOUS_SESSION_SIGNING_KEY_FILE: &str = "db/session-signing.previous.key";
+const PREVIOUS_SESSION_AT_REST_KEY_FILE: &str = "db/session-at-rest.previous.key";
 
 /// The passwords this example treats as breached. Each meets the default
 /// rules, so the refusal a visitor sees on the signup page is the breach
@@ -274,13 +289,41 @@ pub fn plain_secret_cutoff() -> axess::Timestamp {
     axess::Timestamp::parse_rfc3339("2027-01-31T00:00:00Z").expect("a fixed RFC 3339 date")
 }
 
-/// The key TOTP secrets are sealed under: 32 bytes, hex encoded, in a file
-/// that is created on first use and read on every later start. Secrets sealed
-/// under a key that is lost cannot be opened, so unlike the session keys this
-/// one must survive a restart. In production, load it from a secrets manager.
-fn factor_secret_key() -> std::io::Result<[u8; 32]> {
-    let path = std::env::current_dir()?.join(FACTOR_KEY_FILE);
-    factor_secret_key_at(&path)
+/// The key in the key file `name` under the working directory, created there
+/// on first use: see [`key_at`].
+///
+/// # Errors
+///
+/// [`StartError::KeyFile`] when the file cannot be created or read, or holds
+/// something other than a key.
+pub(crate) fn key(name: &str) -> Result<[u8; 32], StartError> {
+    let path = std::path::PathBuf::from(name);
+    let path = std::env::current_dir()
+        .map(|dir| dir.join(&path))
+        .map_err(|source| StartError::KeyFile {
+            path: path.clone(),
+            source,
+        })?;
+    key_at(&path).map_err(|source| StartError::KeyFile { path, source })
+}
+
+/// The key in the key file `name` under the working directory when the file
+/// is there; nothing is created.
+fn previous_key(name: &str) -> Result<Option<[u8; 32]>, StartError> {
+    let path = std::path::PathBuf::from(name);
+    match std::env::current_dir().and_then(|dir| dir.join(&path).try_exists()) {
+        Ok(false) => Ok(None),
+        Ok(true) => key(name).map(Some),
+        Err(source) => Err(StartError::KeyFile { path, source }),
+    }
+}
+
+/// `bytes`, read from `file`, as a session signing key.
+fn signing_key_from(file: &'static str, bytes: [u8; 32]) -> Result<SigningKey, StartError> {
+    SigningKey::try_from(bytes).map_err(|e| StartError::SigningKey {
+        file,
+        reason: e.to_string(),
+    })
 }
 
 fn random_key() -> [u8; 32] {
@@ -344,8 +387,13 @@ fn parse_key(text: &str) -> Option<[u8; 32]> {
     <[u8; 32]>::try_from(bytes).ok()
 }
 
-/// The TOTP sealing key, read from the key file at `path`, or created there
-/// (mode 0600) on first use.
+/// The key in the key file at `path`, or one created there (mode 0600) on
+/// first use. Every key of the example comes from one: the TOTP sealing key,
+/// the session keys and, with device keys, the device store's key and the
+/// fingerprint pepper.
+///
+/// A key that is lost loses what it signed or sealed: the sessions, the
+/// sealed TOTP secrets, the devices. So no key is drawn afresh at a start.
 ///
 /// An existing file is only read and narrowed to the owner, never rewritten.
 /// A new file appears whole or not at all, and a start that loses the race to
@@ -357,7 +405,7 @@ fn parse_key(text: &str) -> Option<[u8; 32]> {
 /// something other than a key: replacing it would lose every secret sealed
 /// under the old key, so the start fails and the file is left for you to
 /// look at.
-pub fn factor_secret_key_at(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+pub fn key_at(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -380,31 +428,31 @@ pub fn factor_secret_key_at(path: &std::path::Path) -> std::io::Result<[u8; 32]>
     Ok(key)
 }
 
-/// The example's cipher: sealed under `factor_secret_key`, and reading a
-/// plain secret until `plain_secret_cutoff` so rows written before the
-/// cipher existed are moved by their owner's next login.
-pub fn factor_secret_cipher() -> Arc<FactorSecretCipher> {
+/// The example's cipher: sealed under the key in `db/factor-secret.key`, and
+/// reading a plain secret until `plain_secret_cutoff` so rows written before
+/// the cipher existed are moved by their owner's next login.
+///
+/// # Errors
+///
+/// [`StartError::KeyFile`] when the key file cannot be read or created.
+pub fn factor_secret_cipher() -> Result<Arc<FactorSecretCipher>, StartError> {
     factor_secret_cipher_on(Arc::new(SystemClock))
 }
 
 /// [`factor_secret_cipher`], reading the plain-secret cutoff against `clock`.
-pub fn factor_secret_cipher_on(clock: Arc<dyn axess::Clock>) -> Arc<FactorSecretCipher> {
-    Arc::new(
-        FactorSecretCipher::new(
-            factor_secret_key()
-                .expect("the factor secret key file must be readable by its owner only"),
-        )
-        .with_clock(clock)
-        .with_plain_secrets(LegacyBlobs::AcceptUntil(plain_secret_cutoff())),
-    )
+///
+/// # Errors
+///
+/// As [`factor_secret_cipher`].
+pub fn factor_secret_cipher_on(
+    clock: Arc<dyn axess::Clock>,
+) -> Result<Arc<FactorSecretCipher>, StartError> {
+    Ok(Arc::new(
+        FactorSecretCipher::new(key(FACTOR_KEY_FILE)?)
+            .with_clock(clock)
+            .with_plain_secrets(LegacyBlobs::AcceptUntil(plain_secret_cutoff())),
+    ))
 }
-
-/// Environment variable that lets the example's cookies travel over plain
-/// HTTP. Cookies are `Secure` unless it is set to `1`, because a session
-/// cookie sent over HTTP can be read by anyone on the path. Browsers treat
-/// `localhost` as a secure context in most cases; set this only for a
-/// browser or host name that refuses `Secure` cookies over HTTP.
-pub const INSECURE_COOKIES_ENV: &str = "AXESS_DEV_INSECURE_COOKIES";
 
 /// The address the binary listens on, over plain HTTP.
 pub const LISTEN_ADDR: &str = "127.0.0.1:3000";
@@ -426,32 +474,68 @@ pub struct Serving {
 }
 
 impl Serving {
-    /// From the environment: [`INSECURE_COOKIES_ENV`] and [`ORIGIN_ENV`].
+    /// From the environment: `AXESS_DEV_INSECURE_COOKIES`, honoured by a
+    /// debug build alone ([`axess_example_dev_env::secure_cookies`]), and
+    /// [`ORIGIN_ENV`].
     pub fn from_env() -> Self {
         Self {
-            secure: secure_cookies(),
+            secure: axess_example_dev_env::secure_cookies(),
             origin: std::env::var(ORIGIN_ENV).ok(),
         }
     }
 }
 
-/// Whether the operator asked for cookies without the `Secure` attribute.
-/// Prints a banner when they did, so the setting cannot go unnoticed.
-fn secure_cookies() -> bool {
-    let insecure = std::env::var(INSECURE_COOKIES_ENV).is_ok_and(|v| v == "1");
-    if insecure {
-        tracing::warn!(
-            "{INSECURE_COOKIES_ENV}=1: session and CSRF cookies are sent WITHOUT the Secure \
-             attribute. Local development only; never set this behind a real host name."
-        );
-    }
-    !insecure
+/// Why the application did not start: a setting or a file to fix. `main`
+/// prints it and exits, rather than serve without what it names.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// A key file could not be created or read, or holds no key.
+    #[error("the key file {}: {source}", path.display())]
+    KeyFile {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Why.
+        source: std::io::Error,
+    },
+    /// A key is refused as a session signing key.
+    #[error("the session signing key in {file} is refused: {reason}")]
+    SigningKey {
+        /// The key file it was read from.
+        file: &'static str,
+        /// Why.
+        reason: String,
+    },
+    /// The lockout policy is out of bounds.
+    #[error("the lockout policy is refused: {0}")]
+    LockoutPolicy(String),
+    /// A table could not be created.
+    #[error("the {table} tables could not be created: {reason}")]
+    Schema {
+        /// Which tables.
+        table: &'static str,
+        /// Why.
+        reason: String,
+    },
+    /// The device-key settings are refused: an `AXESS_ORIGIN` that is not
+    /// an origin, or one that `Secure` cookies cannot be served at.
+    #[error("the device-key settings are refused: {0}")]
+    DeviceKeys(String),
+    /// The session or CSRF settings are refused.
+    #[error("the session and CSRF settings are refused: {0}")]
+    Stack(String),
 }
 
-/// Build the top-level Axum [`Router`].
+/// Build the application, served through the stack's edge.
 ///
-/// Call once at startup, after migrations have run.
-pub async fn build_router(pool: SqlitePool) -> (Router, SqliteSessionStore) {
+/// Call once at startup, after migrations have run. Serve what it returns
+/// with `axum::serve(listener, served.into_make_service())`.
+///
+/// # Errors
+///
+/// [`StartError`], naming the setting or the file that stops the start.
+pub async fn build_router(
+    pool: SqlitePool,
+) -> Result<(Served<SocketAddr>, SqliteSessionStore), StartError> {
     build_router_on(pool, Arc::new(SystemClock)).await
 }
 
@@ -459,63 +543,68 @@ pub async fn build_router(pool: SqlitePool) -> (Router, SqliteSessionStore) {
 /// `clock`: the backend, the authentication service and its factor cipher,
 /// the session layer and its stores, and the rate limits. A test passes a
 /// mock set to the instant it plays the user's authenticator at.
+///
+/// # Errors
+///
+/// As [`build_router`].
 pub async fn build_router_on(
     pool: SqlitePool,
     clock: Arc<dyn axess::Clock>,
-) -> (Router, SqliteSessionStore) {
+) -> Result<(Served<SocketAddr>, SqliteSessionStore), StartError> {
     build_router_serving(pool, clock, Serving::from_env()).await
 }
 
 /// [`build_router_on`], reached as `serving` says rather than as the
 /// environment does: a test names the origin its device keys are held to.
+///
+/// # Errors
+///
+/// As [`build_router`].
 pub async fn build_router_serving(
     pool: SqlitePool,
     clock: Arc<dyn axess::Clock>,
     serving: Serving,
-) -> (Router, SqliteSessionStore) {
+) -> Result<(Served<SocketAddr>, SqliteSessionStore), StartError> {
     let backend = OurBackend::new(pool.clone()).with_clock(clock.clone());
     // The lockout policy is checked where it is loaded, so a value past a
     // bound stops the start-up by name instead of being clamped on every
     // login; a deployment that reads the policy from a tenant table makes
     // the same call where it reads the row.
-    if let Err(fault) = backend.lockout_policy().validate() {
-        panic!("the lockout policy is refused: {fault}");
-    }
+    backend
+        .lockout_policy()
+        .validate()
+        .map_err(|fault| StartError::LockoutPolicy(fault.to_string()))?;
 
-    // SQLite-backed session store with AES-256-GCM encryption at rest.
-    // In production, load both keys from a secrets manager and persist them.
+    // SQLite-backed session store with AES-256-GCM encryption at rest, under
+    // the key in its key file, so a restart reads the rows it stored.
     //
-    // Key rotation: pass the previous key so sessions encrypted with the old
-    // key can still be read. On next write, data is re-encrypted with the
-    // current key. Remove `with_previous_key` after a full TTL cycle.
-    // Mint random keys through `axess::SystemRng` (the foundation crate's
-    // RNG abstraction) rather than `rand::random()` so the example models
-    // the same DST-swappable surface the library uses internally.
-    let mut encryption_key = [0u8; 32];
-    let mut previous_key = [0u8; 32];
-    SystemRng.fill_bytes(&mut encryption_key);
-    SystemRng.fill_bytes(&mut previous_key); // In production: the prior key from secrets.
+    // Key rotation: put the old key in the previous-key file and a new one
+    // in the key file. Sessions sealed under the old key are still read, and
+    // sealed under the new one at their next write; remove the previous-key
+    // file after a full session lifetime.
     // One exporter, wired to every concern. The session crypto is built first
     // and takes the rotation sink directly.
     let metrics = Arc::new(AppMetrics::new());
     let sinks = MetricSinks::all(metrics.clone());
-    let session_store = SqliteSessionStore::new(
-        pool.clone(),
-        SessionCrypto::new(encryption_key)
-            .with_clock(clock.clone())
-            .with_previous_key(previous_key)
-            .with_metrics(sinks.rotation()),
-    )
-    .with_clock(clock.clone());
+    let mut crypto = SessionCrypto::new(key(SESSION_AT_REST_KEY_FILE)?)
+        .with_clock(clock.clone())
+        .with_metrics(sinks.rotation());
+    if let Some(previous) = previous_key(PREVIOUS_SESSION_AT_REST_KEY_FILE)? {
+        crypto = crypto.with_previous_key(previous);
+    }
+    let session_store = SqliteSessionStore::new(pool.clone(), crypto).with_clock(clock.clone());
     session_store
         .init_schema()
         .await
-        .expect("failed to create sessions table");
+        .map_err(|e| StartError::Schema {
+            table: "session",
+            reason: e.to_string(),
+        })?;
 
-    // HMAC signing key for session cookies; separate from the encryption key.
-    // In production, load from a secrets manager and persist across restarts.
-    let mut signing_key = [0u8; 32];
-    SystemRng.fill_bytes(&mut signing_key);
+    // HMAC signing key for session cookies; separate from the encryption key,
+    // and in its own key file, so a cookie signed before a restart verifies
+    // after it.
+    let signing_key = signing_key_from(SESSION_SIGNING_KEY_FILE, key(SESSION_SIGNING_KEY_FILE)?)?;
 
     let health = Arc::new(
         CompositeHealthCheck::new()
@@ -533,7 +622,7 @@ pub async fn build_router_serving(
     let registry = MemorySessionRegistry::default().with_clock(clock.clone());
 
     let state_backend = backend.clone();
-    let factor_cipher = factor_secret_cipher_on(clock.clone());
+    let factor_cipher = factor_secret_cipher_on(clock.clone())?;
     // The strict profile: the Argon2id cost, the password-reset lifetime and
     // cap and the impersonation recency a deployment that holds money or
     // regulated data runs with, as named values. Applied first, so every
@@ -562,75 +651,81 @@ pub async fn build_router_serving(
             // could not screen; `allow_unchecked_when_breach_check_unavailable`
             // is the opt-out.
             .with_breached_password_check(BreachedPasswordList::new(BREACHED_PASSWORDS))
-            .with_registry(registry.clone())
+            .with_registry(registry)
             .with_session_store(session_store.clone())
             .build(),
     );
 
     let secure = serving.secure;
-    let session_layer = SessionLayer::new(
-        session_store.clone(),
-        signing_key,
-        Arc::new(axess::SessionRegistryAdapter(registry)),
-        // The service's sink writes an audit row for each session the
-        // layer ends by itself: one past an age cap, one the registry no
-        // longer holds.
-        service.session_end_audit(),
-    )
-    .with_clock(clock.clone())
-    .with_ttl(STRICT_IDLE_TTL)
-    .with_max_session_age(Some(STRICT_MAX_SESSION_AGE))
-    .with_secure(secure)
-    .with_metrics(sinks.clone());
+    // Built from the service: the sessions revoke through its registry, read
+    // its clock, and its sink writes an audit row for each session they end
+    // by themselves: one past an age cap, one the registry no longer holds.
+    let mut session_layer = service
+        .sessions(session_store.clone(), signing_key)
+        .expect("the service is built with a registry")
+        // The profile's lifetimes: 15 minutes idle and 8 hours from the
+        // login, where the library's defaults are 24 hours and 7 days.
+        .with_config(strict.session_config_builder().build())
+        .with_secure(secure)
+        .with_metrics(sinks.clone());
+    if let Some(previous) = previous_key(PREVIOUS_SESSION_SIGNING_KEY_FILE)? {
+        session_layer = session_layer
+            .with_previous_signing_key(signing_key_from(
+                PREVIOUS_SESSION_SIGNING_KEY_FILE,
+                previous,
+            )?)
+            .map_err(|e| StartError::SigningKey {
+                file: PREVIOUS_SESSION_SIGNING_KEY_FILE,
+                reason: e.to_string(),
+            })?;
+    }
     // Device keys, with `--features device-keys` (`web::device_keys` says
-    // what they add). Their routes are merged below.
+    // what they add). The guarded assembly below mounts them.
     #[cfg(feature = "device-keys")]
-    let (session_layer, device_keys) = crate::web::device_keys::with_device_keys(
-        session_layer,
-        crate::web::device_keys::Wiring {
-            pool: &pool,
-            clock: clock.clone(),
-            serving: &serving,
-            sinks: &sinks,
-            audit: state_backend.clone(),
-        },
-    )
-    .await;
+    let device_keys = crate::web::device_keys::device_keys(crate::web::device_keys::Wiring {
+        pool: &pool,
+        clock: clock.clone(),
+        serving: &serving,
+        sinks: &sinks,
+        audit: state_backend.clone(),
+    })
+    .await?;
 
-    // CSRF layer: signed double-submit cookie bound to the session id.
-    // The key is a purpose-bound subkey of the session layer's master key
-    // (HKDF, label `axess.v1.csrf`), so a leak of one derived key does not
-    // give the other, and rotating the session master key rotates this key
-    // with it. Sits INSIDE the session layer so its handler runs after
-    // `SessionLayer` has injected the session handle into the request
-    // extension. In production, load the master key from a secrets
-    // manager so both survive a restart.
+    // CSRF: a signed double-submit cookie bound to the session id. The key
+    // is a purpose-bound subkey of the sessions' master key (HKDF, label
+    // `axess.v1.csrf`), so a leak of one derived key does not give the
+    // other, and rotating the session master key rotates this key with it.
+    // The guarded assembly puts it inside the sessions. In production, load
+    // the master key from a secrets manager so both survive a restart.
     let csrf_key = session_layer.derive_subkey(b"axess.v1.csrf");
-    let csrf_layer =
-        CsrfLayer::new(CsrfConfig::new(*csrf_key).secure(secure)).with_metrics(sinks.clone());
+    let csrf = CsrfConfig::new(*csrf_key)
+        .secure(secure)
+        .with_metrics(sinks.clone());
 
-    // Rate limiting: per client IP, where the client IP is the one the
-    // `client_ip` layer below resolved (the socket peer, or the forwarded
-    // address when it came through a trusted proxy). `PeerIp` would put
-    // every client behind one proxy into a single bucket. Defense-in-depth
-    // alongside the per-user lockout policy.
+    // Rate limiting: per client address, the one the stack's edge below
+    // resolved (the socket peer, or the forwarded address when it came
+    // through a trusted proxy). `by_peer` would put every client behind one
+    // proxy into a single bucket. Defense-in-depth alongside the per-user
+    // lockout policy.
     //
     // Only submissions are counted, never the GET that shows a form, and
     // each sensitive form has a bucket of its own: a run of failed logins
     // does not stop the same address asking for a reset, nor the reverse.
     let limiter = |max_requests: u32| {
-        RateLimitLayer::new(
+        RateLimiter::by_client_address(
             RateLimitConfig::builder()
                 .max_requests(max_requests)
                 .window(Duration::from_secs(60))
-                .key(KeyExtractor::ClientIp)
                 .clock(clock.clone())
-                .build(),
+                .build()
+                .with_metrics(sinks.clone()),
         )
-        .with_metrics(sinks.clone())
     };
     let login_limit = limiter(10);
     let forgot_limit = limiter(5);
+    // The two second-factor forms share one budget: a guesser who splits
+    // guesses between the TOTP code and a recovery code still spends one.
+    let second_factor_limit = limiter(10);
     // Every other form gets a `limiter(10)` of its own where it is routed
     // below. Cloning one limiter onto several routes would share its bucket
     // (the clones keep one store), and the forms would spend one budget.
@@ -647,80 +742,97 @@ pub async fn build_router_serving(
     let auth_routes = Router::new()
         .route(
             "/login",
-            get(auth::login_page).merge(post(auth::post_login).layer(login_limit)),
+            get(auth::login_page).merge(post(auth::post_login.gate(login_limit))),
         )
         .route(
             "/signup",
-            get(auth::signup_page).merge(post(auth::post_signup).layer(limiter(10))),
+            get(auth::signup_page).merge(post(auth::post_signup.gate(limiter(10)))),
         )
-        .route("/verify-email", get(auth::verify_email).layer(limiter(10)))
+        .route("/verify-email", get(auth::verify_email.gate(limiter(10))))
         .route(
             "/totp",
-            get(auth::totp_page).merge(post(auth::post_totp).layer(limiter(10))),
+            get(auth::totp_page).merge(post(auth::post_totp.gate(second_factor_limit.clone()))),
         )
         .route(
             "/recovery-code",
-            post(auth::post_recovery_code).layer(limiter(10)),
+            post(auth::post_recovery_code.gate(second_factor_limit)),
         )
         .route(
             "/forgot-password",
             get(auth::forgot_password_page)
-                .merge(post(auth::post_forgot_password).layer(forgot_limit)),
+                .merge(post(auth::post_forgot_password.gate(forgot_limit))),
         )
         .route(
             "/reset-password",
-            get(auth::reset_password_page)
-                .merge(post(auth::post_reset_password).layer(limiter(10))),
+            get(auth::reset_password_page).merge(post(auth::post_reset_password.gate(limiter(10)))),
         );
 
     // The rest.
-    let router = Router::new()
+    let router: Router<Stacked<Guarded, AppState>> = Router::new()
         .merge(auth_routes)
         .route("/", get(root))
         .route("/logout", post(auth::logout))
         // Every route that needs a signed-in user goes through
-        // `protected::router`, which guards them with `require_authn!`. A
-        // handler registered here directly runs for guests too.
+        // `protected::router`, which gates them with
+        // `AuthGate::authenticated()`. A handler registered here directly
+        // runs for guests too.
         .merge(protected::router(limiter(10)))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_endpoint));
-    // The two device-key paths. The browser posts to them itself, with no
-    // form token: the session layer marks a request to either, and the CSRF
-    // layer lets a marked request through, as the key's signature over a
-    // server challenge is what authenticates it. Anybody can post to them,
-    // and each post costs a signature check and a device read, so they are
-    // limited per client address like the forms: a browser refreshes once
-    // per proof lifetime.
-    #[cfg(feature = "device-keys")]
-    let router = match &device_keys {
-        Some(keys) => router.merge(keys.router().layer(limiter(60))),
-        None => router,
-    };
-    let router = router
-        .with_state(state)
-        // Layer order: CSRF inner, session outer. `session_layer` runs
-        // FIRST on request entry (injecting the session handle) so that
-        // `csrf_layer` (running SECOND) sees the handle and can bind
-        // tokens to the current session id. See CsrfLayer's module docs.
-        .layer(csrf_layer)
-        .layer(session_layer);
-
-    // Outermost, so it runs before anything that reads an address and
-    // while `ConnectInfo` is still the nearest thing to the socket. It
-    // resolves once and every handler below reads a `ClientIp`.
+    // The stack: the application's state, and the edge, outermost, so it
+    // runs before anything that reads an address and while `ConnectInfo` is
+    // still the nearest thing to the socket. It resolves once and every
+    // reader below takes its answer.
     //
     // `loopback_only` suits this example, reached directly or through a
     // same-host proxy. A deployment behind a load balancer names its
     // egress ranges with `TrustedProxies::from_cidrs` instead; get that
     // set wrong and the walk believes a header it should not.
-    let router = axess::client_ip::layer(router, axess::client_ip::TrustedProxies::loopback_only());
+    let stack = axess::AuthStack::new(
+        state,
+        axess::Edge::new(axess::client_address::TrustedProxies::loopback_only()),
+    );
+    // The routes inside CSRF, and CSRF inside the sessions, so it binds
+    // every token to the session the request runs under.
+    let guarded = stack.guarded(router);
+    // With device keys, the assembly mounts their two paths among the
+    // routes, inside CSRF, and holds the sessions to the keys, whose
+    // resolver gives each signed-in browser its device. The browser posts to
+    // the paths itself, with no form token: the session layer marks a
+    // request to either, and CSRF lets a marked request through, as the
+    // key's signature over a server challenge is what authenticates it.
+    // Anybody can post to them, and each post costs a signature check and a
+    // device read, so they are limited per client address like the forms: a
+    // browser refreshes once per proof lifetime.
+    #[cfg(feature = "device-keys")]
+    let router = match device_keys {
+        Some(keys) => guarded
+            .device_keys(keys.service, |routes| routes.gate(limiter(60)))
+            .csrf(csrf)
+            .sessions(
+                session_layer.with_device_resolver(keys.resolver),
+                axess::SessionPrincipals::session(),
+            ),
+        None => guarded
+            .csrf(csrf)
+            .sessions(session_layer, axess::SessionPrincipals::session()),
+    };
+    #[cfg(not(feature = "device-keys"))]
+    let router = guarded
+        .csrf(csrf)
+        .sessions(session_layer, axess::SessionPrincipals::session());
+    let router = router.map_err(|e| StartError::Stack(e.to_string()))?;
 
     // Every page here is account state or a secret (the TOTP secret, the
     // recovery codes): nothing is cached, framed or allowed to load anything
-    // from elsewhere.
-    let router = router.layer(axum::middleware::from_fn(security_headers));
+    // from elsewhere. The headers go on every answer, the edge's own
+    // refusals included.
+    let served = stack
+        .edge(router)
+        .serve()
+        .layer(axum::middleware::from_fn(security_headers));
 
-    (router, session_store)
+    Ok((served, session_store))
 }
 
 /// The content security policy of the example's pages: they are static HTML
@@ -769,7 +881,7 @@ async fn root(session: AuthSession) -> Redirect {
 /// combine with your application's own health checks (database, message
 /// queues, external APIs) into a single composite endpoint. The route
 /// name is your choice; `/healthz` follows the Kubernetes convention.
-async fn healthz(axum::extract::State(state): axum::extract::State<AppState>) -> impl IntoResponse {
+async fn healthz(axess::App(state): axess::App<AppState>) -> impl IntoResponse {
     let status = state.health.check_all().await;
     let code = if status.is_healthy() {
         axum::http::StatusCode::OK
@@ -796,9 +908,7 @@ async fn healthz(axum::extract::State(state): axum::extract::State<AppState>) ->
 /// for the scheme. In production, export them through your Prometheus or
 /// OpenTelemetry registry alongside your own business metrics. The route name
 /// follows the Prometheus `/metrics` convention.
-async fn metrics_endpoint(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> impl IntoResponse {
+async fn metrics_endpoint(axess::App(state): axess::App<AppState>) -> impl IntoResponse {
     axum::Json(serde_json::Value::Object(
         state
             .metrics

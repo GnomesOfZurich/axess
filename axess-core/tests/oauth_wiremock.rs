@@ -11,6 +11,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::OAuthCallbackRoute;
 use axess_core::{
     authn::service::AuthnService,
@@ -33,9 +34,9 @@ use wiremock::{
 
 /// Generate an RSA-2048 key pair and return (private DER, JWK public key JSON, kid).
 fn generate_rsa_keypair() -> (Vec<u8>, serde_json::Value, String) {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey as RsaPrivateKey;
 
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("key generation");
     let public_key = private_key.to_public_key();
 
@@ -51,11 +52,11 @@ fn generate_rsa_keypair() -> (Vec<u8>, serde_json::Value, String) {
     // Build JWK from the public key components.
     let n_bytes = {
         use rsa::traits::PublicKeyParts;
-        public_key.n().to_bytes_be()
+        public_key.n_bytes()
     };
     let e_bytes = {
         use rsa::traits::PublicKeyParts;
-        public_key.e().to_bytes_be()
+        public_key.e_bytes()
     };
 
     let jwk = json!({
@@ -144,6 +145,7 @@ fn build_id_token_with(
 /// Full OIDC discovery → provider setup succeeds against wiremock.
 #[tokio::test]
 async fn oidc_discovery_succeeds() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     let issuer = server.uri();
     let (_, jwk, _) = generate_rsa_keypair();
@@ -180,6 +182,7 @@ async fn oidc_discovery_succeeds() {
 /// Full flow: discover → begin_oauth_login → finish_oauth_login with signed JWT.
 #[tokio::test]
 async fn full_oauth_flow_with_signed_id_token() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let issuer = server.uri();
@@ -223,7 +226,7 @@ async fn full_oauth_flow_with_signed_id_token() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
 
@@ -303,6 +306,7 @@ async fn full_oauth_flow_with_signed_id_token() {
 /// resolver that returns a user from another tenant is refused.
 #[tokio::test]
 async fn cross_tenant_user_refused_after_real_finish() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let issuer = server.uri();
@@ -342,7 +346,7 @@ async fn cross_tenant_user_refused_after_real_finish() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     authn
@@ -408,6 +412,7 @@ async fn cross_tenant_user_refused_after_real_finish() {
 async fn login_with_extra_claims(
     extra: serde_json::Value,
 ) -> Result<axess_factors::oauth::OAuthClaims, axess_factors::oauth::OAuthError> {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let issuer = server.uri();
@@ -451,7 +456,7 @@ async fn login_with_extra_claims(
     .with_clock(clock.clone())
     .with_oauth_provider(provider)
     .build()
-    .with_audit_context(AuditContext::default());
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     authn
         .begin_oauth_login("test", &OAuthLoginOptions::default(), &session)
@@ -514,6 +519,7 @@ async fn id_token_groups_roles_and_sid_reach_oauth_claims() {
 /// Token endpoint returning error should propagate as TokenExchange error.
 #[tokio::test]
 async fn oauth_token_endpoint_error_propagates() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let issuer = server.uri();
@@ -562,7 +568,7 @@ async fn oauth_token_endpoint_error_propagates() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     authn
@@ -593,6 +599,7 @@ async fn oauth_token_endpoint_error_propagates() {
 /// rather than the catch-all `TokenExchange`.
 #[tokio::test]
 async fn revoke_unsupported_token_type_maps_to_typed_variant() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     use axess_factors::oauth::{OAuthError, OAuthProvider};
 
@@ -655,6 +662,7 @@ async fn revoke_unsupported_token_type_maps_to_typed_variant() {
 /// pattern-matches on this variant to drive the JWKS-refresh + retry.
 #[tokio::test]
 async fn unknown_kid_yields_typed_variant() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     use axess_factors::oauth::{OAuthError, OAuthProvider};
 
     let server = MockServer::start().await;
@@ -721,6 +729,7 @@ async fn unknown_kid_yields_typed_variant() {
 /// with the switch off the same token gets as far as the key lookup.
 #[tokio::test]
 async fn a_required_logout_typ_refuses_a_generic_jwt_header() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     use axess_factors::oauth::{OAuthError, OAuthProvider};
 
@@ -802,20 +811,25 @@ async fn a_required_logout_typ_refuses_a_generic_jwt_header() {
 /// refuses a logout token signed with another algorithm, even one the IdP's
 /// key set could verify; the same token passes an unpinned provider. The
 /// token is signed with a published RS256 key here, so the pin is what
-/// decides: a provider pinned to `ES256` refuses it, one pinned to `RS256`
-/// takes it, and an empty or symmetric list is refused when it is set.
+/// decides: a provider pinned to `ES256` refuses it and one pinned to
+/// `RS256` takes it. The IdP advertises both algorithms, so each pin shares
+/// one with it.
 #[tokio::test]
-async fn a_pinned_algorithm_list_decides_which_logout_tokens_verify() {
+async fn a_pinned_id_token_policy_decides_which_logout_tokens_verify() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
+    use axess_factors::jwt::policy::JwsPolicy;
     use axess_factors::oauth::{OAuthError, OAuthProvider};
 
     let server = MockServer::start().await;
     let issuer = server.uri();
     let (private, jwk_published, kid) = generate_rsa_keypair();
+    let mut document = discovery_document(&issuer);
+    document["id_token_signing_alg_values_supported"] = json!(["RS256", "ES256"]);
 
     Mock::given(method("GET"))
         .and(path("/.well-known/openid-configuration"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(discovery_document(&issuer)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(document))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -840,13 +854,13 @@ async fn a_pinned_algorithm_list_decides_which_logout_tokens_verify() {
     let rs256 = discover()
         .await
         .unwrap()
-        .with_id_token_signing_algs(["RS256"])
+        .with_id_token_policy(JwsPolicy::new([Algorithm::RS256]).expect("asymmetric"))
         .build()
         .unwrap();
     let es256 = discover()
         .await
         .unwrap()
-        .with_id_token_signing_algs(["ES256"])
+        .with_id_token_policy(JwsPolicy::new([Algorithm::ES256]).expect("asymmetric"))
         .build()
         .unwrap();
 
@@ -872,23 +886,6 @@ async fn a_pinned_algorithm_list_decides_which_logout_tokens_verify() {
         }
         other => panic!("expected the algorithm to be refused, got {other:?}"),
     }
-
-    assert!(matches!(
-        discover()
-            .await
-            .unwrap()
-            .with_id_token_signing_algs(Vec::<String>::new())
-            .build(),
-        Err(OAuthError::Config(_))
-    ));
-    assert!(matches!(
-        discover()
-            .await
-            .unwrap()
-            .with_id_token_signing_algs(["HS256"])
-            .build(),
-        Err(OAuthError::Config(_))
-    ));
 }
 
 /// A 503 response from the revocation endpoint maps to the
@@ -896,6 +893,7 @@ async fn a_pinned_algorithm_list_decides_which_logout_tokens_verify() {
 /// retry instead of treating it the same as a permanent rejection.
 #[tokio::test]
 async fn revoke_5xx_maps_to_transient_variant() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     use axess_factors::oauth::{OAuthError, OAuthProvider};
 
@@ -981,6 +979,7 @@ async fn basic_only_provider(
     server: &MockServer,
     token_answer: ResponseTemplate,
 ) -> OAuthProviderBuilder {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let issuer = server.uri();
     let (_, jwk, _) = generate_rsa_keypair();
@@ -1290,6 +1289,7 @@ async fn token_endpoint_that_cuts_off_its_body() -> std::net::SocketAddr {
 /// whole next time, so the failure is one a retry can cure.
 #[tokio::test]
 async fn a_token_answer_cut_off_after_a_200_is_transient() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     use axess_factors::oauth::OAuthProvider;
     let server = MockServer::start().await;
     let issuer = server.uri();
@@ -1330,4 +1330,623 @@ async fn a_token_answer_cut_off_after_a_200_is_transient() {
         err.is_transient(),
         "a cut-off body is not permanent: {err:?}"
     );
+}
+
+// ── The JWS policy on the issuer's tokens ────────────────────────────
+
+/// An RSA key of `bits` published under `kid` for `alg`, as an IdP's key set
+/// carries it, and the key itself.
+fn rsa_jwk(bits: usize, alg: &str, kid: &str) -> (rsa::PrivateKey, serde_json::Value) {
+    use rsa::traits::PublicKeyParts;
+    let key = rsa::PrivateKey::new(&mut getrandom::SysRng, bits).expect("key generation");
+    let public = key.to_public_key();
+    let jwk = json!({
+        "kty": "RSA",
+        "use": "sig",
+        "alg": alg,
+        "kid": kid,
+        "n": URL_SAFE_NO_PAD.encode(public.n_bytes()),
+        "e": URL_SAFE_NO_PAD.encode(public.e_bytes()),
+    });
+    (key, jwk)
+}
+
+/// A `PS256` JWT over `claims` signed by `key` with the `rsa` crate itself,
+/// so a key the aws-lc backend will not sign with (under 2048 bits) still
+/// makes a token whose signature holds.
+fn ps256_jwt(key: &rsa::PrivateKey, kid: &str, claims: &serde_json::Value) -> String {
+    let header = json!({ "alg": "PS256", "kid": kid, "typ": "JWT" });
+    let input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let signature = key
+        .pss_sign::<rsa::sha2::Sha256>(input.as_bytes())
+        .expect("PSS signature");
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+}
+
+/// A wiremock IdP advertising `algs` for ID tokens and publishing `jwk`, and
+/// an unpinned provider discovered from it.
+async fn idp_publishing(
+    server: &MockServer,
+    algs: &[&str],
+    jwk: serde_json::Value,
+) -> OAuthProviderConfig {
+    idp_builder(server, algs, jwk).await.build().expect("build")
+}
+
+/// A wiremock IdP advertising `algs` for ID tokens and publishing `jwk`, and
+/// the builder of a provider discovered from it.
+async fn idp_builder(
+    server: &MockServer,
+    algs: &[&str],
+    jwk: serde_json::Value,
+) -> OAuthProviderBuilder {
+    idp_builder_with_secret(server, algs, jwk, CLIENT_SECRET).await
+}
+
+/// The client secret the providers of [`idp_builder`] are discovered with.
+const CLIENT_SECRET: &str = "secret";
+
+/// [`idp_builder`] for a client that holds `client_secret`.
+async fn idp_builder_with_secret(
+    server: &MockServer,
+    algs: &[&str],
+    jwk: serde_json::Value,
+    client_secret: &str,
+) -> OAuthProviderBuilder {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
+    let issuer = server.uri();
+    let mut document = discovery_document(&issuer);
+    document["id_token_signing_alg_values_supported"] = json!(algs);
+    Mock::given(method("GET"))
+        .and(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(document))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "keys": [jwk] })))
+        .mount(server)
+        .await;
+    OAuthProviderConfig::discover_screened(
+        "test",
+        &issuer,
+        "client-id",
+        client_secret,
+        "http://localhost:3000/callback",
+        axess_factors::egress::EgressPolicy::screened_allowing_loopback_http(),
+    )
+    .await
+    .expect("discovery")
+    .with_clock(std::sync::Arc::new(common::test_clock()))
+}
+
+/// With no pin, a back-channel logout token signed `PS256` verifies: the
+/// provider's default policy holds RSA-PSS beside `RS*` and `ES*`.
+#[tokio::test]
+async fn an_unpinned_provider_verifies_a_ps256_logout_token() {
+    use axess_factors::oauth::OAuthProvider;
+    let server = MockServer::start().await;
+    let (key, jwk) = rsa_jwk(2048, "PS256", "pss-key");
+    let provider = idp_publishing(&server, &["RS256", "PS256"], jwk).await;
+    let now = common::start().unix_seconds();
+    let claims = json!({
+        "iss": server.uri(),
+        "aud": "client-id",
+        "iat": now,
+        "exp": now + 120,
+        "jti": "logout-1",
+        "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+        "sub": "user-123",
+    });
+    provider
+        .verify_logout_jwt(&ps256_jwt(&key, "pss-key", &claims))
+        .expect("PS256 is in the default policy");
+}
+
+/// An ID token signed by a 1024-bit RSA key the IdP publishes is refused:
+/// the key is dropped from the set before the ID-token verifier sees it, so
+/// the token's key is not in the set, also after the one refresh.
+#[tokio::test]
+async fn an_id_token_signed_by_a_1024_bit_rsa_key_is_refused() {
+    use axess_factors::oauth::{OAuthError, OAuthProvider};
+    let server = MockServer::start().await;
+    let (key, jwk) = rsa_jwk(1024, "PS256", "weak-key");
+    let provider = idp_publishing(&server, &["RS256", "PS256"], jwk).await;
+    let now = common::start().unix_seconds();
+    let id_token = ps256_jwt(
+        &key,
+        "weak-key",
+        &json!({
+            "iss": server.uri(),
+            "sub": "alice-subject",
+            "aud": "client-id",
+            "exp": now + 3600,
+            "iat": now,
+            "nonce": "nonce",
+        }),
+    );
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mock-access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "id_token": id_token,
+        })))
+        .mount(&server)
+        .await;
+
+    let result = provider
+        .exchange_code("code", "verifier".to_string(), "nonce".to_string(), None)
+        .await;
+    match result {
+        Err(OAuthError::IdTokenValidation(reason)) => {
+            assert!(reason.contains("no key"), "{reason}");
+        }
+        other => panic!("expected the ID token to be refused, got {other:?}"),
+    }
+}
+
+/// The claims of an ID token `issuer` signs for the test client, with the
+/// nonce `nonce`.
+fn id_token_claims(issuer: &str) -> serde_json::Value {
+    let now = common::start().unix_seconds();
+    json!({
+        "iss": issuer,
+        "sub": "alice-subject",
+        "aud": "client-id",
+        "exp": now + 3600,
+        "iat": now,
+        "nonce": "nonce",
+    })
+}
+
+/// Answer every token request at `server` with an access token and
+/// `id_token`.
+async fn answer_token_requests_with(server: &MockServer, id_token: String) {
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mock-access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "id_token": id_token,
+        })))
+        .mount(server)
+        .await;
+}
+
+/// An Ed25519 key made of a fixed seed, as PKCS#8, and its public key as a
+/// JWK under `kid`. Not a secret: the seed is written here.
+fn ed25519_jwk(kid: &str) -> (Vec<u8>, serde_json::Value) {
+    let mut pkcs8 = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    pkcs8.extend_from_slice(&[0x2a; 32]);
+    let jwk = json!({
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "use": "sig",
+        "alg": "EdDSA",
+        "kid": kid,
+        "x": "GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE",
+    });
+    (pkcs8, jwk)
+}
+
+/// An `EdDSA` JWT over `claims` signed by the Ed25519 key `pkcs8`.
+fn eddsa_jwt(pkcs8: &[u8], kid: &str, claims: &serde_json::Value) -> String {
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some(kid.to_string());
+    axess_factors::jwt::encode(&header, claims, &EncodingKey::from_ed_der(pkcs8))
+        .expect("JWT encode")
+}
+
+/// An IdP that advertises `EdDSA` beside `RS256` does not get an `EdDSA` ID
+/// token accepted by a provider whose policy does not name it: the default
+/// policy holds no `EdDSA`, and an ID token verifies under the policy's
+/// algorithms that the IdP advertises, not under the advertised list alone.
+#[tokio::test]
+async fn an_id_token_signed_eddsa_is_refused_when_no_policy_names_it() {
+    use axess_factors::oauth::{OAuthError, OAuthProvider};
+    let server = MockServer::start().await;
+    let (pkcs8, jwk) = ed25519_jwk("ed-key");
+    let provider = idp_publishing(&server, &["RS256", "EdDSA"], jwk).await;
+    let id_token = eddsa_jwt(&pkcs8, "ed-key", &id_token_claims(&server.uri()));
+    answer_token_requests_with(&server, id_token).await;
+
+    let result = provider
+        .exchange_code("code", "verifier".to_string(), "nonce".to_string(), None)
+        .await;
+    match result {
+        Err(OAuthError::IdTokenValidation(reason)) => {
+            assert!(reason.contains("EdDSA"), "{reason}");
+        }
+        other => panic!("expected the EdDSA ID token to be refused, got {other:?}"),
+    }
+}
+
+/// An ID-token policy that shares no algorithm with the ones the IdP
+/// advertises for ID tokens fails the build, naming both, rather than
+/// refusing every ID token at the first login.
+#[tokio::test]
+async fn an_id_token_policy_disjoint_from_the_advertised_list_fails_the_build() {
+    use axess_factors::jwt::policy::JwsPolicy;
+    use axess_factors::oauth::OAuthError;
+    let server = MockServer::start().await;
+    let (_, jwk) = rsa_jwk(2048, "RS256", "rsa-key");
+    let result = idp_builder(&server, &["RS256"], jwk)
+        .await
+        .with_id_token_policy(JwsPolicy::new([Algorithm::ES256]).expect("asymmetric"))
+        .build();
+    match result {
+        Err(OAuthError::Config(message)) => {
+            assert!(
+                message.contains("RS256") && message.contains("ES256"),
+                "{message}"
+            );
+        }
+        other => panic!(
+            "expected the build to be refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+/// A provider whose policy names `EdDSA` takes the `EdDSA` ID token of an
+/// IdP that advertises it.
+#[tokio::test]
+async fn an_id_token_signed_eddsa_verifies_when_the_policy_names_it() {
+    use axess_factors::jwt::policy::JwsPolicy;
+    use axess_factors::oauth::OAuthProvider;
+    let server = MockServer::start().await;
+    let (pkcs8, jwk) = ed25519_jwk("ed-key");
+    let policy = JwsPolicy::new([Algorithm::RS256, Algorithm::EdDSA]).expect("asymmetric");
+    let provider = idp_builder(&server, &["RS256", "EdDSA"], jwk)
+        .await
+        .with_id_token_policy(policy)
+        .build()
+        .expect("build");
+    let id_token = eddsa_jwt(&pkcs8, "ed-key", &id_token_claims(&server.uri()));
+    answer_token_requests_with(&server, id_token).await;
+
+    provider
+        .exchange_code("code", "verifier".to_string(), "nonce".to_string(), None)
+        .await
+        .expect("EdDSA is in the provider's policy");
+}
+
+/// A policy set by type is held to the advertised list as a list of names
+/// is: one that shares no algorithm with it fails the build, naming both.
+#[tokio::test]
+async fn an_id_token_policy_set_by_type_is_held_to_the_advertised_list() {
+    use axess_factors::jwt::policy::JwsPolicy;
+    use axess_factors::oauth::OAuthError;
+    let server = MockServer::start().await;
+    let (_, jwk) = rsa_jwk(2048, "RS256", "rsa-key");
+    let policy = JwsPolicy::new([Algorithm::ES256]).expect("asymmetric");
+    match idp_builder(&server, &["RS256"], jwk)
+        .await
+        .with_id_token_policy(policy)
+        .build()
+    {
+        Err(OAuthError::Config(message)) => {
+            assert!(
+                message.contains("RS256") && message.contains("ES256"),
+                "{message}"
+            );
+        }
+        other => panic!(
+            "expected the build to be refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+/// A JWT whose header names `alg` and `kid`, over `claims`, with a
+/// signature of zeros: what a policy refuses by its algorithm before any key
+/// is looked at.
+fn unsigned_jwt(alg: &str, kid: &str, claims: &serde_json::Value) -> String {
+    format!(
+        "{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(json!({ "alg": alg, "kid": kid }).to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string()),
+        URL_SAFE_NO_PAD.encode([0u8; 64])
+    )
+}
+
+/// Under the CNSA transition policy an ID token, a logout token and a JARM
+/// response signed `RS384` by a 2048-bit key are refused by the key, and an
+/// `ES256` one by its algorithm, though the IdP advertises both.
+#[tokio::test]
+async fn cnsa_transition_refuses_es256_and_a_2048_bit_rs384_key() {
+    use axess_factors::jwt::policy::JwsPolicy;
+    use axess_factors::oauth::{OAuthError, OAuthProvider};
+    let server = MockServer::start().await;
+    let issuer = server.uri();
+    let (key, jwk) = rsa_jwk(2048, "RS384", "rsa-key");
+    let provider = idp_builder(&server, &["RS384", "ES256", "ES384"], jwk)
+        .await
+        .with_id_token_policy(JwsPolicy::cnsa_transition())
+        .build()
+        .expect("build");
+    let der = key.to_pkcs1_der().expect("PKCS1 DER encode");
+    let rs384 = |claims: &serde_json::Value| {
+        let mut header = Header::new(Algorithm::RS384);
+        header.kid = Some("rsa-key".to_string());
+        axess_factors::jwt::encode(&header, claims, &EncodingKey::from_rsa_der(der.as_bytes()))
+            .expect("JWT encode")
+    };
+    let now = common::start().unix_seconds();
+    let logout = json!({
+        "iss": issuer,
+        "aud": "client-id",
+        "iat": now,
+        "exp": now + 120,
+        "jti": "logout-1",
+        "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+        "sub": "user-123",
+    });
+    let jarm = json!({
+        "iss": issuer,
+        "aud": "client-id",
+        "exp": now + 120,
+        "code": "code-1",
+        "state": "state-1",
+    });
+    let refused = |result: Result<(), OAuthError>, what: &str| match result {
+        Err(OAuthError::IdTokenValidation(reason)) => reason,
+        other => panic!("expected {what} to be refused, got {other:?}"),
+    };
+
+    let reason = refused(
+        provider.verify_logout_jwt(&rs384(&logout)).map(|_| ()),
+        "the RS384 logout token",
+    );
+    assert!(reason.contains("2048 bits"), "{reason}");
+    let reason = refused(
+        provider
+            .verify_logout_jwt(&unsigned_jwt("ES256", "rsa-key", &logout))
+            .map(|_| ()),
+        "the ES256 logout token",
+    );
+    assert!(reason.contains("ES256"), "{reason}");
+    let reason = refused(
+        provider
+            .verify_authorization_response_jwt(&rs384(&jarm))
+            .map(|_| ()),
+        "the RS384 JARM response",
+    );
+    assert!(reason.contains("2048 bits"), "{reason}");
+    let reason = refused(
+        provider
+            .verify_authorization_response_jwt(&unsigned_jwt("ES256", "rsa-key", &jarm))
+            .map(|_| ()),
+        "the ES256 JARM response",
+    );
+    assert!(reason.contains("ES256"), "{reason}");
+
+    let claims = id_token_claims(&issuer);
+    for id_token in [rs384(&claims), unsigned_jwt("ES256", "rsa-key", &claims)] {
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "mock-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "id_token": id_token,
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    for (what, want) in [
+        ("the RS384 ID token", "no key"),
+        ("the ES256 ID token", "ES256"),
+    ] {
+        let reason = refused(
+            provider
+                .exchange_code("code", "verifier".to_string(), "nonce".to_string(), None)
+                .await
+                .map(|_| ()),
+            what,
+        );
+        assert!(reason.contains(want), "{what}: {reason}");
+    }
+}
+
+// ── ID tokens keyed by the client secret ─────────────────────────────
+
+/// An `HS256` JWT over `claims`, keyed by `secret`: an ID token an IdP signs
+/// with the client secret (OpenID Connect Core 1.0 section 10.1).
+fn hs256_jwt(secret: &str, claims: &serde_json::Value) -> String {
+    axess_factors::jwt::encode(
+        &Header::new(Algorithm::HS256),
+        claims,
+        &EncodingKey::from_secret(secret.as_bytes()).expect("an HMAC key"),
+    )
+    .expect("JWT encode")
+}
+
+/// An ID token the IdP signs `HS256` with the client secret is refused by a
+/// provider that does not allow it, though the IdP advertises `HS256`: no
+/// JWS policy holds a symmetric algorithm.
+#[tokio::test]
+async fn an_id_token_keyed_by_the_client_secret_is_refused_by_default() {
+    use axess_factors::oauth::{OAuthError, OAuthProvider};
+    let server = MockServer::start().await;
+    let (_, jwk) = ed25519_jwk("ed-key");
+    let provider = idp_publishing(&server, &["RS256", "HS256"], jwk).await;
+    let id_token = hs256_jwt(CLIENT_SECRET, &id_token_claims(&server.uri()));
+    answer_token_requests_with(&server, id_token).await;
+
+    let result = provider
+        .exchange_code("code", "verifier".to_string(), "nonce".to_string(), None)
+        .await;
+    assert!(
+        matches!(result, Err(OAuthError::IdTokenValidation(_))),
+        "expected the HS256 ID token to be refused, got {result:?}"
+    );
+}
+
+/// A provider that allows ID tokens keyed by its client secret takes the
+/// `HS256` ID token of an IdP that advertises `HS256`, and refuses one keyed
+/// by another secret.
+#[tokio::test]
+async fn an_id_token_keyed_by_the_client_secret_verifies_when_the_provider_allows_it() {
+    use axess_factors::oauth::{OAuthError, OAuthProvider};
+    let server = MockServer::start().await;
+    let (_, jwk) = ed25519_jwk("ed-key");
+    let provider = idp_builder(&server, &["RS256", "HS256"], jwk)
+        .await
+        .with_client_secret_id_tokens()
+        .build()
+        .expect("build");
+    let claims = id_token_claims(&server.uri());
+    for (secret, accepted) in [(CLIENT_SECRET, true), ("another-secret", false)] {
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "mock-access-token",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "id_token": hs256_jwt(secret, &claims),
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let result = provider
+            .exchange_code("code", "verifier".to_string(), "nonce".to_string(), None)
+            .await;
+        if accepted {
+            result.expect("HS256 keyed by the client secret is allowed");
+        } else {
+            assert!(
+                matches!(result, Err(OAuthError::IdTokenValidation(_))),
+                "expected the ID token keyed by another secret to be refused, got {result:?}"
+            );
+        }
+    }
+}
+
+/// The OIDC `at_hash` of `access_token` under `alg`: the left half of its
+/// digest under the algorithm's hash, base64url without padding.
+fn at_hash_under(alg: Algorithm, access_token: &str) -> String {
+    use sha2::Digest as _;
+    let digest = match alg {
+        Algorithm::HS256 => sha2::Sha256::digest(access_token.as_bytes()).to_vec(),
+        Algorithm::HS384 => sha2::Sha384::digest(access_token.as_bytes()).to_vec(),
+        Algorithm::HS512 => sha2::Sha512::digest(access_token.as_bytes()).to_vec(),
+        other => panic!("no HMAC algorithm: {other:?}"),
+    };
+    URL_SAFE_NO_PAD.encode(&digest[..digest.len() / 2])
+}
+
+/// An ID token keyed by the client secret that carries `at_hash` is held to
+/// it, as an ID token signed with a published key is: the hash of the
+/// response's access token is accepted under `HS256`, `HS384` and `HS512`,
+/// and the hash of another access token is refused.
+#[tokio::test]
+async fn an_id_token_keyed_by_the_client_secret_is_held_to_its_at_hash() {
+    use axess_factors::oauth::{OAuthError, OAuthProvider};
+    let server = MockServer::start().await;
+    let (_, jwk) = ed25519_jwk("ed-key");
+    let provider = idp_builder(&server, &["RS256", "HS256", "HS384", "HS512"], jwk)
+        .await
+        .with_client_secret_id_tokens()
+        .build()
+        .expect("build");
+    for alg in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+        for (hashed, accepted) in [("mock-access-token", true), ("another-access-token", false)] {
+            let mut claims = id_token_claims(&server.uri());
+            claims["at_hash"] = json!(at_hash_under(alg, hashed));
+            let id_token = axess_factors::jwt::encode(
+                &Header::new(alg),
+                &claims,
+                &EncodingKey::from_secret(CLIENT_SECRET.as_bytes()).expect("an HMAC key"),
+            )
+            .expect("JWT encode");
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "mock-access-token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "id_token": id_token,
+                })))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            let result = provider
+                .exchange_code("code", "verifier".to_string(), "nonce".to_string(), None)
+                .await;
+            if accepted {
+                if let Err(e) = result {
+                    panic!("{alg:?} with the access token's at_hash: {e:?}");
+                }
+            } else {
+                assert!(
+                    matches!(&result, Err(OAuthError::IdTokenValidation(m)) if m.contains("at_hash claim does not match")),
+                    "{alg:?} with another token's at_hash: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+/// An IdP that advertises only `HS256` for ID tokens shares no algorithm
+/// with any JWS policy: the build is refused, naming it.
+#[tokio::test]
+async fn an_idp_advertising_only_hs256_fails_the_build() {
+    use axess_factors::oauth::OAuthError;
+    let server = MockServer::start().await;
+    let (_, jwk) = ed25519_jwk("ed-key");
+    let builder = idp_builder(&server, &["HS256"], jwk).await;
+    match builder.build() {
+        Err(OAuthError::Config(message)) => assert!(message.contains("HS256"), "{message}"),
+        other => panic!(
+            "expected the build to be refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+/// The same IdP builds when the provider allows ID tokens keyed by its
+/// client secret.
+#[tokio::test]
+async fn an_idp_advertising_only_hs256_builds_when_the_provider_allows_it() {
+    let server = MockServer::start().await;
+    let (_, jwk) = ed25519_jwk("ed-key");
+    idp_builder(&server, &["HS256"], jwk)
+        .await
+        .with_client_secret_id_tokens()
+        .build()
+        .expect("HS256 keyed by the client secret is allowed");
+}
+
+/// A provider discovered with an empty client secret has no key to check an
+/// `HS*` ID token with: allowing them refuses the build.
+#[tokio::test]
+async fn client_secret_id_tokens_without_a_client_secret_fail_the_build() {
+    use axess_factors::oauth::OAuthError;
+    let server = MockServer::start().await;
+    let (_, jwk) = ed25519_jwk("ed-key");
+    match idp_builder_with_secret(&server, &["RS256", "HS256"], jwk, "")
+        .await
+        .with_client_secret_id_tokens()
+        .build()
+    {
+        Err(OAuthError::Config(message)) => {
+            assert!(message.contains("client secret"), "{message}");
+        }
+        other => panic!(
+            "expected the build to be refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
 }

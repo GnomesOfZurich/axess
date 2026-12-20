@@ -14,6 +14,28 @@ use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use std::net::IpAddr;
 
+/// The stored record a sessionless route's `RequestAudit` reads from
+/// `parts`.
+async fn audit_of(parts: &mut axum::http::request::Parts) -> AuditContext {
+    let state = crate::stack::Stacked::<crate::stack::level::Sessionless>::new(());
+    RequestAudit::from_request_parts(parts, &state)
+        .await
+        .expect("the parts carry the address the edge resolved")
+        .record()
+        .clone()
+}
+
+/// The stored record a guarded route's `RequestAudit` reads from `parts`,
+/// which carry the session the session layer leaves on a request.
+async fn audit_in_session(parts: &mut axum::http::request::Parts) -> AuditContext {
+    let state = crate::stack::Stacked::<crate::stack::level::Guarded>::new(());
+    RequestAudit::from_request_parts(parts, &state)
+        .await
+        .expect("the parts carry the address and the session")
+        .record()
+        .clone()
+}
+
 /// Request parts carrying `headers`, and the address the client-IP layer
 /// resolved if there was one.
 fn parts(headers: HeaderMap, resolved: Option<&str>) -> axum::http::request::Parts {
@@ -21,9 +43,11 @@ fn parts(headers: HeaderMap, resolved: Option<&str>) -> axum::http::request::Par
     *req.headers_mut() = headers;
     if let Some(ip) = resolved {
         req.extensions_mut()
-            .insert(crate::client_ip::ClientIp::for_test(Some(
-                ip.parse().unwrap(),
-            )));
+            .insert(crate::client_address::Resolved {
+                ip: ip.parse().unwrap(),
+                source: crate::client_address::Source::Forwarded,
+                grouping: crate::client_address::Ipv6Grouping::default(),
+            });
     }
     req.into_parts().0
 }
@@ -40,15 +64,16 @@ async fn audit_context_from_headers_with_all_fields() {
     // is most of them.
     #[cfg(feature = "request-id")]
     p.extensions
-        .insert(crate::middleware::request_id::RequestId(
+        .insert(crate::middleware::request_id::AssignedId(
             "req-abc-123".to_owned(),
         ));
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    let ctx = audit_of(&mut p).await;
 
     assert_eq!(
         ctx.ip_address,
         Some("203.0.113.42".parse::<IpAddr>().unwrap())
     );
+    assert_eq!(ctx.ip_source, IpSource::Forwarded);
     assert_eq!(ctx.user_agent.as_deref(), Some("Mozilla/5.0 TestBrowser"));
     #[cfg(feature = "request-id")]
     assert_eq!(ctx.request_id.as_deref(), Some("req-abc-123"));
@@ -63,33 +88,57 @@ async fn audit_context_from_headers_with_all_fields() {
         "geo_country requires external lookup"
     );
     assert!(
-        ctx.session_id.is_none(),
+        ctx.session_key.is_none(),
         "no session on the request means no session id"
     );
 }
 
 #[tokio::test]
 async fn audit_context_missing_headers_produce_none() {
-    let mut p = parts(HeaderMap::new(), None);
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    let mut p = parts(HeaderMap::new(), Some("198.51.100.7"));
+    let ctx = audit_of(&mut p).await;
 
-    assert!(ctx.ip_address.is_none());
+    assert_eq!(
+        ctx.ip_address,
+        Some("198.51.100.7".parse::<IpAddr>().unwrap())
+    );
+    assert_eq!(ctx.ip_source, IpSource::Forwarded);
     assert!(ctx.user_agent.is_none());
     assert!(ctx.request_id.is_none());
     assert!(ctx.geo_country.is_none());
-    assert!(ctx.session_id.is_none());
+    assert!(ctx.session_key.is_none());
+}
+
+/// A request without the address the edge resolves was not served through
+/// the stack's edge, or a layer rebuilt it without its extensions: the
+/// record is refused, with an error line, rather than written as a row that
+/// attributes no client.
+#[tokio::test]
+async fn a_request_without_the_edge_s_address_is_refused_with_an_error_line() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let mut p = parts(HeaderMap::new(), None);
+    let state = crate::stack::Stacked::<crate::stack::level::Sessionless>::new(());
+    let refused = RequestAudit::from_request_parts(&mut p, &state)
+        .await
+        .is_err();
+    assert!(refused, "no record is built without the edge's address");
+    assert!(
+        capture.contains_at_level(tracing::Level::ERROR, "no client address"),
+        "{:?}",
+        capture.events()
+    );
 }
 
 #[test]
 fn event_carries_ip_and_user_agent_from_audit_context() {
     let ctx = AuditContext {
-        ip_source: crate::client_ip::Source::Forwarded,
+        ip_source: IpSource::Forwarded,
         trace_id: None,
         ip_address: Some("203.0.113.42".parse().unwrap()),
         user_agent: Some("TestAgent/1.0".to_string()),
         request_id: Some("req-xyz".to_string()),
         geo_country: Some("CH".to_string()),
-        session_id: None,
+        session_key: None,
         impersonator: None,
     };
 
@@ -99,7 +148,7 @@ fn event_carries_ip_and_user_agent_from_audit_context() {
         AuthEventType::LoginAttempt,
         AuthEventStatus::Success,
     )
-    .with_audit_context(&ctx)
+    .with_recorded_context(&ctx)
     .build();
 
     assert_eq!(event.ip_address, Some("203.0.113.42".parse().unwrap()));
@@ -109,10 +158,10 @@ fn event_carries_ip_and_user_agent_from_audit_context() {
 }
 
 #[test]
-fn with_audit_context_does_not_overwrite_explicit_session() {
+fn with_recorded_context_does_not_overwrite_explicit_session() {
     let sid = SessionKey::from_bytes([0x11; 32]);
     let ctx = AuditContext {
-        session_id: Some(SessionKey::from_bytes([0x22; 32])),
+        session_key: Some(SessionKey::from_bytes([0x22; 32])),
         ..Default::default()
     };
 
@@ -123,26 +172,55 @@ fn with_audit_context_does_not_overwrite_explicit_session() {
         AuthEventStatus::Success,
     )
     .with_session(sid)
-    .with_audit_context(&ctx)
+    .with_recorded_context(&ctx)
     .build();
 
-    // The explicit session_id should be preserved, not overwritten.
-    assert_eq!(event.session_id, Some(sid));
+    // The explicit session key is kept, not overwritten.
+    assert_eq!(event.session_key, Some(sid));
 }
 
 /// The context's session reaches the event as it is: both are keys, so
 /// nothing is parsed on the way that could drop it.
 #[test]
-fn with_audit_context_copies_the_contexts_session_key() {
+fn with_recorded_context_copies_the_contexts_session_key() {
     let key = SessionKey::from_bytes([0x33; 32]);
     let ctx = AuditContext {
-        session_id: Some(key),
+        session_key: Some(key),
         ..Default::default()
     };
     let event = AuthEventBuilder::success(AuthEventType::Authenticated)
-        .with_audit_context(&ctx)
+        .with_recorded_context(&ctx)
         .build_at(at());
-    assert_eq!(event.session_id, Some(key));
+    assert_eq!(event.session_key, Some(key));
+}
+
+/// A request's audit record stamps the event with its address and the
+/// source the address came from, its user agent, its ids and its session,
+/// as the record holds them.
+#[test]
+fn with_request_audit_stamps_the_requests_record() {
+    let key = SessionKey::from_bytes([0x44; 32]);
+    let audit = RequestAudit::for_test(AuditContext {
+        ip_address: Some("198.51.100.4".parse().unwrap()),
+        ip_source: IpSource::Forwarded,
+        user_agent: Some("probe/2.0".to_owned()),
+        request_id: Some("req-4".to_owned()),
+        trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_owned()),
+        session_key: Some(key),
+        ..Default::default()
+    });
+    let event = AuthEventBuilder::success(AuthEventType::Authenticated)
+        .with_request_audit(&audit)
+        .build_at(at());
+    assert_eq!(event.ip_address, Some("198.51.100.4".parse().unwrap()));
+    assert_eq!(event.ip_source, IpSource::Forwarded);
+    assert_eq!(event.user_agent.as_deref(), Some("probe/2.0"));
+    assert_eq!(event.request_id.as_deref(), Some("req-4"));
+    assert_eq!(
+        event.trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(event.session_key, Some(key));
 }
 
 /// A fixed instant, so no event here reads the system clock.
@@ -204,7 +282,7 @@ fn an_event_names_its_session_by_the_64_characters_of_its_key() {
     assert_eq!(json["session_id"], serde_json::json!(key.to_string()));
     assert_eq!(key.to_string().len(), 64);
     let read: AuthEvent = serde_json::from_value(json).expect("reads back");
-    assert_eq!(read.session_id, Some(key));
+    assert_eq!(read.session_key, Some(key));
 }
 
 #[test]
@@ -215,7 +293,7 @@ fn an_event_an_earlier_release_stored_reads_its_session_id_as_the_key_of_that_id
             serde_json::from_value(stored_event(Some(serde_json::json!(form.clone()))))
                 .unwrap_or_else(|e| panic!("{form} reads: {e}"));
         assert_eq!(
-            read.session_id,
+            read.session_key,
             Some(SessionKey::of(&id)),
             "{form} reads as the key of its id"
         );
@@ -239,7 +317,7 @@ fn an_event_with_no_session_reads_none() {
         stored_event(Some(serde_json::Value::Null)),
     ] {
         let read: AuthEvent = serde_json::from_value(stored).expect("reads");
-        assert_eq!(read.session_id, None);
+        assert_eq!(read.session_key, None);
     }
 }
 
@@ -259,20 +337,20 @@ fn stored_context(session: Option<serde_json::Value>) -> serde_json::Value {
 fn an_audit_context_reads_a_key_and_an_earlier_releases_session_id_as_a_key() {
     let key = SessionKey::from_bytes([0x5c; 32]);
     let json = serde_json::to_value(AuditContext {
-        session_id: Some(key),
+        session_key: Some(key),
         ..Default::default()
     })
     .expect("serialises");
     assert_eq!(json["session_id"], serde_json::json!(key.to_string()));
     let read: AuditContext = serde_json::from_value(json).expect("reads back");
-    assert_eq!(read.session_id, Some(key));
+    assert_eq!(read.session_key, Some(key));
 
     let id = SessionId::from_bytes([0x17; 16]);
     for form in recorded_forms(&id) {
         let read: AuditContext =
             serde_json::from_value(stored_context(Some(serde_json::json!(form.clone()))))
                 .unwrap_or_else(|e| panic!("{form} reads: {e}"));
-        assert_eq!(read.session_id, Some(SessionKey::of(&id)), "{form}");
+        assert_eq!(read.session_key, Some(SessionKey::of(&id)), "{form}");
     }
 }
 
@@ -293,7 +371,7 @@ fn an_audit_context_with_no_session_reads_none() {
         stored_context(Some(serde_json::Value::Null)),
     ] {
         let read: AuditContext = serde_json::from_value(stored).expect("reads");
-        assert_eq!(read.session_id, None);
+        assert_eq!(read.session_key, None);
     }
 }
 
@@ -306,7 +384,7 @@ fn empty_audit_context_leaves_event_fields_none() {
         AuthEventType::LogoutAttempt,
         AuthEventStatus::Success,
     )
-    .with_audit_context(&ctx)
+    .with_recorded_context(&ctx)
     .build();
 
     assert!(event.ip_address.is_none());
@@ -479,7 +557,7 @@ fn auth_event_status_display_matches_as_str() {
 /// request. A `Default::default()` mutation would silently lose the
 /// correlation between an event and the session that produced it.
 #[tokio::test]
-async fn audit_context_carries_session_id() {
+async fn audit_context_carries_the_session_key() {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("user-agent", "AuditUA/1".parse().unwrap());
 
@@ -489,12 +567,12 @@ async fn audit_context_carries_session_id() {
     let mut p = parts(headers, Some("10.1.2.3"));
     // `AuthSession` extracts the `SessionHandle` the session layer put in
     // the extensions, so that is what a request has to carry.
-    p.extensions.insert(session.0.clone());
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    p.extensions.insert(session.handle().clone());
+    let ctx = audit_in_session(&mut p).await;
     assert_eq!(
-        ctx.session_id,
+        ctx.session_key,
         Some(expected),
-        "the extractor must populate session_id from the session's key"
+        "the extractor must fill session_key from the session's key"
     );
     assert_eq!(
         ctx.ip_address.map(|ip| ip.to_string()).as_deref(),
@@ -529,14 +607,14 @@ async fn audit_context_names_the_impersonator_as_actor() {
             .await
     );
 
-    let mut p = parts(HeaderMap::new(), None);
-    p.extensions.insert(session.0.clone());
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    let mut p = parts(HeaderMap::new(), Some("10.1.2.3"));
+    p.extensions.insert(session.handle().clone());
+    let ctx = audit_in_session(&mut p).await;
     assert_eq!(ctx.impersonator, Some(admin));
 
     let event = AuthEventBuilder::success(AuthEventType::LogoutAttempt)
         .attributed_to(&target, &tenant)
-        .with_audit_context(&ctx)
+        .with_recorded_context(&ctx)
         .build();
     assert_eq!(
         event.actor_id,
@@ -548,7 +626,7 @@ async fn audit_context_names_the_impersonator_as_actor() {
     let event = AuthEventBuilder::success(AuthEventType::Impersonation)
         .attributed_to(&target, &tenant)
         .with_actor(explicit)
-        .with_audit_context(&ctx)
+        .with_recorded_context(&ctx)
         .build();
     assert_eq!(
         event.actor_id,
@@ -568,7 +646,7 @@ async fn audit_context_takes_the_resolved_ip_and_ignores_the_header() {
 
     let resolved: IpAddr = "203.0.113.42".parse().unwrap();
     let mut p = parts(headers, Some("203.0.113.42"));
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    let ctx = audit_of(&mut p).await;
 
     assert_eq!(
         ctx.ip_address,
@@ -579,71 +657,148 @@ async fn audit_context_takes_the_resolved_ip_and_ignores_the_header() {
 }
 
 #[tokio::test]
-async fn audit_context_records_no_ip_rather_than_a_forged_one() {
+async fn audit_context_never_takes_a_forged_header_for_a_missing_address() {
     let mut headers = HeaderMap::new();
     headers.insert("x-real-ip", "192.0.2.5".parse().unwrap());
 
-    // No client-IP layer, so nothing resolved an address.
+    // No edge, so nothing resolved an address.
     let mut p = parts(headers, None);
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    let state = crate::stack::Stacked::<crate::stack::level::Sessionless>::new(());
+    let refused = RequestAudit::from_request_parts(&mut p, &state)
+        .await
+        .is_err();
 
     assert!(
-        ctx.ip_address.is_none(),
-        "an unresolved address must stay empty, not fall back to the header"
+        refused,
+        "an unresolved address refuses the record, never falls back to the header"
     );
 }
 
-/// Every tagged reason (all but `Other`).
+/// The tagged reason declared after `reason`, or `None` after the last one.
+///
+/// The match has no wildcard arm, so a reason added to the enum does not
+/// compile until it has an arm here. That alone does not put it in the walk:
+/// an arm may return `None`, or lead to a reason another arm already leads
+/// to, and the reason is then never visited. Under the `rkyv` feature,
+/// `the_walk_reaches_every_declared_reason` checks that the walk and `Other`
+/// account for every variant the enum declares.
+fn next_tagged(reason: &AuthFailureReason) -> Option<AuthFailureReason> {
+    use AuthFailureReason as R;
+    let next = match reason {
+        R::NotActive => R::NoFactorsConfigured,
+        R::NoFactorsConfigured => R::UnknownTenant,
+        R::UnknownTenant => R::InvalidTenantRow,
+        R::InvalidTenantRow => R::IpPolicy,
+        R::IpPolicy => R::UnknownIdentifier,
+        R::UnknownIdentifier => R::CrossTenantImpersonation,
+        R::CrossTenantImpersonation => R::TokenRefresh,
+        R::TokenRefresh => R::TokenRefreshNoToken,
+        R::TokenRefreshNoToken => R::TokenRefreshUnknownProvider,
+        R::TokenRefreshUnknownProvider => R::TokenRefreshProviderRejected,
+        R::TokenRefreshProviderRejected => R::TokenRefreshDpopKeyMissing,
+        R::TokenRefreshDpopKeyMissing => R::CeremonyExpired,
+        R::CeremonyExpired => R::CsrfMismatch,
+        R::CsrfMismatch => R::MissingIssuer,
+        R::MissingIssuer => R::PkceVerifierInvalid,
+        R::PkceVerifierInvalid => R::TokenExchange,
+        R::TokenExchange => R::ProviderMismatch,
+        R::ProviderMismatch => R::Impersonated,
+        R::Impersonated => R::CrossTenant,
+        R::CrossTenant => R::NestedImpersonation,
+        R::NestedImpersonation => R::AdminNotAuthenticated,
+        R::AdminNotAuthenticated => R::SessionIsNotAdmin,
+        R::SessionIsNotAdmin => R::UnknownAdmin,
+        R::UnknownAdmin => R::AdminNotActive,
+        R::AdminNotActive => R::UnknownTarget,
+        R::UnknownTarget => R::TargetLookupFailed,
+        R::TargetLookupFailed => R::SessionNotRegistered,
+        R::SessionNotRegistered => R::EnrolmentContext,
+        R::EnrolmentContext => R::AuthnTooOld,
+        R::AuthnTooOld => R::ProviderUnavailable,
+        R::ProviderUnavailable => R::DpopKeyInvalid,
+        R::DpopKeyInvalid => R::Throttled,
+        R::Throttled => R::UserinfoNoToken,
+        R::UserinfoNoToken => R::UserinfoUnknownProvider,
+        R::UserinfoUnknownProvider => R::UserinfoSubjectMismatch,
+        R::UserinfoSubjectMismatch => R::UserinfoProviderRejected,
+        R::UserinfoProviderRejected => R::PasswordHashUnusable,
+        R::PasswordHashUnusable => R::UserHandleMismatch,
+        R::UserHandleMismatch => R::UserinfoDpopKeyMissing,
+        R::UserinfoDpopKeyMissing | R::Other(_) => return None,
+    };
+    Some(next)
+}
+
+/// Every tagged reason (all but `Other`), in declaration order. The walk is
+/// bounded, so a chain that loops back fails the distinct-tags test below
+/// rather than running on.
 fn tagged_reasons() -> Vec<AuthFailureReason> {
-    vec![
-        AuthFailureReason::NotActive,
-        AuthFailureReason::NoFactorsConfigured,
-        AuthFailureReason::UnknownTenant,
-        AuthFailureReason::InvalidTenantRow,
-        AuthFailureReason::IpPolicy,
-        AuthFailureReason::UnknownIdentifier,
-        AuthFailureReason::CrossTenantImpersonation,
-        AuthFailureReason::TokenRefresh,
-        AuthFailureReason::TokenRefreshNoToken,
-        AuthFailureReason::TokenRefreshUnknownProvider,
-        AuthFailureReason::TokenRefreshProviderRejected,
-        AuthFailureReason::TokenRefreshDpopKeyMissing,
-        AuthFailureReason::CeremonyExpired,
-        AuthFailureReason::CsrfMismatch,
-        AuthFailureReason::MissingIssuer,
-        AuthFailureReason::PkceVerifierInvalid,
-        AuthFailureReason::TokenExchange,
-        AuthFailureReason::ProviderMismatch,
-        AuthFailureReason::Impersonated,
-        AuthFailureReason::CrossTenant,
-        AuthFailureReason::NestedImpersonation,
-        AuthFailureReason::AdminNotAuthenticated,
-        AuthFailureReason::SessionIsNotAdmin,
-        AuthFailureReason::UnknownAdmin,
-        AuthFailureReason::AdminNotActive,
-        AuthFailureReason::UnknownTarget,
-        AuthFailureReason::TargetLookupFailed,
-        AuthFailureReason::SessionNotRegistered,
-        AuthFailureReason::EnrolmentContext,
-        AuthFailureReason::AuthnTooOld,
-        AuthFailureReason::ProviderUnavailable,
-        AuthFailureReason::DpopKeyInvalid,
-    ]
+    std::iter::successors(Some(AuthFailureReason::NotActive), next_tagged)
+        .take(256)
+        .collect()
 }
 
 #[test]
 fn failure_reason_round_trips_through_its_wire_string() {
     // Every variant must survive as_str -> from_str, or a reason written
-    // by one version reads back as something else in the next.
+    // by one version reads back as something else in the next. Equality
+    // compares the tags, under which a tag missing from the parse table
+    // would still pass as `Other`, so the variant is compared as well.
     let mut all = tagged_reasons();
     all.push(AuthFailureReason::Other("anything else".to_owned()));
     for reason in all {
         let wire = reason.as_str().to_owned();
+        let parsed = AuthFailureReason::from(wire.as_str());
+        assert_eq!(parsed, reason, "`{wire}` did not round-trip");
         assert_eq!(
-            AuthFailureReason::from(wire.as_str()),
-            reason,
-            "`{wire}` did not round-trip"
+            std::mem::discriminant(&parsed),
+            std::mem::discriminant(&reason),
+            "`{wire}` read back as another variant"
         );
+    }
+}
+
+#[test]
+fn the_password_passkey_and_userinfo_reasons_carry_their_tags() {
+    // A dashboard and stored rows match these strings, so each is pinned.
+    let pinned = [
+        (AuthFailureReason::UserinfoNoToken, "userinfo_no_token"),
+        (
+            AuthFailureReason::UserinfoUnknownProvider,
+            "userinfo_unknown_provider",
+        ),
+        (
+            AuthFailureReason::UserinfoSubjectMismatch,
+            "userinfo_subject_mismatch",
+        ),
+        (
+            AuthFailureReason::UserinfoProviderRejected,
+            "userinfo_provider_rejected",
+        ),
+        (
+            AuthFailureReason::PasswordHashUnusable,
+            "password_hash_unusable",
+        ),
+        (
+            AuthFailureReason::UserHandleMismatch,
+            "user_handle_mismatch",
+        ),
+        (
+            AuthFailureReason::UserinfoDpopKeyMissing,
+            "userinfo_dpop_key_missing",
+        ),
+    ];
+    for (reason, tag) in pinned {
+        assert_eq!(reason.as_str(), tag);
+        assert_eq!(reason.to_string(), tag);
+        let parsed: AuthFailureReason = tag.parse().unwrap();
+        assert_eq!(
+            std::mem::discriminant(&parsed),
+            std::mem::discriminant(&reason),
+            "`{tag}` read back as another variant"
+        );
+        let json = serde_json::to_string(&reason).unwrap();
+        assert_eq!(json, format!("\"{tag}\""));
     }
 }
 
@@ -690,6 +845,134 @@ fn failure_reason_serialises_as_a_plain_string() {
     assert_eq!(other, r#""boom""#);
 }
 
+/// The tag rkyv archives each reason under. rkyv numbers an archived variant
+/// by its place in the declaration, so an archive written by an earlier
+/// release reads back as the reason it was written as only while every
+/// variant keeps its place: 0 to 33 are the tags 0.20.0 wrote, and each
+/// variant added since takes the next number.
+#[cfg(feature = "rkyv")]
+fn archived_tag(reason: &AuthFailureReason) -> u8 {
+    use AuthFailureReason as R;
+    match reason {
+        R::NotActive => 0,
+        R::NoFactorsConfigured => 1,
+        R::UnknownTenant => 2,
+        R::InvalidTenantRow => 3,
+        R::IpPolicy => 4,
+        R::UnknownIdentifier => 5,
+        R::CrossTenantImpersonation => 6,
+        R::TokenRefresh => 7,
+        R::TokenRefreshNoToken => 8,
+        R::TokenRefreshUnknownProvider => 9,
+        R::TokenRefreshProviderRejected => 10,
+        R::TokenRefreshDpopKeyMissing => 11,
+        R::CeremonyExpired => 12,
+        R::CsrfMismatch => 13,
+        R::MissingIssuer => 14,
+        R::PkceVerifierInvalid => 15,
+        R::TokenExchange => 16,
+        R::ProviderMismatch => 17,
+        R::Impersonated => 18,
+        R::CrossTenant => 19,
+        R::NestedImpersonation => 20,
+        R::AdminNotAuthenticated => 21,
+        R::SessionIsNotAdmin => 22,
+        R::UnknownAdmin => 23,
+        R::AdminNotActive => 24,
+        R::UnknownTarget => 25,
+        R::TargetLookupFailed => 26,
+        R::SessionNotRegistered => 27,
+        R::EnrolmentContext => 28,
+        R::AuthnTooOld => 29,
+        R::ProviderUnavailable => 30,
+        R::DpopKeyInvalid => 31,
+        R::Throttled => 32,
+        R::Other(_) => 33,
+        R::UserinfoNoToken => 34,
+        R::UserinfoUnknownProvider => 35,
+        R::UserinfoSubjectMismatch => 36,
+        R::UserinfoProviderRejected => 37,
+        R::PasswordHashUnusable => 38,
+        R::UserHandleMismatch => 39,
+        R::UserinfoDpopKeyMissing => 40,
+    }
+}
+
+#[cfg(feature = "rkyv")]
+type ArchivedReason = <AuthFailureReason as rkyv::Archive>::Archived;
+
+/// `reason` archived, and where its tag is in the buffer: the archived enum
+/// is `repr(u8)`, so the tag is its first byte, and the root object is the
+/// last thing in the buffer.
+#[cfg(feature = "rkyv")]
+fn archived(reason: &AuthFailureReason) -> (rkyv::util::AlignedVec, usize) {
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(reason).unwrap();
+    let tag_at = bytes.len() - std::mem::size_of::<ArchivedReason>();
+    (bytes, tag_at)
+}
+
+#[cfg(feature = "rkyv")]
+#[test]
+fn each_reason_keeps_its_archived_tag() {
+    // An archive written by an earlier release, of an `AuthEvent` or an
+    // analytics event, must read back as the reason it was written as.
+    let mut all = tagged_reasons();
+    all.push(AuthFailureReason::Other("anything else".to_owned()));
+    let moved: Vec<String> = all
+        .iter()
+        .filter_map(|reason| {
+            let (bytes, tag_at) = archived(reason);
+            let (found, pinned) = (bytes[tag_at], archived_tag(reason));
+            (found != pinned).then(|| format!("{reason} under {found}, pinned {pinned}"))
+        })
+        .collect();
+    assert!(moved.is_empty(), "archived under another tag: {moved:?}");
+    for reason in all {
+        let (bytes, _) = archived(&reason);
+        let back = rkyv::from_bytes::<AuthFailureReason, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(
+            std::mem::discriminant(&back),
+            std::mem::discriminant(&reason),
+            "`{reason}` read back as another variant"
+        );
+        assert_eq!(back.as_str(), reason.as_str());
+    }
+}
+
+#[cfg(feature = "rkyv")]
+#[test]
+fn the_walk_reaches_every_declared_reason() {
+    // bytecheck accepts an archived tag only when a variant is declared under
+    // it, so the lowest tag it refuses is the number of variants. The walked
+    // reasons and `Other` must carry every tag below that one.
+    let mut all = tagged_reasons();
+    all.push(AuthFailureReason::Other(String::new()));
+    let mut tags: Vec<u8> = all
+        .iter()
+        .map(|reason| {
+            let (bytes, tag_at) = archived(reason);
+            bytes[tag_at]
+        })
+        .collect();
+    tags.sort_unstable();
+    let reached = u8::try_from(tags.len()).unwrap();
+    assert_eq!(tags, (0..reached).collect::<Vec<_>>());
+
+    let (mut bytes, tag_at) = archived(&AuthFailureReason::Other(String::new()));
+    for tag in 0..reached {
+        bytes[tag_at] = tag;
+        assert!(
+            rkyv::access::<ArchivedReason, rkyv::rancor::Error>(&bytes).is_ok(),
+            "tag {tag} refused"
+        );
+    }
+    bytes[tag_at] = reached;
+    assert!(
+        rkyv::access::<ArchivedReason, rkyv::rancor::Error>(&bytes).is_err(),
+        "a reason is declared under tag {reached}, which the walk does not reach"
+    );
+}
+
 /// The trace id is what joins an audit row to the trace that crosses
 /// services, so it has to survive the context reaching the event.
 #[tokio::test]
@@ -704,7 +987,7 @@ async fn trace_id_reaches_the_event_through_the_context() {
         AuthEventType::LoginAttempt,
         AuthEventStatus::Failure,
     )
-    .with_audit_context(&ctx)
+    .with_recorded_context(&ctx)
     .build_at(axess_clock::testing::MockClock::reference_time());
     assert_eq!(
         event.trace_id.as_deref(),
@@ -724,8 +1007,8 @@ async fn no_trace_context_means_no_trace_id() {
             .parse()
             .unwrap(),
     );
-    let mut p = parts(headers, None);
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    let mut p = parts(headers, Some("203.0.113.42"));
+    let ctx = audit_of(&mut p).await;
     assert!(ctx.trace_id.is_none());
 }
 
@@ -738,8 +1021,8 @@ async fn a_client_supplied_request_id_header_is_not_believed() {
     let mut headers = HeaderMap::new();
     headers.insert("x-request-id", "forged-by-the-caller".parse().unwrap());
 
-    let mut p = parts(headers, None);
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    let mut p = parts(headers, Some("203.0.113.42"));
+    let ctx = audit_of(&mut p).await;
 
     assert!(
         ctx.request_id.is_none(),
@@ -755,8 +1038,8 @@ async fn an_oversized_user_agent_is_capped_on_every_path() {
     let huge = "é".repeat(10_000);
     let mut headers = HeaderMap::new();
     headers.insert("user-agent", "x".repeat(20_000).parse().unwrap());
-    let mut p = parts(headers, None);
-    let ctx = AuditContext::from_request_parts(&mut p, &()).await.unwrap();
+    let mut p = parts(headers, Some("203.0.113.42"));
+    let ctx = audit_of(&mut p).await;
     let from_request = ctx.user_agent.clone().expect("present");
     assert!(
         from_request.len() <= MAX_USER_AGENT_BYTES + 3,
@@ -787,7 +1070,7 @@ async fn an_oversized_user_agent_is_capped_on_every_path() {
         AuthEventType::LoginAttempt,
         AuthEventStatus::Failure,
     )
-    .with_audit_context(&wide)
+    .with_recorded_context(&wide)
     .build_at(axess_clock::testing::MockClock::reference_time());
     assert!(via_ctx.user_agent.expect("present").len() <= MAX_USER_AGENT_BYTES + 3);
 

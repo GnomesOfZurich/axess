@@ -14,14 +14,18 @@ use super::{BackendError, OurBackend, entity_state_from_db, tenant_from_row, use
 
 impl OurBackend {
     /// The lockout policy of every tenant: five failures, then fifteen
-    /// minutes. The counter statements below read it too, since a failure
-    /// is counted by user, not by tenant.
+    /// minutes, with the strict profile's throttle, which the service built
+    /// under that profile holds on this policy anyway. The counter
+    /// statements below read it too, since a failure is counted by user,
+    /// not by tenant.
     pub fn lockout_policy(&self) -> LockoutPolicy {
-        LockoutPolicy {
-            max_attempts: 5,
-            duration: Some(std::time::Duration::from_secs(15 * 60)),
-            ..LockoutPolicy::default()
-        }
+        axess::profile::SecurityProfile::Strict
+            .values()
+            .lockout_policy(LockoutPolicy {
+                max_attempts: 5,
+                duration: Some(std::time::Duration::from_secs(15 * 60)),
+                ..LockoutPolicy::default()
+            })
     }
 }
 
@@ -220,7 +224,7 @@ impl axess::authn::IdentityAuthnLog for OurBackend {
         let tenant_id: Option<String> = event.tenant_id.as_ref().map(|t| t.to_string());
         // The session's key, 64 hexadecimal characters: the name the session
         // table and the registry give the session, not the cookie's value.
-        let session_id = event.session_id.map(|key| key.to_string());
+        let session_id = event.session_key.map(|key| key.to_string());
         let event_type = event.event_type.to_string();
         let event_status = event.event_status.to_string();
         let event_time = Timestamp::from_unix_micros(event.event_time)
@@ -273,13 +277,16 @@ impl axess::authn::IdentityAuthnLog for OurBackend {
         Ok(AuditOutcome::Recorded)
     }
 
-    async fn record_failed_attempt(&self, user_id: &UserId) -> Result<u32, Self::Error> {
+    async fn record_failed_attempt(
+        &self,
+        user_id: &UserId,
+        policy: &LockoutPolicy,
+    ) -> Result<u32, Self::Error> {
         // One statement: the increment and the read cannot be separated by
         // a concurrent failure. A failure older than the policy's window
         // starts the count again instead of adding to it, unless the count
         // is at the limit: then only an ended timed lockout starts it over.
-        let policy = self.lockout_policy();
-        let bounds = FreshBounds::at(self.clock().now(), &policy);
+        let bounds = FreshBounds::at(self.clock().now(), policy);
         let row = sqlx::query(concat!(
             "UPDATE users
              SET failed_attempts = CASE WHEN ",
@@ -353,6 +360,7 @@ impl axess::authn::IdentityAuthnLog for OurBackend {
     async fn failed_attempts(
         &self,
         user_id: &UserId,
+        policy: &LockoutPolicy,
     ) -> Result<(u32, Option<Timestamp>), Self::Error> {
         let row = sqlx::query("SELECT failed_attempts, last_failed_at FROM users WHERE id = ?1")
             .bind(user_id.to_string())
@@ -371,7 +379,6 @@ impl axess::authn::IdentityAuthnLog for OurBackend {
         // time are returned so the library derives the lockout's end from
         // the policy's duration rather than from the window.
         // A window too long for a date is one no failure is older than.
-        let policy = self.lockout_policy();
         let now = self.clock().now();
         let expired = |t: Timestamp| {
             axess::SignedDuration::try_from(policy.attempt_window)
@@ -643,6 +650,18 @@ impl axess::authn::IdentityAdmin for OurBackend {
             self.delete_user(&user.id).await?;
         }
         Ok(expired)
+    }
+
+    // The example schema keeps no WebAuthn handle, so no passkey
+    // registration can begin against it. A store that runs FIDO2 stores
+    // `minted` in one conditional update (`... SET webauthn_id = ?2 WHERE id
+    // = ?1 AND webauthn_id IS NULL`) and reads the handle back.
+    async fn assign_webauthn_id(
+        &self,
+        _: &UserId,
+        _: uuid::Uuid,
+    ) -> Result<Option<uuid::Uuid>, Self::Error> {
+        Ok(None)
     }
 }
 

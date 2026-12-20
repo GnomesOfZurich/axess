@@ -35,7 +35,7 @@ fn v1_row(s: &ValkeyDeviceStore, d: &Device) -> Vec<u8> {
         .crypto
         .as_ref()
         .unwrap()
-        .encrypt_with_aad(
+        .seal_as_earlier_release(
             &BoundFormat::DEVICE_ROW_V1.aad(&device_row_id_v1(&tenant, &id)),
             &rmp_serde::to_vec_named(d).unwrap(),
         )
@@ -71,7 +71,7 @@ async fn overwrite(s: &ValkeyDeviceStore, d: &Device, bytes: Vec<u8>) {
 }
 
 fn is_current(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"AXR\x82")
+    bytes.starts_with(b"AXR\xc2")
 }
 
 /// Save a Seen device, then swap its stored bytes for `old(store, device)`.

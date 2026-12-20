@@ -1,34 +1,17 @@
-//! DST-friendly local hot-path cache primitives.
+//! In-process TTL and LRU cache driven by an injected clock.
 //!
-//! [`ClockTtlCache`] is a TTL+LRU cache where every time-dependent decision
-//! goes through an injected [`Clock`](axess_clock::Clock) (from
-//! `axess-clock`). It exists so axess can offer hot-path caching without
-//! falling back to the `Instant::now()` + background-task model used by
-//! `moka` and friends, both of which break deterministic-simulation
-//! testing because their TTL eviction is invisible to test-mocked time.
+//! [`ClockTtlCache`] reads time only through a [`Clock`](axess_clock::Clock)
+//! and runs no background task. A test that advances a `MockClock`
+//! therefore sees entries expire at exactly the time it sets, which a
+//! cache with a wall-clock TTL and a housekeeping task (such as `moka`)
+//! cannot offer.
 //!
-//! # Why not use moka directly?
+//! TTL is checked on each read. Capacity is enforced on insert by evicting
+//! the least recently used entry.
 //!
-//! - **DST**: moka's TTL is wall-clock only; advancing a `MockClock` does
-//!   not expire moka entries. Tests covering "entry expires after T" become
-//!   impossible to write deterministically.
-//! - **Background scheduler**: moka spawns its own housekeeping task on a
-//!   real-time interval. In a test runtime that controls time, this still
-//!   advances on real wall-clock, leaking non-determinism.
-//!
-//! `ClockTtlCache` resolves both: TTL is checked on access against
-//! `clock.now()`, capacity-bounded eviction happens at insert time (LRU
-//! oldest-first), and there are no background tasks.
-//!
-//! # Compliance posture
-//!
-//! Caching authentication state (session validity, user identity) is widely
-//! flagged by PSD2/FAPI/SCA-style auditors. Caching *authorization input
-//! data* (the entity graph that Cedar evaluates against) is not. The
-//! decision is recomputed every request against fresh-from-cache entities.
-//! When you reach for this primitive, ask which side of that line you're
-//! on. The same code shape can be used for either, but the tradeoffs
-//! differ. See `axess-core::authz::cache` for the canonical authz use.
+//! axess-core uses it for the entity sets Cedar evaluates (the authz
+//! cache decorators) and for device records (`CachedDeviceStore`). A
+//! cached entity set still gets a fresh Cedar decision on every request.
 //!
 //! # Quick start
 //!
@@ -50,16 +33,10 @@
 //! cache.insert("k", 42);
 //! assert_eq!(cache.get(&"k"), Some(42));
 //!
-//! // Advance past the TTL; entry must be gone on next access.
+//! // Past the TTL, the entry is gone.
 //! clock.advance_secs(61);
 //! assert_eq!(cache.get(&"k"), None);
 //! ```
-//!
-//! # Module layout
-//!
-//! - `stats`: [`CacheStats`] public counter snapshot.
-//! - `cache`: [`ClockTtlCache`] core: LRU + TTL + single-flight loader.
-//! - `lru`: the safe O(1) LRU map the cache stores its entries in (private).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

@@ -15,6 +15,18 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::time::Duration;
 
+/// The session encryption key of every sealing case: 32 distinct bytes, so
+/// `SessionCrypto::new` takes it, built here because the crate's own test
+/// key is compiled only under the `testing` feature, which the bench does
+/// not require.
+fn bench_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for (byte, value) in key.iter_mut().zip(42u8..) {
+        *byte = value;
+    }
+    key
+}
+
 /// HMAC-SHA256 cookie signing + verification roundtrip.
 fn bench_hmac_sign_verify(c: &mut Criterion) {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -97,9 +109,149 @@ fn bench_session_msgpack_serde(c: &mut Criterion) {
     });
 }
 
+/// The decode of a stored session row, in the form the stores read it in
+/// and in the form they read it in before, side by side in one run.
+///
+/// A store decodes the whole row once and checks its version after; only
+/// when that decode fails does it read the version alone, to tell a row
+/// below the version from a damaged one. Before, every load read the
+/// version alone first and then decoded the whole row. Each pair of cases
+/// decodes the same row both ways, so what lies between the two figures of
+/// a pair is the cost of the version read every load used to pay. The pair
+/// is run within one process because two runs of one source on a busy
+/// machine have differed by up to two times, more than the change itself.
+///
+/// The row is MessagePack with field names, as the stores write it: once
+/// with no custom state and once carrying a 2 KiB value, as in
+/// `bench_sqlite_store_sealed`, since the version read skips that value.
+///
+/// Both forms are a model written out here, not a call into the stores:
+/// the codec's decode and its version read are crate-private. The test
+/// `tests/session_layer_bench_model.rs` fails when the codec stops decoding
+/// the full row before it reads the version alone.
+fn bench_stored_row_decode(c: &mut Criterion) {
+    use axess_core::session::data::SESSION_DATA_VERSION;
+
+    /// The version member of a row and nothing else, read as the stores
+    /// read it when the full decode fails; a row with none reads as 1.
+    #[derive(serde::Deserialize)]
+    struct StoredVersion {
+        #[serde(default = "first_version")]
+        version: u8,
+    }
+
+    fn first_version() -> u8 {
+        1
+    }
+
+    let rows = [
+        ("small", SessionData::default()),
+        (
+            "2k",
+            SessionData {
+                custom: serde_json::json!({ "payload": "x".repeat(2048) }),
+                ..SessionData::default()
+            },
+        ),
+    ];
+
+    for (name, data) in rows {
+        let row = rmp_serde::to_vec_named(&data).unwrap();
+
+        c.bench_function(
+            &format!("stored_row_decode_{name}_version_then_full"),
+            |b| {
+                b.iter(|| {
+                    let row = black_box(row.as_slice());
+                    let probe = rmp_serde::from_slice::<StoredVersion>(row).unwrap();
+                    if probe.version >= SESSION_DATA_VERSION {
+                        black_box(rmp_serde::from_slice::<SessionData>(row).unwrap());
+                    }
+                })
+            },
+        );
+
+        c.bench_function(&format!("stored_row_decode_{name}_once"), |b| {
+            b.iter(|| {
+                let data = rmp_serde::from_slice::<SessionData>(black_box(row.as_slice())).unwrap();
+                if data.version >= SESSION_DATA_VERSION {
+                    black_box(data);
+                }
+            })
+        });
+    }
+}
+
+/// The derivation of one record's subkey, keyed per record as the stores
+/// did before and from a kept keyed state as they do now, side by side in
+/// one run.
+///
+/// An encrypting store seals every session row under a subkey derived for
+/// that record: HMAC-SHA256 under the derivation key, over the domain
+/// label, a zero byte, the record's 16-byte salt and its AAD (the session
+/// format's label, a zero byte and the 32 bytes of the session's key). Each
+/// `SessionCrypto` key now keeps that HMAC keyed and clones the state for a
+/// record; before, every record keyed a new HMAC from the 32-byte key, two
+/// more SHA-256 compressions. What lies between the two figures is the cost
+/// of that keying on every save and every load of a sealed row. The pair is
+/// run within one process for the reason given at
+/// `bench_stored_row_decode`.
+///
+/// The output is finished into a buffer zeroed on drop and the HMAC output
+/// is wiped, in both cases, as the library finishes a derived key.
+///
+/// Both forms are a model written out here, not a call into the library:
+/// the derivation, its domain label and the session format's label are
+/// crate-private. The test `tests/session_layer_bench_model.rs` fails when
+/// `derive` here is not the library's derivation statement for statement,
+/// when the library's domain or session label differs from the ones used
+/// here, when its AAD stops being the label, a zero byte and the session's
+/// key, or when its derivation stops starting from a kept keyed state.
+fn bench_subkey_derivation(c: &mut Criterion) {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    use zeroize::{Zeroize, Zeroizing};
+
+    type HmacSha256 = Hmac<Sha256>;
+
+    fn derive(mut mac: HmacSha256, salt: &[u8], aad: &[u8]) -> Zeroizing<[u8; 32]> {
+        mac.update(b"axess.subkey.v1");
+        mac.update(&[0]);
+        mac.update(salt);
+        mac.update(aad);
+        let mut tag = mac.finalize().into_bytes();
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&tag);
+        tag.as_mut_slice().zeroize();
+        key
+    }
+
+    let derivation_key = [42u8; 32];
+    let salt = [7u8; 16];
+    let session_key = SessionKey::of(&SessionId::new(&SystemRng));
+    let mut aad = b"axess.session.v2\0".to_vec();
+    aad.extend_from_slice(session_key.as_bytes());
+
+    c.bench_function("subkey_derive_keyed_per_record", |b| {
+        b.iter(|| {
+            let mac = HmacSha256::new_from_slice(black_box(&derivation_key)).unwrap();
+            black_box(derive(mac, black_box(&salt), black_box(&aad)));
+        })
+    });
+
+    let keyed = HmacSha256::new_from_slice(&derivation_key).unwrap();
+
+    c.bench_function("subkey_derive_from_kept_state", |b| {
+        b.iter(|| {
+            let mac = black_box(&keyed).clone();
+            black_box(derive(mac, black_box(&salt), black_box(&aad)));
+        })
+    });
+}
+
 /// AES-256-GCM encrypt/decrypt roundtrip (encrypted SQLite/Valkey store path).
 fn bench_session_crypto(c: &mut Criterion) {
-    let crypto = SessionCrypto::new(axess_core::testing::test_key(42));
+    let crypto = SessionCrypto::new(bench_key());
     let data = SessionData::default();
     let plaintext = rmp_serde::to_vec_named(&data).unwrap();
 
@@ -194,7 +346,7 @@ fn bench_sqlite_store_sealed(c: &mut Criterion) {
     let (plain, sealed) = rt.block_on(async {
         let plain = SqliteSessionStore::plaintext_insecure(pool().await);
         plain.init_schema().await.unwrap();
-        let crypto = SessionCrypto::new(axess_core::testing::test_key(42));
+        let crypto = SessionCrypto::new(bench_key());
         let sealed = SqliteSessionStore::new(pool().await, crypto);
         sealed.init_schema().await.unwrap();
         (plain, sealed)
@@ -229,6 +381,8 @@ criterion_group!(
     bench_hmac_sign_verify,
     bench_fingerprint,
     bench_session_msgpack_serde,
+    bench_stored_row_decode,
+    bench_subkey_derivation,
     bench_session_crypto,
     bench_memory_store,
     bench_sqlite_store_sealed,

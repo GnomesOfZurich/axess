@@ -38,36 +38,17 @@ struct Entry<V> {
     expires_at: Until,
 }
 
-/// TTL+LRU cache with all time decisions routed through an injected [`Clock`].
+/// TTL and LRU cache that reads time only through an injected [`Clock`].
 ///
-/// # Capacity vs. TTL
+/// An entry expires `ttl` after its insert, checked on read; an expired
+/// entry is removed when read, or by
+/// [`cleanup_expired`](Self::cleanup_expired). Inserting into a full cache
+/// evicts the least recently used entry. No background task runs, so a
+/// test that advances a `MockClock` sees eviction at the time it sets.
 ///
-/// Two independent eviction triggers:
-///
-/// - **TTL**: checked on read. Expired entries are removed lazily when
-///   touched; [`cleanup_expired`](Self::cleanup_expired) sweeps the whole
-///   map for callers who want to reclaim memory eagerly.
-/// - **Capacity**: enforced at insert time by the internal LRU map. Inserting into a
-///   full cache evicts the least-recently-used entry.
-///
-/// # Concurrency
-///
-/// Internal state is wrapped in a [`std::sync::Mutex`] (a poisoned lock is
-/// recovered, not propagated: the cache holds no invariant a panic can break
-/// half-way). Reads briefly
-/// acquire the lock to update LRU recency. The single mutex becomes the
-/// bottleneck only once multiple threads contend on the same hot key;
-/// `benches/cache_bench.rs` quantifies the cost. The cache is not
-/// sharded: the bench's header says what sharding would buy and for whom.
-///
-/// # DST guarantees
-///
-/// Every TTL decision and every `expires_at` calculation goes
-/// through `clock.now()`. Tests using
-/// `MockClock` can advance time in
-/// arbitrary jumps and observe deterministic eviction. There are no
-/// background tasks and no calls into `Instant::now()` /
-/// `SystemTime::now()`.
+/// State sits behind one [`std::sync::Mutex`], which every read takes to
+/// update recency. A poisoned lock is recovered. The cache is not
+/// sharded; `benches/cache_bench.rs` measures contention on one key.
 pub struct ClockTtlCache<K, V>
 where
     K: Hash + Eq + Send + Sync,
@@ -102,19 +83,13 @@ where
         }
     }
 
-    /// Snapshot of the live observability counters (hits, misses, evictions,
-    /// single-flight joins, …). See [`CacheStats`] for field semantics.
-    ///
-    /// Cheap (atomic loads only); safe to call on the hot path or from a
-    /// metrics scrape endpoint.
+    /// Snapshot of the counters (hits, misses, evictions, joins), read with
+    /// atomic loads only. See [`CacheStats`].
     pub fn stats(&self) -> CacheStats {
         self.stats.snapshot()
     }
 
-    /// Reset every counter to zero. Useful for tests and for resetting a
-    /// metrics window after a scrape; production telemetry pipelines
-    /// typically just take rate-of-change of the monotonic counters and
-    /// shouldn't need this.
+    /// Reset every counter to zero.
     pub fn reset_stats(&self) {
         self.stats.reset();
     }
@@ -171,23 +146,13 @@ where
         }
     }
 
-    /// Remove a single entry. Also removes any in-flight load cell for
-    /// the same key, so a concurrent
-    /// [`get_or_try_insert_with`](Self::get_or_try_insert_with) load that
-    /// resolves *after* this call cannot re-cache the now-invalidated
-    /// value. Returns `true` if anything was removed (cache row, in-flight
-    /// cell, or both).
+    /// Remove one entry, and any in-flight load for the same key.
     ///
-    /// # Concurrency
-    ///
-    /// Two separate critical sections: inflight first, then LRU.
-    /// Lock-ordering rule (inflight before LRU) is preserved. A concurrent
-    /// load whose post-resolve runs *between* our inflight removal and
-    /// our LRU removal sees its cell missing from inflight and skips the
-    /// LRU promotion (see `get_or_try_insert_with`'s `Ok` arm). A
-    /// concurrent load whose post-resolve runs *before* our inflight
-    /// removal already inserted into LRU, which our LRU pop then
-    /// removes. Both paths converge on "key is not cached afterward."
+    /// A concurrent
+    /// [`get_or_try_insert_with`](Self::get_or_try_insert_with) load for
+    /// the key does not store its value after this call; the key is not
+    /// cached afterward. Returns `true` if a cached entry, an in-flight
+    /// load or both were removed.
     pub fn invalidate(&self, key: &K) -> bool {
         let inflight_removed = self.inflight.lock_unpoisoned().remove(key).is_some();
         let lru_removed = self.inner.lock_unpoisoned().pop(key).is_some();
@@ -198,17 +163,11 @@ where
         removed
     }
 
-    /// Remove every cache entry whose key matches `predicate`. Also
-    /// removes matching in-flight load cells so concurrent loads
-    /// resolving after this call cannot re-cache invalidated values.
-    /// Returns the number of cache entries removed (LRU entries only;
-    /// in-flight removals are bookkeeping side effects).
+    /// Remove every entry whose key matches `predicate`, and the matching
+    /// in-flight loads, which then do not store their values. Returns the
+    /// number of cached entries removed.
     ///
-    /// O(n) over the cache plus O(m) over the in-flight map. Use for
-    /// "evict everything for principal X" after a role change; small N
-    /// for typical caches; if your cardinality is large enough that
-    /// this is too slow, consider maintaining a secondary index outside
-    /// this primitive.
+    /// O(n) over the cache plus O(m) over the in-flight loads.
     #[tracing::instrument(
         name = "axess_cache.invalidate_by",
         skip(self, predicate),
@@ -269,10 +228,8 @@ where
         count
     }
 
-    /// Drop every entry from the cache. Also drops every in-flight load
-    /// cell, so any load resolving after this call is barred from
-    /// promoting its value to the cache (post-`invalidate_all` cache
-    /// state must be empty).
+    /// Remove every entry and every in-flight load; a load that resolves
+    /// after this call does not store its value.
     #[tracing::instrument(
         name = "axess_cache.invalidate_all",
         skip(self),
@@ -292,12 +249,10 @@ where
         tracing::Span::current().record("removed", count);
     }
 
-    /// Walk the cache and remove every expired entry. Returns the number
-    /// of entries reclaimed.
+    /// Remove every expired entry and return how many were removed.
     ///
-    /// Optional: the cache evicts expired entries lazily on access via
-    /// [`get`](Self::get). Call this if you want to reclaim memory ahead
-    /// of next access (e.g. from a periodic Clock-aware scheduled task).
+    /// Optional: [`get`](Self::get) removes an expired entry when it reads
+    /// it. Call this to free memory before then.
     #[tracing::instrument(
         name = "axess_cache.cleanup_expired",
         skip(self),
@@ -334,37 +289,24 @@ where
     ///
     /// # Errors
     ///
-    /// On `fetcher` error the in-flight cell is removed once no joiner is
-    /// waiting on it, so subsequent callers retry rather than re-await a
-    /// known-failing future. A joiner that arrived while the failing fetch
-    /// was in flight runs its own fetcher and its result is cached as usual;
-    /// the failing caller alone receives the error.
+    /// Returns the error `fetcher` returned; only the caller whose fetcher
+    /// failed receives it. A caller that joined the failing load runs its
+    /// own fetcher; a caller arriving while that fetch runs joins it, and
+    /// one arriving after it starts a new load.
     ///
-    /// # Panic safety
+    /// # Panics
     ///
-    /// If `fetcher` panics, the in-flight cell is removed via an RAII
-    /// guard whose `Drop` runs during panic-unwind. Subsequent callers
-    /// for the same key get a fresh fetcher invocation rather than
-    /// joining a permanently-uninitialised cell.
+    /// A panic in `fetcher` propagates to the caller. The in-flight load is
+    /// removed while unwinding, so the next caller starts a new one.
     ///
-    /// # Interaction with concurrent `invalidate`
+    /// # Invalidation and fetchers
     ///
-    /// Invalidate wins against concurrent loads. If `invalidate` /
-    /// `invalidate_by` / `invalidate_all` runs while a load is in flight
-    /// for `key`, the loaded value is **not** promoted to the cache. The
-    /// caller that triggered the in-flight load (and joiners) still
-    /// receive the loaded value (the load started before the
-    /// invalidate), but the cache stays in its post-invalidate state and
-    /// the next lookup runs a fresh load. Aborting an in-flight load to
-    /// make joiners retry is not possible with [`tokio::sync::OnceCell`]
-    /// semantics.
+    /// An `invalidate`, `invalidate_by` or `invalidate_all` that runs
+    /// while a load for `key` is in flight wins: the caller and its
+    /// joiners still receive the loaded value, but it is not cached.
     ///
-    /// # Fetcher determinism
-    ///
-    /// Concurrent callers may each pass a different `fetcher` closure,
-    /// but only the first one to reach the cell is invoked; the rest are
-    /// dropped. Callers should pass fetchers that are pure functions of
-    /// the key, otherwise only the winning caller's side effects fire.
+    /// Of concurrent callers, only the first one's `fetcher` runs; the
+    /// others are dropped. Pass a fetcher that depends only on the key.
     #[tracing::instrument(
         name = "axess_cache.get_or_try_insert_with",
         skip(self, key, fetcher),
@@ -476,11 +418,7 @@ where
         self.inner.lock_unpoisoned().cap()
     }
 
-    /// Number of in-flight loads currently waiting to resolve.
-    ///
-    /// Useful for ops monitoring ("is this pod stuck on slow fetchers?")
-    /// and for tests that verify `get_or_try_insert_with` cleans up its
-    /// in-flight cells correctly even on panic-unwind.
+    /// Number of in-flight loads not yet resolved.
     pub fn pending_loads_count(&self) -> usize {
         self.inflight.lock_unpoisoned().len()
     }

@@ -5,7 +5,7 @@
 //! workloads, custom token validators) without taking the full OAuth
 //! ceremony surface.
 
-use crate::egress::{EgressPolicy, ScreenedClient};
+use crate::egress::{EgressClient, EgressPolicy};
 use crate::oidc::error::OidcError;
 use jsonwebtoken::jwk::JwkSet;
 use std::sync::{Arc, Mutex, RwLock};
@@ -45,7 +45,7 @@ pub const MAX_JWKS_BYTES: usize = 1024 * 1024;
 
 /// Refreshable JWKS cache backed by an HTTP `jwks_uri`.
 ///
-/// Owns a cloned [`openidconnect::reqwest::Client`] so [`refresh`](Self::refresh) is callable
+/// Owns a cloned [`reqwest::Client`] so [`refresh`](Self::refresh) is callable
 /// without the original caller threading the client through every site.
 ///
 /// # Single-flight + min-interval coalescing
@@ -89,7 +89,7 @@ pub const MAX_JWKS_BYTES: usize = 1024 * 1024;
 /// until real time catches up.
 pub struct JwksCache {
     jwks_uri: String,
-    http_client: openidconnect::reqwest::Client,
+    http_client: reqwest::Client,
     jwks: Arc<RwLock<JwkSet>>,
     refresh_lock: Arc<AsyncMutex<()>>,
     clock: Arc<dyn Clock>,
@@ -135,7 +135,7 @@ impl JwksCache {
     /// body that is not a key set.
     pub async fn fetch(
         jwks_uri: impl Into<String>,
-        client: &ScreenedClient,
+        client: &EgressClient,
     ) -> Result<Self, OidcError> {
         let jwks_uri = jwks_uri.into();
         check_jwks_uri(client.policy(), &jwks_uri)?;
@@ -154,7 +154,7 @@ impl JwksCache {
     /// policy refuses.
     pub fn from_parts(
         jwks_uri: impl Into<String>,
-        client: &ScreenedClient,
+        client: &EgressClient,
         jwks: JwkSet,
     ) -> Result<Self, OidcError> {
         let jwks_uri = jwks_uri.into();
@@ -164,19 +164,12 @@ impl JwksCache {
 
     /// The fetch itself, for a `jwks_uri` the caller has checked against the
     /// policy of the client it passes.
-    async fn fetch_raw(
-        jwks_uri: String,
-        http_client: &openidconnect::reqwest::Client,
-    ) -> Result<Self, OidcError> {
+    async fn fetch_raw(jwks_uri: String, http_client: &reqwest::Client) -> Result<Self, OidcError> {
         let jwks = fetch_key_set(http_client, &jwks_uri).await?;
         Ok(Self::from_parts_raw(jwks_uri, http_client, jwks))
     }
 
-    fn from_parts_raw(
-        jwks_uri: String,
-        http_client: &openidconnect::reqwest::Client,
-        jwks: JwkSet,
-    ) -> Self {
+    fn from_parts_raw(jwks_uri: String, http_client: &reqwest::Client, jwks: JwkSet) -> Self {
         Self {
             jwks_uri,
             http_client: http_client.clone(),
@@ -350,7 +343,7 @@ impl JwksCache {
 
 /// `jwks_uri` under the transport rule (HTTPS, or HTTP to loopback) and
 /// then under `policy`, refused by name.
-fn check_jwks_uri(policy: EgressPolicy, jwks_uri: &str) -> Result<(), OidcError> {
+fn check_jwks_uri(policy: &EgressPolicy, jwks_uri: &str) -> Result<(), OidcError> {
     crate::oidc::discovery::require_https_or_loopback(jwks_uri)?;
     policy
         .check_url(jwks_uri, "jwks_uri")
@@ -365,13 +358,10 @@ fn check_jwks_uri(policy: EgressPolicy, jwks_uri: &str) -> Result<(), OidcError>
 /// Refuses a non-HTTPS `jwks_uri` (loopback excepted), a redirected answer,
 /// a body over [`MAX_JWKS_BYTES`] and any non-2xx response, so an error page
 /// that happens to parse as a key set can never replace trusted keys.
-async fn fetch_key_set(
-    http_client: &openidconnect::reqwest::Client,
-    jwks_uri: &str,
-) -> Result<JwkSet, OidcError> {
+async fn fetch_key_set(http_client: &reqwest::Client, jwks_uri: &str) -> Result<JwkSet, OidcError> {
     crate::oidc::discovery::require_https_or_loopback(jwks_uri)?;
-    let requested = openidconnect::reqwest::Url::parse(jwks_uri)
-        .map_err(|e| OidcError::JwksFetch(format!("{e}")))?;
+    let requested =
+        reqwest::Url::parse(jwks_uri).map_err(|e| OidcError::JwksFetch(format!("{e}")))?;
     let mut response = http_client
         .get(requested.clone())
         .send()

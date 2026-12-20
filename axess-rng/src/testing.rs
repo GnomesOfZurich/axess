@@ -1,16 +1,12 @@
-//! Deterministic [`MockRng`] for DST.
-//!
-//! Gated on the `testing` feature so production builds don't compile the
-//! seeded-PRNG surface. Downstream crates that need the mock in their
-//! integration tests enable it via:
+//! Seeded generators for tests (`testing` feature):
 //!
 //! ```toml
 //! [dev-dependencies]
-//! axess-rng = { version = "0.20", features = ["testing"] }
+//! axess-rng = { version = "0.21", features = ["testing"] }
 //! ```
 //!
-//! Workspace crates that re-export the trait surface forward the feature
-//! through their own `testing` feature (see `axess-core/Cargo.toml`).
+//! A release build with this feature fails to compile unless
+//! `allow-testing-in-release` is also on.
 
 use crate::SecureRng;
 use std::sync::{
@@ -18,13 +14,10 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-/// Deterministic RNG for testing (NOT cryptographically secure).
+/// Seeded [`SecureRng`] for tests; not cryptographically secure.
 ///
-/// State (`seed`) lives behind a `Mutex` because [`SecureRng::fill_bytes`]
-/// takes `&self`. Single-threaded test usage never contends. Use
-/// [`MockRng::new`] to mint two independent generators with the same
-/// seed. `Clone` is deliberately not implemented because cloning
-/// mid-sequence and diverging from the parent is rarely what tests want.
+/// Two generators from [`MockRng::new`] with the same seed yield the same
+/// bytes. It does not implement `Clone`.
 #[derive(Debug)]
 pub struct MockRng {
     seed: Mutex<u64>,
@@ -74,22 +67,9 @@ use crate::numeric::{NumericRng, Xoshiro256pp};
 #[cfg(feature = "numeric")]
 use std::collections::VecDeque;
 
-/// Deterministic [`NumericRng`] for DST tests.
-///
-/// Two construction styles:
-///
-/// - [`MockNumericRng::from_seed`]: wraps a seeded [`Xoshiro256pp`].
-///   Reproducible sequence, same as production but under caller-controlled
-///   seed.
-/// - [`MockNumericRng::from_sequence`]: replays a pre-programmed `u64`
-///   sequence. Lets DST tests inject exact draws and observe MC pricers
-///   with controlled uniforms and normals. Panics if the sequence is
-///   exhausted; a test that consumes more draws than expected should
-///   fail loudly, not silently start emitting zeros.
-///
-/// No interior mutability: [`NumericRng::next_u64`] takes `&mut self`, so
-/// the mock has exclusive access and needs no `Mutex`. Callers wanting
-/// shared ownership across threads wrap this in `Arc<Mutex<_>>` themselves.
+/// [`NumericRng`] for tests: a seeded [`Xoshiro256pp`]
+/// ([`from_seed`](MockNumericRng::from_seed)) or a fixed list of draws
+/// ([`from_sequence`](MockNumericRng::from_sequence)).
 #[cfg(feature = "numeric")]
 #[derive(Debug)]
 pub enum MockNumericRng {
@@ -103,8 +83,7 @@ pub enum MockNumericRng {
 impl MockNumericRng {
     /// Construct a deterministic `NumericRng` from a `u64` seed.
     ///
-    /// Yields the same sequence as production [`Xoshiro256pp::new`] under
-    /// the caller's control.
+    /// Yields the same sequence as [`Xoshiro256pp::new`] with that seed.
     pub fn from_seed(seed: u64) -> Self {
         MockNumericRng::Seeded(Xoshiro256pp::new(seed))
     }
@@ -112,9 +91,9 @@ impl MockNumericRng {
     /// Construct a `NumericRng` that replays a pre-programmed sequence of
     /// `u64` draws.
     ///
-    /// Once the sequence is exhausted, [`NumericRng::next_u64`] panics.
-    /// This is deliberate: a test that over-consumes should surface the
-    /// mistake immediately, not silently emit zeros.
+    /// # Panics
+    ///
+    /// [`NumericRng::next_u64`] panics once the sequence is exhausted.
     pub fn from_sequence(values: impl IntoIterator<Item = u64>) -> Self {
         MockNumericRng::Sequence(values.into_iter().collect())
     }

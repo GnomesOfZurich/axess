@@ -140,13 +140,38 @@ impl MetricSinks {
     }
 
     /// The authorization-cache sink, for
-    /// [`EntityCache::flush_metrics`](crate::authz::cache::EntityCache::flush_metrics).
+    #[cfg_attr(
+        feature = "authz",
+        doc = "[`EntityCache::flush_metrics`](crate::authz::cache::EntityCache::flush_metrics)."
+    )]
+    #[cfg_attr(not(feature = "authz"), doc = "`EntityCache::flush_metrics`.")]
     pub fn authz_cache(&self) -> &dyn AuthzCacheMetrics {
         self.authz_cache.as_ref()
     }
 
     /// The rotation-window sink, for
-    /// [`SessionCrypto::with_metrics`](crate::session::SessionCrypto::with_metrics).
+    #[cfg_attr(
+        any(
+            feature = "sqlite",
+            feature = "sqlite-unbundled",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "valkey",
+            feature = "delegated-stored-encrypted"
+        ),
+        doc = "[`SessionCrypto::with_metrics`](crate::session::SessionCrypto::with_metrics)."
+    )]
+    #[cfg_attr(
+        not(any(
+            feature = "sqlite",
+            feature = "sqlite-unbundled",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "valkey",
+            feature = "delegated-stored-encrypted"
+        )),
+        doc = "`SessionCrypto::with_metrics`."
+    )]
     pub fn rotation(&self) -> Arc<dyn RotationMetrics> {
         self.rotation.clone()
     }

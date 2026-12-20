@@ -1,12 +1,11 @@
-//! Email OTP factor configuration: server-issued one-time codes
-//! delivered out-of-band by email.
+//! Email OTP factor configuration (`email_otp` feature): server-issued
+//! one-time codes delivered out-of-band by email, and [`EmailOtpConfig`],
+//! the typed state of the challenge.
 //!
-//! Unlike TOTP and HOTP, there is no shared-secret HMAC: the server
-//! generates a numeric code at challenge time, hashes it for storage,
-//! sends the plaintext via email, and matches it against the stored
-//! hash on submission. The verifier itself ships in axess-core's
-//! `service/login.rs` today; this module owns just the typed config
-//! the orchestrator persists with the pending challenge.
+//! There is no shared secret: the server generates a numeric code at
+//! challenge time, stores its hash, emails the code, and matches the
+//! submitted code against the hash. axess-core's login service issues and
+//! verifies it; this module holds the state stored with the challenge.
 
 use crate::secret::ZeroizedString;
 use axess_clock::Until;

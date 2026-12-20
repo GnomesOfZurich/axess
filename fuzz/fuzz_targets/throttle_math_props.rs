@@ -15,6 +15,7 @@
 
 use axess_core::authn::ids::{TenantId, UserId};
 use axess_core::authn::{Throttle, ThrottleKey, ThrottleState};
+use axess_core::client_address::Ipv6Grouping;
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use std::net::{IpAddr, Ipv6Addr};
@@ -74,7 +75,7 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
     let q: u64 = u.arbitrary()?;
     let mk = |pre: u64, iid: u64| IpAddr::V6(Ipv6Addr::from(((pre as u128) << 64) | iid as u128));
     let (tid, uid) = (TenantId::SYSTEM, UserId::SYSTEM);
-    let subject = |address: IpAddr| t.subject(&tid, &uid, Some(address));
+    let subject = |address: IpAddr| t.subject(&tid, &uid, Some(address), Ipv6Grouping::default());
     if !carries_ipv4_clients(p) {
         assert_eq!(
             subject(mk(p, i1)),

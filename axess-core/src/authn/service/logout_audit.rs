@@ -2,7 +2,6 @@
 
 use super::{AuthnService, RequestAuthnService};
 use crate::authn::Actor;
-use crate::authn::event::AuditContext;
 use crate::authn::store::{FactorStore, IdentityStore};
 use crate::federation::backchannel_logout::{IdpSessionEnded, LogoutAudit};
 use std::future::Future;
@@ -10,7 +9,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 /// Writes one `SessionInvalidated` row per session an IdP logout ended, with
-/// no actor (the system acted) and an audit context that has no client.
+/// no actor (the system acted), through a handle that attributes no client
+/// (`AuthnService::without_client()`).
 struct ServiceLogoutAudit<I, F>
 where
     I: IdentityStore,
@@ -30,7 +30,7 @@ where
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             self.service
-                .audit_invalidation(&ended.user_id, Some(&ended.session_id), Actor::System)
+                .audit_invalidation(&ended.user_id, Some(&ended.session_key), Actor::System)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -48,11 +48,12 @@ where
     /// logout ends, written to this service's identity store.
     ///
     /// The request that carries the logout token comes from the IdP, not
-    /// from the user, so the rows have no client address or user agent and no
-    /// acting administrator.
+    /// from the user, so the rows are written through
+    /// [`without_client`](Self::without_client): no client address or user
+    /// agent, `ip_source` `unknown`, and no acting administrator.
     pub fn backchannel_logout_audit(&self) -> Arc<dyn LogoutAudit> {
         Arc::new(ServiceLogoutAudit {
-            service: self.with_audit_context(AuditContext::default()),
+            service: self.without_client(),
         })
     }
 }

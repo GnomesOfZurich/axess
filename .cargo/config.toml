@@ -1,14 +1,29 @@
 # The resolver takes no crate version published less than seven days ago
 # (cargo 1.100 and later read this key). A version that new is taken only to
-# fix an advisory: run the cargo command that changes the lockfile with
+# fix an advisory, or when its series is yanked from the held release on: run
+# the cargo command that changes the lockfile with
 # CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow, and end the message of the
 # commit that changes the lockfile with one trailer per crate so taken:
 #
 #   Cooldown-Exempt: <advisory id> <crate>
+#   Cooldown-Exempt: yanked <crate>
 #
 # where the id is a RUSTSEC-, GHSA- or CVE- id. A message that only mentions
-# an advisory admits nothing. scripts/check-lock-age.sh reads every tracked
-# Cargo.lock and refuses an entry younger than this age that no such trailer
-# admits; it reads the age from this file.
+# an advisory admits nothing. The second form is an exemption the gate
+# verifies, not a waiver: it admits the entry only while the crates.io index
+# shows yanked every release of its semver-compatible series from the one
+# the lockfile held at the last release tag up to the entry (the whole
+# series below it when none was held), so the lockfile could neither keep
+# its release nor move forward to an aged one. A release below the held one
+# is not read: the rule never asks a lockfile to move back.
+# scripts/check-lock-age.sh reads every tracked Cargo.lock and
+# refuses an entry younger than this age that no such trailer admits; it
+# reads the age from this file.
+#
+# The release workflow's publish sets the same variable on each crate's own
+# `cargo package` and `cargo publish`, and on nothing else: a crate packaged
+# alone reads the workspace crates it depends on from crates.io, where that
+# run published them minutes before. Those commands run with --locked and
+# change no lockfile of the repository.
 [registry]
 global-min-publish-age = "7 days"

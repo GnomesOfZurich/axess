@@ -8,6 +8,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{EmailOtpConfig, FactorConfig, FactorCredential, FactorKind},
     service::{AuthnService, PrepareOutcome, RequestAuthnService},
@@ -45,7 +46,7 @@ fn world(cfg: EmailOtpConfig) -> (Svc, MockFactorStore, MockClock) {
         .with_clock(clock.clone())
         .with_kdf_executor(Arc::new(KdfExecutor::inline()))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (svc, factors, clock)
 }
 
@@ -255,7 +256,7 @@ fn any_of_world() -> Svc {
         .with_rng(MockRng::new(7))
         .with_kdf_executor(Arc::new(KdfExecutor::inline()))
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 #[tokio::test]
@@ -314,7 +315,7 @@ fn totp_or_email_world() -> Svc {
         .with_rng(MockRng::new(7))
         .with_kdf_executor(Arc::new(KdfExecutor::inline()))
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 #[tokio::test]

@@ -1,56 +1,34 @@
-//! Shared key/value-with-TTL store abstraction.
+//! A key/value store with a time to live per entry.
 //!
-//! Provides a single `Store<K, V>` trait so `SessionStore` (and any
-//! adopter-defined kv-shaped store) can share one set of backends
-//! instead of each shipping its own copy of the SQL/Valkey glue.
-//! Per-backend serialization is owned by the concrete backend wrapper
-//! (`SessionCodec`, `BindingsCodec`); there is no cross-backend
-//! `Codec<V>` trait: the dialect-specific SQL bodies were too thin to
-//! justify a `sqlx::Database` + `Codec<V>` bound surface (see
-//! `session/storage/sql_helpers.rs` for the close-out rationale).
+//! [`Store<K, V>`](Store) is the get, put, delete and prune surface that the
+//! session stores and `MemoryStore` implement. Serialisation belongs to
+//! each backend, not to this trait.
 //!
-//! Stores with non-kv semantics, `IdentityStore`, `FactorStore`,
-//! `DeviceStore`, `SessionRegistry`, stay distinct because their
-//! domain primitives (secondary indexes, set membership, pub/sub on
-//! revocation) don't fit a flat key/value put.
+//! Stores that need more than a flat key/value put (`IdentityStore`,
+//! `FactorStore`, `DeviceStore`, `SessionRegistry`) have their own traits:
+//! they keep secondary indexes, set membership or revocation notices.
 
 use std::future::Future;
 use std::time::Duration;
 
-/// In-memory [`Store`] backend: `RwLock<HashMap>` + monotonic `Instant`
-/// deadlines for TTL. Codec-free (values stored by `Clone` rather
-/// than serialised) so adopters reaching for `MemoryStore` for tests
-/// don't pay an encode/decode round-trip per operation. Per-store
-/// wrappers like `MemoryRefreshTokenStore` are thin newtypes around
-/// this backend.
-///
-/// Gated behind `cfg(any(test, feature = "memory"))` so production
-/// builds without the `memory` feature cannot ship an in-memory store
-/// by accident.
 #[cfg(any(test, feature = "memory"))]
 pub mod memory;
 #[cfg(any(test, feature = "memory"))]
 pub use memory::MemoryStore;
 
-/// Generic key/value-with-TTL store. Implemented by per-backend
-/// wrappers (`MemoryStore`, `SqlStore`, `ValkeyStore`) so each
-/// per-store newtype (e.g. `SqliteSessionStore`) reduces to a thin
-/// delegating shim.
+/// A key/value store with a time to live per entry.
 ///
-/// The trait carries no `cycle` / index-query primitives; those are
-/// per-store specifics that live on the domain trait
-/// (`SessionStore::cycle`, `RefreshTokenStore::revoke_family`, …)
-/// which wraps the underlying `Store` and dispatches to backend-specific
-/// helpers for the non-kv operations.
+/// `MemoryStore` and the SQLite, PostgreSQL, MySQL and Valkey session
+/// stores implement it. Operations beyond get, put, delete and prune
+/// (`SessionStore::cycle`, `RefreshTokenStore::revoke_family`) live on the
+/// domain traits.
 pub trait Store<K, V>: Send + Sync + Clone + 'static
 where
     K: Send + Sync + ?Sized,
     V: Send + Sync,
 {
-    /// Backend-specific error. Use the shared [`StoreError`] enum for
-    /// new backends; legacy wrappers may continue to surface
-    /// `SqlStoreError` / `ValkeyStoreError` / `PostgresStoreError`
-    /// until each is consolidated.
+    /// The backend's error: [`StoreError`], or the backend's own type
+    /// (`SqlStoreError`, `ValkeyStoreError`, `Infallible` for memory).
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Fetch the value for `key`. `Ok(None)` when the key is absent
@@ -75,13 +53,11 @@ where
     fn prune_expired(&self) -> impl Future<Output = Result<u64, Self::Error>> + Send;
 }
 
-/// Generic store error. Adopters and per-backend `SqlStore` /
-/// `ValkeyStore` impls use this in place of the legacy per-store
-/// errors (`SqlStoreError`, `ValkeyStoreError`, …) once they have
-/// been migrated.
+/// A store error that wraps the backend's native error `B`
+/// (`sqlx::Error`, `fred::error::Error`).
 ///
-/// The type parameter `B` is the backend's native error type
-/// (`sqlx::Error`, `fred::error::Error`, `Infallible` for memory).
+/// For an adopter's own [`Store`]; the shipped stores use their own error
+/// types.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError<B>
 where

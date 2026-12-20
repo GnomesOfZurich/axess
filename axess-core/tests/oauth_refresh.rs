@@ -5,6 +5,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::AuthFailureReason;
 use axess_core::{
     authn::service::AuthnService,
@@ -34,7 +35,7 @@ async fn oauth_refresh_roundtrip() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let claims = authn
         .oauth_global()
@@ -72,7 +73,7 @@ async fn oauth_refresh_empty_token_rejected() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let result = authn
         .oauth_global()
@@ -106,7 +107,7 @@ async fn oauth_refresh_unknown_provider_rejected() {
     let authn = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let result = authn
         .oauth_global()
@@ -143,7 +144,7 @@ async fn oauth_userinfo_empty_token_rejected() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let result = authn
         .oauth_global()
@@ -165,7 +166,7 @@ async fn oauth_userinfo_unknown_provider_rejected() {
     let authn = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let result = authn
         .oauth_global()
@@ -196,7 +197,7 @@ async fn oauth_refresh_refuses_a_response_for_another_subject() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let err = authn
         .oauth_global()

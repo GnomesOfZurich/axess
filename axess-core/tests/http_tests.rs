@@ -1,4 +1,4 @@
-//! HTTP-level tests for SessionLayer, macros, and cookie round-trips.
+//! HTTP-level tests for Sessions, macros, and cookie round-trips.
 //!
 //! Uses `tower::ServiceExt::oneshot` to test the full Axum middleware stack
 //! without binding a TCP port.
@@ -12,8 +12,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::session::{
-    binding::UserAgentBinding, extractor::AuthSession, layer::SessionLayer,
-    store::MemorySessionStore,
+    binding::UserAgentBinding, extractor::AuthSession, layer::Sessions, store::MemorySessionStore,
 };
 use axess_core::testing::AuthSessionTestExt;
 use axum::{
@@ -30,20 +29,22 @@ fn test_router() -> Router {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let signing_key = axess_core::testing::test_key(42);
-    let session_layer = SessionLayer::without_registry_insecure(
+    let session_layer = Sessions::without_registry_insecure(
         store,
-        signing_key,
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_ttl(Duration::from_secs(3600))
     .with_secure(false);
 
-    Router::new()
-        .route("/set", get(set_handler))
-        .route("/get", get(get_handler))
-        .route("/authed", get(authed_handler))
-        .layer(session_layer)
+    axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/set", get(set_handler))
+            .route("/get", get(get_handler))
+            .route("/authed", get(authed_handler)),
+        session_layer,
+    )
 }
 
 async fn set_handler(session: AuthSession) -> impl IntoResponse {
@@ -69,7 +70,7 @@ async fn authed_handler(session: AuthSession) -> impl IntoResponse {
     }
 }
 
-// ── SessionLayer basic tests ─────────────────────────────────────────────────
+// ── Sessions basic tests ─────────────────────────────────────────────────
 
 #[tokio::test]
 async fn session_layer_sets_cookie_on_first_request() {
@@ -142,25 +143,27 @@ async fn unmodified_session_does_not_set_cookie() {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let signing_key = axess_core::testing::test_key(42);
-    let session_layer = SessionLayer::without_registry_insecure(
+    let session_layer = Sessions::without_registry_insecure(
         store,
-        signing_key,
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_secure(false);
 
-    let app = Router::new()
-        // Reading the id keeps the session, so a cookieless first request
-        // stores it and sets a cookie.
-        .route(
-            "/noop",
-            get(|session: AuthSession| async move {
-                session.session_key().await;
-                "noop"
-            }),
-        )
-        .layer(session_layer);
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            // Reading the id keeps the session, so a cookieless first request
+            // stores it and sets a cookie.
+            .route(
+                "/noop",
+                get(|session: AuthSession| async move {
+                    session.session_key().await;
+                    "noop"
+                }),
+            ),
+        session_layer,
+    );
 
     // First request; creates session, sets cookie.
     let resp1 = app
@@ -275,10 +278,10 @@ async fn oversized_custom_data_is_cleared_on_save() {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let signing_key = axess_core::testing::test_key(13);
-    let session_layer = SessionLayer::without_registry_insecure(
+    let session_layer = Sessions::without_registry_insecure(
         store,
-        signing_key,
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_ttl(Duration::from_secs(3600))
@@ -303,10 +306,12 @@ async fn oversized_custom_data_is_cleared_on_save() {
         }
     }
 
-    let app = Router::new()
-        .route("/fat-set", get(fat_set))
-        .route("/read", get(read_payload))
-        .layer(session_layer);
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/fat-set", get(fat_set))
+            .route("/read", get(read_payload)),
+        session_layer,
+    );
 
     let resp1 = app
         .clone()
@@ -357,10 +362,10 @@ async fn max_custom_bytes_zero_disables_clamp() {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let signing_key = axess_core::testing::test_key(13);
-    let session_layer = SessionLayer::without_registry_insecure(
+    let session_layer = Sessions::without_registry_insecure(
         store,
-        signing_key,
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_ttl(Duration::from_secs(3600))
@@ -382,10 +387,12 @@ async fn max_custom_bytes_zero_disables_clamp() {
         }
     }
 
-    let app = Router::new()
-        .route("/fat-set", get(fat_set))
-        .route("/read", get(read_payload))
-        .layer(session_layer);
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/fat-set", get(fat_set))
+            .route("/read", get(read_payload)),
+        session_layer,
+    );
 
     let resp1 = app
         .clone()
@@ -429,20 +436,22 @@ fn binding_router() -> Router {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let signing_key = axess_core::testing::test_key(42);
-    let session_layer = SessionLayer::without_registry_insecure(
+    let session_layer = Sessions::without_registry_insecure(
         store,
-        signing_key,
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_ttl(Duration::from_secs(3600))
     .with_secure(false)
     .with_binding(UserAgentBinding);
 
-    Router::new()
-        .route("/login", post(login_handler))
-        .route("/check", get(check_handler))
-        .layer(session_layer)
+    axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/login", post(login_handler))
+            .route("/check", get(check_handler)),
+        session_layer,
+    )
 }
 
 async fn login_handler(session: AuthSession) -> impl IntoResponse {
@@ -543,17 +552,17 @@ async fn binding_not_set_for_unauthenticated_sessions() {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let signing_key = axess_core::testing::test_key(42);
-    let session_layer = SessionLayer::without_registry_insecure(
+    let session_layer = Sessions::without_registry_insecure(
         store.clone(),
-        signing_key,
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_secure(false)
     .with_binding(UserAgentBinding);
 
-    let app = Router::new()
-        .route(
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new().route(
             "/noop",
             get(|session: AuthSession| async move {
                 // Just read the data to verify fingerprint is None for guests.
@@ -564,8 +573,9 @@ async fn binding_not_set_for_unauthenticated_sessions() {
                     "no_binding"
                 }
             }),
-        )
-        .layer(session_layer);
+        ),
+        session_layer,
+    );
 
     let resp = app
         .oneshot(
@@ -632,20 +642,22 @@ async fn binding_turned_on_later_binds_an_existing_authenticated_session() {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let signing_key = axess_core::testing::test_key(42);
-    let unbound = Router::new().route("/login", post(login_handler)).layer(
-        SessionLayer::without_registry_insecure(
+    let unbound = axess_core::testing::fixtures::serve_session_only(
+        Router::new().route("/login", post(login_handler)),
+        Sessions::without_registry_insecure(
             store.clone(),
-            signing_key,
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_secure(false),
     );
-    let bound = Router::new().route("/check", get(check_handler)).layer(
-        SessionLayer::without_registry_insecure(
+    let bound = axess_core::testing::fixtures::serve_session_only(
+        Router::new().route("/check", get(check_handler)),
+        Sessions::without_registry_insecure(
             store,
-            signing_key,
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_secure(false)
@@ -682,18 +694,16 @@ async fn binding_turned_on_later_binds_an_existing_authenticated_session() {
     );
 }
 
-// The require_authn!() and require_partial_authn!() macros live in
-// axess-macros and are re-exported through the `axess` facade crate, so they
-// cannot be tested from axess-core. Their tests are in
-// axess/tests/macro_tests.rs.
+// The authentication gates, `AuthGate::authenticated` and
+// `AuthGate::partial`, are tested through the `axess` facade's paths, the
+// ones adopters use, in axess/tests/macro_tests.rs.
 
-// ── SessionLayer + DeviceResolver wiring ─────────────────────────────
+// ── Sessions + DeviceResolver wiring ─────────────────────────────
 
 #[cfg(feature = "device")]
 mod device_resolver_wiring {
     use super::*;
-    use axess_core::device::{BoundDevice, DeviceId, DeviceResolver};
-    use axum::http::request::Parts;
+    use axess_core::device::{BoundDevice, DeviceId, DeviceResolver, ResolveContext};
 
     /// Test resolver that hands out a fixed [`DeviceId`] regardless of input.
     /// Mirrors a production resolver's contract closely enough to exercise
@@ -703,8 +713,11 @@ mod device_resolver_wiring {
 
     impl DeviceResolver for StaticResolver {
         type Error = std::convert::Infallible;
-        async fn resolve(&self, parts: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
-            tracing::trace!(uri = %parts.uri, "StaticResolver: returning fixed device id");
+        async fn resolve(
+            &self,
+            cx: &ResolveContext<'_>,
+        ) -> Result<Option<BoundDevice>, Self::Error> {
+            tracing::trace!(method = %cx.method(), "StaticResolver: returning fixed device id");
             Ok(Some(self.0.into()))
         }
     }
@@ -716,8 +729,11 @@ mod device_resolver_wiring {
 
     impl DeviceResolver for NoneResolver {
         type Error = std::convert::Infallible;
-        async fn resolve(&self, parts: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
-            tracing::trace!(uri = %parts.uri, "NoneResolver: returning None");
+        async fn resolve(
+            &self,
+            cx: &ResolveContext<'_>,
+        ) -> Result<Option<BoundDevice>, Self::Error> {
+            tracing::trace!(method = %cx.method(), "NoneResolver: returning None");
             Ok(None)
         }
     }
@@ -735,18 +751,19 @@ mod device_resolver_wiring {
         let clock = common::test_clock();
         let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
         let signing_key = axess_core::testing::test_key(42);
-        let session_layer = SessionLayer::without_registry_insecure(
+        let session_layer = Sessions::without_registry_insecure(
             store,
-            signing_key,
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_secure(false)
         .with_device_resolver(resolver);
 
-        Router::new()
-            .route("/reflect", get(reflect_device_handler))
-            .layer(session_layer)
+        axess_core::testing::fixtures::serve_session_only(
+            Router::new().route("/reflect", get(reflect_device_handler)),
+            session_layer,
+        )
     }
 
     #[tokio::test]
@@ -789,20 +806,21 @@ mod device_resolver_wiring {
     #[tokio::test]
     async fn no_resolver_configured_leaves_device_id_unset() {
         let clock = common::test_clock();
-        // SessionLayer without `with_device_resolver`; the device-id
+        // Sessions without `with_device_resolver`; the device-id
         // column stays None even when the `device` feature is on.
         let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
         let signing_key = axess_core::testing::test_key(42);
-        let session_layer = SessionLayer::without_registry_insecure(
+        let session_layer = Sessions::without_registry_insecure(
             store,
-            signing_key,
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::session::SigningKey::try_from(signing_key).unwrap(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_secure(false);
-        let app = Router::new()
-            .route("/reflect", get(reflect_device_handler))
-            .layer(session_layer);
+        let app = axess_core::testing::fixtures::serve_session_only(
+            Router::new().route("/reflect", get(reflect_device_handler)),
+            session_layer,
+        );
 
         let resp = app
             .oneshot(Request::get("/reflect").body(Body::empty()).unwrap())
@@ -827,7 +845,10 @@ mod device_resolver_wiring {
 
     impl DeviceResolver for FailingLaterResolver {
         type Error = StoreDown;
-        async fn resolve(&self, _: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
+        async fn resolve(
+            &self,
+            _: &ResolveContext<'_>,
+        ) -> Result<Option<BoundDevice>, Self::Error> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call == 0 {
                 Ok(Some(self.id.into()))
@@ -864,10 +885,10 @@ mod device_resolver_wiring {
         let clock = common::test_clock();
         let id = axess_core::authn::ids::testing::device("dev-kept-on-fault");
         let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
-        let session_layer = SessionLayer::without_registry_insecure(
+        let session_layer = Sessions::without_registry_insecure(
             store,
-            axess_core::testing::test_key(42),
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_secure(false)
@@ -875,10 +896,12 @@ mod device_resolver_wiring {
             id,
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
-        let app = Router::new()
-            .route("/sign-in", get(sign_in_and_reflect_handler))
-            .route("/reflect", get(persist_and_reflect_handler))
-            .layer(session_layer);
+        let app = axess_core::testing::fixtures::serve_session_only(
+            Router::new()
+                .route("/sign-in", get(sign_in_and_reflect_handler))
+                .route("/reflect", get(persist_and_reflect_handler)),
+            session_layer,
+        );
 
         let first = app
             .clone()
@@ -925,7 +948,10 @@ mod device_resolver_wiring {
 
     impl DeviceResolver for SequenceResolver {
         type Error = std::convert::Infallible;
-        async fn resolve(&self, _: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
+        async fn resolve(
+            &self,
+            _: &ResolveContext<'_>,
+        ) -> Result<Option<BoundDevice>, Self::Error> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let id = self.ids[call.min(self.ids.len() - 1)];
             Ok(Some(id.into()))
@@ -941,10 +967,10 @@ mod device_resolver_wiring {
         let first_id = axess_core::authn::ids::testing::device("dev-first");
         let second_id = axess_core::authn::ids::testing::device("dev-second");
         let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
-        let session_layer = SessionLayer::without_registry_insecure(
+        let session_layer = Sessions::without_registry_insecure(
             store,
-            axess_core::testing::test_key(42),
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_secure(false)
@@ -952,9 +978,10 @@ mod device_resolver_wiring {
             ids: vec![first_id, second_id],
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
-        let app = Router::new()
-            .route("/reflect", get(persist_and_reflect_handler))
-            .layer(session_layer);
+        let app = axess_core::testing::fixtures::serve_session_only(
+            Router::new().route("/reflect", get(persist_and_reflect_handler)),
+            session_layer,
+        );
 
         let first = app
             .clone()

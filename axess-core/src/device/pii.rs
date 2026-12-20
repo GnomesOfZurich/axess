@@ -28,7 +28,9 @@
 //!   category)` quadruple. The plaintext `value` lives here.
 //! - `DevicePiiStore`: async persistence trait. Production backends
 //!   encrypt `value` envelope-style internally; the trait surface stays
-//!   plaintext so callers don't have to thread key material through.
+//!   plaintext so callers don't have to thread key material through. It
+//!   erases a subject's mappings or one mapping, and sweeps the mappings
+//!   past their category's retention window.
 //! - `MemoryDevicePiiStore`: in-memory implementation for DST and
 //!   single-node examples.
 //! - `DevicePiiResolver`: lighter-weight read-only surface (just
@@ -236,8 +238,8 @@ pub struct DevicePiiMapping {
     /// Plaintext value at the trait surface. Backends MAY persist a
     /// ciphertext form internally.
     pub value: String,
-    /// Wall-clock instant the mapping was first recorded. Drives the
-    /// per-category retention sweep when implemented.
+    /// Wall-clock instant the mapping was first recorded. The retention
+    /// sweep ([`DevicePiiStore::sweep`]) counts the mapping's age from it.
     pub created_at: Timestamp,
 }
 
@@ -269,9 +271,10 @@ pub trait DevicePiiStore: Send + Sync {
 
     /// Record a new mapping. Returns the freshly-minted token.
     ///
-    /// Backends are responsible for ensuring token uniqueness; the
-    /// in-memory impl mints a v4 UUID per call, so collision is
-    /// cryptographically negligible.
+    /// Backends keep tokens unique: a token already in use never
+    /// replaces the mapping it names. The in-memory
+    /// impl mints a v4 UUID per call and draws again while the token it
+    /// drew is taken, which only a generator that repeats itself causes.
     fn record(
         &self,
         subject_id: &UserId,
@@ -316,6 +319,43 @@ pub trait DevicePiiStore: Send + Sync {
         subject_id: &UserId,
         tenant_id: &TenantId,
     ) -> impl std::future::Future<Output = Result<Vec<DevicePiiMapping>, Self::Error>> + Send;
+
+    /// Delete the mapping `token` names in `tenant_id`: the erasure of one
+    /// value, where [`erase_subject`](Self::erase_subject) erases all of a
+    /// subject's. A mapping of another tenant is left alone, as
+    /// [`resolve`](Self::resolve) does not see it either.
+    ///
+    /// Returns whether a mapping was erased; erasing a token that names
+    /// none is `Ok(false)`.
+    fn erase_token(
+        &self,
+        token: &PiiToken,
+        tenant_id: &TenantId,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send;
+
+    /// Delete the mappings of `tenant_id` that are past the retention
+    /// window of their category: those recorded more than the category's
+    /// window before `now`. `windows` holds one window per category, and a
+    /// mapping of a category it holds none for is kept. Returns how many
+    /// mappings were deleted.
+    ///
+    /// It takes `now` rather than reading a clock, so a scheduled job runs
+    /// it deterministically, and nothing calls it for you. Required, not
+    /// defaulted, as `DeviceStore::sweep` is: a default that deleted
+    /// nothing would keep values past their retention with no sign of it.
+    fn sweep(
+        &self,
+        tenant_id: &TenantId,
+        windows: &HashMap<DevicePiiCategory, std::time::Duration>,
+        now: Timestamp,
+    ) -> impl std::future::Future<Output = Result<u64, Self::Error>> + Send;
+}
+
+/// Whether a mapping recorded at `created_at` is past `window` at `now`:
+/// more than the window has passed since it was recorded.
+fn is_past(created_at: Timestamp, window: std::time::Duration, now: Timestamp) -> bool {
+    let age = now.since(created_at);
+    !age.is_negative() && age.unsigned_abs() > window
 }
 
 // ── DevicePiiResolver trait ──────────────────────────────────────────────────
@@ -388,6 +428,10 @@ impl MemoryDevicePiiStore {
     }
 
     /// Mint tokens from `rng`, for deterministic-simulation tests.
+    ///
+    /// A token that is already in use is drawn again. A `record` that draws
+    /// a taken token eight times in a row panics, naming the generator: it
+    /// is not random, and the error type has no failure to report it as.
     pub fn with_rng(mut self, rng: Arc<dyn SecureRng>) -> Self {
         self.rng = rng;
         self
@@ -405,6 +449,10 @@ impl MemoryDevicePiiStore {
     }
 }
 
+/// How many tokens [`MemoryDevicePiiStore::record`] draws, each one taken,
+/// before it decides that its generator repeats itself.
+const TOKEN_DRAWS: usize = 8;
+
 /// Infallible error for the in-memory store. Aliased to
 /// [`std::convert::Infallible`] so `?`-propagation and exhaustive
 /// matches behave the canonical way (the shape of `MemoryRegistryError`).
@@ -421,7 +469,16 @@ impl DevicePiiStore for MemoryDevicePiiStore {
         value: String,
         now: Timestamp,
     ) -> Result<PiiToken, Self::Error> {
-        let token = PiiToken::mint(&*self.rng);
+        let mut mappings = lock(&self.mappings);
+        let token = (0..TOKEN_DRAWS)
+            .map(|_| PiiToken::mint(&*self.rng))
+            .find(|token| !mappings.contains_key(token))
+            .unwrap_or_else(|| {
+                panic!(
+                    "MemoryDevicePiiStore: the random number generator drew a token already \
+                     in use {TOKEN_DRAWS} times in a row; it is not random"
+                )
+            });
         let mapping = DevicePiiMapping {
             token: token.clone(),
             subject_id: *subject_id,
@@ -430,7 +487,7 @@ impl DevicePiiStore for MemoryDevicePiiStore {
             value,
             created_at: now,
         };
-        lock(&self.mappings).insert(token.clone(), mapping);
+        mappings.insert(token.clone(), mapping);
         Ok(token)
     }
 
@@ -478,6 +535,39 @@ impl DevicePiiStore for MemoryDevicePiiStore {
                 .then_with(|| a.token.as_str().cmp(b.token.as_str()))
         });
         Ok(out)
+    }
+
+    async fn erase_token(
+        &self,
+        token: &PiiToken,
+        tenant_id: &TenantId,
+    ) -> Result<bool, Self::Error> {
+        let mut mappings = lock(&self.mappings);
+        let ours = mappings
+            .get(token)
+            .is_some_and(|m| &m.tenant_id == tenant_id);
+        if ours {
+            mappings.remove(token);
+        }
+        Ok(ours)
+    }
+
+    async fn sweep(
+        &self,
+        tenant_id: &TenantId,
+        windows: &HashMap<DevicePiiCategory, std::time::Duration>,
+        now: Timestamp,
+    ) -> Result<u64, Self::Error> {
+        let mut swept = 0u64;
+        lock(&self.mappings).retain(|_, m| {
+            let past = &m.tenant_id == tenant_id
+                && windows
+                    .get(&m.category)
+                    .is_some_and(|window| is_past(m.created_at, *window, now));
+            swept += u64::from(past);
+            !past
+        });
+        Ok(swept)
     }
 }
 

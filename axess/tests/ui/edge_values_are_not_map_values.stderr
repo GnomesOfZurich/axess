@@ -1,0 +1,285 @@
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/edge_values_are_not_map_values.rs:12:40
+   |
+12 |     let _ = request.extensions().get::<ClientAddress>();
+   |                                  ---   ^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = help: within `axess::client_address::ClientAddress`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `axess::client_address::ClientAddress`
+  --> $WORKSPACE/axess-core/src/client_address.rs
+   |
+   | pub struct ClientAddress {
+   |            ^^^^^^^^^^^^^
+note: required by a bound in `Extensions::get`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+   |                          ^^^^ required by this bound in `Extensions::get`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/edge_values_are_not_map_values.rs:13:40
+   |
+13 |     let _ = request.extensions().get::<AssignedRequestId>();
+   |                                  ---   ^^^^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = help: within `AssignedRequestId`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `AssignedRequestId`
+  --> $WORKSPACE/axess-core/src/middleware/request_id.rs
+   |
+   | pub struct AssignedRequestId {
+   |            ^^^^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::get`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+   |                          ^^^^ required by this bound in `Extensions::get`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/edge_values_are_not_map_values.rs:14:40
+   |
+14 |     let _ = request.extensions().get::<Traceparent>();
+   |                                  ---   ^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = help: within `Traceparent`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `Traceparent`
+  --> $WORKSPACE/axess-core/src/middleware/trace_context.rs
+   |
+   | pub struct Traceparent {
+   |            ^^^^^^^^^^^
+note: required by a bound in `Extensions::get`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+   |                          ^^^^ required by this bound in `Extensions::get`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/edge_values_are_not_map_values.rs:15:37
+   |
+15 |     request.extensions_mut().insert(address);
+   |                              ------ ^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+   = help: within `axess::client_address::ClientAddress`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `axess::client_address::ClientAddress`
+  --> $WORKSPACE/axess-core/src/client_address.rs
+   |
+   | pub struct ClientAddress {
+   |            ^^^^^^^^^^^^^
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                                     ^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/edge_values_are_not_map_values.rs:16:37
+   |
+16 |     request.extensions_mut().insert(id);
+   |                              ------ ^^ `Cell<()>` cannot be shared between threads safely
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+   = help: within `AssignedRequestId`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `AssignedRequestId`
+  --> $WORKSPACE/axess-core/src/middleware/request_id.rs
+   |
+   | pub struct AssignedRequestId {
+   |            ^^^^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                                     ^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/edge_values_are_not_map_values.rs:17:37
+   |
+17 |     request.extensions_mut().insert(trace);
+   |                              ------ ^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+   = help: within `Traceparent`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `Traceparent`
+  --> $WORKSPACE/axess-core/src/middleware/trace_context.rs
+   |
+   | pub struct Traceparent {
+   |            ^^^^^^^^^^^
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                                     ^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: the trait bound `fn(Extension<axess::client_address::ClientAddress>) -> impl Future<Output = ()> {client_address}: Handler<_, _>` is not satisfied
+  --> tests/ui/edge_values_are_not_map_values.rs:33:65
+   |
+33 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(client_address);
+   |                                              ------------------ ^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Extension<axess::client_address::ClientAddress>) -> impl Future<Output = ()> {client_address}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<Extension<axess::client_address::ClientAddress>>) -> impl Future<Output = ()> {maybe_client_address}: Handler<_, _>` is not satisfied
+  --> tests/ui/edge_values_are_not_map_values.rs:34:65
+   |
+34 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(maybe_client_address);
+   |                                              ------------------ ^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Option<Extension<axess::client_address::ClientAddress>>) -> impl Future<Output = ()> {maybe_client_address}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Extension<AssignedRequestId>) -> impl Future<Output = ()> {request_id}: Handler<_, _>` is not satisfied
+  --> tests/ui/edge_values_are_not_map_values.rs:35:65
+   |
+35 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(request_id);
+   |                                              ------------------ ^^^^^^^^^^ the trait `Handler<_, _>` is not implemented for fn item `fn(Extension<AssignedRequestId>) -> impl Future<Output = ()> {request_id}`
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<Extension<AssignedRequestId>>) -> impl Future<Output = ()> {maybe_request_id}: Handler<_, _>` is not satisfied
+  --> tests/ui/edge_values_are_not_map_values.rs:36:65
+   |
+36 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(maybe_request_id);
+   |                                              ------------------ ^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Option<Extension<AssignedRequestId>>) -> impl Future<Output = ()> {maybe_request_id}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Extension<Traceparent>) -> impl Future<Output = ()> {traceparent}: Handler<_, _>` is not satisfied
+  --> tests/ui/edge_values_are_not_map_values.rs:37:65
+   |
+37 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(traceparent);
+   |                                              ------------------ ^^^^^^^^^^^ the trait `Handler<_, _>` is not implemented for fn item `fn(Extension<Traceparent>) -> impl Future<Output = ()> {traceparent}`
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<Extension<Traceparent>>) -> impl Future<Output = ()> {maybe_traceparent}: Handler<_, _>` is not satisfied
+  --> tests/ui/edge_values_are_not_map_values.rs:38:65
+   |
+38 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(maybe_traceparent);
+   |                                              ------------------ ^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Option<Extension<Traceparent>>) -> impl Future<Output = ()> {maybe_traceparent}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)

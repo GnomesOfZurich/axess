@@ -86,10 +86,13 @@ impl TokenEndpointProbe {
         self
     }
 
-    /// Wait at most `timeout` for each request.
+    /// Wait at most `timeout` for each request, itself at most
+    /// [`MAX_CREDENTIAL_REQUEST_TIMEOUT`](axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT)
+    /// (two minutes): the probe presents the client's credential, and a
+    /// longer bound is held to it.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = timeout.min(axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT);
         self
     }
 
@@ -122,7 +125,7 @@ impl TokenEndpointProbe {
         };
         let client = claim
             .egress
-            .build_client(|settings| settings.timeout(self.timeout))
+            .build_credential_client(|settings| settings.timeout(self.timeout))
             .map_err(|_| unproven("the HTTP client could not be built"))?;
         let discovery = DiscoveryDocument::fetch(&record.issuer, &client)
             .await

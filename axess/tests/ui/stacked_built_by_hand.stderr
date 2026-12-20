@@ -1,0 +1,36 @@
+error[E0433]: cannot find `gate` in `stack`
+ --> tests/ui/stacked_built_by_hand.rs:6:33
+  |
+6 |     let _: Option<axess::stack::gate::ctx::GateCtx<axess::Sessionless, axess::Edge, ()>> = None;
+  |                                 ^^^^ could not find `gate` in `stack`
+
+error[E0603]: tuple struct constructor `Sessionless` is private
+ --> tests/ui/stacked_built_by_hand.rs:5:27
+  |
+5 |     let _ = axess::level::Sessionless(());
+  |                           ^^^^^^^^^^^ private tuple struct constructor
+  |
+ ::: $WORKSPACE/axess-core/src/stack.rs
+  |
+  |     pub struct Sessionless(pub(crate) super::Private);
+  |                            ------------------------- a constructor is private if any of the fields is private
+  |
+note: the tuple struct constructor `Sessionless` is defined here
+ --> $WORKSPACE/axess-core/src/stack.rs
+  |
+  |     pub struct Sessionless(pub(crate) super::Private);
+  |     ^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+ --> tests/ui/stacked_built_by_hand.rs:5:39
+  |
+5 |     let _ = axess::level::Sessionless(());
+  |             ------------------------- ^^ expected `Private`, found `()`
+  |             |
+  |             arguments to this struct are incorrect
+  |
+note: tuple struct defined here
+ --> $WORKSPACE/axess-core/src/stack.rs
+  |
+  |     pub struct Sessionless(pub(crate) super::Private);
+  |                ^^^^^^^^^^^

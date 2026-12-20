@@ -1,4 +1,4 @@
-//!  Phase 4: outbound mTLS client.
+//! Outbound mTLS client.
 //!
 //! Constructs a [`rustls::ClientConfig`] that presents axess's own
 //! X509 client certificate during the TLS handshake. Used when axess
@@ -9,23 +9,30 @@
 //! # Scope
 //!
 //! This module only constructs the `ClientConfig`; adopters plug it
-//! into their HTTP client (`reqwest::Client::builder().use_preconfigured_tls(cfg)`),
+//! into their HTTP client (`reqwest::Client::builder().tls_backend_preconfigured(cfg)`),
 //! their direct `tokio-rustls` stack, or any other rustls consumer.
 //! axess does not own the connection lifecycle.
 //!
-//! # Cipher provider
+//! # Cryptography provider
 //!
-//! axess does not install a `CryptoProvider` itself; that's an
-//! application-level decision (see [`docs/production/security-posture.md`]). Adopters
-//! call `rustls::crypto::aws_lc_rs::default_provider().install_default()`
-//! (or the `ring` variant) once at process startup, *before*
-//! constructing the [`OutboundMtlsClient`]. Skipping this step makes
-//! the `ClientConfig` builder panic with a clear message.
+//! The configuration is built with the `CryptoProvider` passed to
+//! [`rustls_client_config`](OutboundMtlsClient::rustls_client_config):
+//! [`crate::tls::default_provider`] is aws-lc-rs, and a process that runs on
+//! another provider passes that one (see
+//! [`docs/production/security-posture.md`]). The provider the process
+//! installed, if any, is not read, so building a configuration neither
+//! panics when none is installed nor installs one.
+//!
+//! The configuration offers the key exchange groups and cipher suites of
+//! the provider it is built with, over TLS 1.2 or 1.3: the downstream
+//! server need not be a SPIFFE workload, so the versions are rustls's
+//! safe defaults rather than TLS 1.3 alone.
 //!
 //! [`docs/production/security-posture.md`]: https://github.com/GnomesOfZurich/axess/blob/main/docs/production/security-posture.md
 
 use std::sync::Arc;
 
+use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
@@ -44,8 +51,8 @@ pub enum MtlsClientError {
     RootsParse(String),
     /// rustls rejected the `(cert_chain, private_key)` pair when
     /// building the `ClientConfig`: typically the key doesn't match
-    /// the cert's public key, or the chosen `CryptoProvider`
-    /// doesn't support the cert's signature algorithm.
+    /// the cert's public key, or the `CryptoProvider` passed doesn't
+    /// support the cert's signature algorithm or any protocol version.
     #[error("rustls ClientConfig construction failed: {0}")]
     ClientConfig(String),
 }
@@ -136,10 +143,8 @@ impl OutboundMtlsClient {
     ///
     /// Unset (the default) means the resulting `ClientConfig` will
     /// reject every server (rustls requires explicit trust roots).
-    /// Adopters using system roots typically configure them via the
-    /// HTTP client's TLS-options layer (e.g.
-    /// `reqwest::ClientBuilder::tls_built_in_root_certs`) rather than
-    /// pinning them here.
+    /// Adopters using system roots typically configure them through the
+    /// HTTP client's own TLS options rather than pinning them here.
     pub fn with_server_roots(mut self, roots: RootCertStore) -> Self {
         self.server_roots = Some(roots);
         self
@@ -181,19 +186,22 @@ impl OutboundMtlsClient {
         self.server_roots.as_ref()
     }
 
-    /// Build an `Arc<ClientConfig>` ready to plug into an HTTPS client.
-    ///
-    /// **Requires** a `CryptoProvider` to be installed on the current
-    /// thread via [`rustls::crypto::CryptoProvider::install_default`]
-    /// *before* this call (e.g. in `main` before any axess code runs).
-    /// Adopters that skip this will get a panic from rustls; the
-    /// panic message points at the install_default step.
+    /// Build an `Arc<ClientConfig>` ready to plug into an HTTPS client,
+    /// with `provider` as its cryptography:
+    /// [`crate::tls::default_provider`] unless the process runs on another
+    /// provider. The provider the process installed is not read, so the
+    /// call neither panics when none is installed nor installs one; a
+    /// provider that cannot serve a TLS version is
+    /// [`MtlsClientError::ClientConfig`].
     ///
     /// Server roots must have been configured via
     /// [`with_server_roots`](Self::with_server_roots) or
     /// [`with_server_roots_pem`](Self::with_server_roots_pem); the
     /// resulting `ClientConfig` rejects every server otherwise.
-    pub fn rustls_client_config(&self) -> Result<Arc<ClientConfig>, MtlsClientError> {
+    pub fn rustls_client_config(
+        &self,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Arc<ClientConfig>, MtlsClientError> {
         let roots = self.server_roots.clone().ok_or_else(|| {
             MtlsClientError::ClientConfig(
                 "no server-roots store configured; call with_server_roots or \
@@ -205,7 +213,9 @@ impl OutboundMtlsClient {
         let cert_chain = self.cert_chain.clone();
         let private_key = self.private_key.clone_key();
 
-        let config = ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| MtlsClientError::ClientConfig(e.to_string()))?
             .with_root_certificates(roots)
             .with_client_auth_cert(cert_chain, private_key)
             .map_err(|e| MtlsClientError::ClientConfig(e.to_string()))?;

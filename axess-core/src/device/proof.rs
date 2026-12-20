@@ -140,7 +140,7 @@ impl DeviceToken {
 /// last: a request that proved the bound key has the bound device proven by
 /// that key, whether or not it presented the token. The per-account
 /// lockout's exemption for a device the
-/// account has used is one: [`AuthSession::proven_device`](crate::session::extractor::AuthSession::proven_device)
+/// account has used is one: [`ReadOnlySession::proven_device`](crate::session::extractor::ReadOnlySession::proven_device)
 /// answers only on a request that proved the session's device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProvenDevice {
@@ -190,7 +190,7 @@ impl ProvenDevice {
 /// A device a request proved, with the user and the tenant of the session
 /// that is authenticated on that request: what a trust write takes.
 ///
-/// [`AuthSession::user_device`](crate::session::extractor::AuthSession::user_device)
+/// [`ReadOnlySession::user_device`](crate::session::extractor::ReadOnlySession::user_device)
 /// answers one, and only for an authenticated session on a request that
 /// proved a device, with the session's own user and tenant. A caller
 /// therefore cannot hand a trust write a device and a user that do not
@@ -389,21 +389,22 @@ impl DeviceCookieConfig {
 }
 
 /// Where a resolver leaves the `Set-Cookie` value for a device it issued a
-/// token to. The session layer puts one in the request extensions before it
-/// calls the resolver and appends what is in it to the response.
+/// token to: held by the request's
+/// [`ResolveContext`](crate::device::ResolveContext), from which the session
+/// layer takes it and appends it to the response.
 #[derive(Debug, Clone, Default)]
-pub struct DeviceCookieSlot(Arc<Mutex<Option<HeaderValue>>>);
+pub(crate) struct DeviceCookieSlot(Arc<Mutex<Option<HeaderValue>>>);
 
 impl DeviceCookieSlot {
     /// Leave `value` to be sent with the response.
-    pub fn set(&self, value: HeaderValue) {
+    pub(crate) fn set(&self, value: HeaderValue) {
         if let Ok(mut slot) = self.0.lock() {
             *slot = Some(value);
         }
     }
 
     /// Take the value left, if any.
-    pub fn take(&self) -> Option<HeaderValue> {
+    pub(crate) fn take(&self) -> Option<HeaderValue> {
         self.0.lock().ok().and_then(|mut slot| slot.take())
     }
 }

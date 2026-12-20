@@ -168,6 +168,7 @@ impl RefreshTokenStore for AtomicRotateStore {
     }
 
     async fn on_token_compromise(&self, _: &UserId, _: &TokenFamilyId, _: &[(TenantId, DeviceId)]) {
+        tracing::info!("the test store's compromise hook ran");
         self.compromise_calls.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -195,7 +196,6 @@ async fn atomic_rotate_failure_keeps_parent_usable() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -244,7 +244,6 @@ async fn rotate_token_on_memory_store_revokes_parent_and_stores_child() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -286,7 +285,6 @@ async fn second_rotation_of_the_same_parent_is_refused() {
             user_id: &user,
             tenant_id: &tenant,
             device_info: None,
-            family_id: None,
             device_id: None,
         };
         let (_, record) = issue_refresh_token(request, &config, &store, &rng, ts)
@@ -320,7 +318,6 @@ async fn second_refresh_with_one_token_is_refused_as_reuse() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -357,8 +354,10 @@ async fn second_refresh_with_one_token_is_refused_as_reuse() {
 
 /// When revoking the family of a reused token fails, the caller still gets
 /// `Revoked` and the compromise hook still runs once, so the device cascade
-/// is not skipped by a store fault. Both paths that detect a reuse are
-/// covered: a token found revoked, and a rotation that lost the race.
+/// is not skipped by a store fault. The failure is logged at error before
+/// the hook runs, in the words an operator's alert may be keyed on. Both
+/// paths that detect a reuse are covered: a token found revoked, and a
+/// rotation that lost the race.
 #[tokio::test]
 async fn failed_family_revoke_on_reuse_still_runs_the_hook_and_answers_revoked() {
     for lost_race in [false, true] {
@@ -371,7 +370,6 @@ async fn failed_family_revoke_on_reuse_still_runs_the_hook_and_answers_revoked()
                 user_id: &fixture_user(),
                 tenant_id: &fixture_tenant(),
                 device_info: None,
-                family_id: None,
                 device_id: None,
             },
             &config,
@@ -392,6 +390,7 @@ async fn failed_family_revoke_on_reuse_still_runs_the_hook_and_answers_revoked()
         }
 
         store.fail_revoke_family.store(true, Ordering::SeqCst);
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
         let reuse = Refresh::any_tenant(&plaintext, |_| async { true })
             .without_device_check()
             .run(&store, &config, &rng, ts)
@@ -404,6 +403,21 @@ async fn failed_family_revoke_on_reuse_still_runs_the_hook_and_answers_revoked()
             store.compromise_calls.load(Ordering::SeqCst),
             1,
             "lost_race={lost_race}: the hook runs even though revoke_family failed"
+        );
+        let events = capture.events();
+        let logged = events.iter().position(|e| {
+            e.level == tracing::Level::ERROR
+                && e.message.contains(
+                    "revoke_family failed after a refresh token reuse; running the compromise \
+                     hook anyway",
+                )
+        });
+        let hook = events
+            .iter()
+            .position(|e| e.message.contains("the test store's compromise hook ran"));
+        assert!(
+            matches!((logged, hook), (Some(logged), Some(hook)) if logged < hook),
+            "lost_race={lost_race}: the failure is logged before the hook runs: {events:?}"
         );
     }
 }
@@ -430,7 +444,6 @@ async fn a_lost_rotation_without_a_revoked_re_read_is_not_a_compromise() {
                 user_id: &fixture_user(),
                 tenant_id: &fixture_tenant(),
                 device_info: None,
-                family_id: None,
                 device_id: None,
             },
             &config,

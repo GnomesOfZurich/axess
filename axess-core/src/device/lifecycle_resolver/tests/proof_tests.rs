@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::device::proof::{DeviceToken, PresentedDevice, cookie_value};
-use crate::device::resolver::SessionDevice;
 use crate::device::types::{Device, DeviceBinding};
 
 fn tenant() -> TenantId {
@@ -22,8 +21,8 @@ fn resolver_for(who: Option<&'static str>) -> LifecycleResolver {
 type LifecycleResolver =
     LifecycleDeviceResolver<DefaultFingerprintExtractor, MemoryDeviceStore, MockClock>;
 
-fn with_cookie(mut parts: Parts, value: &str) -> Parts {
-    parts.headers.insert(
+fn with_cookie(mut parts: Req, value: &str) -> Req {
+    parts.head.headers.insert(
         axum::http::header::COOKIE,
         axum::http::HeaderValue::from_str(&format!("__Host-axess_device={value}")).unwrap(),
     );
@@ -35,18 +34,14 @@ async fn a_guest_without_a_cookie_has_no_device_and_writes_nothing() {
     let resolver = resolver_for(None);
     let parts = req_with(Some("UA"), Some(tenant()), None);
 
-    assert_eq!(resolver.resolve(&parts).await.unwrap(), None);
+    assert_eq!(resolver.resolve(&parts.cx()).await.unwrap(), None);
 
     assert!(resolver.lifecycle.store().is_empty());
     assert!(issued(&parts).is_none());
 }
 
-fn issued(parts: &Parts) -> Option<String> {
-    parts
-        .extensions
-        .get::<DeviceCookieSlot>()
-        .and_then(DeviceCookieSlot::take)
-        .map(|v| v.to_str().unwrap().to_string())
+fn issued(parts: &Req) -> Option<String> {
+    issued_cookie(parts)
 }
 
 #[tokio::test]
@@ -55,7 +50,7 @@ async fn a_new_device_stores_the_digest_of_its_token_and_sends_the_strict_cookie
     let parts = req_with(Some("UA"), Some(tenant()), None);
 
     let id = resolver
-        .resolve(&parts)
+        .resolve(&parts.cx())
         .await
         .unwrap()
         .expect("created")
@@ -119,7 +114,12 @@ async fn copied_headers_do_not_inherit_a_trusted_device() {
     let fingerprint = {
         let extractor = DefaultFingerprintExtractor::new(fixed_pepper());
         extractor
-            .extract(&tenant(), &parts, None)
+            .extract(
+                &tenant(),
+                &parts.head.headers,
+                None,
+                crate::client_address::Ipv6Grouping::default(),
+            )
             .expect("fingerprint")
     };
     let victim = Device {
@@ -142,7 +142,7 @@ async fn copied_headers_do_not_inherit_a_trusted_device() {
         .unwrap();
 
     let id = resolver
-        .resolve(&parts)
+        .resolve(&parts.cx())
         .await
         .unwrap()
         .expect("a device")
@@ -176,7 +176,7 @@ async fn the_right_id_with_the_wrong_token_is_not_the_device() {
     let resolver = resolver_for(Some("alice"));
     let first = req_with(Some("UA"), Some(tenant()), None);
     let id = resolver
-        .resolve(&first)
+        .resolve(&first.cx())
         .await
         .unwrap()
         .expect("created")
@@ -189,7 +189,7 @@ async fn the_right_id_with_the_wrong_token_is_not_the_device() {
     );
     let parts = with_cookie(req_with(Some("UA"), Some(tenant()), None), &forged);
     let resolved = resolver
-        .resolve(&parts)
+        .resolve(&parts.cx())
         .await
         .unwrap()
         .expect("a device")
@@ -207,7 +207,7 @@ async fn a_guest_presenting_a_valid_cookie_is_recognised_without_a_write() {
     let user_resolver = resolver_for(Some("alice"));
     let first = req_with(Some("UA"), Some(tenant()), None);
     let id = user_resolver
-        .resolve(&first)
+        .resolve(&first.cx())
         .await
         .unwrap()
         .expect("created")
@@ -235,10 +235,11 @@ async fn a_guest_presenting_a_valid_cookie_is_recognised_without_a_write() {
         DefaultFingerprintExtractor::new(fixed_pepper()),
         user_resolver.lifecycle.clone(),
         MockClock::at(Timestamp::from_utc(2026, 3, 1, 0, 0, 0).unwrap()),
+        TenantSource::Session,
     );
     let parts = with_cookie(req_with(Some("UA"), Some(tenant()), None), &value);
     assert_eq!(
-        guest.resolve(&parts).await.unwrap().map(|b| b.id()),
+        guest.resolve(&parts.cx()).await.unwrap().map(|b| b.id()),
         Some(id)
     );
     assert!(issued(&parts).is_none());
@@ -261,7 +262,12 @@ async fn a_guest_presenting_a_valid_cookie_is_recognised_without_a_write() {
 async fn a_valid_cookie_does_not_open_another_users_device() {
     let alice = resolver_for(Some("alice"));
     let first = req_with(Some("UA"), Some(tenant()), None);
-    let id = alice.resolve(&first).await.unwrap().expect("created").id();
+    let id = alice
+        .resolve(&first.cx())
+        .await
+        .unwrap()
+        .expect("created")
+        .id();
     let value = issued(&first)
         .unwrap()
         .split(';')
@@ -276,10 +282,16 @@ async fn a_valid_cookie_does_not_open_another_users_device() {
         DefaultFingerprintExtractor::new(fixed_pepper()),
         alice.lifecycle.clone(),
         MockClock::at(Timestamp::from_utc(2026, 1, 2, 0, 0, 0).unwrap()),
+        TenantSource::Session,
     )
     .with_user_fn(|_| Some(user("bob")));
     let parts = with_cookie(req_with(Some("UA"), Some(tenant()), None), &value);
-    let resolved = bob.resolve(&parts).await.unwrap().expect("a device").id();
+    let resolved = bob
+        .resolve(&parts.cx())
+        .await
+        .unwrap()
+        .expect("a device")
+        .id();
     assert_ne!(resolved, id, "alice's cookie names alice's device only");
 }
 
@@ -288,7 +300,7 @@ async fn a_revoked_device_is_not_recognised_by_its_token() {
     let resolver = resolver_for(Some("alice"));
     let first = req_with(Some("UA"), Some(tenant()), None);
     let id = resolver
-        .resolve(&first)
+        .resolve(&first.cx())
         .await
         .unwrap()
         .expect("created")
@@ -316,7 +328,7 @@ async fn a_revoked_device_is_not_recognised_by_its_token() {
 
     let parts = with_cookie(req_with(Some("UA"), Some(tenant()), None), &value);
     let resolved = resolver
-        .resolve(&parts)
+        .resolve(&parts.cx())
         .await
         .unwrap()
         .expect("a device")
@@ -331,7 +343,11 @@ async fn a_revoked_device_is_not_recognised_by_its_token() {
 async fn the_session_device_is_kept_unproven_when_no_token_is_presented() {
     let resolver = resolver_for(Some("alice"));
     let first = req_with(Some("UA"), Some(tenant()), None);
-    let created = resolver.resolve(&first).await.unwrap().expect("created");
+    let created = resolver
+        .resolve(&first.cx())
+        .await
+        .unwrap()
+        .expect("created");
     assert!(
         matches!(created, BoundDevice::Proven(_)),
         "the request a device is created on holds its token: {created:?}"
@@ -339,9 +355,9 @@ async fn the_session_device_is_kept_unproven_when_no_token_is_presented() {
     let id = created.id();
 
     let mut parts = req_with(Some("UA"), Some(tenant()), None);
-    parts.extensions.insert(SessionDevice(id));
+    parts.device = Some(id);
     assert_eq!(
-        resolver.resolve(&parts).await.unwrap(),
+        resolver.resolve(&parts.cx()).await.unwrap(),
         Some(BoundDevice::Unproven(id)),
         "kept, and not proven by a request that presented no token"
     );
@@ -353,17 +369,28 @@ async fn the_session_device_is_kept_unproven_when_no_token_is_presented() {
 async fn the_session_device_of_another_user_is_not_kept() {
     let alice = resolver_for(Some("alice"));
     let first = req_with(Some("UA"), Some(tenant()), None);
-    let id = alice.resolve(&first).await.unwrap().expect("created").id();
+    let id = alice
+        .resolve(&first.cx())
+        .await
+        .unwrap()
+        .expect("created")
+        .id();
 
     let bob = LifecycleDeviceResolver::new(
         DefaultFingerprintExtractor::new(fixed_pepper()),
         alice.lifecycle.clone(),
         MockClock::at(Timestamp::from_utc(2026, 1, 2, 0, 0, 0).unwrap()),
+        TenantSource::Session,
     )
     .with_user_fn(|_| Some(user("bob")));
     let mut parts = req_with(Some("UA"), Some(tenant()), None);
-    parts.extensions.insert(SessionDevice(id));
-    let resolved = bob.resolve(&parts).await.unwrap().expect("a device").id();
+    parts.device = Some(id);
+    let resolved = bob
+        .resolve(&parts.cx())
+        .await
+        .unwrap()
+        .expect("a device")
+        .id();
     assert_ne!(resolved, id);
 }
 

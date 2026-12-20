@@ -4,6 +4,7 @@
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
 use axess_core::session::extractor::AuthSession;
@@ -38,7 +39,7 @@ pub fn rig_with(configure: impl FnOnce(AuthnServiceBuilder) -> AuthnServiceBuild
         AuthnService::builder(identity.clone(), MockFactorStore::new()).with_clock(clock.clone());
     let svc = configure(builder)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Rig {
         svc,
         identity,

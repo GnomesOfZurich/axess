@@ -1,7 +1,7 @@
-//! Revocation reasons, the absolute family lifetime, family-less tokens and
-//! tenant-scoped refresh.
+//! Revocation reasons, the absolute family lifetime, family-less tokens,
+//! a logout that presents a revoked token, and tenant-scoped refresh.
 
-use super::test_support::{fixture_tenant, fixture_user, now, store, test_config};
+use super::test_support::{SpyRefreshStore, fixture_tenant, fixture_user, now, store, test_config};
 use super::*;
 use crate::testing::mock_random::MockRng;
 use axess_clock::testing::Shift;
@@ -17,7 +17,6 @@ async fn issue(
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         config,
@@ -169,7 +168,7 @@ async fn a_logged_out_token_reused_does_not_revoke_its_family() {
         .unwrap();
     let (child_plain, _) = rotated.unwrap();
     // Log out the live child; a sibling in the same family stays live.
-    revoke_refresh_token(&child_plain, &store, &config)
+    revoke_refresh_token(&child_plain, &store, &config, now())
         .await
         .unwrap();
     let record = store
@@ -427,7 +426,7 @@ async fn revoke_in_tenant_refuses_a_foreign_token_and_revokes_its_own() {
     let (plaintext, record) = issue(&store, &config, &rng, now()).await;
     let other = axess_identity::testing::tenant("tenant-2");
 
-    let foreign = revoke_refresh_token_in_tenant(&plaintext, &other, &store, &config).await;
+    let foreign = revoke_refresh_token_in_tenant(&plaintext, &other, &store, &config, now()).await;
     assert!(
         matches!(foreign, Err(RefreshError::NotFound)),
         "{foreign:?}"
@@ -435,10 +434,269 @@ async fn revoke_in_tenant_refuses_a_foreign_token_and_revokes_its_own() {
     let row = store.find_token(&record.token_hash).await.unwrap().unwrap();
     assert!(!row.revoked, "a foreign logout revokes nothing");
 
-    revoke_refresh_token_in_tenant(&plaintext, &fixture_tenant(), &store, &config)
+    revoke_refresh_token_in_tenant(&plaintext, &fixture_tenant(), &store, &config, now())
         .await
         .expect("own tenant");
     let row = store.find_token(&record.token_hash).await.unwrap().unwrap();
     assert!(row.revoked);
     assert_eq!(row.revoked_reason, Some(RevocationReason::Explicit));
+}
+
+// ── logout with a revoked token ─────────────────────────────────────────
+
+/// A token issued at [`now`] on `store` and rotated once: the plaintext of
+/// the rotated-out token, and the child that replaced it.
+async fn rotated_once<S: RefreshTokenStore>(
+    store: &S,
+    config: &RefreshTokenConfig,
+    rng: &MockRng,
+) -> (String, RefreshToken) {
+    let (plaintext, _) = issue_refresh_token(
+        IssueRequest {
+            user_id: &fixture_user(),
+            tenant_id: &fixture_tenant(),
+            device_info: None,
+            device_id: None,
+        },
+        config,
+        store,
+        rng,
+        now(),
+    )
+    .await
+    .unwrap();
+    let (_, rotated) = Refresh::any_tenant(&plaintext, |_| async { true })
+        .without_device_check()
+        .run(store, config, rng, now())
+        .await
+        .unwrap();
+    (plaintext, rotated.expect("rotation is on").1)
+}
+
+/// A logout that presents a rotated-out token: the chain that replaced it is
+/// in someone's hands, so the family is revoked and the compromise hook runs,
+/// as for the same token presented at a refresh. The logout is answered.
+#[tokio::test]
+async fn a_logout_with_a_rotated_out_token_revokes_the_family_and_runs_the_hook() {
+    let store = SpyRefreshStore::new();
+    let config = test_config();
+    let rng = MockRng::new(31);
+    let (rotated_out, child) = rotated_once(&store, &config, &rng).await;
+
+    revoke_refresh_token(&rotated_out, &store, &config, now())
+        .await
+        .expect("the logout is answered");
+
+    let child_row = store.find_token(&child.token_hash).await.unwrap().unwrap();
+    assert!(child_row.revoked, "the newer chain was left live");
+    assert_eq!(store.compromises(), 1, "the compromise hook ran once");
+}
+
+/// Inside the reuse grace the same logout is a client racing its own
+/// refresh, not theft: the family is still revoked, since the user asked to
+/// be signed out, and the compromise hook does not run.
+#[tokio::test]
+async fn a_logout_inside_the_reuse_grace_revokes_the_family_without_the_hook() {
+    let store = SpyRefreshStore::new();
+    let config = RefreshTokenConfig {
+        reuse_grace: std::time::Duration::from_secs(5),
+        ..test_config()
+    };
+    let rng = MockRng::new(32);
+    let (rotated_out, child) = rotated_once(&store, &config, &rng).await;
+    let soon = now().plus(SignedDuration::seconds(2));
+
+    revoke_refresh_token(&rotated_out, &store, &config, soon)
+        .await
+        .expect("the logout is answered");
+
+    let child_row = store.find_token(&child.token_hash).await.unwrap().unwrap();
+    assert!(child_row.revoked, "the newer chain was left live");
+    assert_eq!(store.compromises(), 0, "a racing client is not theft");
+}
+
+/// A logout that presents a token revoked for any other reason (a logout, an
+/// eviction, a family revocation, its device) writes nothing: a live token
+/// of the same family stays live, the hook does not run, and the token keeps
+/// the reason it was revoked for.
+#[tokio::test]
+async fn a_logout_with_a_token_revoked_on_purpose_writes_nothing() {
+    for reason in [
+        RevocationReason::Explicit,
+        RevocationReason::Evicted,
+        RevocationReason::Compromise,
+        RevocationReason::Device,
+    ] {
+        let store = SpyRefreshStore::new();
+        let config = test_config();
+        let rng = MockRng::new(33);
+        let (user, tenant) = (fixture_user(), fixture_tenant());
+        let request = || IssueRequest {
+            user_id: &user,
+            tenant_id: &tenant,
+            device_info: None,
+            device_id: None,
+        };
+        let (plaintext, mut revoked) = issue_refresh_token(request(), &config, &store, &rng, now())
+            .await
+            .unwrap();
+        let (_, mut sibling) = issue_refresh_token(request(), &config, &store, &rng, now())
+            .await
+            .unwrap();
+        sibling.family_id = revoked.family_id;
+        store.store_token(&sibling).await.unwrap();
+        revoked.revoked = true;
+        revoked.revoked_reason = Some(reason);
+        revoked.revoked_at = Some(now());
+        store.store_token(&revoked).await.unwrap();
+
+        revoke_refresh_token(&plaintext, &store, &config, now())
+            .await
+            .expect("the logout is answered");
+
+        let sibling_row = store
+            .find_token(&sibling.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!sibling_row.revoked, "{reason:?}: the family was revoked");
+        assert_eq!(store.compromises(), 0, "{reason:?}: the hook ran");
+        let row = store
+            .find_token(&revoked.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.revoked_reason, Some(reason));
+    }
+}
+
+/// A refresh that rotates the token after a logout loaded it and before the
+/// logout revokes it leaves the logout's write nothing to change. The logout
+/// reads the row again and answers the rotation as it answers a rotated-out
+/// token presented, so the chain that replaced the token does not outlive
+/// the logout: outside the reuse grace the hook runs, inside it not.
+#[tokio::test]
+async fn a_logout_racing_a_refresh_of_its_token_revokes_the_new_chain() {
+    for (grace, hooks) in [
+        (std::time::Duration::ZERO, 1),
+        (std::time::Duration::from_secs(5), 0),
+    ] {
+        let spy = SpyRefreshStore::new();
+        let config = RefreshTokenConfig {
+            reuse_grace: grace,
+            ..test_config()
+        };
+        let rng = MockRng::new(36);
+        let (user, tenant) = (fixture_user(), fixture_tenant());
+        let request = || IssueRequest {
+            user_id: &user,
+            tenant_id: &tenant,
+            device_info: None,
+            device_id: None,
+        };
+        let (plaintext, record) = issue_refresh_token(request(), &config, &spy, &rng, now())
+            .await
+            .unwrap();
+        // The child the racing refresh stores, in the token's family.
+        let (_, mut child) = issue_refresh_token(request(), &config, &store(), &rng, now())
+            .await
+            .unwrap();
+        child.family_id = record.family_id;
+        spy.rotate_before_next_revoke(child.clone());
+
+        revoke_refresh_token(&plaintext, &spy, &config, now())
+            .await
+            .expect("the logout is answered");
+
+        let child_row = spy.find_token(&child.token_hash).await.unwrap().unwrap();
+        assert!(
+            child_row.revoked,
+            "grace {grace:?}: the newer chain was left live"
+        );
+        assert_eq!(
+            spy.compromises(),
+            hooks,
+            "grace {grace:?}: the compromise hook"
+        );
+    }
+}
+
+/// The lines a capture printed at warn.
+fn warnings(lines: &axess_testing::mock_tracing::LineCapture) -> Vec<String> {
+    lines
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("WARN"))
+        .collect()
+}
+
+/// A warning about a token of another tenant names the token and both
+/// tenants, and no printed line carries the token or its hash.
+fn assert_names_both_tenants_and_no_secret(
+    lines: &axess_testing::mock_tracing::LineCapture,
+    record: &RefreshToken,
+    plaintext: &str,
+    requested: &TenantId,
+) {
+    let warned = warnings(lines);
+    assert!(
+        warned.iter().any(|line| {
+            line.contains(&record.id.to_string())
+                && line.contains(&record.tenant_id.to_string())
+                && line.contains(&requested.to_string())
+        }),
+        "no warning names the token and both tenants: {warned:?}"
+    );
+    let text = lines.text();
+    assert!(!text.contains(plaintext), "the token was logged: {text}");
+    assert!(
+        !text.contains(&record.token_hash),
+        "the token's hash was logged: {text}"
+    );
+}
+
+/// A logout naming another tenant's token leaves it as it is and says so at
+/// warn, with the token's id and both tenants, and neither the token nor its
+/// hash.
+#[tokio::test]
+async fn a_logout_naming_another_tenants_token_warns_with_both_tenants() {
+    let lines = axess_testing::mock_tracing::LineCapture::install();
+    let store = store();
+    let config = test_config();
+    let rng = MockRng::new(34);
+    let (plaintext, record) = issue(&store, &config, &rng, now()).await;
+    let other = axess_identity::testing::tenant("tenant-2");
+
+    let foreign = revoke_refresh_token_in_tenant(&plaintext, &other, &store, &config, now()).await;
+    assert!(
+        matches!(foreign, Err(RefreshError::NotFound)),
+        "{foreign:?}"
+    );
+    let row = store.find_token(&record.token_hash).await.unwrap().unwrap();
+    assert!(!row.revoked, "a foreign logout revokes nothing");
+    assert_names_both_tenants_and_no_secret(&lines, &record, &plaintext, &other);
+    drop(lines);
+}
+
+/// A refresh naming another tenant's token says so at warn too: the token's
+/// id and both tenants, and no secret.
+#[tokio::test]
+async fn a_refresh_naming_another_tenants_token_warns_with_both_tenants() {
+    let lines = axess_testing::mock_tracing::LineCapture::install();
+    let store = store();
+    let config = test_config();
+    let rng = MockRng::new(35);
+    let (plaintext, record) = issue(&store, &config, &rng, now()).await;
+    let other = axess_identity::testing::tenant("tenant-2");
+
+    let foreign = Refresh::new(&plaintext, &other, |_| async { true })
+        .without_device_check()
+        .run(&store, &config, &rng, now())
+        .await;
+    assert!(
+        matches!(foreign, Err(RefreshError::NotFound)),
+        "{foreign:?}"
+    );
+    assert_names_both_tenants_and_no_secret(&lines, &record, &plaintext, &other);
+    drop(lines);
 }

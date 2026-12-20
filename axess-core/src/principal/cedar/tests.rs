@@ -8,7 +8,7 @@ fn sample_human() -> HumanPrincipal {
     HumanPrincipal {
         user_id: UserId::from_bytes([10u8; 16]),
         tenant_id: TenantId::from_bytes([20u8; 16]),
-        session_id: None,
+        session_key: None,
         impersonator: None,
         attributes: BTreeMap::new(),
     }
@@ -59,7 +59,7 @@ fn human_to_cedar_entity_includes_required_attrs() {
 fn human_to_cedar_entity_includes_session_id_when_present() {
     let mut h = sample_human();
     let key = axess_identity::SessionKey::of(&axess_identity::SessionId::from_bytes([7u8; 16]));
-    h.session_id = Some(key);
+    h.session_key = Some(key);
     let entity = h.to_cedar_entity().unwrap();
     let attribute = format!("{:?}", entity.attr("session_id").expect("set").unwrap());
     assert!(
@@ -117,7 +117,7 @@ fn workload_to_cedar_entity_includes_all_built_in_attrs() {
 #[test]
 fn the_reserved_names_are_the_attributes_the_library_writes() {
     let mut h = sample_human();
-    h.session_id = Some(axess_identity::SessionKey::of(
+    h.session_key = Some(axess_identity::SessionKey::of(
         &axess_identity::SessionId::from_bytes([7u8; 16]),
     ));
     h.impersonator = Some(UserId::from_bytes([30u8; 16]));

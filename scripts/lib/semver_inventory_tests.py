@@ -1,7 +1,7 @@
 """Crafted cases for scripts/lib/semver_inventory.py, run by
 scripts/check-semver-tests.sh.
 
-The report texts follow cargo-semver-checks 0.51.0 as its source writes
+The report texts follow cargo-semver-checks 0.52.0 as its source writes
 them: the block header, `Description:`, the `ref:` and `impl:` lines and
 `Failed in:` from print_report and print_triggered_lint in
 src/check_release.rs; the status lines (`Checking`, `Checked`, `Summary`,
@@ -9,7 +9,7 @@ src/check_release.rs; the status lines (`Checking`, `Checked`, `Summary`,
 each place from the lint's `per_result_error_template` in src/lints/*.ron
 (function_missing, inherent_method_missing, enum_variant_missing,
 trait_method_added, partial_ord_enum_struct_variant_fields_reordered, and
-the template forms of the other lints), all read at the v0.51.0 tag of the
+the template forms of the other lints), all read at the v0.52.0 tag of the
 tool's repository. Run with `python3 -I -B`.
 """
 
@@ -26,6 +26,7 @@ import semver_inventory as I
 # (a place as a lint's template writes it, the item it names)
 ITEMS = [
     ("function axess_core::session::rotate_id, previously in file /w/axess-core/src/session.rs:42", "axess_core::session::rotate_id"),
+    ("axess_core::store::SessionStore::load, previously in file /w/axess-core/src/store.rs:7", "axess_core::store::SessionStore::load"),
     ("SessionStore::load, previously in file /w/axess-core/src/store.rs:7", "SessionStore::load"),
     ("variant AuthError::Expired, previously in file /w/src/e.rs:3", "AuthError::Expired"),
     ("trait method axess_core::store::SessionRegistry::rotate in file /w/src/r.rs:9", "axess_core::store::SessionRegistry::rotate"),
@@ -69,7 +70,7 @@ NAMES = [
 HEAD = "    Checking axess-core v0.19.0 -> v0.20.0 (minor change)\n     Checked [   0.100s] 200 checks: 199 pass, 1 fail, 0 warn, 54 skip\n"
 BLOCK = ("\n--- failure function_missing: pub fn removed or renamed ---\n\nDescription:\nA publicly-visible function cannot be imported by its prior path.\n"
          "        ref: https://doc.rust-lang.org/cargo/reference/semver.html#item-remove\n"
-         "       impl: https://github.com/obi1kenobi/cargo-semver-checks/tree/v0.51.0/src/lints/function_missing.ron\n\n"
+         "       impl: https://github.com/obi1kenobi/cargo-semver-checks/tree/v0.52.0/src/lints/function_missing.ron\n\n"
          "Failed in:\n  function axess_core::session::rotate_id, previously in file /w/axess-core/src/session.rs:42\n")
 SUMMARY = "\n     Summary semver requires new major version: 1 major and 0 minor checks failed\n"
 # (name, report, the breaks' items, or the start of the refusal)
@@ -90,6 +91,20 @@ REPORTS = [
     ("empty", "", "the report holds no Checking line"),
     ("a place that names no item", HEAD + BLOCK.replace("function axess_core::session::rotate_id, previously in file", "in file") + SUMMARY,
      "line 12: a place of function_missing that names no item"),
+]
+
+TWO = HEAD + BLOCK + SUMMARY + HEAD.replace("axess-core", "axess") + BLOCK.replace("rotate_id", "renew") + SUMMARY
+# (name, report, the crates the script asked the tool to check, the breaks'
+# items, or the start of the refusal): a crate asked for whose check never
+# reached its Summary (the tool errored on it) is refused, whatever the others
+# report.
+ASKED = [
+    ("every crate asked for has its summary", TWO, ["axess-core", "axess"],
+     ["axess_core::session::rotate_id", "axess_core::session::renew"]),
+    ("a crate asked for and never checked", HEAD + BLOCK + SUMMARY, ["axess-core", "axess"],
+     "axess was asked for and the report holds no Summary for it"),
+    ("a crate checked and never finished", HEAD + BLOCK + SUMMARY + HEAD.replace("axess-core", "axess"), ["axess-core", "axess"],
+     "axess was asked for and the report holds no Summary for it"),
 ]
 
 
@@ -117,9 +132,20 @@ def main():
             ok = got == want
         if not ok:
             failures.append("report %s: %r, wanted %r" % (name, got, want))
+    for name, report, asked, want in ASKED:
+        try:
+            got = [b[4] for b in I.parse(report, asked)]
+        except I.Unread as error:
+            got = str(error)
+        if isinstance(want, str):
+            ok = isinstance(got, str) and got.startswith(want)
+        else:
+            ok = got == want
+        if not ok:
+            failures.append("report %s: %r, wanted %r" % (name, got, want))
     for failure in failures:
         print("FAIL: semver_inventory: " + failure, file=sys.stderr)
-    total = len(ITEMS) + len(NAMES) + 1 + len(REPORTS)
+    total = len(ITEMS) + len(NAMES) + 1 + len(REPORTS) + len(ASKED)
     print("semver_inventory tests: %d passed, %d failed" % (total - len(failures), len(failures)))
     return 1 if failures else 0
 

@@ -126,12 +126,9 @@ fn a_bucket_is_evicted_only_after_two_windows() {
     let t0 = t_zero();
     store.try_acquire_at("k", t0);
     store.evict_expired_at(secs(t0, 15));
-    assert!(
-        crate::locked::lock(&store.buckets).contains_key("k"),
-        "still weighs on the next window"
-    );
+    assert!(store.contains("k"), "still weighs on the next window");
     store.evict_expired_at(secs(t0, 20));
-    assert!(!crate::locked::lock(&store.buckets).contains_key("k"));
+    assert!(!store.contains("k"));
 }
 
 /// A window shorter than a millisecond is a one millisecond window, not a

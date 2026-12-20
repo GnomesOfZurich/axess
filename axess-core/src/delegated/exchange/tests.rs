@@ -1,8 +1,8 @@
-//! Phase 5b: tests for RFC 8693 token exchange.
+//! Tests for RFC 8693 token exchange.
 //!
 //! `wiremock` stands up the token endpoint. Tests cover the
-//! happy-path exchange, optional actor token, error propagation, and
-//! Azure-AD-style OBO shape.
+//! happy-path exchange, optional actor token, error propagation,
+//! Azure-AD-style OBO shape, and how the request holds both tokens.
 
 use super::*;
 use serde_json::json;
@@ -15,6 +15,7 @@ fn token_url(server: &MockServer) -> Url {
 
 #[tokio::test]
 async fn exchange_happy_path_returns_downstream_token() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -57,6 +58,7 @@ async fn exchange_happy_path_returns_downstream_token() {
 
 #[tokio::test]
 async fn exchange_passes_actor_token_for_azure_obo_shape() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -88,6 +90,7 @@ async fn exchange_passes_actor_token_for_azure_obo_shape() {
 
 #[tokio::test]
 async fn exchange_works_without_client_secret_for_mtls_auth() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     // No shared secret; adopter authenticates via mTLS at the
     // transport layer (configured on the reqwest::Client). The
     // request body must NOT carry client_secret in this mode.
@@ -119,6 +122,7 @@ async fn exchange_works_without_client_secret_for_mtls_auth() {
 
 #[tokio::test]
 async fn exchange_propagates_token_endpoint_error() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -145,6 +149,7 @@ async fn exchange_propagates_token_endpoint_error() {
 
 #[tokio::test]
 async fn exchange_rejects_empty_access_token_in_response() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -175,6 +180,7 @@ async fn exchange_rejects_empty_access_token_in_response() {
 /// it is refused rather than read as an access token.
 #[tokio::test]
 async fn exchange_rejects_a_response_without_issued_token_type() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -200,6 +206,7 @@ async fn exchange_rejects_a_response_without_issued_token_type() {
 /// line separators escaped.
 #[tokio::test]
 async fn exchange_reports_the_error_body_log_safe() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -227,6 +234,7 @@ async fn exchange_reports_the_error_body_log_safe() {
 
 #[tokio::test]
 async fn exchange_carries_resource_when_set() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -252,6 +260,7 @@ async fn exchange_carries_resource_when_set() {
 
 #[tokio::test]
 async fn exchange_form_encodes_basic_credentials() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -278,6 +287,7 @@ async fn exchange_form_encodes_basic_credentials() {
 /// neither is buffered whole.
 #[tokio::test]
 async fn exchange_bounds_the_response_bodies() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -330,8 +340,54 @@ fn debug_output_redacts_both_tokens() {
     );
 }
 
+/// Both tokens are bearer credentials: the request holds each in a type
+/// whose bytes are zeroed when it drops.
+#[test]
+fn the_request_holds_both_tokens_zeroed_on_drop() {
+    fn zeroed_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+    let req = TokenExchangeRequest::new("subject-secret-abc", token_types::JWT)
+        .with_actor_token("actor-secret-xyz", token_types::JWT);
+    zeroed_on_drop(&req.subject_token);
+    zeroed_on_drop(req.actor_token.as_ref().expect("actor token"));
+    assert_eq!(&*req.subject_token, "subject-secret-abc");
+}
+
+/// The form an exchange posts borrows both tokens from the request: its
+/// values are `&str`, and each token's value is the request's own bytes, so
+/// building the form leaves no copy of either token to outlive the call.
+#[test]
+fn the_exchange_form_borrows_both_tokens_from_the_request() {
+    let req = TokenExchangeRequest::new("subject-secret-abc", token_types::JWT)
+        .with_actor_token("actor-secret-xyz", token_types::JWT)
+        .with_audience("https://compute.example");
+    let form: Vec<(&str, &str)> = exchange_form("example-api", &req, "");
+    let value = |name: &str| {
+        form.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| *value)
+            .expect(name)
+    };
+    let subject: &str = &req.subject_token;
+    assert!(
+        std::ptr::eq(value("subject_token"), subject),
+        "the subject token in the form is a copy"
+    );
+    let actor = req.actor_token.as_deref().expect("actor token");
+    assert!(
+        std::ptr::eq(value("actor_token"), actor),
+        "the actor token in the form is a copy"
+    );
+    assert_eq!(value("audience"), "https://compute.example");
+    assert_eq!(value("client_id"), "example-api");
+    assert!(
+        form.iter().all(|(key, _)| *key != "scope"),
+        "no scope was requested"
+    );
+}
+
 #[tokio::test]
 async fn a_plain_http_remote_endpoint_is_refused_before_any_request() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let client = TokenExchangeClient::new(
         Url::parse("http://192.0.2.1:9/token").unwrap(),
         "example-api",
@@ -350,6 +406,7 @@ async fn a_plain_http_remote_endpoint_is_refused_before_any_request() {
 
 #[tokio::test]
 async fn the_default_client_does_not_follow_a_redirect() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let target = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "x"})))
@@ -374,6 +431,7 @@ async fn the_default_client_does_not_follow_a_redirect() {
 /// a key in its query, and the error reaches adopter logs.
 #[tokio::test]
 async fn a_transport_error_names_no_url() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -396,10 +454,41 @@ async fn a_transport_error_names_no_url() {
     );
 }
 
+/// The requested scopes reach the token endpoint as one `scope` parameter,
+/// joined by spaces (RFC 6749 section 3.3). The exchange joins them and hands
+/// the value to the form, so this is checked on the body that is sent.
+#[tokio::test]
+async fn an_exchange_sends_the_requested_scopes_joined_by_spaces() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "downstream-jwt",
+            "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "token_type": "Bearer",
+        })))
+        .mount(&server)
+        .await;
+    let client = TokenExchangeClient::new(token_url(&server), "example-api", Some("shh".into()))
+        .expect("client");
+    let req = TokenExchangeRequest::new("user-jwt-here", token_types::JWT)
+        .with_scopes(["compute.read", "compute.write"]);
+    client.exchange(&req).await.expect("exchange");
+
+    let received = server.received_requests().await.expect("requests");
+    let scopes: Vec<String> = url::form_urlencoded::parse(&received[0].body)
+        .filter(|(key, _)| key == "scope")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    assert_eq!(scopes, ["compute.read compute.write"]);
+}
+
 /// RFC 6749 section 5.1, which RFC 8693 section 2.2.1 follows: a response
 /// without `scope` grants the scope that was requested.
 #[tokio::test]
 async fn a_response_without_scope_grants_the_requested_scopes() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -426,6 +515,7 @@ async fn a_response_without_scope_grants_the_requested_scopes() {
 /// refused, as the outbound client refuses it, not taken as `Bearer`.
 #[tokio::test]
 async fn a_response_without_token_type_is_refused() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))

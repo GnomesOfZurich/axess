@@ -3,17 +3,16 @@
 
 use super::{AuthnService, RequestAuthnService};
 use crate::authn::error::AuthnError;
-use crate::authn::event::{
-    AuditContext, AuthEventBuilder, AuthEventStatus, AuthEventType, AuthFailureReason,
-};
+use crate::authn::event::{AuthEventBuilder, AuthEventStatus, AuthEventType, AuthFailureReason};
 use crate::authn::store::{FactorStore, IdentityStore};
 use crate::session::{LayerSessionEnded, SessionEndAudit};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// Writes one row per session the layer ends, with an audit context that
-/// has no client: the request that met the session is not what ended it.
+/// Writes one row per session the layer ends, through a handle that
+/// attributes no client (`AuthnService::without_client()`): the request
+/// that met the session is not what ended it.
 struct ServiceSessionEndAudit<I, F>
 where
     I: IdentityStore,
@@ -64,7 +63,7 @@ where
         };
         let mut builder =
             AuthEventBuilder::attributed(ended.user_id, ended.tenant_id, event_type, status)
-                .with_session(ended.session_id)
+                .with_session(ended.session_key)
                 .with_error(AuthFailureReason::from(ended.reason.as_str()));
         if let Some(administrator) = ended.impersonator {
             builder = builder.with_actor(administrator);
@@ -78,7 +77,7 @@ where
     I: IdentityStore + 'static,
     F: FactorStore<Error = I::Error> + 'static,
 {
-    /// The audit sink a [`SessionLayer`](crate::session::SessionLayer) is
+    /// The audit sink a [`Sessions`](crate::session::Sessions) is
     /// built with: one row, written to this service's identity store, for
     /// each session the session layer ends by itself.
     ///
@@ -95,15 +94,17 @@ where
     /// administrator as its actor, whatever the reason, so the end of an
     /// impersonation is never recorded as the end of the user's own
     /// session. Every other row has no actor: the layer ended the session,
-    /// not an administrator. No row has a client address or a user agent:
-    /// the client whose request met the session did not end it.
+    /// not an administrator. No row has a client address or a user agent,
+    /// and each says `ip_source` `unknown`: the rows are written through
+    /// [`without_client`](Self::without_client), since the client whose
+    /// request met the session did not end it.
     ///
     /// The layer calls the sink before it removes the session's row, and
     /// leaves the session stored when the write fails (see
     /// [`SessionEndAudit`]).
     pub fn session_end_audit(&self) -> Arc<dyn SessionEndAudit> {
         Arc::new(ServiceSessionEndAudit {
-            service: self.with_audit_context(AuditContext::default()),
+            service: self.without_client(),
         })
     }
 }

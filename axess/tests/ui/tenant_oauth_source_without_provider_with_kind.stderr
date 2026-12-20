@@ -1,0 +1,7 @@
+error[E0046]: not all trait items implemented, missing: `provider_with_kind`
+  --> tests/ui/tenant_oauth_source_without_provider_with_kind.rs:18:1
+   |
+18 | impl TenantOAuthProviders for ReadApart {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `provider_with_kind` in implementation
+   |
+   = help: implement the missing item: `fn provider_with_kind(&'a self, _: &'a TenantId, _: &'a str) -> Pin<Box<(dyn Future<Output = Result<Option<(Arc<(dyn OAuthProvider + 'static)>, FederatedProvider)>, OAuthError>> + Send + 'a)>> { todo!() }`

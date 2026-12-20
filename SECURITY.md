@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security issue in Axess, please report it through GitHub's private vulnerability reporting (the **Report a vulnerability** button under the repository's Security tab) or by emailing security@gnomes.ch. Do not open a public issue.
+Report a security issue through GitHub's private vulnerability reporting (**Report a vulnerability** under the repository's Security tab) or to security@gnomes.ch. Do not open a public issue.
 
 **Response targets** (best-effort while the project is pre-1.0):
 
@@ -12,11 +12,9 @@ If you discover a security issue in Axess, please report it through GitHub's pri
 - **Medium fix:** patch in the next scheduled release (typically within 30 days)
 - **Advisory:** published via GitHub Security Advisory once a fix is available
 
-Only the latest 0.x minor receives security patches. If you are on an older version, upgrade to receive fixes.
-
 ## Using Axess Securely
 
-Axess is a library for authentication and authorization. Its security depends on correct integration and configuration in your application.
+The security of an application built on axess depends on how it integrates and configures it.
 
 ### Production integration checklist
 
@@ -24,12 +22,12 @@ Axess is a library for authentication and authorization. Its security depends on
 
 - [ ] **Terminate TLS** before Axess sees requests. All session cookies default to `Secure; HttpOnly; SameSite=Lax`.
 - [ ] **Set an HSTS header** (`Strict-Transport-Security: max-age=63072000; includeSubDomains`) at the reverse-proxy or application layer so browsers never downgrade to HTTP.
-- [ ] **Use a cryptographically random 32-byte signing key** loaded from a secrets manager. Never hard-code or re-use the all-zero example key.
+- [ ] **Use a cryptographically random 32-byte signing key** loaded from a secrets manager. `SigningKey::try_from` refuses a wrong length and a constant key, such as an all-zero placeholder, so no `Sessions` constructor sees one.
 
 #### CSRF
 
-- [ ] **Mount `CsrfLayer`** on state-changing routes. The shipped middleware implements signed double-submit cookie protection; `CsrfConfig::new(signing_key)` is the entry point.
-- [ ] `SameSite=Lax` (the cookie default) mitigates the most common vectors, but is not sufficient on older browsers or cross-site `GET`-triggered mutations; keep `CsrfLayer` engaged.
+- [ ] **Serve browser routes as guarded routes**: `stack.guarded(routes).csrf(config)`, the step a guarded assembly cannot skip, implements signed double-submit cookie protection; `CsrfConfig::new(signing_key)` is the entry point. Routes that take writes without it say so by name, with `stack.session_without_csrf(routes)`.
+- [ ] `SameSite=Lax` (the cookie default) mitigates the most common vectors, but is not sufficient on older browsers or cross-site `GET`-triggered mutations; keep the CSRF step on every browser route.
 - [ ] For API-only endpoints, validate `Origin` / `Referer` headers or use a custom request header as a CSRF defence in addition.
 
 #### Session binding and hijacking
@@ -40,62 +38,60 @@ Axess is a library for authentication and authorization. Its security depends on
 
 #### Session registry and forced logout
 
-- [ ] If using a session registry for forced logout, **guard all authenticated routes** with registry validity checks; not just `require_authn!`; so suspended or force-logged-out users cannot continue using stale sessions.
+- [ ] If using a session registry for forced logout, **gate all authenticated routes** with registry validity checks (`AuthGate::live(authn.session_validator())`, or an authorization gate, which asks the validator), not `AuthGate::authenticated()` alone, so suspended or force-logged-out users cannot continue using stale sessions.
 - [ ] Call `suspend_user` (which automatically invalidates registry entries) rather than updating store status manually.
 
 #### Rate limiting
 
-- [ ] **Apply per-IP rate limiting** on login, factor verification, and OAuth callback endpoints using the built-in `RateLimitLayer`. Axess enforces per-user lockout, but distributed brute-force across many usernames requires IP-level throttling.
+- [ ] **Apply per-address and per-account rate limiting** on login, factor verification, and OAuth callback endpoints using the built-in `RateLimiter`. Axess enforces per-user lockout, but distributed brute-force across many usernames requires address-level throttling, and guesses spread across many addresses at one username require the per-account limit.
 
 Recommended configuration for authentication endpoints:
 
 ```rust,ignore
-use axess::{RateLimitLayer, RateLimitConfig, KeyExtractor};
+use axess::prelude::*;
+use axess::{RateLimitConfig, RateLimiter};
 use std::time::Duration;
 
-// Tight limit for login / factor verification (5 attempts per 60 s per IP).
-let auth_rate_limit = RateLimitLayer::new(
+let per_minute = |n| {
     RateLimitConfig::builder()
-        .max_requests(5)
+        .max_requests(n)
         .window(Duration::from_secs(60))
-        .key(KeyExtractor::ClientIp)
-        .build(),
-);
+        .build()
+};
 
+// Per client address: 5 attempts per 60 s at login and factor verification.
+let auth_rate_limit = RateLimiter::by_client_address(per_minute(5));
+// Per account, from every address together: 10 attempts per 60 s, on the
+// username the login handler's own body value names.
+let per_account = RateLimiter::by_login_identifier(per_minute(10), 16 * 1024);
 // Separate, tighter limit for OTP verification (3 attempts per 60 s).
-let otp_rate_limit = RateLimitLayer::new(
-    RateLimitConfig::builder()
-        .max_requests(3)
-        .window(Duration::from_secs(60))
-        .key(KeyExtractor::ClientIp)
-        .build(),
-);
+let otp_rate_limit = RateLimiter::by_client_address(per_minute(3));
 
 let app = Router::new()
-    .route("/login", post(login_handler))
+    // The handler takes its body as `LimitedLogin<Json<LoginForm>>`.
+    .route("/login", post(login_handler.limit_logins(per_account)))
     .route("/verify-totp", post(totp_handler))
-    .layer(auth_rate_limit)
-    // Or apply per-route:
-    .route("/verify-email-otp", post(otp_handler))
-    .route_layer(otp_rate_limit);
+    .gate(auth_rate_limit)
+    // Or per route:
+    .route("/verify-email-otp", post(otp_handler).gate_routes(otp_rate_limit));
 ```
 
-- [ ] Rate-limit OTP verification endpoints separately; 8-digit email OTPs have 10^8 possibilities but a tighter window reduces feasibility further.
+- [ ] Rate-limit OTP verification separately and tighter. An 8-digit email OTP has 10^8 values.
 
 #### Trusted proxy and IP extraction
 
-- [ ] Wrap the router in `axess::client_ip::layer` with a `TrustedProxies` set naming your proxies, and read `ClientIp` wherever an address is needed. Nothing reads a forwarded header directly any more: there is no function that takes one and believes it.
-- [ ] Still configure your reverse proxy to strip client-supplied `X-Forwarded-For` and `X-Real-IP`. The trusted-proxy walk is defence in depth, not a substitute.
+- [ ] Serve the router through the stack's edge, built with a `TrustedProxies` set naming your proxies (`Edge::new(trusted)`, or `Edge::unix(..)` on a Unix socket), and read `ClientAddress` wherever an address is needed. No axess function reads a forwarded header and trusts it.
+- [ ] Configure the reverse proxy to strip client-supplied `X-Forwarded-For` and `X-Real-IP` as well. The trusted-proxy walk is defence in depth, not a substitute.
 
-#### Rate limiting is required in front of login routes
+#### Login routes and the audit store
 
-- [ ] Apply the rate-limit layer to every route that reaches `begin_login`. Axess does **not** enforce it inside the service, and every failed login, including for identifiers that do not exist, writes an audit row, while a failed audit write fails the login. Without a limit, an unauthenticated caller can drive unbounded writes at your audit store, and exhausting it turns every login into a failure for every user. Your sink can also shed under load by returning `AuditOutcome::Shed`, but shed on a global rate or watermark, never on anything derived from which identifier was tried, or the drop becomes a user-enumeration signal.
+- [ ] Apply a rate limiter to every route that reaches `begin_login`; the service does **not** limit itself. Every failed login, for an unknown identifier too, writes an audit row, and a failed audit write fails the login. Without a limit, an unauthenticated caller can fill the audit store and so fail every login. A sink may shed load by returning `AuditOutcome::Shed`: shed on a global rate or watermark, never on the identifier tried, or the drop tells an attacker which users exist.
 - [ ] Alert on `AuditMetrics::audit_store_outage`. It fires on exactly that path.
 - [ ] Put the audit sink behind something durable: write locally, ship asynchronously, rather than a remote service on the request path.
 
 #### Identity store lookup latency
 
-- [ ] If your `IdentityStore` caches `find_user` or `account_status`, cache negative results on the same terms as positive ones. Axess equalises login response time between known and unknown identifiers using a fresh random id, which can never hit a cache; caching only real users inverts the timing signal and restores a user-enumeration oracle.
+- [ ] If your `IdentityStore` caches `find_user` or `account_status`, cache misses on the same terms as hits. Axess equalises login time for unknown identifiers with a fresh random id, which never hits a cache; a cache of real users only makes known users answer faster, which reveals which users exist.
 
 #### Session store selection
 
@@ -137,9 +133,7 @@ let app = Router::new()
 
 ### Trusted proxy configuration (detailed)
 
-Axess can extract client IP addresses from the `X-Real-IP` and `X-Forwarded-For` headers for audit logging and rate limiting. These headers are **only trustworthy if your reverse proxy strips or overwrites them** before forwarding, and if you use the trusted-proxy form described below.
-
-**If you don't run behind a trusted reverse proxy**, these headers are user-controlled and any IP-based security decision (rate limiting, geo-blocking, audit trails) can be spoofed.
+Axess reads the client address from `X-Forwarded-For` and `X-Real-IP` for audit and rate limiting. The headers are trustworthy **only when your reverse proxy strips or overwrites them** and the trusted-proxy set below names that proxy. Without one, the client controls them, and any decision on the address (rate limiting, geo-blocking, audit) can be spoofed.
 
 Configure your reverse proxy to:
 
@@ -155,60 +149,61 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
 #### What axess does with these headers
 
-Axess **does** walk the forwarded chain and **does** maintain a trusted-proxy allowlist. `trusted.client_ip(headers, peer)`:
+The stack's edge runs `TrustedProxies::resolve(headers, peer)` once per request. It:
 
 1. Returns the TCP peer immediately if the peer is not itself a trusted proxy: an unproxied client's headers are never read.
 2. Otherwise joins **every** `X-Forwarded-For` field line in order (RFC 9110 §5.3 makes repeated lines one comma-joined list) and walks it **right to left**, skipping hops that are themselves trusted, returning the first address that is not.
 3. Stops at a malformed entry and returns the peer, rather than trusting past it.
-4. Reads `X-Real-IP` only when no `X-Forwarded-For` is present, and only when there is exactly one such line: more than one means something appended rather than overwrote, so the first is whatever the client sent.
+4. Reads `X-Real-IP` only when the set was built with `proxy_overwrites_real_ip()`, only when no `X-Forwarded-For` is present, and only when there is exactly one such line: more than one means something appended rather than overwrote, so the first is whatever the client sent.
+5. With no peer address at all (a Unix socket), answers only for a set built with `TrustedProxies::private_transport()`, from the headers alone; the edge refuses a request they do not label with 400.
 
-Rightmost-untrusted is the only correct reading: `X-Forwarded-For` is append-only, so the **leftmost** entry is whatever the client chose to put there, and reading it is spoofable through a correctly configured proxy.
+The rightmost untrusted entry is the only safe reading: `X-Forwarded-For` is appended to, so the **leftmost** entry is whatever the client sent, even through a correctly configured proxy.
 
 Build the allowlist with exact addresses or CIDR ranges:
 
 ```rust,ignore
-use axess::client_ip::TrustedProxies;
+use axess::client_address::TrustedProxies;
 
 let trusted = TrustedProxies::from_cidrs(["10.0.0.0/8", "2001:db8::/32"])?;
 // or, for a same-pod sidecar:
 let trusted = TrustedProxies::loopback_only();
 ```
 
-A spec with bits set below the prefix is rejected rather than widened: `10.0.0.5/8` is an error, because it reads like one host and would mean sixteen million. Write `10.0.0.0/8` or `10.0.0.5/32`.
+A range with bits set below the prefix is refused, not widened: `10.0.0.5/8` reads like one host and would mean sixteen million. Write `10.0.0.0/8` or `10.0.0.5/32`.
 
-You do not usually call the walk yourself. `client_ip::layer` runs it once per request, outside every route, and hands each handler a `ClientIp`:
+The edge runs the walk outside every route and hands each handler a `ClientAddress`:
 
 ```rust,ignore
-let app = axess::client_ip::layer(app, trusted);
+let stack = axess::AuthStack::new(app_state, axess::Edge::new(trusted));
+let served = stack.edge(routes).serve();
+axum::serve(listener, served.into_make_service()).await?;
 ```
 
-`ClientIp` has a private field and the layer is the only thing that fills it, so no amount of header reading produces one. Everything that wants an address takes it from there: the audit context, the Cedar request context, the rate limiter's `KeyExtractor::ClientIp`, the device gate, and lockout.
-
-There is no function that reads a forwarded header and believes it: a name carrying its own warning does not stop a consumer from moving its call sites onto it when its documentation recommends it.
+Only the edge fills `ClientAddress`; no header reading produces one, and it is not in the request's extensions. Every request a served router handles has one: on TCP the peer is always known, and on a Unix socket a request the proxy did not label is refused with 400 first. The audit context, the Cedar request context, the rate limiter's `by_client_address`, the device gate and lockout all take the address from it.
 
 ## Feature inventory
 
-The shipped security surface, grouped by area. Caveats live in the Notes column.
+The security features, by area.
 
 ### Authentication factors
 
 | Feature | Notes |
 |---|---|
-| Password | Argon2id hashing with workspace-pinned parameters, per-user lockout, password-reuse history, plaintext zeroized after hash. |
+| Password | Argon2id hashing at the cost the service names (`with_argon2_cost`, 19 MiB at least), per-user lockout, password-reuse history, plaintext zeroized after hash. |
 | TOTP (RFC 6238) | Constant-time comparison, last-step replay guard, SHA-1 / SHA-256 / SHA-512, 6–8 digit codes, secret sealed at rest with a `FactorSecretCipher`. |
 | HOTP (RFC 4226) | Counter advancement, zeroized secrets, secret sealed at rest with a `FactorSecretCipher`, same algorithm options as TOTP. |
 | Email OTP | 8-digit default, Argon2-hashed codes at rest, TTL-bound, single-use. |
 | FIDO2 / WebAuthn | Registration + authentication + clone detection + discoverable / passwordless. The typed ceremony is chosen per operation (passkey, security key with UV preferred or discouraged, attested passkey against a named trust anchor), and what each factor proved (user verification, attestation trust anchor, synced or device-bound, age) reaches Cedar as `context.assurance`, so a policy can require it and a gate names the step-up a shortfall needs. See [Authentication assurance and ceremonies](docs/authorization/assurance.md). |
 | LDAP bind | Verifier over `ldap3` with TLS via rustls. Bind only; schema mapping is the application's responsibility. |
 | mTLS factor | X.509 certificate verification against a configured trust anchor; SAN URI extraction for SPIFFE / regular identity binding. |
-| JWT bearer | Generic JWT verifier with JWKS rotation, `iss` / `aud` / `exp` / `nbf` / `alg` allowlist, clock-injected for DST. |
-| Multi-factor chains | Ordered factor pipeline (`FactorStep::AnyOf` for choice steps), session state machine enforces sequencing at compile time. |
+| JWT bearer | Generic JWT verifier with JWKS rotation, `iss` / `aud` / `exp` / `nbf` checks and a `JwsPolicy` of algorithms and a smallest RSA key, clock-injected for DST. |
+| Multi-factor chains | Ordered factor pipeline (`FactorStep::AnyOf` for choice steps); the login flow accepts only the current step's factors, and a credential for any other factor fails as a wrong code does. |
 
 ### Sessions
 
 | Feature | Notes |
 |---|---|
-| Session cookies | HMAC-SHA256 signed, `Secure; HttpOnly; SameSite=Lax` by default. Configurable via `SessionLayer::with_secure` / `with_same_site`. |
+| Session cookies | HMAC-SHA256 signed, `Secure; HttpOnly; SameSite=Lax` by default. Configurable via `Sessions::with_secure` / `with_same_site`; a combination no browser stores is refused when the stack is assembled. |
 | Session binding | HMAC-keyed fingerprint (not a plain hash); `UserAgentBinding` + extension points for IP / TLS channel binding. |
 | Session registry + forced logout | `SessionRegistry::invalidate_user` is error-observable and fail-closed; cooperates with `suspend_user` for combined identity + session revocation. |
 | ID cycling | Automatic on Guest→Authenticated transition (fixation defense) and on logout; explicit `AuthSession::regenerate` for app-defined privilege boundaries (MFA enrollment, password change, role grant). See [`docs/sessions/lifecycle.md`](docs/sessions/lifecycle.md). |
@@ -216,7 +211,7 @@ The shipped security surface, grouped by area. Caveats live in the Notes column.
 | In-memory store | Testing only; no persistence, no encryption, non-constant-time lookups. |
 | SQLite session store | Optional AES-256-GCM via `SqliteSessionStore::new(pool, SessionCrypto::new(key))`. Key rotation via `with_previous_key`. |
 | Postgres session store | Same encryption model. Recommended for multi-instance deployments. Validated against CockroachDB via the `cockroach_compat` CI job. |
-| MySQL / MariaDB session store | Same encryption model. Tested against MySQL 8.x and MariaDB 10.5+. |
+| MySQL / MariaDB session store | Same encryption model. CI tests it against MySQL 8. |
 | Valkey session store | AES-256-GCM, key rotation, TTL-managed eviction. |
 | Cross-backend `Store<K, V>` trait | All five backends implement it for adopters that want backend-agnostic dispatch via `Arc<dyn Store<…>>`. |
 
@@ -256,7 +251,7 @@ The shipped security surface, grouped by area. Caveats live in the Notes column.
 | Back-Channel Logout | JWT signature verified via cached JWKS; `sid`-based session invalidation. |
 | Front-Channel Logout | `GET` handler with `sid` query parameter; shared `SidMap` with back-channel. |
 | Plain-OAuth-2.0 social login | `SocialProvider` (gated on `social`, off by default) for IdPs that don't support OIDC (GitHub user login, Twitter/X, Discord, Reddit, Spotify, …). **Weaker security model than OIDC**; identity comes from a TLS-trusted userinfo endpoint, not from a signed assertion. Parallel types (`SocialClaims` vs `OAuthClaims`) keep the distinction visible at the call site. PKCE on by default. |
-| LocalIdpFixture | In-process IdP minting workload JWTs against an in-memory RSA-2048 keypair + matching JWKS endpoint. RS256 + ES256, RFC 8414 discovery, multi-key rotation. |
+| LocalIdpFixture | In-process IdP minting workload JWTs against an in-memory keypair + matching JWKS endpoint: ES384 by default, ES256, and RS256, RS384 and RS512 over a generated RSA-3072 key with `local-idp-rsa`. RFC 8414 discovery, multi-key rotation. |
 
 ### On-behalf-of (OBO)
 
@@ -272,7 +267,7 @@ The shipped security surface, grouped by area. Caveats live in the Notes column.
 |---|---|
 | Cedar Policy engine | RBAC + ABAC + ReBAC. `AuthzStore` orchestrates evaluation; `ToCedarEntity` bridges principals, resources, and contexts. |
 | Layered policy bundle | Base + overlay; adopters drop additional `.cedar` and `.schema.cedar.json` files into an `overlay/` directory. |
-| Procedural macros | `require_authn!`, `require_partial_authn!`, `require_authz!` guard handler functions at compile time. |
+| Gates | `AuthGate::authenticated`, `live`, `partial` and `predicate`, and `require_authz!(gates, ..)`, which builds an authorization gate holding its `AuthzGates` handle: values attached with `.gate(..)` at a level inside the session, so a gate without what it decides with does not compile. `require_authz!` checks its resource template at compile time, and `route_gate!` checks a placeholder against its route's path. |
 | Entity caching | `EntityCache` (in-process, default), `MokaEntityCache`, `ValkeyEntityCache` (cross-node). Asymmetric defaults: cache authz, not authn. |
 
 ### Middleware
@@ -280,8 +275,8 @@ The shipped security surface, grouped by area. Caveats live in the Notes column.
 | Feature | Notes |
 |---|---|
 | CSRF | Signed double-submit cookie; required for state-changing form posts. |
-| Rate limiting | Token-bucket via `RateLimitLayer`. `KeyExtractor::{PeerIp, ClientIp}` for direct vs proxied deployments; `ClientIp` reads what `client_ip::layer` resolved and no header. |
-| Request ID | `X-Request-Id` extraction + generation. |
+| Rate limiting | Sliding window via `RateLimiter`, its key named by its constructor: `by_peer` and `by_client_address` for direct vs proxied deployments (`by_client_address` reads what the edge resolved and no header), `by_login_identifier` for the per-account login limit on the identifier the handler's own body value names. |
+| Request ID | `X-Request-Id` on every request the edge serves (`Edge::request_ids`), read as `AssignedRequestId`. |
 | Trace ID | W3C Trace Context (`traceparent`): a new trace per request; an inbound header is adopted only with `trust_inbound(true)`. |
 | WebSocket | Revocation-aware wrapper that closes connections on session invalidation. |
 
@@ -289,7 +284,7 @@ The shipped security surface, grouped by area. Caveats live in the Notes column.
 
 | Feature | Notes |
 |---|---|
-| `AuthEvent` regulatory audit trail | Six device-identity event variants + the full authn event surface. |
+| `AuthEvent` regulatory audit trail | Every authn event and eight device-identity events (first seen, trust granted, revoked, purged, binding added, fingerprint mismatch, key registered, key proof refused). |
 | `AuthFlowMetrics`, `FactorMetrics`, `SessionMetrics`, `RotationMetrics`, `ProviderRegistryMetrics`, `RequestGuardMetrics`, `AuthzCacheMetrics`, `AuditMetrics` | One trait per concern, counters with no-op defaults, wired by `MetricSinks`. |
 | `AuditArchiver` + `AuditRetentionPolicy` | Hot / cold tiering with two-stage retention (90d / 7d defaults, the cold sink owns its own expiry). `FilesystemAuditArchiver` reference impl behind `audit-archive-fs`. |
 | `AuthnAnalyticsSink` + `RichAuthnEvent` | Denormalised analytics path parallel to the regulatory `AuthEvent`. serde + rkyv derives for Apache Iggy / ClickHouse / DuckDB / Snowflake. |
@@ -297,7 +292,7 @@ The shipped security surface, grouped by area. Caveats live in the Notes column.
 
 ## PII classification
 
-Axess processes personal data as part of authentication. This section documents what the library logs, stores, and never touches; useful for GDPR Data Protection Impact Assessments and SOC2 evidence packages.
+What axess logs, stores and never holds, for GDPR data protection impact assessments and SOC2 evidence.
 
 ### What axess logs (via `tracing` and `AuthEvent`)
 
@@ -305,8 +300,8 @@ Axess processes personal data as part of authentication. This section documents 
 |---|---|---|---|
 | `user_id` | Structured log spans, `AuthEvent` | Correlate events to accounts | **Pseudonymous**; opaque ID, not directly identifying |
 | `tenant_id` | Structured log spans, `AuthEvent` | Multi-tenant correlation | No |
-| `session_id` | `AuthEvent`, the session layer's session-end record | Session correlation | No: a digest of the session id (64 hexadecimal characters), not a credential; no span carries it, and a log line prints its first eight characters |
-| `IP address` | `AuditContext` (extracted from headers) | Geo/fraud detection, compliance | **Yes**; personal data under GDPR |
+| `session_key` (stored as `session_id`) | `AuthEvent` and `AuditContext`, the session-end records of the session layer and of the back-channel logout | Session correlation | No: a digest of the session id (64 hexadecimal characters), not a credential; no span carries it, and a log line prints its first eight characters |
+| `IP address` | `AuditContext`, from the address the stack's edge resolved (`RequestAudit`); none on a row of a flow that attributes no client (`AuthnService::without_client()`) | Geo/fraud detection, compliance | **Yes**; personal data under GDPR |
 | `User-Agent` | `AuditContext`, session binding | Client identification, hijack detection | **Indirect**; device fingerprint |
 | `event_type` | `AuthEvent` | Audit trail (login, factor verified, logout) | No |
 | `factor_kind` | `AuthEvent` | Which factor was attempted | No |
@@ -320,6 +315,7 @@ Axess processes personal data as part of authentication. This section documents 
 | `user_id` / `tenant_id` | Session store (Memory / SQLite / Postgres / MySQL / Valkey) | Pseudonymous |
 | `auth_state` | Session store | No |
 | `fingerprint` | Session store (HMAC hash) | No (one-way hash) |
+| `device_id` and the device-key binding | Session store, with `device` / `device-keys` | Pseudonymous |
 | `custom` | Session store (application-defined) | **Depends on application** |
 
 ### What axess NEVER logs or stores
@@ -346,7 +342,7 @@ Axess processes personal data as part of authentication. This section documents 
 | Requirement | How Axess addresses it |
 |---|---|
 | Lawful basis for processing | Application's responsibility. Axess processes only what the app sends. |
-| Data minimization | Sessions store only `user_id`, `tenant_id`, `auth_state`, and `fingerprint` (HMAC hash). |
+| Data minimization | Session data holds the auth state (user and tenant ids), the binding fingerprint (an HMAC), the device id and device-key binding where used, timestamps, and the application's `custom` value. |
 | Right to erasure | `RequestAuthnService::delete_user()`: ends sessions, revokes refresh tokens, then `IdentityAdmin::delete_user()` erases the user's records. |
 | Data protection by design | AES-256-GCM encryption at rest, zeroization of secrets in memory. |
 | Breach notification | Application responsibility. Axess provides audit trail via `AuthEvent`. |
@@ -381,10 +377,6 @@ Axess processes personal data as part of authentication. This section documents 
 
 > These mappings are informational. Compliance certification requires assessment of the complete application stack, not just the authentication library.
 
-## Supported Versions
+## Supported versions
 
-We recommend using the latest release of Axess and actively maintained branches.
-
-## Disclaimer
-
-Axess is provided as a library. While we strive for secure defaults, the overall security of your application depends on your usage and integration.
+Only the latest 0.x minor release receives security fixes.

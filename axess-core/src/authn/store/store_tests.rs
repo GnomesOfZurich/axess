@@ -121,3 +121,31 @@ fn an_empty_any_of_step_is_not_reported_as_a_password() {
     };
     assert_eq!(method.factors(), vec![FactorKind::Totp]);
 }
+
+#[test]
+fn a_complete_method_begins_with_the_first_choice_of_its_first_step() {
+    let method = AuthMethod {
+        name: "passkey-or-password-then-totp".into(),
+        steps: vec![
+            FactorStep::AnyOf(vec![FactorKind::Fido2, FactorKind::Password]),
+            FactorStep::Required(FactorKind::Totp),
+        ],
+        scope: AuthnScope::System,
+    };
+    assert_eq!(method.first_factor(), Some(&FactorKind::Fido2));
+}
+
+#[test]
+fn a_method_that_is_not_complete_begins_with_no_factor() {
+    let later_step_empty = AuthMethod {
+        name: "odd".into(),
+        steps: vec![
+            FactorStep::Required(FactorKind::Password),
+            FactorStep::AnyOf(vec![]),
+        ],
+        scope: AuthnScope::System,
+    };
+    let no_steps = AuthMethod::sequential("none", vec![], AuthnScope::System);
+    assert_eq!(later_step_empty.first_factor(), None);
+    assert_eq!(no_steps.first_factor(), None);
+}

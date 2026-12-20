@@ -10,45 +10,42 @@
 use axess_factors::egress::EgressPolicy;
 use std::net::TcpListener;
 use std::time::Duration;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-/// A self-signed client certificate and key, as PEM.
-fn client_identity() -> openidconnect::reqwest::Identity {
-    let key = rcgen::KeyPair::generate().unwrap();
+/// A self-signed client certificate and its key.
+fn client_identity() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec!["client.example".to_string()])
         .unwrap()
         .self_signed(&key)
         .unwrap();
-    let pem = format!("{}\n{}", cert.pem(), key.serialize_pem());
-    openidconnect::reqwest::Identity::from_pem(pem.as_bytes()).unwrap()
+    (
+        vec![cert.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
 }
 
 /// A self-signed certificate for `localhost`, as the root a client is told
 /// to trust, with the certificate and its key as a TLS server presents them.
-fn private_root() -> (
-    openidconnect::reqwest::Certificate,
-    tokio_rustls::rustls::pki_types::CertificateDer<'static>,
-    Vec<u8>,
-) {
-    let key = rcgen::KeyPair::generate().unwrap();
+fn private_root() -> (CertificateDer<'static>, CertificateDer<'static>, Vec<u8>) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
         .unwrap()
         .self_signed(&key)
         .unwrap();
-    let root = openidconnect::reqwest::Certificate::from_der(cert.der()).unwrap();
-    (root, cert.der().clone(), key.serialize_der())
+    (cert.der().clone(), cert.der().clone(), key.serialize_der())
 }
 
 /// Serve `body` as the answer to every request on a loopback port, over TLS
 /// under `certificate`. Returns the port. A client that does not trust the
 /// certificate never gets past the handshake.
 async fn serve_over_tls(
-    certificate: tokio_rustls::rustls::pki_types::CertificateDer<'static>,
+    certificate: CertificateDer<'static>,
     key: Vec<u8>,
     body: impl Fn(u16) -> String + Send + 'static,
 ) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-    let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
@@ -102,9 +99,11 @@ fn messages(err: &dyn std::error::Error) -> Vec<String> {
 /// loopback is still refused at connect time, by the name of the range.
 #[tokio::test]
 async fn every_setting_on_offer_leaves_the_resolver_screen_in_place() {
+    install_provider();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (chain, key) = client_identity();
     let client = EgressPolicy::screened()
         .build_client(|settings| {
             settings
@@ -112,7 +111,7 @@ async fn every_setting_on_offer_leaves_the_resolver_screen_in_place() {
                 .connect_timeout(Duration::from_secs(2))
                 .user_agent("egress-test/1.0")
                 .root_certificate(private_root().0)
-                .client_certificate(client_identity())
+                .client_certificate(chain, key)
         })
         .unwrap();
 
@@ -137,11 +136,12 @@ async fn every_setting_on_offer_leaves_the_resolver_screen_in_place() {
 /// The client carries the policy it was built under.
 #[test]
 fn a_screened_client_reports_its_policy() {
+    install_provider();
     let client = EgressPolicy::unscreened()
         .build_client(|settings| settings.timeout(Duration::from_secs(1)))
         .unwrap();
 
-    assert_eq!(client.policy(), EgressPolicy::unscreened());
+    assert_eq!(client.policy(), &EgressPolicy::unscreened());
 }
 
 /// An identity provider whose certificate chains to a private root is
@@ -151,6 +151,7 @@ fn a_screened_client_reports_its_policy() {
 /// policy it was built under is unchanged.
 #[tokio::test]
 async fn a_private_root_named_in_the_settings_is_trusted_and_only_then() {
+    install_provider();
     use axess_factors::oidc::{DiscoveryDocument, OidcError};
     let (root, certificate, key) = private_root();
     let port = serve_over_tls(certificate, key, |port| {
@@ -176,7 +177,7 @@ async fn a_private_root_named_in_the_settings_is_trusted_and_only_then() {
         .await
         .expect("the client was told to trust this root");
     assert_eq!(document.issuer, issuer);
-    assert_eq!(trusting.policy(), EgressPolicy::unscreened());
+    assert_eq!(trusting.policy(), &EgressPolicy::unscreened());
 
     let refused = DiscoveryDocument::fetch(&issuer, &plain)
         .await
@@ -185,4 +186,72 @@ async fn a_private_root_named_in_the_settings_is_trusted_and_only_then() {
         matches!(refused, OidcError::DiscoveryFetch(_)),
         "{refused:?}"
     );
+}
+
+/// A client the policy built hands a redirect back as the answer and does
+/// not follow it, whichever trust anchors it believes: the second endpoint
+/// is never asked.
+#[tokio::test]
+async fn a_redirect_is_handed_back_and_not_followed() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    install_provider();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/elsewhere", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/elsewhere"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    for policy in [
+        EgressPolicy::screened_allowing_loopback_http(),
+        EgressPolicy::unscreened(),
+    ] {
+        let client = policy.build_credential_client(|settings| settings).unwrap();
+        let answer = client
+            .inner()
+            .post(format!("{}/token", server.uri()))
+            .body("grant_type=client_credentials")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), 307, "{policy:?}");
+    }
+}
+
+/// A server that stalls is given up on at the client's request timeout.
+#[tokio::test]
+async fn a_stalled_answer_ends_at_the_request_timeout() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    install_provider();
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(10)))
+        .mount(&server)
+        .await;
+    let client = EgressPolicy::screened_allowing_loopback_http()
+        .build_client(|settings| settings.timeout(Duration::from_millis(300)))
+        .unwrap();
+
+    let err = client
+        .inner()
+        .get(server.uri())
+        .send()
+        .await
+        .expect_err("a stalled answer was waited out");
+
+    assert!(err.is_timeout(), "{err:?}");
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

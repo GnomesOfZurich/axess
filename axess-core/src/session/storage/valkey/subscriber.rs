@@ -347,14 +347,7 @@ impl SharedSubscriber {
 
     /// Every watcher, once: a slot sits under two channels.
     fn all_slots(&self) -> Vec<Arc<Slot>> {
-        let state = self.lock();
-        let mut slots: Vec<Arc<Slot>> = Vec::new();
-        for slot in state.routes.values().flatten() {
-            if !slots.iter().any(|s| Arc::ptr_eq(s, slot)) {
-                slots.push(slot.clone());
-            }
-        }
-        slots
+        each_slot_once(&self.lock())
     }
 
     /// Messages were dropped: every watcher asks the registry.
@@ -364,31 +357,52 @@ impl SharedSubscriber {
         }
     }
 
-    /// Whether a newer connection than `generation` has been subscribed. A
-    /// dispatcher or reconnector of an older one that reports late must leave
-    /// the newer connection and its watchers alone.
-    fn is_replaced(&self, generation: u64) -> bool {
-        self.lock().generation > generation
+    /// The connection of `generation` was lost, unless a newer one has been
+    /// subscribed since: then nothing is done and the answer is `false`, for
+    /// a dispatcher or reconnector of an older connection that reports late
+    /// must leave the newer connection and its watchers alone. Otherwise the
+    /// loss is recorded and every watcher is told, and the answer is `true`.
+    ///
+    /// The check, the record and the wake are one hold of the lock: a join
+    /// that installs a newer connection lands before them, and is seen, or
+    /// after them, and finishes its reconnect over the loss recorded here.
+    fn lose_if_current(&self, generation: u64) -> bool {
+        let mut state = self.lock();
+        if state.generation > generation {
+            return false;
+        }
+        state.lost = true;
+        for slot in each_slot_once(&state) {
+            slot.wake(&slot.closed);
+        }
+        true
     }
 
     /// The connection of `generation` ended: tell every watcher, and forget
     /// the connection so the next watcher opens a new one. A call from a
     /// connection that has been replaced since does nothing: the connection
     /// now held is alive, and its watchers have not lost anything.
+    ///
+    /// The check, the removal, the record of the loss and the wake are one
+    /// hold of the lock, as in [`lose_if_current`](Self::lose_if_current).
     fn dispatch_closed(&self, generation: u64) {
         let dead = {
             let mut state = self.lock();
             if state.generation > generation {
                 return;
             }
-            state.connection.take()
+            let dead = state.connection.take();
+            state.lost = true;
+            for slot in each_slot_once(&state) {
+                slot.wake(&slot.closed);
+            }
+            dead
         };
         if let Some(connection) = dead {
             connection.dispatcher.abort();
             connection.reconnector.abort();
             quit_in_background(connection.client);
         }
-        self.connection_lost();
     }
 
     /// Join the shared connection, opening and subscribing it first if no
@@ -544,6 +558,17 @@ impl SharedSubscriber {
     }
 }
 
+/// Every slot under `state`'s routes, once: a slot sits under two channels.
+fn each_slot_once(state: &State) -> Vec<Arc<Slot>> {
+    let mut slots: Vec<Arc<Slot>> = Vec::new();
+    for slot in state.routes.values().flatten() {
+        if !slots.iter().any(|s| Arc::ptr_eq(s, slot)) {
+            slots.push(slot.clone());
+        }
+    }
+    slots
+}
+
 /// Route the messages of the connection of `generation` until it ends or the
 /// subscriber is gone.
 async fn dispatch(
@@ -617,11 +642,7 @@ async fn resubscribe_on_reconnect(
 /// For the current connection the watchers are told the connection was
 /// lost, and `true` says the patterns are to be subscribed again.
 fn on_reconnect(shared: &SharedSubscriber, generation: u64) -> bool {
-    if shared.is_replaced(generation) {
-        return false;
-    }
-    shared.connection_lost();
-    true
+    shared.lose_if_current(generation)
 }
 
 #[cfg(test)]

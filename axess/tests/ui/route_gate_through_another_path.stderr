@@ -1,0 +1,11 @@
+error: no rules expected `my_crate`
+  --> tests/ui/route_gate_through_another_path.rs:20:22
+   |
+20 |         get(page) => my_crate::require_authz!(gates, "A", "Doc:{id}"),
+   |                      ^^^^^^^^ no rules expected this token in macro call
+   |
+note: while trying to match `require_authz`
+  --> $WORKSPACE/axess-core/src/macros.rs
+   |
+   |         $mr:expr $( => $(::)? $(axess ::)? require_authz ! ( $gates:expr , $action:literal , $resource:literal $(,)? )
+   |                                            ^^^^^^^^^^^^^

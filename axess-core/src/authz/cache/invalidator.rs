@@ -11,11 +11,9 @@
 //! out. TTL is a bounded-exposure safety net, not a substitute for
 //! explicit invalidation on mutation.
 //!
-//! Policy updates, role changes, and tenant suspensions need to reach
-//! the authz hot-path cache so the new state takes effect at the next
-//! request, not the next TTL expiry. TTL-only invalidation means
-//! the cache may serve stale decisions for up to the configured TTL
-//! window, which audit findings frequently flag as a control gap.
+//! Invalidate on policy updates, role changes and tenant suspensions, so
+//! the new state applies at the next request. With TTL alone, the cache
+//! serves stale decisions for up to the TTL.
 //!
 //! This trait unifies "drop entries matching this scope" across the
 //! in-process [`EntityCache`](super::EntityCache) and the Valkey decorator

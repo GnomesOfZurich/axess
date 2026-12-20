@@ -1,18 +1,17 @@
-//! Device identity. Typed [`Device`] aggregate, three-stage assurance
-//! ladder plus terminal `Revoked` state, fingerprint extraction,
-//! lifecycle service, PII tokenisation, in-process cache decorator,
-//! refresh-family cascade, retention sweep, and SQL / Valkey persistence
-//! backends. Implements the proposal in
-//! [`docs/identity/device.md`](../../../docs/identity/device.md). All
-//! types are gated on the `device` feature; storage backends are
-//! double-gated (`device,sqlite`, `device,postgres`, `device,mysql`,
-//! `device,valkey`).
+//! Device identity: the [`Device`] record, its trust levels (`Unknown`,
+//! `Seen`, `Trusted`, and the terminal `Revoked`), fingerprints, the
+//! lifecycle service, PII tokens, a cache, refresh-family revocation, the
+//! retention sweep, and SQL and Valkey stores.
 //!
-//! # Composition recipe
+//! Everything here needs the `device` feature; each store also needs its
+//! backend's feature (`sqlite`, `postgres`, `mysql` or `valkey`). The
+//! design is in
+//! [`docs/identity/device.md`](https://github.com/GnomesOfZurich/axess/blob/main/docs/identity/device.md).
 //!
-//! Stores share the application's existing connection pool. Each
-//! `Sqlite*Store` / `Postgres*Store` / `Valkey*Store` takes the pool by
-//! value so one pool serves session + device stores. Typical wiring:
+//! # Wiring
+//!
+//! Each store takes a connection pool by value, so the session and device
+//! stores can share one pool:
 //!
 //! ```ignore
 //! // 1. shared persistence
@@ -34,12 +33,14 @@
 //! //    audit events are opt-in through `with_event_sink`
 //! let lifecycle = DeviceLifecycleService::new(cached_devices);
 //!
-//! // 5. opt-in: resolver that finds or mints the device per request
+//! // 5. opt-in: resolver that finds or mints the device per request, in
+//! //    the tenant the session runs in
 //! let extractor = DefaultFingerprintExtractor::new(per_tenant_pepper);
-//! let resolver  = LifecycleDeviceResolver::new(extractor, lifecycle, clock);
+//! let resolver  =
+//!     LifecycleDeviceResolver::new(extractor, lifecycle, clock, TenantSource::Session);
 //!
 //! // 6. hand the resolver to the session layer
-//! let layer = SessionLayer::new(sessions, signing_key, registry, authn.session_end_audit())
+//! let layer = Sessions::new(sessions, signing_key, registry, authn.session_end_audit())
 //!     .with_device_resolver(resolver);
 //! router.layer(layer);
 //! ```
@@ -72,18 +73,18 @@ pub use lifecycle::{
     DEFAULT_MAX_UNKNOWN_DEVICES_PER_USER, DeviceLifecycleService, DeviceRequest, ResolvedDevice,
     ResolvedOrKept,
 };
-pub use lifecycle_resolver::{LifecycleDeviceResolver, LifecycleResolveError};
+pub use lifecycle_resolver::{
+    LifecycleDeviceResolver, LifecycleResolveError, TenantLookup, TenantSource,
+};
 pub use pii::{
     DevicePiiCategory, DevicePiiMapping, DevicePiiResolver, DevicePiiStore, MemoryDevicePiiStore,
     MemoryDevicePiiStoreError, PiiToken, REDACTED_PLACEHOLDER, RedactedResolver,
 };
 pub use proof::{
-    DeviceCookieConfig, DeviceCookieSlot, DeviceToken, MAX_DEVICE_COOKIE_ENTRIES, PresentedDevice,
-    ProvenDevice, UserDevice, cookie_value,
+    DeviceCookieConfig, DeviceToken, MAX_DEVICE_COOKIE_ENTRIES, PresentedDevice, ProvenDevice,
+    UserDevice, cookie_value,
 };
-pub use resolver::{
-    BoundDevice, DeviceResolver, NoopDeviceResolver, SessionDevice, SessionTenant, SessionUser,
-};
+pub use resolver::{BoundDevice, DeviceResolver, NoopDeviceResolver, ResolveContext};
 pub use store::{
     BindingsUpdate, DeviceStore, MemoryDeviceStore, MemoryDeviceStoreError, OWN_DEVICE_SCAN_LIMIT,
     OwnerClaim, SweepConfig, SweepConfigBuilder, SweepConfigError, SweepCounts, TrustTransition,

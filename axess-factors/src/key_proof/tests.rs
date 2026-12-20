@@ -205,15 +205,23 @@ fn key_member(shape: KeyProofShape) -> Option<&'static str> {
     }
 }
 
+/// A carried key that is no EC public key of a curve proofs use is a key
+/// fault. A key that names P-384 under an `ES256` proof is refused by its
+/// curve before its coordinates are read, as an algorithm fault.
 #[test]
 fn a_key_that_is_not_a_p256_public_key_is_refused() {
     for shape in SHAPES {
         let Some(member) = key_member(shape) else {
             continue;
         };
+        assert_eq!(
+            verify_edited(shape, |header, _| header[member]["crv"] = json!("P-384")),
+            Err(KeyProofError::Algorithm),
+            "{shape:?} crv P-384"
+        );
         let edits: [(&str, serde_json::Value); 6] = [
             ("kty", json!("RSA")),
-            ("crv", json!("P-384")),
+            ("crv", json!("P-521")),
             ("x", json!(URL_SAFE_NO_PAD.encode([1u8; 31]))),
             ("y", json!(7)),
             ("d", json!(URL_SAFE_NO_PAD.encode([1u8; 32]))),
@@ -239,18 +247,12 @@ fn a_key_that_is_not_a_p256_public_key_is_refused() {
 /// is checked, under a challenge proof and under a request proof alike.
 #[test]
 fn a_point_off_the_curve_is_refused() {
-    let off_curve = P256Key {
+    let off_curve = EcPublicKey::P256 {
         x: [1; 32],
         y: [1; 32],
     };
-    assert_eq!(
-        P256Key::from_jwk(&off_curve.to_jwk()),
-        Err(KeyProofError::Key)
-    );
-    assert_eq!(
-        P256Key::from_jwk(&key().public().to_jwk()),
-        Ok(key().public())
-    );
+    assert_eq!(key_from_jwk(&off_curve.to_jwk()), Err(KeyProofError::Key));
+    assert_eq!(key_from_jwk(&key().public().to_jwk()), Ok(key().public()));
     for shape in SHAPES {
         if let Some(member) = key_member(shape) {
             assert_eq!(
@@ -270,7 +272,7 @@ fn a_point_off_the_curve_is_refused() {
     assert_eq!(
         parse_key_proof(&jws, KeyProofShape::App)
             .unwrap()
-            .verify_request(check(&off_curve, 1_000)),
+            .verify_request(check(1_000), &off_curve),
         Err(KeyProofError::Key),
         "request proof: stored"
     );
@@ -441,7 +443,7 @@ fn a_seed_names_one_key_and_the_public_key_round_trips_as_a_jwk() {
     assert_eq!(key().public(), key().public());
     assert_ne!(key().public(), other_key().public());
     let public = key().public();
-    assert_eq!(P256Key::from_jwk(&public.to_jwk()), Ok(public));
+    assert_eq!(key_from_jwk(&public.to_jwk()), Ok(public));
     // A seed that is no valid scalar still yields a key.
     assert_ne!(SoftwareKey::from_seed([0; 32]).public(), public);
     assert_ne!(SoftwareKey::from_seed([0xff; 32]).public(), public);
@@ -454,8 +456,8 @@ fn the_thumbprint_is_the_rfc_7638_one() {
     let public = key().public();
     let canonical = format!(
         "{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}",
-        URL_SAFE_NO_PAD.encode(public.x),
-        URL_SAFE_NO_PAD.encode(public.y)
+        URL_SAFE_NO_PAD.encode(public.x()),
+        URL_SAFE_NO_PAD.encode(public.y())
     );
     let expected: [u8; 32] = {
         use sha2::Digest as _;
@@ -483,19 +485,18 @@ fn no_refusal_carries_the_senders_text() {
     assert_eq!(texts.len(), all.len(), "each refusal reads differently");
 }
 
-fn check<'a>(key: &'a P256Key, now_unix: i64) -> RequestProofCheck<'a> {
+fn check(now_unix: i64) -> RequestProofCheck<'static> {
     RequestProofCheck {
         target: TARGET,
         now_unix,
         max_age: std::time::Duration::from_secs(60),
         max_ahead: std::time::Duration::from_secs(5),
-        key: ProofKey::Stored(key),
     }
 }
 
 fn verify_request(jws: &str, now_unix: i64) -> Result<VerifiedRequestProof, KeyProofError> {
     let stored = key().public();
-    parse_key_proof(jws, KeyProofShape::App)?.verify_request(check(&stored, now_unix))
+    parse_key_proof(jws, KeyProofShape::App)?.verify_request(check(now_unix), &stored)
 }
 
 #[test]
@@ -557,7 +558,7 @@ fn a_request_proof_is_refused_for_each_fault() {
     assert_eq!(
         parse_key_proof(&browser, KeyProofShape::Browser)
             .unwrap()
-            .verify_request(check(&stored, 1_000)),
+            .verify_request(check(1_000), &stored),
         Err(KeyProofError::Type)
     );
 }
@@ -569,35 +570,82 @@ fn a_request_proof_is_refused_for_each_fault() {
 /// that is not the carried key's is refused.
 #[test]
 fn a_request_proof_verifies_under_the_key_it_carries_and_names_it() {
-    let embedded = RequestProofCheck {
-        target: TARGET,
-        now_unix: 1_000,
-        max_age: std::time::Duration::from_secs(60),
-        max_ahead: std::time::Duration::from_secs(5),
-        key: ProofKey::Embedded,
-    };
     let verify = |jws: &str| {
         parse_key_proof(jws, KeyProofShape::App)
             .unwrap()
-            .verify_request(embedded)
+            .verify_request_carried(check(1_000))
     };
     for signer in [key(), other_key()] {
-        let verified = verify(&signer.sign_request(TARGET, 1_000, "j")).unwrap();
-        assert_eq!(verified.key, signer.public());
-        assert_eq!(verified.thumbprint, signer.public().thumbprint());
+        let carried = verify(&signer.sign_request(TARGET, 1_000, "j")).unwrap();
+        assert_eq!(carried.key(), &signer.public());
+        assert_eq!(carried.thumbprint(), &signer.public().thumbprint());
     }
     // No key in the header: the challenge shape's proof without one.
     let (mut header, mut claims) = key().proof_parts(KeyProofShape::App, TARGET, CHALLENGE, false);
     claims["iat"] = json!(1_000);
     claims["jti"] = json!("j");
     assert_eq!(
-        verify(&key().sign_parts(&header, &claims)).map(|v| v.jti),
+        verify(&key().sign_parts(&header, &claims)).map(|v| *v.thumbprint()),
         Err(KeyProofError::Key)
     );
     // Another key's public half over this key's signature.
     header["jwk"] = other_key().public().to_jwk();
     assert_eq!(
-        verify(&key().sign_parts(&header, &claims)).map(|v| v.jti),
+        verify(&key().sign_parts(&header, &claims)).map(|v| *v.thumbprint()),
         Err(KeyProofError::Signature)
     );
+}
+
+/// A request proof verified under the key it carries stands only once that
+/// key is compared with the one expected for the device: by the key or by
+/// its thumbprint, the proof by the expected key becomes a verified proof
+/// with its `jti`, and one by any other key is refused as not signed by it.
+#[test]
+fn a_carried_key_proof_stands_only_for_the_expected_key() {
+    let carried = |signer: &SoftwareKey| {
+        parse_key_proof(&signer.sign_request(TARGET, 1_000, "j"), KeyProofShape::App)
+            .unwrap()
+            .verify_request_carried(check(1_000))
+            .unwrap()
+    };
+    let expected = key().public();
+    let by_key = carried(&key());
+    assert_eq!(by_key.key(), &expected);
+    assert_eq!(by_key.thumbprint(), &expected.thumbprint());
+    let verified = by_key.clone().for_key(&expected).unwrap();
+    assert_eq!(
+        (verified.key, verified.jti.as_str(), verified.iat),
+        (expected, "j", 1_000)
+    );
+    assert_eq!(by_key.for_thumbprint(&expected.thumbprint()), Ok(verified));
+    let by_another = carried(&other_key());
+    assert_eq!(by_another.key(), &other_key().public());
+    assert_eq!(
+        by_another.clone().for_key(&expected),
+        Err(KeyProofError::Signature)
+    );
+    assert_eq!(
+        by_another.for_thumbprint(&expected.thumbprint()),
+        Err(KeyProofError::Signature)
+    );
+}
+
+/// An app proof whose `htu` spells the server's URL with an upper-case host
+/// or the default port written out names the same request (RFC 9449 §4.3,
+/// RFC 3986 §6.2.2 and §6.2.3), and is accepted.
+#[test]
+fn an_app_proof_names_its_url_in_any_spelling_of_the_same_uri() {
+    for spelling in [
+        "https://APP.example/axess/device-key",
+        "https://app.example:443/axess/device-key",
+        "HTTPS://App.Example:443/axess/device-key",
+    ] {
+        let verified = verify_edited(KeyProofShape::App, |_, claims| {
+            claims["htu"] = json!(spelling)
+        });
+        assert!(
+            verified.is_ok(),
+            "{spelling} names the target: {verified:?}"
+        );
+    }
 }

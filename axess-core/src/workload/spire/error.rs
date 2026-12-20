@@ -160,7 +160,9 @@ pub enum SpireError {
     /// The agent did not answer within the configured time.
     #[error("workload API call timed out after {0:?}")]
     Timeout(Duration),
-    /// The watcher has not received its first value yet.
+    /// The watcher holds no value yet: the agent has not answered, its
+    /// answers were refused, or the X.509 SVID it sent is not valid yet and
+    /// is held until it is.
     #[error("no {0} has been fetched yet")]
     NotYetFetched(WorkloadCredentialKind),
     /// What the watcher held has expired, and no replacement has arrived.
@@ -185,6 +187,11 @@ pub enum SpireError {
     /// `notAfter`: the bundle holds no trust anchor.
     #[error("every authority in the X.509 bundle of {0} has expired")]
     AuthoritiesExpired(TrustDomain),
+    /// No authority in a trust domain's X.509 bundle is valid now, and one
+    /// at least has not reached its `notBefore`: the bundle holds no trust
+    /// anchor until the first of them does.
+    #[error("no authority in the X.509 bundle of {0} is valid yet")]
+    AuthoritiesNotYetValid(TrustDomain),
     /// A watcher was started outside a tokio runtime, where it has no task
     /// to run on.
     #[error("a workload API watcher needs a tokio runtime to run on")]
@@ -192,6 +199,11 @@ pub enum SpireError {
     /// A TLS configuration could not be built from what the agent served.
     #[error("TLS configuration from the workload API failed: {0}")]
     Tls(String),
+    /// The rustls provider a client or server configuration was given
+    /// cannot build one: the configurations speak TLS 1.3 only, and the
+    /// provider has no TLS 1.3 cipher suite or no key exchange group.
+    #[error("the rustls provider cannot build a TLS 1.3 configuration: {0}")]
+    UnusableProvider(String),
 }
 
 impl SpireError {

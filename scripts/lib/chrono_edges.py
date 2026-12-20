@@ -17,7 +17,7 @@ import sys
 from rust_source import declared_for_tests, integration_test, production_lines
 
 # The private conversion beside the upstream crate that hands chrono values.
-BOUNDARY = {"axess-factors/src/oauth/provider.rs"}
+BOUNDARY = {"axess-factors/src/oauth/chrono_bridge.rs"}
 
 # crate -> the one edge to chrono it may have: the kind of the dependency
 # (None is a normal one), whether it is optional, and the features that may

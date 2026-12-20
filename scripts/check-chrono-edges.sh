@@ -12,9 +12,11 @@
 #
 #      axess-factors  an optional normal dependency that the feature `oauth`
 #                     alone names: openidconnect's ID-token verifier reads the
-#                     time through a closure that returns a chrono value, so
-#                     the reading is converted where it crosses. A feature
-#                     reaches it through `oauth` or not at all.
+#                     time through a closure that returns a chrono value, and
+#                     hands a verified token's `exp` and `iat` as chrono
+#                     values, so both are converted where they cross, in
+#                     `oauth/chrono_bridge.rs`. A feature reaches it through
+#                     `oauth` or not at all.
 #      axess-clock    a dev-dependency: the oracle of
 #                     `tests/chrono_agreement.rs`, which holds the time types
 #                     to the values and texts earlier releases computed with
@@ -43,17 +45,15 @@
 #
 # 4. The tree an adopter gets with no feature chosen. For each published
 #    crate, `cargo tree -e normal --no-default-features` holds no chrono,
-#    with one named exception, written in VIA_UPSTREAM: the facade `axess`.
-#    It always enables authorization (its manifest asks axess-core for
-#    `authz` whatever features an adopter chooses, the surface the facade
-#    has always offered), authorization is Cedar, and Cedar's core,
-#    `cedar-policy-core`, depends on chrono for its own datetime
-#    extension. No axess signature names chrono there: the request context
-#    hands Cedar the time as text. No other crate may join the exception.
-#    chrono may reach a build through three upstream crates,
-#    `cedar-policy-core`, `oauth2` and `openidconnect`, and through nothing
-#    else: with those three pruned, no tree of any published crate holds
-#    chrono, and a crate not in VIA_UPSTREAM holds none even through them.
+#    neither directly nor through an upstream crate. chrono reaches a build
+#    through three upstream crates only when a feature asks for them:
+#    `cedar-policy-core` (authorization, which is Cedar: Cedar's core
+#    depends on chrono for its own datetime extension, and no axess
+#    signature names chrono there, the request context hands Cedar the time
+#    as text), `oauth2` and `openidconnect`. A tree that holds chrono with
+#    those three pruned is refused as a new path, and one that holds it
+#    through them as a crate that turns such a feature on whatever the
+#    adopter chooses (a feature named on a dependency line is always on).
 #
 # The rules are in scripts/lib/chrono_edges.py.
 #
@@ -126,14 +126,6 @@ fi
 
 # ── Part 4: the tree with no feature chosen ──────────────────────────────────
 UPSTREAM=(cedar-policy-core oauth2 openidconnect)
-# VIA_UPSTREAM: the upstream crate a published crate's tree holds chrono
-# through with no feature chosen; nothing for a crate that holds none. One
-# entry, `axess`, which always enables authorization (part 4 of the header).
-via_upstream() {
-  case "$1" in
-    axess) echo cedar-policy-core ;;
-  esac
-}
 
 tree_of() { cargo tree -p "$1" -e normal --no-default-features --prefix none --locked "${@:2}" 2>&1; }
 holds() { grep -qE "^$1 v"; }
@@ -158,23 +150,14 @@ for crate in $published; do
     status=1
     continue
   fi
-  through="$(via_upstream "$crate")"
   if holds chrono <<<"$tree"; then
-    if [ -z "$through" ]; then
-      echo "REFUSED: $crate with no feature chosen holds chrono through an upstream crate; only a crate of VIA_UPSTREAM may:" >&2
-      cargo tree -p "$crate" -e normal --no-default-features --locked -i chrono >&2 || true
-      status=1
-    elif ! holds "$through" <<<"$tree"; then
-      echo "REFUSED: $crate holds chrono, and its tree does not hold $through, the crate VIA_UPSTREAM names for it." >&2
-      status=1
-    fi
-  elif [ -n "$through" ]; then
-    echo "REFUSED: $crate no longer holds chrono with no feature chosen; take it out of VIA_UPSTREAM." >&2
+    echo "REFUSED: $crate with no feature chosen holds chrono through an upstream crate, so it turns on a feature that reaches one whatever the adopter chooses:" >&2
+    cargo tree -p "$crate" -e normal --no-default-features --locked -i chrono >&2 || true
     status=1
   fi
 done
 
 if [ "$status" -eq 0 ]; then
-  echo "ok: with no feature chosen no published crate holds chrono, but axess through cedar-policy-core"
+  echo "ok: with no feature chosen no published crate holds chrono"
 fi
 exit "$status"

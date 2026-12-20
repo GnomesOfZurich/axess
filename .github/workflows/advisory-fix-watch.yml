@@ -1,18 +1,20 @@
 name: Advisory fix watch
 
-# .cargo/audit.toml and deny.toml accept three advisories because a crate
-# axess depends on still requires the affected release line of another (a
-# fourth, RUSTSEC-2026-0543, says chrono is unmaintained, and no release
-# fixes it, so there is none to watch for): jsonwebtoken and openidconnect on rsa 0.9, and crypto-glue on an
-# rsa 0.10 pre-release (RUSTSEC-2023-0071, fixed in rsa 0.10.0),
-# jsonwebtoken on p256 0.13 and p384 0.13 and with them crypto-bigint 0.5
-# (RUSTSEC-2026-0387, fixed in crypto-bigint 0.7.6), and sqlx-sqlite on
-# libsqlite3-sys below 0.38 (RUSTSEC-2026-0459, fixed in 0.39.0). Weekly,
-# scripts/watch-advisory-fixes.sh reads crates.io for the newest release of
-# each dependent and its requirement on the pinned crate. For each
-# requirement that admits the fixed release (or a dependency that is gone),
-# the second job opens one tracking issue. The issue's title names the
-# watch, and a watch is a hit every week until it is removed from the
+# .cargo/audit.toml and deny.toml accept an advisory because a crate axess
+# depends on still requires the affected release line of another:
+# openidconnect on rsa 0.9 (RUSTSEC-2023-0071, fixed in rsa 0.10.0). The
+# other, RUSTSEC-2026-0543, says chrono is unmaintained, and no chrono
+# release fixes it; what lets it go is cedar-policy-core, oauth2 and
+# openidconnect each dropping chrono, so a watch for each waits for that.
+# Weekly, scripts/watch-advisory-fixes.sh reads crates.io for the newest
+# release of each dependent and its requirement on the pinned crate. For
+# each requirement that admits the fixed release (or a dependency that is
+# gone), the second job opens one tracking issue. One more watch, with no
+# advisory, waits for kbkdf 0.1.0, which ends the pre-release the
+# lockfiles hold (scripts/lib/upstream_watch.py). The issue's title names
+# the watch and its kind: an accepted advisory that can be fixed, a
+# dependent that has dropped an accepted advisory's crate, or a pre-release
+# that can move to its release, and its body says what each takes. A watch is a hit every week until it is removed from the
 # script, so the job opens an issue only when none has that title, open or
 # closed: an open one is left as it is, and a closed one is named in a
 # warning (reopen it, or remove the watch) and not opened again.
@@ -30,10 +32,18 @@ on:
     - cron: "15 9 * * 1"
   workflow_dispatch:
 
+# No permission by default: each job names the one it needs, so a job added
+# without a block of its own gets a token that can do nothing.
+permissions: {}
+
+# Every job stops after a time limit, many times its longest run so far, so
+# that a hung step fails by name instead of holding its runner for GitHub's
+# default of six hours.
 jobs:
   poll:
     name: Read crates.io
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -52,6 +62,7 @@ jobs:
     needs: poll
     if: ${{ !cancelled() && needs.poll.outputs.hits != '' && needs.poll.outputs.hits != '[]' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       issues: write
     steps:
@@ -61,20 +72,64 @@ jobs:
           HITS: ${{ needs.poll.outputs.hits }}
         run: |
           set -euo pipefail
-          read -r -d '' advice <<'ADVICE' || true
+          read -r -d '' advisory_advice <<'ADVICE' || true
           Bump the dependent to the release named above and move the
           requirement axess has on the pinned crate with it. Check
           `cargo tree --workspace --all-features -i` for the affected
           release line. When it has left the tree, drop the advisory from
           the ignore lists in .cargo/audit.toml and deny.toml in the same
           commit, with its entry under "Awaiting upstream" in ROADMAP.md and
-          the skip-tree comments in deny.toml that name the duplicate, and
+          the `skip` entries in deny.toml that name the duplicate, and
           remove this watch from scripts/lib/upstream_watch.py.
           ADVICE
+          read -r -d '' pre_release_advice <<'ADVICE' || true
+          Cargo.lock and fuzz/Cargo.lock hold the pre-release named above,
+          and its release, or a release of the dependent without it, can
+          now take its place. Update both lockfiles within the cooldown
+          (`cargo update` in the root and in fuzz/), and check with
+          `cargo tree --workspace --all-features -i` that no pre-release
+          of the crate is left. In the same commit, remove its entry from
+          PRE_RELEASES in scripts/lib/lock_age.py and every text that names
+          the pre-release's version (`git grep` finds them), with its entry
+          under "Awaiting upstream" in ROADMAP.md, and remove this watch
+          from scripts/lib/upstream_watch.py. No advisory is ignored for
+          it, so neither ignore list changes.
+          ADVICE
+          read -r -d '' dropped_advice <<'ADVICE' || true
+          The dependent's newest release, named above, no longer depends on
+          the crate of an accepted advisory that no release fixes. Bump the
+          dependent to it once it is past the seven-day cooldown
+          (CONTRIBUTING.md), and in the same commit take the dependent off
+          the advisory's `allow` list in deny.toml (cargo deny refuses a
+          named crate that no longer depends on the advisory's crate), with
+          every text that names it as a dependent (`git grep` finds them),
+          and remove this watch from scripts/lib/upstream_watch.py. The
+          ignore stays in both lists while any crate in Cargo.lock depends
+          on the advisory's crate; when the last one has gone, drop it as
+          for a fixed advisory.
+          ADVICE
+          # Every kind is known before any issue is opened, so a kind
+          # scripts/lib/upstream_watch.py adds without this step fails the
+          # run whole.
+          unknown=$(jq -r '[.[] | select(.kind != "advisory" and .kind != "pre-release" and .kind != "dropped") | "\(.watch) (\(.kind))"] | join(", ")' <<<"$HITS")
+          if [ -n "$unknown" ]; then
+            echo "::error::a hit of a kind this step does not know: $unknown; scripts/lib/upstream_watch.py writes the kinds."
+            exit 1
+          fi
           jq -c '.[]' <<<"$HITS" | while read -r hit; do
             watch=$(jq -r '.watch' <<<"$hit")
+            kind=$(jq -r '.kind' <<<"$hit")
             summary=$(jq -r '.summary' <<<"$hit")
-            title="An accepted advisory can be fixed: $watch"
+            if [ "$kind" = pre-release ]; then
+              title="A pre-release the lockfiles hold can move to its release: $watch"
+              advice="$pre_release_advice"
+            elif [ "$kind" = dropped ]; then
+              title="A dependent no longer holds an accepted advisory's crate: $watch"
+              advice="$dropped_advice"
+            else
+              title="An accepted advisory can be fixed: $watch"
+              advice="$advisory_advice"
+            fi
             # Every issue the search finds, open or closed; the search
             # matches loosely, so the title is compared whole.
             found=$(gh issue list \

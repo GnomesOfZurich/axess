@@ -33,11 +33,17 @@
 # a reader who copies such a name gets a build error from cargo. So this
 # check also holds every feature table to the manifest of the crate it
 # documents, in both directions: each row starts with features of that crate
-# and nothing else, and every feature of the crate but `default` has a row.
+# and nothing else, and every feature of the crate but `default` has one row.
 # The tables are those under a "Feature flags" heading in
 #
 #   - the crate-level documentation of a published crate's `src/lib.rs`,
-#     which documents that crate;
+#     which documents that crate. A row that links an item of one feature
+#     is written as a pair of `cfg_attr` doc attributes, one for the feature
+#     on and one for it off, so the table is put together and held three
+#     times: as the build with every feature off compiles it, as docs.rs
+#     builds it, and with every feature on. A doc attribute compiled on a
+#     condition other than `feature`, `all`, `any` and `not` is refused, as
+#     which builds show it is not known;
 #   - `README.md`, which documents the facade, `axess`;
 #   - `AGENTS.md`, under each sub-heading that starts with a crate's name.
 #
@@ -109,10 +115,12 @@ EXCLUDED = {
 NOT_OURS = {
     "axess-core": {
         "bundled": "a feature of libsqlite3-sys, named by the test that pins it",
+        "raw_value": "a feature of serde_json, named by the test of nested raw values",
         "zeroize": "a feature of aes-gcm, sha1 and sha2, named by the tests that pin it",
     },
     "axess-factors": {
         "danger-user-presence-only-security-keys": "a feature of webauthn-rs, named to say it is off",
+        "raw_value": "a feature of serde_json, named by the test of nested raw values",
         "use_pem": "a feature of jsonwebtoken, named by the test that works without it",
     },
     "axess-strings": {
@@ -127,6 +135,7 @@ NOT_OURS = {
         "testing-oauth": "removed in 0.19.0; the migration page names it",
         "moka-cache": "removed in 0.15.0; the migration page names it",
         "trace-id": "renamed `trace-context` in 0.20.0; the migration page names it",
+        "client-assertion-rsa": "removed in 0.21.0; the migration pages name it",
     },
 }
 
@@ -238,41 +247,235 @@ def table_rows(lines):
     return data
 
 
-def check_table(where, crate, features, lines):
-    """Hold the feature tables in `lines` to `features`, the features of
-    `crate`, in both directions."""
-    global tables_checked
+def table_problems(crate, features, lines):
+    """What is wrong with the feature tables in `lines`, held to `features`,
+    the features of `crate`, in both directions, with each feature in one
+    row; None when `lines` hold no table row at all."""
     rows = table_rows(lines)
     if not rows:
-        problems.append(f"{where}: a \"Feature flags\" section with no table row for {crate}")
-        return
-    tables_checked += 1
-    named = set()
+        return None
+    found, named, repeated = [], set(), set()
     for row in rows:
         cell = row.strip("|").split("|")[0].strip()
         names = re.findall(r"`([^`]*)`", cell)
         if not names or re.sub(r"`[^`]*`", "", cell).replace("/", "").strip():
-            problems.append(
-                f"{where}: a row of the feature table does not start with feature names "
+            found.append(
+                f"a row of the feature table does not start with feature names "
                 f"in backticks: {row[:80]}"
             )
             continue
+        repeated |= named & set(names)
         named |= set(names)
+    for name in sorted(repeated):
+        found.append(f"the feature table names `{name}` in more than one row")
     for name in sorted(named - features):
-        problems.append(f"{where}: the feature table names `{name}`, which is not a feature of {crate}")
+        found.append(f"the feature table names `{name}`, which is not a feature of {crate}")
     for name in sorted(features - named - {"default"}):
-        problems.append(f"{where}: the feature `{name}` of {crate} has no row in the feature table")
+        found.append(f"the feature `{name}` of {crate} has no row in the feature table")
+    return found
+
+
+def check_table(where, crate, features, lines):
+    """Hold the feature tables in `lines` to `features`, the features of
+    `crate`, in both directions."""
+    global tables_checked
+    found = table_problems(crate, features, lines)
+    if found is None:
+        problems.append(f"{where}: a \"Feature flags\" section with no table row for {crate}")
+        return
+    tables_checked += 1
+    problems.extend(f"{where}: {problem}" for problem in found)
+
+
+DOC_ATTRIBUTE = re.compile(
+    r'#!\[\s*(?:cfg_attr\(\s*(?P<when>.*?)\s*,\s*)?doc\s*=\s*"(?P<text>(?:[^"\\]|\\.)*)"\s*\)?\s*\]\s*$',
+    re.S,
+)
+
+
+def inner_attribute(lines, start):
+    """The inner attribute that opens at `lines[start]`, joined, and the index
+    of the line after it: its brackets are counted outside string literals."""
+    depth, quoted, escaped, joined = 0, False, False, []
+    for index in range(start, len(lines)):
+        joined.append(lines[index])
+        for char in lines[index]:
+            if escaped:
+                escaped = False
+            elif quoted:
+                escaped, quoted = char == "\\", char != '"'
+            elif char == '"':
+                quoted = True
+            elif char in "[(":
+                depth += 1
+            elif char in "])":
+                depth -= 1
+        if depth == 0 and not quoted:
+            return "\n".join(joined), index + 1
+    return "\n".join(joined), len(lines)
 
 
 def crate_root_docs(directory, manifest):
-    """The crate-level documentation of the crate's library, as Markdown
-    lines; empty when there is no library source to read."""
+    """The crate-level documentation of the crate's library, as a list of
+    `(condition, line)`: each Markdown line with the `cfg_attr` condition it
+    is compiled on, or None for a line compiled in every build. Empty when
+    there is no library source to read.
+
+    A line with a link to an item of one feature is written twice, in a pair
+    of `cfg_attr` doc attributes: with the link where the feature is on and
+    as plain text where it is off. Which of the two a reader sees depends on
+    the build, so the documentation is put together for each build by
+    `rendered`."""
     path = os.path.join(directory, manifest.get("lib", {}).get("path", "src/lib.rs"))
     if not os.path.isfile(path):
         return []
     with open(path, encoding="utf-8") as handle:
-        inner = [line for line in handle.read().splitlines() if line.startswith("//!")]
-    return [line[4:] if line.startswith("//! ") else line[3:] for line in inner]
+        lines = handle.read().splitlines()
+    docs, index = [], 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("//!"):
+            docs.append((None, line[4:] if line.startswith("//! ") else line[3:]))
+            index += 1
+            continue
+        if not line.startswith("#!["):
+            index += 1
+            continue
+        attribute, index = inner_attribute(lines, index)
+        found = DOC_ATTRIBUTE.match(attribute)
+        if found:
+            text = re.sub(r"\\(.)", r"\1", found.group("text"))
+            docs.extend((found.group("when"), part) for part in text.split("\n"))
+    return docs
+
+
+CFG_GROUP = re.compile(r"\s*(all|any|not)\s*\(")
+CFG_FEATURE = re.compile(r'\s*feature\s*=\s*"([^"\\]*)"')
+CFG_COMMA = re.compile(r"\s*,")
+CFG_CLOSE = re.compile(r"\s*\)")
+
+
+def cfg_holds(condition, enabled):
+    """Whether the cfg predicate `condition` holds in a build with the
+    features in `enabled` on. Any predicate but `feature = ".."`, `all`,
+    `any` and `not` raises ValueError: whether it holds is not known here."""
+
+    def predicate(at):
+        group = CFG_GROUP.match(condition, at)
+        if not group:
+            feature = CFG_FEATURE.match(condition, at)
+            if not feature:
+                raise ValueError(condition)
+            return feature.group(1) in enabled, feature.end()
+        values, at = [], group.end()
+        while not CFG_CLOSE.match(condition, at):
+            value, at = predicate(at)
+            values.append(value)
+            comma = CFG_COMMA.match(condition, at)
+            if comma:
+                at = comma.end()
+            elif not CFG_CLOSE.match(condition, at):
+                raise ValueError(condition)
+        at = CFG_CLOSE.match(condition, at).end()
+        if group.group(1) == "not":
+            if len(values) != 1:
+                raise ValueError(condition)
+            return not values[0], at
+        return (all(values) if group.group(1) == "all" else any(values)), at
+
+    value, at = predicate(0)
+    if condition[at:].strip():
+        raise ValueError(condition)
+    return value
+
+
+def readable(condition):
+    """Whether `cfg_holds` can tell if `condition` holds."""
+    try:
+        cfg_holds(condition, set())
+    except ValueError:
+        return False
+    return True
+
+
+def rendered(docs, enabled):
+    """The documentation lines of `docs` (from `crate_root_docs`) that a
+    build with the features in `enabled` compiles."""
+    return [line for when, line in docs if when is None or cfg_holds(when, enabled)]
+
+
+def switched_on(manifest, names):
+    """The features of the crate that switching on `names` turns on: each
+    name with every feature it lists, followed to the end. A `dep:x` entry
+    turns on a dependency and no feature; `x/y` turns on `x` too when `x` is
+    an optional dependency no feature names with `dep:`."""
+    named = manifest.get("features", {})
+    implicit = features_of(manifest) - set(named)
+    on, pending = set(), list(names)
+    while pending:
+        name = pending.pop()
+        if "/" in name:
+            name = name.split("/")[0]
+            if name.endswith("?") or name not in implicit:
+                continue
+        if name.startswith("dep:") or name in on:
+            continue
+        on.add(name)
+        pending.extend(named.get(name, []))
+    return on
+
+
+def builds(manifest):
+    """The builds whose crate-level documentation is held, as
+    `(name, features on)`: with every feature off, as docs.rs makes it (its
+    `all-features` or its list, with the default features unless it drops
+    them) and with every feature on, which reaches a feature docs.rs leaves
+    out."""
+    docs = manifest.get("package", {}).get("metadata", {}).get("docs", {}).get("rs") or {}
+    every = features_of(manifest)
+    if docs.get("all-features"):
+        docs_rs = every
+    else:
+        listed = [name for name in docs.get("features") or [] if isinstance(name, str)]
+        defaults = [] if docs.get("no-default-features") else ["default"]
+        docs_rs = switched_on(manifest, listed + defaults)
+    return [
+        ("the build with every feature off", set()),
+        ("the build docs.rs makes", docs_rs),
+        ("the build with every feature on", every),
+    ]
+
+
+def check_crate_root(crate, directory, manifest, features):
+    """Hold the feature tables of the crate's own documentation to
+    `features`, in every build of `builds`. A problem that every build shows
+    is reported once; one that only some show names them."""
+    global tables_checked
+    where = f"{crate}: src/lib.rs"
+    docs = crate_root_docs(directory, manifest)
+    unread = sorted({when for when, _ in docs if when is not None and not readable(when)})
+    for when in unread:
+        problems.append(f"{where}: a doc attribute is compiled on a condition the check cannot read: {when}")
+    if unread:
+        return
+    held = builds(manifest)
+    seen_in = {}
+    counts = set()
+    for name, enabled in held:
+        found = sections(rendered(docs, enabled), feature_flags)
+        counts.add(len(found))
+        for _, lines in found:
+            table = table_problems("the crate", features, lines)
+            if table is None:
+                table = ["a \"Feature flags\" section with no table row for the crate"]
+            for problem in table:
+                seen_in.setdefault(problem, []).append(name)
+    if len(counts) > 1:
+        problems.append(f"{where}: the builds do not hold the same number of \"Feature flags\" sections")
+    tables_checked += max(counts)
+    for problem, names in seen_in.items():
+        everywhere = len(names) == len(held)
+        problems.append(f"{where}: {problem}" + ("" if everywhere else ", in " + " and ".join(names)))
 
 
 PROSE_FEATURE = re.compile(
@@ -405,8 +608,7 @@ for pattern in members:
         seen.add(crate)
         published[crate] = features_of(manifest)
         check(crate, manifest)
-        for _, lines in sections(crate_root_docs(directory, manifest), feature_flags):
-            check_table(f"{crate}: src/lib.rs", "the crate", published[crate], lines)
+        check_crate_root(crate, directory, manifest, published[crate])
 
 for crate in sorted(set(EXCLUDED) - seen):
     problems.append(f"EXCLUDED names the crate `{crate}`, which is not a published member of the workspace")

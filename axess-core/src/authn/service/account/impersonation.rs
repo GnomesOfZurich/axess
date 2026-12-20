@@ -16,12 +16,12 @@
 //! reconstruct the admin's full session-take history.
 //!
 //! The impersonated session carries the administrator and the start time in
-//! its authenticated state (`AuthSession::impersonation`). While it is set
+//! its authenticated state (`ReadOnlySession::impersonation`). While it is set
 //! the service refuses refresh token issuance and factor enrolment or
 //! deletion unless built with
 //! `AuthnServiceBuilder::with_impersonated_credential_changes_allowed`, the
 //! audit context of a request under impersonation names the administrator
-//! as actor on every row, and `SessionLayer::with_max_impersonation_age`
+//! as actor on every row, and `Sessions::with_max_impersonation_age`
 //! ends the session once the impersonation is older than the cap (1 hour by
 //! default; `None` lifts it).
 //!
@@ -44,14 +44,18 @@ use pending::PendingEntries;
 
 /// The error a caller sees when the registry did not confirm the end of the
 /// anchor entry of a failed impersonation: the entry may still be registered
-/// under the administrator, counted against their sessions, until an
-/// operator ends it (ending the administrator's sessions ends it with them).
+/// under the administrator, counted against their sessions. It is released
+/// again in the background, a bounded number of times; one that stays lasts
+/// until the registry's lifetime of an entry passes without a request using
+/// it, or until the administrator's sessions are ended, which ends it with
+/// them.
 fn anchor_not_released<E>(error: RevocationError) -> AuthnError<E>
 where
     E: std::error::Error + Send + Sync + 'static,
 {
     AuthnError::ExternalService(format!(
-        "the impersonation anchor was not released and may still be registered: {error}"
+        "the impersonation anchor was not released and may still be registered; it is \
+         released again in the background: {error}"
     ))
 }
 
@@ -428,7 +432,7 @@ where
                 admin_snapshot.authn_time,
             )
             .await;
-        // The marker `AuthSession::impersonator` reads, part of the
+        // The marker `ReadOnlySession::impersonator` reads, part of the
         // authenticated state: the custom-data cap and `clear_custom` cannot
         // reach it, and it ends with the state.
         session.set_impersonator(*admin_user_id, now).await;
@@ -462,14 +466,24 @@ where
                 Some(imp) => {
                     let anchor = imp.registry_anchor(&target_user.id);
                     pending.owe(*admin_user_id, anchor);
-                    reg.register(admin_user_id, &anchor).await
+                    reg.register(admin_user_id, &anchor, self.admitted_since(now))
+                        .await
                 }
                 None => false,
             };
             pending.owe(target_user.id, sid);
-            if !anchored || !reg.register(&target_user.id, &sid).await {
+            if !anchored
+                || !reg
+                    .register(&target_user.id, &sid, self.admitted_since(now))
+                    .await
+            {
                 let refusal = self
-                    .refuse_unregistered_impersonation(session, admin_user_id, target_user)
+                    .refuse_unregistered_impersonation(
+                        session,
+                        admin_user_id,
+                        target_user,
+                        &mut pending,
+                    )
                     .await;
                 pending.settle();
                 return Err(refusal);
@@ -492,7 +506,7 @@ where
             .await
         {
             let released = self
-                .release_impersonation_anchor(session, admin_user_id, &target_user.id)
+                .release_impersonation_anchor(session, admin_user_id, &target_user.id, &mut pending)
                 .await;
             self.end_session_after_audit_failure(&target_user.id, session)
                 .await;
@@ -524,12 +538,14 @@ where
     /// anchor is still registered says so, also when its row cannot be
     /// written: the entry counts against the administrator until it is
     /// ended, which the caller must learn, and the missing row is logged
-    /// beside it.
+    /// beside it. An anchor whose release failed is left to `pending`, which
+    /// releases it again in the background.
     async fn refuse_unregistered_impersonation(
         &self,
         session: &AuthSession,
         admin_user_id: &crate::authn::ids::UserId,
         target_user: &crate::authn::types::User,
+        pending: &mut PendingEntries,
     ) -> AuthnError<I::Error> {
         tracing::error!(
             admin_user_id = %admin_user_id,
@@ -537,7 +553,7 @@ where
             "begin_impersonation register failed; clearing session and refusing"
         );
         let released = self
-            .release_impersonation_anchor(session, admin_user_id, &target_user.id)
+            .release_impersonation_anchor(session, admin_user_id, &target_user.id, pending)
             .await;
         session.clear().await;
         let Err(release) = released else {
@@ -571,20 +587,27 @@ where
     /// End the entry an impersonation registered under the administrator, for
     /// an impersonation that did not stand. Read from the session before it
     /// is cleared; without it the entry would stay in the registry, counted
-    /// against the administrator's sessions, until they are all revoked. The
-    /// registry's refusal is returned, so the caller can say the entry is
-    /// still registered.
+    /// against the administrator's sessions, until the registry's lifetime
+    /// of an entry passes or their sessions are ended. The registry's
+    /// refusal is returned, so the caller can say the entry is still
+    /// registered, and the entry is left to `pending`, which releases it
+    /// again in the background.
     async fn release_impersonation_anchor(
         &self,
         session: &AuthSession,
         admin_user_id: &crate::authn::ids::UserId,
         target_id: &crate::authn::ids::UserId,
+        pending: &mut PendingEntries,
     ) -> Result<(), RevocationError> {
         let (Some(reg), Some(imp)) = (&self.inner.registry, session.impersonation().await) else {
             return Ok(());
         };
-        reg.invalidate_session(admin_user_id, &imp.registry_anchor(target_id))
-            .await
+        let anchor = imp.registry_anchor(target_id);
+        let released = reg.invalidate_session(admin_user_id, &anchor).await;
+        if released.is_err() {
+            pending.release_later(*admin_user_id, anchor);
+        }
+        released
     }
 
     /// End an impersonation: the session and its registry entry are

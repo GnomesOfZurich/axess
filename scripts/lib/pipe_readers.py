@@ -1,6 +1,8 @@
 """Pipes whose reader may stop reading before its writer has written all.
 
-Used by scripts/check-pipe-readers.sh. Under `set -o pipefail` a pipeline's
+Used by scripts/check-pipe-readers.sh; scripts/lib/remote_refs.py takes
+`program` and `nested_scripts` from here to find the program of a command
+and the scripts a command hands to a shell. Under `set -o pipefail` a pipeline's
 status is that of the last of its commands to fail. A reader that exits once
 it has what it wants (`grep -q`, `head`, `sed q`) closes the pipe while its
 writer may still be writing; the writer's next write gets SIGPIPE, the writer

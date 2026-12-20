@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::KeyBindingPolicy;
+use crate::request_target::RequestHost;
+use axum::http::uri::Scheme;
 
 /// A [`DeviceKeyConfig`] setting outside what is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -16,15 +18,15 @@ pub struct DeviceKeyConfigError {
 }
 
 /// The head of a request, as an origin resolver
-/// ([`DeviceKeyConfig::with_origin_fn`]) reads it.
+/// ([`DeviceKeyConfig::with_origin_fn`]) reads it: the URI and the headers,
+/// and no extension map, so the origin is a function of what the request
+/// names and of state the resolver holds.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestHead<'a> {
     /// The request's URI; its authority is the host on HTTP/2.
     pub uri: &'a axum::http::Uri,
     /// The request's headers; `Host` names the host on HTTP/1.1.
     pub headers: &'a axum::http::HeaderMap,
-    /// The request's extensions, where an outer layer may have put a tenant.
-    pub extensions: &'a axum::http::Extensions,
 }
 
 impl<'a> RequestHead<'a> {
@@ -33,64 +35,169 @@ impl<'a> RequestHead<'a> {
         Self {
             uri: request.uri(),
             headers: request.headers(),
-            extensions: request.extensions(),
         }
     }
 
-    /// The host the request was sent to: the URI's authority, else the
-    /// `Host` header.
-    pub fn host(&self) -> Option<&'a str> {
-        self.uri
-            .authority()
-            .map(|authority| authority.as_str())
-            .or_else(|| {
-                self.headers
-                    .get(axum::http::header::HOST)
-                    .and_then(|value| value.to_str().ok())
-            })
+    /// The host the request names, through axess's one normalisation
+    /// ([`RequestHost::from_target`]): the URI's authority and the `Host`
+    /// header, which must agree when both are present. The host a request
+    /// names is the client's to choose.
+    pub fn host(&self) -> Option<RequestHost> {
+        RequestHost::from_target(self.uri, self.headers)
+    }
+}
+
+/// The origin a request's device-key proofs are made for, as an origin
+/// function answers it: a scheme and a host as [`RequestHost`] normalises
+/// it. Its text is the origin's ASCII serialization, the form an app proof
+/// names in `htu`. Only [`https`](Self::https) and [`http`](Self::http)
+/// make one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KeyOrigin {
+    text: Box<str>,
+    https: bool,
+}
+
+impl KeyOrigin {
+    /// `host`'s origin under `https`: the port left out when it is 443.
+    pub fn https(host: &RequestHost) -> Self {
+        Self {
+            text: host.origin(&Scheme::HTTPS).into_boxed_str(),
+            https: true,
+        }
+    }
+
+    /// `host`'s origin under `http`, which only a configuration from
+    /// [`DeviceKeyConfig::insecure_for_local_development`] accepts.
+    pub fn http(host: &RequestHost) -> Self {
+        Self {
+            text: host.origin(&Scheme::HTTP).into_boxed_str(),
+            https: false,
+        }
+    }
+
+    /// The origin's ASCII serialization.
+    pub fn as_str(&self) -> &str {
+        &self.text
     }
 }
 
 /// Answers the origin of a request: what a proof that names its URL must
 /// have been made for.
-type OriginFn = Arc<dyn Fn(RequestHead<'_>) -> Option<String> + Send + Sync>;
+type OriginFn = Arc<dyn Fn(RequestHead<'_>) -> Option<KeyOrigin> + Send + Sync>;
+
+/// A configured origin, read once when the configuration is built.
+#[derive(Debug, Clone)]
+struct HeldOrigin {
+    /// The ASCII serialization, or the text as written when it did not
+    /// parse.
+    text: Arc<str>,
+    /// What a parsed origin holds; `None` for one that did not parse, which
+    /// `validate` refuses.
+    read: Option<ReadOrigin>,
+}
+
+/// A parsed origin's scheme and the spellings a request's host text may
+/// take for it.
+#[derive(Debug, Clone)]
+struct ReadOrigin {
+    https: bool,
+    spellings: Box<[Box<str>]>,
+}
+
+impl HeldOrigin {
+    /// `raw` as a scheme, `https` or `http`, and an authority through
+    /// [`RequestHost::parse`], held as its ASCII serialization.
+    fn read(raw: Arc<str>) -> Self {
+        let parsed = raw.split_once("://").and_then(|(scheme, authority)| {
+            let scheme = match scheme.to_ascii_lowercase().as_str() {
+                "https" => Scheme::HTTPS,
+                "http" => Scheme::HTTP,
+                _ => return None,
+            };
+            Some((scheme, RequestHost::parse(authority)?))
+        });
+        match parsed {
+            Some((scheme, host)) => {
+                let text = host.origin(&scheme);
+                let authority = text
+                    .split_once("://")
+                    .map_or(text.as_str(), |(_, authority)| authority);
+                let https = scheme == Scheme::HTTPS;
+                let default = if https { 443 } else { 80 };
+                let mut spellings = vec![Box::<str>::from(authority)];
+                if host.port().is_none_or(|port| port == default) {
+                    spellings.push(format!("{}:{default}", host.name()).into_boxed_str());
+                }
+                Self {
+                    text: Arc::from(text),
+                    read: Some(ReadOrigin {
+                        https,
+                        spellings: spellings.into_boxed_slice(),
+                    }),
+                }
+            }
+            None => Self {
+                text: raw,
+                read: None,
+            },
+        }
+    }
+
+    /// Whether this origin is one the configuration accepts: it parsed, and
+    /// its scheme is `https`, or `http` where `secure` is off.
+    fn accepted(&self, secure: bool) -> bool {
+        self.read.as_ref().is_some_and(|read| read.https || !secure)
+    }
+
+    /// Whether `host`, a request's host text, is a spelling of this origin,
+    /// compared without regard to ASCII case.
+    fn spelled_by(&self, host: &str) -> bool {
+        self.read.as_ref().is_some_and(|read| {
+            read.spellings
+                .iter()
+                .any(|spelling| spelling.eq_ignore_ascii_case(host))
+        })
+    }
+}
 
 /// Where the origin of a request comes from.
 #[derive(Clone)]
 enum OriginSource {
     /// One origin for every request.
-    One(Arc<str>),
+    One(HeldOrigin),
     /// The listed origin whose host is the request's.
-    Listed(Arc<[Arc<str>]>),
+    Listed(Arc<[HeldOrigin]>),
     /// Whatever the deployment's function answers, and whether an answer
-    /// that is not an origin has been reported yet.
+    /// this configuration refuses has been reported yet.
     Resolved(OriginFn, Arc<std::sync::atomic::AtomicBool>),
 }
 
 impl std::fmt::Debug for OriginSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::One(origin) => f.debug_tuple("One").field(origin).finish(),
-            Self::Listed(origins) => f.debug_tuple("Listed").field(origins).finish(),
+            Self::One(origin) => f.debug_tuple("One").field(&origin.text).finish(),
+            Self::Listed(origins) => f
+                .debug_list()
+                .entries(origins.iter().map(|origin| &origin.text))
+                .finish(),
             Self::Resolved(..) => f.write_str("Resolved(..)"),
         }
     }
 }
 
-/// The host part of `origin` when it is an origin this configuration
-/// accepts: `https`, or `http` where `secure` is off; a host and no path,
-/// query, fragment or user information.
-fn authority_of(origin: &str, secure: bool) -> Option<&str> {
-    let authority = match origin.strip_prefix("https://") {
-        Some(rest) => rest,
-        None if !secure => origin.strip_prefix("http://")?,
-        None => return None,
+/// The host texts a request names: the URI's authority and the `Host`
+/// header, as [`RequestHost::from_target`] takes them. Two `Host` values
+/// name none.
+fn host_texts<'a>(request: &RequestHead<'a>) -> Option<(Option<&'a str>, Option<&'a str>)> {
+    let mut hosts = request.headers.get_all(axum::http::header::HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (None, _) => None,
+        (Some(value), None) => Some(value.to_str().ok()?),
+        (Some(_), Some(_)) => return None,
     };
-    let plain = !authority.is_empty()
-        && !authority
-            .bytes()
-            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@') || b.is_ascii_whitespace());
-    plain.then_some(authority)
+    let authority = request.uri.authority().map(|authority| authority.as_str());
+    Some((authority, host))
 }
 
 /// Settings of the device-key service and of the session layer that
@@ -104,7 +211,10 @@ fn authority_of(origin: &str, secure: bool) -> Option<&str> {
 /// then the one its host is served at.
 ///
 /// What is held to the origin: a proof in the app shape names its URL
-/// (`htu`), which must be this origin and the path it was sent to, at the
+/// (`htu`), compared as RFC 9449 section 4.3 says (the scheme's and the
+/// host's case, a written default port and the case of a percent-escape do
+/// not matter, and the query and fragment are ignored), which must be this
+/// origin and the path it was sent to, at the
 /// two key paths and on a request that carries a request proof. A proof in
 /// the browser shape names no URL in the revision of the draft the wire
 /// constants follow, so no claim holds it to an origin; it is bound to its
@@ -121,7 +231,7 @@ fn authority_of(origin: &str, secure: bool) -> Option<&str> {
 /// | registration window | 2 minutes | 10 seconds to 15 minutes |
 /// | registration path | `/axess/device-key` | an absolute path |
 /// | refresh path | `/axess/device-key/refresh` | another absolute path |
-/// | proof cookie name | `__Host-axess_device_proof` | a cookie name |
+/// | proof cookie name | `__Host-axess_device_proof` | a cookie name, starting with `__Host-` when `Secure` |
 #[derive(Debug, Clone)]
 pub struct DeviceKeyConfig {
     origin: OriginSource,
@@ -151,10 +261,14 @@ impl DeviceKeyConfig {
     /// Settings for a deployment served at `origin`: the scheme and host
     /// (and port, when it is not the default) a proof that names its URL
     /// must have been made for, such as `https://app.example`. No path, no
-    /// trailing slash.
+    /// trailing slash. It is held in its ASCII serialization, as
+    /// [`RequestHost`] normalises it (lower case, the default port dropped,
+    /// an internationalised name in its punycode form), the form an app
+    /// names in its proof's `htu`; one that does not parse is refused by
+    /// [`validate`](Self::validate).
     pub fn new(origin: impl Into<Arc<str>>) -> Self {
         Self {
-            origin: OriginSource::One(origin.into()),
+            origin: OriginSource::One(HeldOrigin::read(origin.into())),
             policy: KeyBindingPolicy::default(),
             proof_ttl: Duration::from_secs(600),
             acceptance_grace: Duration::from_secs(30),
@@ -181,29 +295,49 @@ impl DeviceKeyConfig {
 
     /// Serve at each of `origins`: the origin of a request, which a proof
     /// that names its URL must have been made for, is the listed origin
-    /// whose host is the host the request was sent to (its URI's authority,
-    /// else its `Host` header), compared without regard to case. A request to a host not listed has no origin, and
-    /// the key paths are not answered for it. Replaces the origin given to
-    /// [`new`](Self::new).
+    /// whose host is the host the request was sent to. Each origin is held
+    /// in its ASCII serialization, as [`new`](Self::new) holds its one, and
+    /// a request's host text (its URI's authority and its `Host` header,
+    /// which must both name it when both are present) is compared with that
+    /// serialization's authority, and with the default port written out,
+    /// without regard to ASCII case. A request to a host not listed has no
+    /// origin, and the key paths are not answered for it. Replaces the
+    /// origin given to [`new`](Self::new).
     pub fn with_origins<I, O>(mut self, origins: I) -> Self
     where
         I: IntoIterator<Item = O>,
         O: Into<Arc<str>>,
     {
-        self.origin = OriginSource::Listed(origins.into_iter().map(Into::into).collect());
+        self.origin = OriginSource::Listed(
+            origins
+                .into_iter()
+                .map(|origin| HeldOrigin::read(origin.into()))
+                .collect(),
+        );
         self
     }
 
     /// Answer the origin of each request with `origin`, from its head: the
-    /// host, the headers, a tenant an outer layer put in the extensions.
-    /// `None`, or an answer that is not an origin this configuration
-    /// accepts, leaves the request without one, and the key paths are not
-    /// answered for it. Answer only origins the deployment serves: the host
-    /// a request names is the client's to choose. Replaces the origin given
-    /// to [`new`](Self::new).
+    /// host and the headers, beside state the function holds. The answer is
+    /// a [`KeyOrigin`], made from a [`RequestHost`], so it is normalised
+    /// whichever host it names. `None`, or an `http` answer under
+    /// a configuration that is not
+    /// [`insecure_for_local_development`](Self::insecure_for_local_development),
+    /// leaves the request without one, and the key paths are not answered
+    /// for it. Answer only origins the deployment serves, at the port it
+    /// serves them on: the host a request names is the client's to choose,
+    /// and [`RequestHost::name`] drops the port, so compare
+    /// [`RequestHost::port`] too:
+    ///
+    /// ```rust,ignore
+    /// let config = config.with_origin_fn(move |head| head.host()
+    ///     .filter(|host| matches!(host.port(), None | Some(443))
+    ///         && served.load().contains(host.name()))
+    ///     .map(|host| KeyOrigin::https(&host)));
+    /// ```
     pub fn with_origin_fn<F>(mut self, origin: F) -> Self
     where
-        F: Fn(RequestHead<'_>) -> Option<String> + Send + Sync + 'static,
+        F: Fn(RequestHead<'_>) -> Option<KeyOrigin> + Send + Sync + 'static,
     {
         self.origin = OriginSource::Resolved(
             Arc::new(origin),
@@ -265,16 +399,23 @@ impl DeviceKeyConfig {
 
     /// The proof cookie's name. A suffix naming the device is appended, so
     /// two devices registered in one browser profile keep separate cookies.
+    /// The cookie is `Secure` except under
+    /// [`insecure_for_local_development`](Self::insecure_for_local_development),
+    /// and a `Secure` one's name must start with `__Host-`, in that case, so
+    /// no other host of the site can set a cookie under it:
+    /// [`validate`](Self::validate) refuses one that does not.
     pub fn with_proof_cookie_name(mut self, name: impl Into<Arc<str>>) -> Self {
         self.proof_cookie_name = name.into();
         self
     }
 
-    /// The one origin of a configuration built with [`new`](Self::new),
-    /// `None` for one that lists origins or resolves them per request.
+    /// The one origin of a configuration built with [`new`](Self::new), in
+    /// its ASCII serialization (the text as written for one that did not
+    /// parse), `None` for one that lists origins or resolves them per
+    /// request.
     pub fn origin(&self) -> Option<&str> {
         match &self.origin {
-            OriginSource::One(origin) => Some(origin),
+            OriginSource::One(origin) => Some(&origin.text),
             OriginSource::Listed(_) | OriginSource::Resolved(..) => None,
         }
     }
@@ -284,28 +425,30 @@ impl DeviceKeyConfig {
     /// has none.
     pub fn origin_for(&self, request: RequestHead<'_>) -> Option<String> {
         match &self.origin {
-            OriginSource::One(origin) => Some(origin.to_string()),
+            OriginSource::One(origin) => Some(origin.text.to_string()),
             OriginSource::Listed(origins) => {
-                let host = request.host()?;
+                let (authority, host) = host_texts(&request)?;
                 origins
                     .iter()
                     .find(|origin| {
-                        authority_of(origin, self.secure)
-                            .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+                        origin.accepted(self.secure)
+                            && (authority.is_some() || host.is_some())
+                            && authority.is_none_or(|text| origin.spelled_by(text))
+                            && host.is_none_or(|text| origin.spelled_by(text))
                     })
-                    .map(|origin| origin.to_string())
+                    .map(|origin| origin.text.to_string())
             }
             OriginSource::Resolved(resolve, reported) => {
                 let origin = resolve(request)?;
-                if authority_of(&origin, self.secure).is_some() {
-                    return Some(origin);
+                if origin.https || !self.secure {
+                    return Some(origin.text.into_string());
                 }
                 // The function's fault, not the request's: said once.
                 if !reported.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     tracing::error!(
-                        "the device-key origin function answered a value that is not an \
-                         origin this configuration accepts (a scheme and a host, no path); \
-                         such a request is treated as one for a host that is not served"
+                        "the device-key origin function answered an http origin under a \
+                         configuration that serves https alone; such a request is treated \
+                         as one for a host that is not served"
                     );
                 }
                 None
@@ -380,7 +523,7 @@ impl DeviceKeyConfig {
         };
         match &self.origin {
             OriginSource::One(origin) => {
-                if authority_of(origin, self.secure).is_none() {
+                if !origin.accepted(self.secure) {
                     return refuse("origin", origin_problem);
                 }
             }
@@ -388,10 +531,7 @@ impl DeviceKeyConfig {
                 if origins.is_empty() {
                     return refuse("origins", "must list at least one origin");
                 }
-                if origins
-                    .iter()
-                    .any(|origin| authority_of(origin, self.secure).is_none())
-                {
+                if origins.iter().any(|origin| !origin.accepted(self.secure)) {
                     return refuse("origins", origin_problem);
                 }
             }
@@ -445,12 +585,24 @@ impl DeviceKeyConfig {
                 "must be 1 to 64 letters, digits, `_`, `-` or `.`",
             );
         }
-        let host_prefixed = name
+        // A browser that matches cookie prefixes in any case drops a
+        // cookie it reads as `__Host-` when it is not `Secure`.
+        let host_prefixed_in_any_case = name
             .as_bytes()
             .get(..7)
             .is_some_and(|head| head.eq_ignore_ascii_case(b"__Host-"));
-        if host_prefixed && !self.secure {
+        if host_prefixed_in_any_case && !self.secure {
             return refuse("proof_cookie_name", "a `__Host-` name needs `Secure`");
+        }
+        // Under any other name, another host of the site could set a cookie
+        // the browser sends beside the proof. The prefix counts only in its
+        // own case: a browser that matches prefixes case-sensitively gives
+        // `__host-` no protection.
+        if self.secure && !name.starts_with("__Host-") {
+            return refuse(
+                "proof_cookie_name",
+                "must start with `__Host-`, in that case, when the cookie is `Secure`",
+            );
         }
         Ok(())
     }
@@ -475,108 +627,4 @@ fn is_plain_path(path: &str) -> bool {
 mod tests;
 
 #[cfg(test)]
-mod origin_tests {
-    use super::*;
-
-    fn request(host: Option<&str>, authority: Option<&str>) -> axum::http::Request<()> {
-        let uri = match authority {
-            Some(authority) => format!("https://{authority}/axess/device-key"),
-            None => "/axess/device-key".to_string(),
-        };
-        let mut builder = axum::http::Request::post(uri);
-        if let Some(host) = host {
-            builder = builder.header(axum::http::header::HOST, host);
-        }
-        builder.body(()).unwrap()
-    }
-
-    fn origin(config: &DeviceKeyConfig, request: &axum::http::Request<()>) -> Option<String> {
-        config.origin_for(RequestHead::of(request))
-    }
-
-    #[test]
-    fn one_origin_answers_every_request() {
-        let config = DeviceKeyConfig::new("https://app.example");
-        assert_eq!(
-            origin(&config, &request(Some("elsewhere.example"), None)).as_deref(),
-            Some("https://app.example")
-        );
-    }
-
-    /// Two tenants on two hosts: each request is held to the origin of the
-    /// host it was sent to, the `Host` header on HTTP/1.1 and the URI's
-    /// authority on HTTP/2, compared without regard to case; a host not
-    /// listed has no origin.
-    #[test]
-    fn listed_origins_answer_the_requests_own_host() {
-        let config = DeviceKeyConfig::new("https://unused.example")
-            .with_origins(["https://acme.example", "https://beta.example:8443"]);
-        assert_eq!(config.validate(), Ok(()));
-        assert_eq!(config.origin(), None);
-        let cases = [
-            (
-                request(Some("acme.example"), None),
-                Some("https://acme.example"),
-            ),
-            (
-                request(Some("ACME.example"), None),
-                Some("https://acme.example"),
-            ),
-            (
-                request(None, Some("beta.example:8443")),
-                Some("https://beta.example:8443"),
-            ),
-            (request(Some("beta.example"), None), None),
-            (request(Some("evil.example"), None), None),
-            (request(None, None), None),
-        ];
-        for (request, expected) in cases {
-            assert_eq!(
-                origin(&config, &request).as_deref(),
-                expected,
-                "{request:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn listed_origins_are_checked() {
-        let empty: [&str; 0] = [];
-        let refused = |config: DeviceKeyConfig| config.validate().err().map(|e| e.setting);
-        assert_eq!(
-            refused(DeviceKeyConfig::new("https://a.example").with_origins(empty)),
-            Some("origins")
-        );
-        assert_eq!(
-            refused(
-                DeviceKeyConfig::new("https://a.example")
-                    .with_origins(["https://a.example", "http://b.example"])
-            ),
-            Some("origins")
-        );
-    }
-
-    /// A function of the request decides; an answer that is not an origin
-    /// the configuration accepts is no origin.
-    #[test]
-    fn a_resolver_decides_and_its_answers_are_checked() {
-        let config =
-            DeviceKeyConfig::new("https://unused.example").with_origin_fn(|head| {
-                match head.host()? {
-                    "acme.example" => Some("https://acme.example".to_string()),
-                    "plain.example" => Some("http://plain.example".to_string()),
-                    "path.example" => Some("https://path.example/x".to_string()),
-                    _ => None,
-                }
-            });
-        assert_eq!(config.validate(), Ok(()));
-        assert_eq!(
-            origin(&config, &request(Some("acme.example"), None)).as_deref(),
-            Some("https://acme.example")
-        );
-        for host in ["plain.example", "path.example", "other.example"] {
-            assert_eq!(origin(&config, &request(Some(host), None)), None, "{host}");
-        }
-        assert!(format!("{config:?}").contains("Resolved(..)"));
-    }
-}
+mod origin_tests;

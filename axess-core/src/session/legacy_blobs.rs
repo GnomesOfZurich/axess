@@ -11,8 +11,9 @@ use axess_clock::Timestamp;
 /// Blobs in the current format are never affected: they are always opened
 /// under their row's AAD. The session crypto applies this to device blobs;
 /// the OTP secret cipher applies it to a secret still stored in plain text.
-/// A session is read in the current sealed form only, whatever this says:
-/// sessions stored by an earlier release are not carried over.
+/// A session is read in the current sealed form only, whatever this says,
+/// and in that form as the previous release sealed it: sessions an older
+/// release stored in another form are not carried over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LegacyBlobs {
     /// Refuse a blob without the current format marker, including the 0.11.0

@@ -30,6 +30,7 @@ fn log_safe_cuts_on_a_character_boundary() {
 
 #[tokio::test]
 async fn a_long_error_snippet_is_cut_and_marked() {
+    install_provider();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/token"))
@@ -98,6 +99,7 @@ fn a_parse_error_made_log_safe_keeps_its_head_and_its_position() {
 
 /// A refusal a loopback server answers with `sent`, read for what it says.
 async fn refusal_body(sent: &str) -> ErrorBody {
+    install_provider();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/token"))
@@ -189,6 +191,7 @@ fn refusal_in_chunks(chunk_len: usize, chunks: usize) -> String {
 /// read on for as long as each piece is short.
 #[tokio::test]
 async fn a_body_that_passes_the_bound_in_a_later_piece_is_cut_at_the_bound() {
+    install_provider();
     let uri = refusal_in_chunks(600, 2);
     let mut response = reqwest::Client::new().get(uri).send().await.unwrap();
 
@@ -296,4 +299,10 @@ fn a_body_read_up_to_its_cap_keeps_the_first_bytes_and_says_it_cut() {
     let bytes = body.into_bytes();
     assert_eq!(bytes.as_slice(), b"abcdefghij");
     assert_eq!(bytes.capacity(), 10);
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

@@ -14,10 +14,10 @@ use crate::authn::{
     types::AuthnScope,
 };
 use crate::session::data::{AuthFlow, AuthState, STEP_UP_LABEL};
-use crate::session::extractor::AuthSession;
+use crate::session::extractor::{AuthSession, ReadOnlySession};
 use axess_clock::Timestamp;
 
-impl AuthSession {
+impl ReadOnlySession {
     /// Whether the session is authenticated and its authentication (or last
     /// step-up) was no more than `max_age` before `now`.
     ///
@@ -126,11 +126,16 @@ where
     /// prompt on a dedicated page rather than inline.
     ///
     /// Gate the sensitive action with
-    /// [`authenticated_within`](AuthSession::authenticated_within) or
-    /// [`has_completed_factor`](AuthSession::has_completed_factor) and call
+    /// [`authenticated_within`](ReadOnlySession::authenticated_within) or
+    /// [`has_completed_factor`](ReadOnlySession::has_completed_factor) and call
     /// this when it says no.
     ///
-    /// A FIDO2 factor runs [`Fido2Options::login_ceremony`](crate::authn::factor::Fido2Options::login_ceremony);
+    /// A FIDO2 factor runs
+    #[cfg_attr(
+        feature = "fido2",
+        doc = "[`Fido2Options::login_ceremony`](crate::authn::factor::Fido2Options::login_ceremony);"
+    )]
+    #[cfg_attr(not(feature = "fido2"), doc = "`Fido2Options::login_ceremony`;")]
     /// [`begin_step_up_for`](Self::begin_step_up_for) names the ceremony.
     #[tracing::instrument(skip(self, session))]
     pub async fn begin_step_up(
@@ -147,7 +152,11 @@ where
     /// the login ceremony.
     ///
     /// `step_up` is what `require_authz!` or
-    /// [`AuthzSession::require_with_step_up`](crate::authz::AuthzSession::require_with_step_up)
+    #[cfg_attr(
+        feature = "authz",
+        doc = "[`AuthzSession::require_with_step_up`](crate::authz::AuthzSession::require_with_step_up)"
+    )]
+    #[cfg_attr(not(feature = "authz"), doc = "`AuthzSession::require_with_step_up`")]
     /// answered (`StepUp::from_str` of the `step_up` field). A client that
     /// sends back a weaker one gains nothing: the action is decided again on
     /// what the step-up recorded. Otherwise as [`begin_step_up`](Self::begin_step_up)
@@ -216,7 +225,7 @@ where
             .stamp_for_steps(&user_id, &tenant_id, STEP_UP_LABEL, &steps)
             .await?;
         {
-            let mut guard = session.0.0.write().await;
+            let mut guard = session.handle().0.write().await;
             let same_user = guard.data.auth_state.pending_user_id() == Some(&user_id)
                 && guard.data.auth_state.tenant_id() == Some(&tenant_id);
             if !same_user || !guard.data.auth_state.is_authenticated() {

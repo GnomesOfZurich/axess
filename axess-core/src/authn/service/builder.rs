@@ -26,6 +26,10 @@ pub(crate) use removers::{SessionRowRemover, UserTokenRevoker};
 mod duplicate_providers;
 #[cfg(feature = "oauth")]
 mod federation;
+#[cfg(feature = "oauth")]
+mod owed_ends;
+#[cfg(feature = "oauth")]
+pub(crate) use owed_ends::OwedEnds;
 
 /// Configures an [`AuthnService`], and is what the built handle shares.
 ///
@@ -59,6 +63,9 @@ where
     pub(crate) flow_ttl: std::time::Duration,
     /// Minimum time between password reset requests for one identifier.
     pub(crate) reset_cooldown: Option<std::time::Duration>,
+    /// The login form's fold, which the reset cooldown applies to the
+    /// normalised identifier as the login limit does.
+    pub(crate) identifier_fold: Option<fn(String) -> String>,
     /// Identifiers inside their cooldown, built by `build` from
     /// [`reset_cooldown`](Self::reset_cooldown) on the service's clock.
     pub(crate) reset_requests: Option<Arc<super::reset_cooldown::ResetCooldowns>>,
@@ -99,9 +106,9 @@ where
     /// transition to `Authenticated`; see
     /// [`with_preserved_custom_keys`](Self::with_preserved_custom_keys).
     pub(crate) preserved_custom_keys: Vec<String>,
-    /// Set once the throttle has reported a request with no resolved client
-    /// address because `client_ip::layer` is not installed, so the fault is
-    /// logged once per service and not per guess.
+    /// Set once the throttle has reported a flow that attributes no client
+    /// address (one run through `AuthnService::without_client()`), so the
+    /// fault is logged once per service and not per guess.
     pub(crate) throttle_address_unknown_reported: std::sync::atomic::AtomicBool,
     /// Whether a tenant's lockout policy past one of its bounds has been
     /// reported; once per service, so the log names the fault without
@@ -162,6 +169,10 @@ where
     /// is dropped.
     #[cfg(feature = "oauth")]
     pub(crate) jwks_refresh_task: Option<super::oauth_service::JwksRefreshTask>,
+    /// The tasks that end the sessions OAuth logins owe, which
+    /// [`drain_owed_ends`](AuthnService::drain_owed_ends) waits for.
+    #[cfg(feature = "oauth")]
+    pub(crate) owed_ends: OwedEnds,
 }
 
 /// The password reset cooldown a new builder starts with: a minute. Change it
@@ -226,6 +237,7 @@ where
             refresh_revoker: None,
             flow_ttl: DEFAULT_FLOW_TTL,
             reset_cooldown: Some(DEFAULT_PASSWORD_RESET_COOLDOWN),
+            identifier_fold: None,
             reset_requests: None,
             reveal_signup_conflicts: false,
             signup_verification_ttl: DEFAULT_SIGNUP_VERIFICATION_TTL,
@@ -268,6 +280,8 @@ where
             jwks_refresh_interval: None,
             #[cfg(feature = "oauth")]
             jwks_refresh_task: None,
+            #[cfg(feature = "oauth")]
+            owed_ends: OwedEnds::default(),
         }
     }
 }
@@ -471,15 +485,20 @@ where
     ///
     /// `begin_password_reset` then answers `Ok(None)`, as it does for an
     /// unknown identifier, to a request that follows another for the same
-    /// tenant and identifier within the cooldown. The key is the identifier
-    /// normalised as the login rate limiter normalises it
+    /// tenant and identifier within the cooldown, whether or not an account
+    /// has the identifier, so the cooldown cannot tell a caller which
+    /// identifiers exist. The key is the identifier normalised as the login
+    /// limit normalises it
     /// ([`normalise_identifier`](crate::validation::normalise_identifier):
     /// NFKC, lowercase, invisible format characters dropped, trimmed), so a
-    /// variant spelling of one address does not earn a second token; whether
-    /// or not an account has it, so the cooldown cannot tell a caller which
-    /// identifiers exist. It stops one inbox being flooded with reset mail
-    /// and one account being kept busy; it is not a rate limit on the route,
-    /// which still belongs in front of the handler.
+    /// variant spelling of one address does not earn a second token. Where
+    /// [`with_identifier_fold`](Self::with_identifier_fold) names the login
+    /// form, the normalised identifier is then folded by that form's fold,
+    /// as the login limit folds it; without that call a store that folds
+    /// more (the dots of an address's local part) has one cooldown for each
+    /// spelling it folds together. The cooldown stops one inbox being
+    /// flooded with reset mail and one account being kept busy; it is not a
+    /// rate limit on the route, which still belongs in front of the handler.
     ///
     /// The record lives in this process, on the injected clock, and holds at
     /// most [`RESET_COOLDOWN_CAPACITY`] identifiers, each for the cooldown
@@ -495,6 +514,19 @@ where
     /// [`DEFAULT_PASSWORD_RESET_COOLDOWN`], a minute.
     pub fn with_password_reset_cooldown(mut self, cooldown: std::time::Duration) -> Self {
         self.reset_cooldown = Some(cooldown);
+        self
+    }
+
+    /// Key the password reset cooldown on the identifier as the login form
+    /// `T` folds it, after axess's normalisation: `T::fold`, the fold the
+    /// per-account login limit applies. One fold then serves both, so a
+    /// spelling the store folds together with another (the dots of an
+    /// address's local part) cannot earn a second reset token inside the
+    /// cooldown. Without it the cooldown keys the normalised identifier.
+    pub fn with_identifier_fold<T: crate::middleware::ratelimit::LoginIdentified>(
+        mut self,
+    ) -> Self {
+        self.identifier_fold = Some(T::fold);
         self
     }
 
@@ -716,11 +748,14 @@ where
             );
         }
         this.reset_requests = this.reset_cooldown.map(|cooldown| {
-            Arc::new(super::reset_cooldown::ResetCooldowns::new(
-                RESET_COOLDOWN_CAPACITY,
-                cooldown,
-                this.clock.clone(),
-            ))
+            Arc::new(
+                super::reset_cooldown::ResetCooldowns::new(
+                    RESET_COOLDOWN_CAPACITY,
+                    cooldown,
+                    this.clock.clone(),
+                )
+                .with_fold(this.identifier_fold),
+            )
         });
         #[cfg(feature = "oauth")]
         let this = this.with_jwks_refresh_started();

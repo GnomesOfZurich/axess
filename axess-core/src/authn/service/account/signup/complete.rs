@@ -1,0 +1,360 @@
+//! `complete_signup`: the secret is verified, then the account a signup
+//! holds in its session is created and signed in.
+
+use super::{SIGNUP_SESSION_NOT_REGISTERED_REASON, secret_digest};
+use crate::authn::service::RequestAuthnService;
+use crate::authn::{
+    error::AuthnError,
+    event::{AuthEventBuilder, AuthEventType, AuthFailureReason},
+    factor::{FactorConfig, PasswordConfig},
+    ids::{TenantId, UserId},
+    store::{FactorStore, IdentityStore},
+    types::{AuthnScope, EntityState},
+};
+use crate::session::{
+    data::{AuthState, PendingSignup, WorkflowKind, WorkflowState},
+    extractor::AuthSession,
+};
+
+impl<I, F> RequestAuthnService<I, F>
+where
+    I: IdentityStore,
+    F: FactorStore<Error = I::Error>,
+{
+    /// Complete a signup flow: create the account the session holds, already
+    /// active, store its password, and transition the session to
+    /// [`AuthState::Authenticated`].
+    ///
+    /// Call this when the person returns with the secret
+    /// [`begin_signup`](Self::begin_signup) minted and the application mailed
+    /// to them (a link, a code). The session must be in
+    /// [`PendingWorkflow`](AuthState::PendingWorkflow) state with a
+    /// [`Signup`](WorkflowKind::Signup) workflow, and `secret` must match the
+    /// digest stored with it, compared in constant time, before the secret's
+    /// expiry. The secret is single use: completing the signup ends the
+    /// workflow, and submitting the signup again replaces it.
+    ///
+    /// Only then is anything written: the user, in the tenant the signup
+    /// named, and, when the signup set a password, its password factor at the
+    /// user scope, with the hash `begin_signup` made and the rules it was
+    /// admitted under. An identifier another account took after the begin
+    /// answers as a wrong secret does, [`AuthnError::InvalidAssertion`], and
+    /// creates nothing; the audit row says `already_exists`. A store with
+    /// rows that refer to users (factors, methods) writes them after this
+    /// call returns.
+    ///
+    /// A signup begun by an earlier release, whose account was created then
+    /// as a `Candidate`, completes by activating the stored account, if it
+    /// is still waiting to be.
+    ///
+    /// # What a failure leaves
+    ///
+    /// The session is registered with the session registry before the
+    /// account is created, so an account is never created for a session
+    /// that could not be registered. When the registry does not register the
+    /// session, or the store does not create the account or store its
+    /// password, nothing stays written, the session is left pending the same
+    /// signup (under a new session id) and the same secret completes it on a
+    /// later call. A registration that was refused is recorded as a failed
+    /// `SignupCompleted` row whose reason is
+    /// [`SIGNUP_SESSION_NOT_REGISTERED_REASON`].
+    ///
+    /// # Errors
+    ///
+    /// [`AuthnError::NoFlow`] when the session is not pending a signup;
+    /// [`AuthnError::InvalidAssertion`] when `secret` is wrong or expired, the
+    /// pending signup holds no digest, or the identifier was taken since the
+    /// begin; [`AuthnError::NotActive`] when an account an earlier release
+    /// created is no longer waiting to be activated; the tenant's refusal
+    /// when the tenant is not active; [`AuthnError::ExternalService`] when the
+    /// session registry did not register the session; [`AuthnError::Store`]
+    /// when the store failed, the audit write included.
+    #[tracing::instrument(skip_all)]
+    pub async fn complete_signup(
+        &self,
+        session: &AuthSession,
+        secret: &str,
+    ) -> Result<(), AuthnError<I::Error>> {
+        let state = session.auth_state().await;
+
+        let (user_id, tenant_id, workflow) = match &state {
+            AuthState::PendingWorkflow {
+                user_id,
+                tenant_id,
+                workflow,
+            } if workflow.kind == WorkflowKind::Signup => (*user_id, *tenant_id, workflow),
+            _ => return Err(AuthnError::NoFlow),
+        };
+
+        // The proof of control: a secret only the address's owner was sent.
+        let fresh = workflow
+            .verification_expires_at
+            .is_some_and(|at| axess_clock::Until::At(self.inner.clock.now()) < at);
+        let matches = workflow
+            .verification_digest
+            .as_deref()
+            .is_some_and(|stored| {
+                crate::validation::compare_secrets(
+                    stored.as_bytes(),
+                    secret_digest(secret).as_bytes(),
+                )
+            });
+        if !(fresh && matches) {
+            // A signup that holds its record has stored no user to name.
+            let named = workflow.signup.is_none().then_some(&user_id);
+            self.refuse_signup(named, Some(&tenant_id), "verification_failed")
+                .await?;
+            return Err(AuthnError::InvalidAssertion);
+        }
+
+        match &workflow.signup {
+            Some(signup) => {
+                self.create_signed_up_account(session, tenant_id, workflow, signup.clone())
+                    .await
+            }
+            None => {
+                self.activate_candidate(session, user_id, tenant_id, workflow)
+                    .await
+            }
+        }
+    }
+
+    /// The account a pending signup holds: the tenant read again, the
+    /// identifier checked again, the session authenticated and registered,
+    /// then the user created and its password stored.
+    async fn create_signed_up_account(
+        &self,
+        session: &AuthSession,
+        tenant_id: TenantId,
+        workflow: &WorkflowState,
+        signup: PendingSignup,
+    ) -> Result<(), AuthnError<I::Error>> {
+        self.admit_signup_tenant(session, None, tenant_id).await?;
+
+        // Another account may have taken the identifier since the begin.
+        // The person proved control of an address, not of the identifier,
+        // so the answer is the one a wrong secret gets.
+        let taken = self
+            .inner
+            .identity
+            .find_user(&signup.user.identifier, &tenant_id)
+            .await
+            .map_err(AuthnError::Store)?;
+        if taken.is_some() {
+            self.refuse_signup(None, Some(&tenant_id), "already_exists")
+                .await?;
+            return Err(AuthnError::InvalidAssertion);
+        }
+
+        let user_id = signup.user.id;
+        let now = self.inner.clock.now();
+        let sid = self
+            .register_signup_session(session, user_id, tenant_id, workflow, None)
+            .await?;
+
+        // Create the user, already active: the secret was the activation.
+        let mut user = signup.user;
+        user.tenant_id = tenant_id;
+        user.status = EntityState::Active;
+        user.created_at = now;
+        user.updated_at = now;
+        if let Err(e) = self.inner.identity.create_user(user).await {
+            self.undo_signup_session(session, user_id, tenant_id, workflow, &sid)
+                .await;
+            return Err(AuthnError::Store(e));
+        }
+        if let Some(password) = signup.password {
+            let scope = AuthnScope::User { tenant_id, user_id };
+            let config = FactorConfig::Password(PasswordConfig {
+                hash: password.hash,
+                rules: password.rules,
+                password_id: None,
+            });
+            if let Err(e) = self.inner.factors.save_factor(&scope, config).await {
+                // An account without the password it signed up with could
+                // not sign in; it is removed, and the signup stays pending.
+                if let Err(undo) = self.inner.identity.delete_user(&user_id).await {
+                    tracing::error!(
+                        user_id = %user_id,
+                        error = %undo,
+                        "complete_signup: the password was not stored and the new account \
+                         could not be removed"
+                    );
+                }
+                self.undo_signup_session(session, user_id, tenant_id, workflow, &sid)
+                    .await;
+                return Err(AuthnError::Store(e));
+            }
+        }
+
+        self.record_signup_completed(session, user_id, tenant_id, sid, now)
+            .await
+    }
+
+    /// A signup an earlier release began, whose account it created as a
+    /// `Candidate`: activated when still waiting to be.
+    async fn activate_candidate(
+        &self,
+        session: &AuthSession,
+        user_id: UserId,
+        tenant_id: TenantId,
+        workflow: &WorkflowState,
+    ) -> Result<(), AuthnError<I::Error>> {
+        // Only a user still waiting to be activated is activated. The
+        // workflow state in the session is a snapshot; between
+        // `begin_signup` and now an administrator may have suspended the
+        // account, and activating it here would undo that.
+        let status = self.current_account_status(&user_id).await?;
+        if !matches!(status, EntityState::Candidate | EntityState::Pending(_)) {
+            session.clear().await;
+            self.refuse_signup(Some(&user_id), Some(&tenant_id), "not_awaiting_activation")
+                .await?;
+            return Err(AuthnError::NotActive(status));
+        }
+        self.admit_signup_tenant(session, Some(&user_id), tenant_id)
+            .await?;
+
+        let now = self.inner.clock.now();
+        let sid = self
+            .register_signup_session(session, user_id, tenant_id, workflow, Some(&user_id))
+            .await?;
+
+        // Activate the user. When the store refuses, the registration is
+        // undone and the signup stays pending, as above.
+        if let Err(e) = self.inner.identity.activate_user(&user_id).await {
+            self.undo_signup_session(session, user_id, tenant_id, workflow, &sid)
+                .await;
+            return Err(AuthnError::Store(e));
+        }
+
+        self.record_signup_completed(session, user_id, tenant_id, sid, now)
+            .await
+    }
+
+    /// The tenant may have been suspended since `begin_signup`: its status
+    /// is read again, as every login reads it, and a tenant that does not
+    /// load refuses (fail closed). A refusal other than a store failure
+    /// clears the session and leaves a row naming `user_id` when it is a
+    /// stored user.
+    async fn admit_signup_tenant(
+        &self,
+        session: &AuthSession,
+        user_id: Option<&UserId>,
+        tenant_id: TenantId,
+    ) -> Result<(), AuthnError<I::Error>> {
+        if let Err(refusal) = self.require_active_tenant(&tenant_id).await {
+            if !matches!(refusal, AuthnError::Store(_)) {
+                session.clear().await;
+                self.refuse_signup(user_id, Some(&tenant_id), "tenant_not_active")
+                    .await?;
+            }
+            return Err(refusal);
+        }
+        Ok(())
+    }
+
+    /// Authenticate the session as `user_id` and register it, and return
+    /// the session key registered.
+    ///
+    /// The session is authenticated and registered before the account is
+    /// created or activated. A session the registry never learnt about is
+    /// one no `invalidate_user` call could evict, so a refused registration
+    /// stops the signup; stopping it here, with nothing yet written, leaves
+    /// nothing done that no row explains. The id registered is the one
+    /// `set_authenticated` rotates to, so the transition comes first and is
+    /// taken back when a later step fails. `named` is the user the refusal
+    /// row names, when one is stored.
+    async fn register_signup_session(
+        &self,
+        session: &AuthSession,
+        user_id: UserId,
+        tenant_id: TenantId,
+        workflow: &WorkflowState,
+        named: Option<&UserId>,
+    ) -> Result<crate::session::SessionKey, AuthnError<I::Error>> {
+        let now = self.inner.clock.now();
+        session.set_authenticated(user_id, tenant_id, now).await;
+        let sid = session.session_key().await;
+        let registered = match &self.inner.registry {
+            Some(reg) if reg.register(&user_id, &sid, self.admitted_since(now)).await => {
+                self.note_registration(reg.as_ref(), session, &user_id, sid)
+                    .await;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
+        if registered {
+            return Ok(sid);
+        }
+        tracing::error!(
+            user_id = %user_id,
+            tenant_id = %tenant_id,
+            "complete_signup: the registry did not register the session; nothing is written \
+             and the signup stays pending"
+        );
+        session
+            .set_pending_workflow(user_id, tenant_id, workflow.clone())
+            .await;
+        self.emit_audit_at(
+            AuthEventBuilder::failure(AuthEventType::SignupCompleted)
+                .maybe_attributed_to(named, Some(&tenant_id))
+                .with_error(AuthFailureReason::from(
+                    SIGNUP_SESSION_NOT_REGISTERED_REASON,
+                )),
+            now,
+        )
+        .await?;
+        Err(AuthnError::ExternalService(
+            "the session registry did not register the session; the signup is still pending"
+                .to_owned(),
+        ))
+    }
+
+    /// Take back a registration whose account was not written, and leave
+    /// the session pending the same signup.
+    async fn undo_signup_session(
+        &self,
+        session: &AuthSession,
+        user_id: UserId,
+        tenant_id: TenantId,
+        workflow: &WorkflowState,
+        sid: &crate::session::SessionKey,
+    ) {
+        if let Some(reg) = &self.inner.registry {
+            crate::session::store::note_revocation(
+                reg.invalidate_session(&user_id, sid).await,
+                "undoing a signup whose account was not written",
+            );
+        }
+        session
+            .set_pending_workflow(user_id, tenant_id, workflow.clone())
+            .await;
+    }
+
+    /// The success row of a completed signup. A signup that cannot be
+    /// recorded does not leave an authenticated session behind.
+    async fn record_signup_completed(
+        &self,
+        session: &AuthSession,
+        user_id: UserId,
+        tenant_id: TenantId,
+        sid: crate::session::SessionKey,
+        now: axess_clock::Timestamp,
+    ) -> Result<(), AuthnError<I::Error>> {
+        if let Err(e) = self
+            .emit_audit_at(
+                AuthEventBuilder::success(AuthEventType::SignupCompleted)
+                    .attributed_to(&user_id, &tenant_id)
+                    .with_session(sid),
+                now,
+            )
+            .await
+        {
+            self.end_session_after_audit_failure(&user_id, session)
+                .await;
+            return Err(e);
+        }
+        Ok(())
+    }
+}

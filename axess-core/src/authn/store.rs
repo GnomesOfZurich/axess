@@ -8,8 +8,6 @@ use crate::authn::{
     ids::{TenantId, UserId},
     types::{AuthnScope, EntityState, LockoutPolicy, StatusDetail, Tenant, User},
 };
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 mod audit_query;
 
@@ -33,17 +31,17 @@ pub use audit_query::{AuditQuery, AuditTrail, EventQueryFilter, UnreadableReason
 //   IdentityAuthnLog   extends IdentityLookup with the per-authn-attempt
 //                      writes (audit emit, lockout counter, last-login
 //                      timestamp). Required for any backend that drives
-//                      a live login pipeline; `AuthnService::new`
-//                      bounds on this tier.
+//                      a live login pipeline.
 //
 //   IdentityAdmin      extends IdentityAuthnLog with the privileged
 //                      write surface: tenant/user provisioning,
-//                      password history, reset-token storage,
-//                      suspension, GDPR erasure. Adopters that provision
-//                      users out-of-band (SCIM, ops scripts,
-//                      read-replicas) skip this tier and lose only the
-//                      admin entry points on `AuthnService`; login and
-//                      audit keep working.
+//                      activation, suspension, GDPR erasure, and the
+//                      user handle a FIDO2 registration mints.
+//                      `AuthnService` is bounded on all three tiers, so
+//                      a store whose users are provisioned out of band
+//                      (SCIM, ops scripts, read replicas) implements
+//                      this one too and refuses the writes it does not
+//                      take.
 //
 // `IdentityStore` is preserved as an umbrella alias for the all-three-tier
 // case (the typical production backend); the blanket impl below lets any
@@ -203,14 +201,22 @@ pub use authn_log::{AuditOutcome, IdentityAuthnLog};
 
 // ── IdentityAdmin ────────────────────────────────────────────────────────────
 
-/// Privileged write surface: tenant + user provisioning, password
-/// history, reset-token storage, suspension, and GDPR erasure.
+/// Privileged write surface: tenant and user provisioning, activation,
+/// suspension, GDPR erasure, the sweep of expired candidates, and the
+/// user's WebAuthn handle. Password history and reset tokens are capability
+/// traits of their own.
 ///
-/// Required by admin entry points on [`AuthnService`](crate::authn::AuthnService) (signup, activate,
-/// password reset, suspend, delete). Adopters whose user lifecycle is
-/// managed out-of-band (SCIM, ops scripts, externally-provisioned
-/// directories) skip this tier; login + audit + lockout still work
-/// through [`IdentityAuthnLog`].
+/// Used by the admin entry points on
+/// [`AuthnService`](crate::authn::AuthnService) (signup, activation,
+/// suspension, deletion, the candidate sweep) and by the begin of a FIDO2
+/// registration, which stores the user handle it mints through
+/// [`assign_webauthn_id`](Self::assign_webauthn_id) and is refused when the
+/// store answers `None`. [`AuthnService`](crate::authn::AuthnService) is
+/// bounded on [`IdentityStore`], which is this tier, so a store whose user
+/// lifecycle is managed out of band (SCIM, ops scripts, externally
+/// provisioned directories) implements it too, refusing the writes it does
+/// not take; code of your own that only logs in and audits can bound on
+/// [`IdentityAuthnLog`].
 pub trait IdentityAdmin: IdentityAuthnLog {
     /// Insert a new tenant row.
     ///
@@ -223,8 +229,10 @@ pub trait IdentityAdmin: IdentityAuthnLog {
         tenant: Tenant,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Create a new user. The user should typically be in [`EntityState::Candidate`]
-    /// or [`EntityState::Pending`] state.
+    /// Create a new user, in the state the record carries. A completed
+    /// signup creates its account [`EntityState::Active`]; provisioning of
+    /// your own may create one in another state, such as
+    /// [`EntityState::Pending`].
     ///
     /// Returns an error if a user with the same identifier already exists in the tenant.
     ///
@@ -301,6 +309,23 @@ pub trait IdentityAdmin: IdentityAuthnLog {
         before: axess_clock::Timestamp,
         limit: usize,
     ) -> impl std::future::Future<Output = Result<Vec<User>, Self::Error>> + Send;
+
+    /// Store `minted` as the user's WebAuthn user handle
+    /// ([`User::webauthn_id`]) when the user has none, and answer the handle
+    /// the user holds after the call: `minted`, or the one stored before.
+    /// `Ok(None)` when the store holds no such user, or keeps no handles.
+    ///
+    /// A FIDO2 registration begins with it for a user who has no handle yet.
+    /// The write is conditional, in one step: every credential of a user
+    /// carries the same handle, so a handle once stored is never replaced,
+    /// and of two registrations begun at once for one user the second is
+    /// answered with the first one's handle. No default body: a store that
+    /// ignored the write would mint a new handle on every registration.
+    fn assign_webauthn_id(
+        &self,
+        user_id: &UserId,
+        minted: uuid::Uuid,
+    ) -> impl std::future::Future<Output = Result<Option<uuid::Uuid>, Self::Error>> + Send;
 }
 
 // ── IdentityStore (umbrella) ─────────────────────────────────────────────────
@@ -569,9 +594,8 @@ pub trait FactorStore: Send + Sync + 'static {
     ///
     /// Implementations SHOULD set `enabled = true` for newly persisted
     /// methods unless the `method`'s shape carries an explicit enabled
-    /// flag (axess-core's `AuthMethod` does not currently have one; the
-    /// enabled bit lives at the storage level in implementations such
-    /// as the example SQLite backend's `auth_methods.enabled` column).
+    /// flag. `AuthMethod` has none: the flag is a storage column, as in
+    /// the SQLite example's `auth_methods.enabled`.
     fn save_method(
         &self,
         scope: &AuthnScope,
@@ -662,86 +686,8 @@ pub trait FactorStore: Send + Sync + 'static {
 
 // ── AuthMethod ────────────────────────────────────────────────────────────────
 
-/// An authentication method: a named sequence of factor steps.
-///
-/// Each step is either a required factor or a choice among alternatives.
-///
-/// # Examples
-///
-/// Sequential MFA (password then TOTP):
-/// ```text
-/// AuthMethod {
-///     name: "password+totp",
-///     steps: vec![FactorStep::Required(Password), FactorStep::Required(Totp)],
-///     ..
-/// }
-/// ```
-///
-/// Factor choice (FIDO2 or password):
-/// ```text
-/// AuthMethod {
-///     name: "passkey-or-password",
-///     steps: vec![FactorStep::AnyOf(vec![Fido2, Password])],
-///     ..
-/// }
-/// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthMethod {
-    /// Human-readable method name, e.g. `"password"`, `"password+totp"`.
-    pub name: Arc<str>,
-    /// Factor steps in the order they must be completed.
-    ///
-    /// Each step is either [`FactorStep::Required`](crate::authn::factor::FactorStep::Required) (exactly one factor) or
-    /// [`FactorStep::AnyOf`](crate::authn::factor::FactorStep::AnyOf) (user chooses one from the list).
-    ///
-    /// For backward compatibility, use the [`factors`](AuthMethod::factors)
-    /// convenience method if you only need simple sequential flows.
-    pub steps: Vec<crate::authn::factor::FactorStep>,
-    /// The scope at which this method is defined.
-    pub scope: AuthnScope,
-}
-
-impl AuthMethod {
-    /// Convenience: create a method from a flat list of required factors (sequential MFA).
-    pub fn sequential(
-        name: impl Into<Arc<str>>,
-        factors: Vec<FactorKind>,
-        scope: AuthnScope,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            steps: factors
-                .into_iter()
-                .map(crate::authn::factor::FactorStep::Required)
-                .collect(),
-            scope,
-        }
-    }
-
-    /// Whether the method can be run as defined: it has a step, and every
-    /// step has a factor to offer (an `AnyOf` with no choices has none). A
-    /// method that is not complete is skipped whole by a login; dropping
-    /// only the empty step would let it pass with fewer steps than it
-    /// requires.
-    pub fn is_complete(&self) -> bool {
-        !self.steps.is_empty() && self.steps.iter().all(|step| step.primary().is_some())
-    }
-
-    /// Return the flat list of factor kinds for simple sequential methods.
-    ///
-    /// For methods using `AnyOf` steps, this returns the first choice of
-    /// each `AnyOf` step, and nothing for an `AnyOf` with no choices; use
-    /// `steps` directly for full fidelity.
-    pub fn factors(&self) -> Vec<FactorKind> {
-        // A step with no factor to offer (an empty `AnyOf`) contributes
-        // nothing: reported as `Password`, it would name a factor the method
-        // never listed.
-        self.steps
-            .iter()
-            .filter_map(|step| step.primary().cloned())
-            .collect()
-    }
-}
+mod auth_method;
+pub use auth_method::AuthMethod;
 
 // ── AuthnBackend convenience supertrait ───────────────────────────────────────
 

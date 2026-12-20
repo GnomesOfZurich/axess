@@ -93,6 +93,19 @@ impl InMemoryBackend {
         self
     }
 
+    /// Serve `policy` as every tenant's lockout policy (default:
+    /// [`LockoutPolicy::default`](crate::authn::LockoutPolicy::default)).
+    ///
+    /// A service built under a security profile holds the policy a store
+    /// gives it to the profile's lockout values, and reports a looser one at
+    /// `error` once: give the backend the profile's policy, as
+    /// [`ProfileValues::lockout_policy`](crate::profile::ProfileValues::lockout_policy)
+    /// makes it, and the service serves it as it stands.
+    pub fn with_lockout_policy(mut self, policy: crate::authn::LockoutPolicy) -> Self {
+        self.identity = self.identity.with_lockout_policy(policy);
+        self
+    }
+
     /// Register a default tenant with the given ID and display name.
     ///
     /// This tenant is returned by `default_tenant()` and used when the
@@ -286,8 +299,12 @@ impl crate::authn::store::IdentityAuthnLog for InMemoryBackend {
         self.identity.record_event(event).await
     }
 
-    async fn record_failed_attempt(&self, user_id: &UserId) -> Result<u32, Self::Error> {
-        self.identity.record_failed_attempt(user_id).await
+    async fn record_failed_attempt(
+        &self,
+        user_id: &UserId,
+        policy: &crate::authn::types::LockoutPolicy,
+    ) -> Result<u32, Self::Error> {
+        self.identity.record_failed_attempt(user_id, policy).await
     }
 
     async fn reserve_attempt(
@@ -305,8 +322,9 @@ impl crate::authn::store::IdentityAuthnLog for InMemoryBackend {
     async fn failed_attempts(
         &self,
         user_id: &UserId,
+        policy: &crate::authn::types::LockoutPolicy,
     ) -> Result<(u32, Option<axess_clock::Timestamp>), Self::Error> {
-        self.identity.failed_attempts(user_id).await
+        self.identity.failed_attempts(user_id, policy).await
     }
 
     async fn reset_failed_attempts(&self, user_id: &UserId) -> Result<(), Self::Error> {
@@ -402,6 +420,14 @@ impl crate::authn::store::IdentityAdmin for InMemoryBackend {
             }
         }
         Ok(deleted)
+    }
+
+    async fn assign_webauthn_id(
+        &self,
+        user_id: &UserId,
+        minted: uuid::Uuid,
+    ) -> Result<Option<uuid::Uuid>, Self::Error> {
+        self.identity.assign_webauthn_id(user_id, minted).await
     }
 }
 

@@ -9,6 +9,16 @@
 # `scripts/check-test-crate-edges.sh` checks the other half: that no member
 # reaches `axess-testing` by a normal or build edge.
 #
+# `ring` may not appear at all: every TLS client axess builds runs on the
+# provider the process installs, aws-lc-rs through `axess::tls`, and a
+# crate that named ring as well would give rustls two providers to choose
+# from, and reqwest one to fall back to.
+#
+# `reqwest` below 0.13 may not appear: every HTTP client axess builds is a
+# reqwest 0.13 client, and openidconnect and oauth2 send through it, so the
+# 0.12 line returning through a transitive would be a second HTTP stack on
+# its own TLS setup.
+#
 # Run: cargo deny --config deny-production.toml check bans
 
 [graph]
@@ -20,4 +30,6 @@ multiple-versions = "allow"
 wildcards = "allow"
 deny = [
     { crate = "wiremock", wrappers = ["axess-testing"], reason = "a mock HTTP server: reachable only through the dev-dependency fixture crate" },
+    { crate = "ring", reason = "a second TLS crypto provider: every TLS client axess builds runs on the provider the process installs (aws-lc-rs through `axess::tls`), and no crate falls back to ring when none is" },
+    { crate = "reqwest:<0.13", reason = "a second HTTP stack: every client axess builds, and the one openidconnect and oauth2 send through, is reqwest 0.13" },
 ]

@@ -7,11 +7,11 @@
 //! sign nothing), a JWT SVID for the claims a holder needs to read (`sub`,
 //! `aud`, `exp`). Both are checked against the trust domain the client was
 //! built for and against the clock: an SVID that has expired is never
-//! admitted.
+//! admitted, and an X.509 SVID is not served before its `notBefore`.
 
 use std::sync::Arc;
 
-use axess_clock::Timestamp;
+use axess_clock::{SignedDuration, Timestamp};
 use axess_identity::{TrustDomain, WorkloadId};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -24,9 +24,57 @@ use super::error::{SpireError, remote_text};
 use super::key::{KeyMatch, private_key_matches};
 use super::proto::{RawJwtSvid, RawX509Svid, RawX509SvidResponse};
 
+/// How a client tells that an SVID's private key is its certificate's.
+///
+/// The public key a PKCS#8 key carries is always compared with the leaf's.
+/// With `outbound-mtls` the key is also loaded by `provider`, the rustls
+/// provider the client was given, which refuses bytes that are no usable key
+/// and derives the public key of a key that carries none.
+#[derive(Clone)]
+pub(crate) struct KeyCheck {
+    #[cfg(feature = "outbound-mtls")]
+    pub(crate) provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl KeyCheck {
+    /// The check a client makes unless told otherwise: with `outbound-mtls`,
+    /// loading the key with [`crate::tls::default_provider`].
+    pub(crate) fn standard() -> Self {
+        Self {
+            #[cfg(feature = "outbound-mtls")]
+            provider: crate::tls::default_provider(),
+        }
+    }
+}
+
 /// The most bytes of a JWT SVID this client reads. A token is a header, a
 /// handful of claims and a signature; one of 16 KiB is not an SVID.
 pub(crate) const MAX_JWT_SVID_BYTES: usize = 16 * 1024;
+
+/// How far ahead of the client's clock an X.509 SVID's `notBefore` may lie
+/// and the SVID still be taken: one minute. An agent backdates the
+/// `notBefore` of what it issues, so a start further ahead than this means
+/// that the clocks disagree, and a peer whose clock agrees with this one
+/// would refuse the certificate.
+pub(crate) const NOT_BEFORE_ALLOWANCE: SignedDuration = SignedDuration::seconds(60);
+
+/// Whether an SVID whose validity starts at `not_before` may be served at
+/// `now`: its start lies no further ahead than [`NOT_BEFORE_ALLOWANCE`].
+pub(crate) fn has_started(not_before: Timestamp, now: Timestamp) -> bool {
+    now.checked_add(NOT_BEFORE_ALLOWANCE)
+        .is_none_or(|limit| not_before <= limit)
+}
+
+/// The refusal of an SVID that is not valid yet at `now`, or `None` when it
+/// may be served.
+pub(crate) fn not_started(svid: &X509Svid, now: Timestamp) -> Option<SpireError> {
+    (!has_started(svid.not_before, now)).then(|| {
+        SpireError::Refused(format!(
+            "the SVID is not valid until {}",
+            svid.not_before.to_rfc3339_numeric_offset()
+        ))
+    })
+}
 
 /// Which of the SVIDs an agent returns a watcher keeps. An agent returns
 /// one SVID for each registration entry that matches the workload, the
@@ -111,9 +159,14 @@ impl X509Svid {
     }
 
     /// Read and check one SVID of a response, with the bundle that came
-    /// with it, read at `now`. The SVID's trust domain and expiry are the
-    /// caller's to check, with [`admit_x509`].
-    fn from_raw(raw: RawX509Svid, now: Timestamp) -> Result<(Self, X509Bundle), SpireError> {
+    /// with it, read at `now`, its private key checked by `key_check`. The
+    /// SVID's trust domain and expiry are the caller's to check, with
+    /// [`admit_x509`].
+    fn from_raw(
+        raw: RawX509Svid,
+        key_check: &KeyCheck,
+        now: Timestamp,
+    ) -> Result<(Self, X509Bundle), SpireError> {
         let spiffe_id = WorkloadId::parse(&raw.spiffe_id).map_err(|_| {
             SpireError::refused("the SVID's SPIFFE ID is not valid", &raw.spiffe_id)
         })?;
@@ -141,7 +194,7 @@ impl X509Svid {
                 "the SVID holds no private key".to_owned(),
             ));
         }
-        check_private_key(&raw.private_key, &facts.public_key)?;
+        check_private_key(&raw.private_key, &facts.public_key, key_check)?;
         let bundle = X509Bundle::from_der(trust_domain.clone(), &raw.bundle, now)?;
         let svid = Self {
             spiffe_id,
@@ -160,17 +213,25 @@ impl X509Svid {
 /// it came with can replace one that works.
 ///
 /// The encodings are compared first ([`super::key`]). Where the build has a
-/// TLS stack, the key is also loaded by it, which refuses bytes that are no
-/// usable key and derives the public key of one that carries none. A key
-/// that carries no public key, in a build with nothing to derive it, is
-/// refused: it cannot be shown to be the certificate's.
-fn check_private_key(pkcs8: &[u8], leaf_public_key: &[u8]) -> Result<(), SpireError> {
+/// TLS stack, the key is also loaded by the provider of `key_check`, which
+/// refuses bytes that are no usable key and derives the public key of one
+/// that carries none. A key that carries no public key, in a build with
+/// nothing to derive it, is refused: it cannot be shown to be the
+/// certificate's.
+fn check_private_key(
+    pkcs8: &[u8],
+    leaf_public_key: &[u8],
+    key_check: &KeyCheck,
+) -> Result<(), SpireError> {
     let carried = private_key_matches(pkcs8, leaf_public_key)
         .map_err(|mismatch| SpireError::Refused(format!("the SVID is refused: {mismatch}")))?;
     #[cfg(feature = "outbound-mtls")]
-    let derived = super::tls::derived_key_is(pkcs8, leaf_public_key)?;
+    let derived = super::tls::derived_key_is(pkcs8, leaf_public_key, &key_check.provider)?;
     #[cfg(not(feature = "outbound-mtls"))]
-    let derived = false;
+    let derived = {
+        let _ = key_check;
+        false
+    };
     if carried == KeyMatch::Proven || derived {
         return Ok(());
     }
@@ -202,7 +263,7 @@ impl X509Context {
     }
 
     /// Every SVID the agent returned for the client's trust domain that had
-    /// not expired, in the agent's order. A context read from an
+    /// not expired and was valid already, in the agent's order. A context read from an
     /// [`X509Source`](super::X509Source) is checked against the clock at each
     /// read, so no SVID in it has expired.
     pub fn svids(&self) -> &[Arc<X509Svid>] {
@@ -238,20 +299,36 @@ impl X509Context {
     pub fn bundles(&self) -> &Arc<X509BundleSet> {
         &self.bundles
     }
+
+    /// The same SVIDs with `bundles` in place of the context's own.
+    pub(crate) fn with_bundles(&self, bundles: Arc<X509BundleSet>) -> Self {
+        Self {
+            svids: self.svids.clone(),
+            selected: self.selected,
+            bundles,
+        }
+    }
 }
 
-/// The context a response carries, admitted for `trust_domain` at `now`.
+/// The context a response carries, admitted for `trust_domain` at `now`,
+/// each SVID's private key checked by `key_check`.
 ///
 /// The response is refused as a whole when it holds no SVID, when the
 /// selector matches none, when an SVID is malformed, or when the selected
 /// SVID is for another trust domain or has expired. An SVID the selector
 /// did not choose is kept when it is well-formed, of the client's trust
-/// domain and not expired, and left out otherwise. A federated bundle that
-/// does not read is left out and recorded in the bundle set's `skipped`.
+/// domain, not expired and valid already ([`has_started`]), and left out
+/// otherwise. A federated bundle that does not read is left out and
+/// recorded in the bundle set's `skipped`.
+///
+/// A selected SVID that is not valid yet is admitted: whether it is served
+/// now ([`not_started`]) is the caller's to decide. A one-shot fetch refuses
+/// it; a watcher holds it and serves what it holds until the SVID's start.
 pub(crate) fn admit_x509(
     raw: RawX509SvidResponse,
     trust_domain: &TrustDomain,
     selector: &SvidSelector,
+    key_check: &KeyCheck,
     now: Timestamp,
 ) -> Result<X509Context, SpireError> {
     // A federated entry that does not read is left out and recorded: the
@@ -274,7 +351,7 @@ pub(crate) fn admit_x509(
             SvidSelector::Hint(hint) => *hint == raw_svid.hint,
         };
         let chosen = chosen && selected.is_none();
-        let (svid, bundle) = X509Svid::from_raw(raw_svid, now)?;
+        let (svid, bundle) = X509Svid::from_raw(raw_svid, key_check, now)?;
         if svid.trust_domain != *trust_domain {
             if chosen {
                 return Err(SpireError::TrustDomainMismatch {
@@ -292,6 +369,10 @@ pub(crate) fn admit_x509(
                 )));
             }
             // An expired SVID the selector did not choose is never served.
+            continue;
+        }
+        if !chosen && !has_started(svid.not_before, now) {
+            // Nor one that is not valid yet: nothing holds it until it is.
             continue;
         }
         if chosen {
@@ -498,26 +579,8 @@ pub(crate) fn admit_jwt(
     }
     let claims = unverified_claims(&raw.token)?;
     let refuse = |why: &str| SpireError::Refused(format!("the JWT SVID {why}"));
-    if claims.get("sub").and_then(|sub| sub.as_str()) != Some(raw.spiffe_id.as_str()) {
-        return Err(refuse(
-            "names another subject than the SPIFFE ID it came with",
-        ));
-    }
-    let audience = match claims.get("aud") {
-        Some(serde_json::Value::String(audience)) => vec![audience.clone()],
-        Some(serde_json::Value::Array(values)) => values
-            .iter()
-            .map(|value| value.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| refuse("has an audience that is not a string"))?,
-        _ => return Err(refuse("has no audience")),
-    };
-    if !requested_audience
-        .iter()
-        .all(|wanted| audience.contains(wanted))
-    {
-        return Err(refuse("is not for the audience that was asked for"));
-    }
+    let audience =
+        check_subject_and_audience(&claims, &raw.spiffe_id, requested_audience).map_err(refuse)?;
     let seconds = |claim: &str| {
         claims
             .get(claim)
@@ -548,6 +611,34 @@ pub(crate) fn admit_jwt(
         expires_at,
         hint: raw.hint,
     })
+}
+
+/// Check that `claims` name `spiffe_id` in `sub` and hold every audience of
+/// `requested` in `aud`, and return the audiences of `aud`. The reason for a
+/// refusal completes a sentence about the token: "the JWT SVID names another
+/// subject ...". Used for the SVIDs the agent issues and for the claims it
+/// answers a validation with.
+pub(crate) fn check_subject_and_audience(
+    claims: &serde_json::Map<String, serde_json::Value>,
+    spiffe_id: &str,
+    requested: &[String],
+) -> Result<Vec<String>, &'static str> {
+    if claims.get("sub").and_then(|sub| sub.as_str()) != Some(spiffe_id) {
+        return Err("names another subject than the SPIFFE ID it came with");
+    }
+    let audience = match claims.get("aud") {
+        Some(serde_json::Value::String(audience)) => vec![audience.clone()],
+        Some(serde_json::Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("has an audience that is not a string")?,
+        _ => return Err("has no audience"),
+    };
+    if !requested.iter().all(|wanted| audience.contains(wanted)) {
+        return Err("is not for the audience that was asked for");
+    }
+    Ok(audience)
 }
 
 /// The claims of a token in compact serialization, read without verifying

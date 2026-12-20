@@ -31,7 +31,7 @@ async fn a_rotation_the_service_finds_revoked_is_ended_through_the_layer() {
     assert!(answer.starts_with("refused"), "{answer}");
     assert_eq!(w.ends.reasons(), vec!["session_revoked_during_rotation"]);
     let (ended, row) = &w.ends.told()[0];
-    assert_eq!(ended.session_id, arrived, "named by the key of its row");
+    assert_eq!(ended.session_key, arrived, "named by the key of its row");
     assert!(
         row.as_ref().and_then(|row| row.ending).is_some(),
         "the row is claimed before the sink is told"
@@ -54,7 +54,7 @@ async fn a_step_up_the_service_finds_revoked_is_ended_through_the_layer() {
     assert!(answer.starts_with("refused"), "{answer}");
     assert_eq!(w.ends.reasons(), vec!["session_revoked_during_rotation"]);
     let (ended, row) = &w.ends.told()[0];
-    assert_eq!(ended.session_id, arrived);
+    assert_eq!(ended.session_key, arrived);
     assert!(row.as_ref().and_then(|row| row.ending).is_some());
     assert!(w.row(&arrived).await.is_none());
     assert!(b.cookie_set);
@@ -73,7 +73,11 @@ async fn with_no_layer_the_services_sink_is_told_once() {
     let key = session.session_key().await;
     {
         use axess_core::session::store::SessionRegistry as _;
-        w.registry.inner().register(&alice(), &key).await.unwrap();
+        w.registry
+            .inner()
+            .register(&alice(), &key, axess_core::Admission::immediate())
+            .await
+            .unwrap();
         w.registry.inner().invalidate_user(&alice()).await.unwrap();
     }
 
@@ -88,7 +92,7 @@ async fn with_no_layer_the_services_sink_is_told_once() {
         .filter(|e| e.event_type == AuthEventType::SessionInvalidated)
         .collect();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].session_id, Some(key));
+    assert_eq!(rows[0].session_key, Some(key));
     assert_eq!(
         rows[0].error.as_ref().map(ToString::to_string).as_deref(),
         Some("session_revoked_during_rotation")
