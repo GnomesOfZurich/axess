@@ -35,11 +35,36 @@ pub trait SessionMetrics: Send + Sync + 'static {
 
     /// `count` entries of the back-channel `sid` map were dropped because the
     /// map was at its capacity (see
-    /// [`with_sid_map_capacity`](crate::authn::AuthnServiceBuilder::with_sid_map_capacity)).
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "[`with_sid_map_capacity`](crate::authn::AuthnServiceBuilder::with_sid_map_capacity))."
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "`with_sid_map_capacity`).")]
     /// A dropped entry is a session a later back-channel logout can no longer
     /// find by `sid`; persistent counts mean the capacity is too small.
     fn sid_map_evicted(&self, count: u64) {
         let _ = count;
+    }
+
+    /// The `sid` store could not count its mappings when a login came to
+    /// write one, so the capacity check of
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "[`with_sid_map_capacity`](crate::authn::AuthnServiceBuilder::with_sid_map_capacity)"
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "`with_sid_map_capacity`")]
+    /// was skipped and nothing was evicted. While it fires the map is not
+    /// held to its capacity; a steady count is a `sid` store that cannot
+    /// answer.
+    fn sid_map_count_failed(&self) {}
+
+    /// The device cascade of a refresh-token compromise was given devices it
+    /// did not all revoke: for `left_live` of them the device, its refresh
+    /// tokens or both may still be live. Alert on any count: a device behind
+    /// a stolen token family may still be trusted, or its tokens still
+    /// refresh.
+    fn device_cascade_shortfall(&self, left_live: u64) {
+        let _ = left_live;
     }
 
     /// A back-channel logout token verified but named no session this

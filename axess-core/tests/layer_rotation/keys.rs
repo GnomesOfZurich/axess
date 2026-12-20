@@ -1,4 +1,4 @@
-//! `AuthSession::registered_key` and the cut-off of a user's other
+//! `ReadOnlySession::registered_key` and the cut-off of a user's other
 //! sessions: within one request the registered key is the key the registry
 //! holds, before and after the request's own rotations, and a key the
 //! session held before a rotation another request made ends everything.

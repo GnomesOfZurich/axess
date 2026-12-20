@@ -4,7 +4,7 @@
 use super::*;
 use crate::testing::MockClock;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// 2024-01-01T00:00:00Z: any run of these tests is later.
 const FLOOR: Timestamp = Timestamp::from_utc(2024, 1, 1, 0, 0, 0).unwrap();

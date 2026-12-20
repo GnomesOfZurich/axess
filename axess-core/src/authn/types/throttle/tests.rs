@@ -108,19 +108,19 @@ fn a_zero_first_delay_throttles_nothing() {
 fn the_subject_carries_the_address_only_under_account_and_address() {
     let tenant = TenantId::system();
     let user = UserId::system();
-    let both = Throttle::default().subject(&tenant, &user, Some(addr(1)));
+    let both = Throttle::default().subject(&tenant, &user, Some(addr(1)), Ipv6Grouping::default());
     assert_eq!(both.address, Some(addr(1)));
     let account = Throttle {
         key: ThrottleKey::Account,
         ..Throttle::default()
     }
-    .subject(&tenant, &user, Some(addr(1)));
+    .subject(&tenant, &user, Some(addr(1)), Ipv6Grouping::default());
     assert_eq!(account.address, None);
     assert_eq!(account.tenant_id, tenant);
     assert_eq!(account.user_id, user);
     assert_ne!(
         both,
-        Throttle::default().subject(&tenant, &user, Some(addr(2))),
+        Throttle::default().subject(&tenant, &user, Some(addr(2)), Ipv6Grouping::default()),
         "two addresses are two subjects"
     );
 }
@@ -142,7 +142,12 @@ fn addr6(text: &str) -> IpAddr {
 }
 
 fn subject_of(throttle: &Throttle, address: IpAddr) -> ThrottleSubject {
-    throttle.subject(&TenantId::system(), &UserId::system(), Some(address))
+    throttle.subject(
+        &TenantId::system(),
+        &UserId::system(),
+        Some(address),
+        Ipv6Grouping::default(),
+    )
 }
 
 #[test]

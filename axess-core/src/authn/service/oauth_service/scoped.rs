@@ -10,7 +10,10 @@
 //! providers or the global registration, and a token sent to the wrong one
 //! of two providers of a name is disclosed to it. Every helper is called on
 //! a [`ScopedOAuth`], which reads the tenant's provider when it has a
-//! tenant, and the global registration otherwise.
+//! tenant, and the global registration otherwise. A scope taken from a
+//! session that logged in through a tenant's provider reads that provider
+//! and nothing else: any other name, a global provider's included, is
+//! unknown under it.
 
 use crate::authn::factor::FederatedProvider;
 use crate::authn::ids::{TenantId, UserId};
@@ -29,15 +32,26 @@ enum Source {
     /// The tenant's provider.
     Tenant {
         tenant: TenantId,
-        /// When set, the tenant applies only to the provider of this name (a
-        /// session logged in through one provider says nothing about
-        /// another).
+        /// When set, the scope reaches only the tenant's provider of this
+        /// name, and every other name is unknown under it: a session logged
+        /// in through one provider says nothing about another, and a global
+        /// provider of the other name is never read in its stead.
         only: Option<String>,
     },
     /// No provider: the session's login-tenant record is present but does
     /// not read, so neither the tenant's provider nor the global registration
     /// may stand in for it.
     Refused,
+}
+
+/// Where a scope reads the provider of one name.
+enum Lookup<'s> {
+    /// The tenant's provider of that name.
+    Tenant(&'s TenantId),
+    /// The global registration.
+    Global,
+    /// Nowhere: the scope is refused, or bound to another provider's name.
+    Nowhere,
 }
 
 /// Where a by-name helper looks for its provider, and whom its audit rows
@@ -48,9 +62,9 @@ pub(crate) struct Scope {
     /// The local user the helpers act for, named on their audit rows.
     user: Option<UserId>,
     /// The tenant the audit rows belong to. Set with `tenant` by
-    /// `oauth_in_tenant`, and from the session by `oauth_for_session`; a
-    /// row with neither is a platform row that every tenant's
-    /// `include_unscoped` query sees.
+    /// `oauth_in_tenant`, and from the session by `oauth_for_session` and
+    /// `oauth_global_for_session`; a row with neither is a platform row that
+    /// every tenant's `include_unscoped` query sees.
     audit_tenant: Option<TenantId>,
 }
 
@@ -79,8 +93,8 @@ impl Scope {
 
     /// The scope a session's login-tenant record names. Absent, the global
     /// registration; present and well-formed, that tenant's provider of that
-    /// name; present but malformed, a refusing scope, never a quiet fallback
-    /// to the global provider.
+    /// name; present but malformed, an empty provider name included, a
+    /// refusing scope, never a quiet fallback to the global provider.
     pub(crate) fn from_login_tenant(value: Option<&serde_json::Value>) -> Self {
         let Some(value) = value else {
             return Self::global();
@@ -92,6 +106,7 @@ impl Scope {
         let provider = value
             .get("provider")
             .and_then(|p| p.as_str())
+            .filter(|p| !p.is_empty())
             .map(str::to_string);
         match (tenant, provider) {
             (Some(tenant), Some(provider)) => Self {
@@ -115,12 +130,14 @@ impl Scope {
         }
     }
 
-    fn tenant_for(&self, name: &str) -> Option<&TenantId> {
+    /// Where the provider `name` is read under this scope.
+    fn lookup(&self, name: &str) -> Lookup<'_> {
         match &self.source {
+            Source::Global => Lookup::Global,
             Source::Tenant { tenant, only } if only.as_deref().is_none_or(|o| o == name) => {
-                Some(tenant)
+                Lookup::Tenant(tenant)
             }
-            _ => None,
+            Source::Tenant { .. } | Source::Refused => Lookup::Nowhere,
         }
     }
 
@@ -136,28 +153,57 @@ where
     F: FactorStore<Error = I::Error>,
 {
     /// The provider `name` under `scope`: the tenant's when the scope has a
-    /// tenant for that name, the global registration otherwise.
+    /// tenant for that name, the global registration's under a global scope,
+    /// and none under a refusing scope or a tenant scope bound to another
+    /// name.
     pub(crate) async fn scoped_provider(
         &self,
         scope: &Scope,
         name: &str,
     ) -> Result<Arc<dyn OAuthProvider>, OAuthError> {
         let unknown = || super::unknown_provider(name);
-        if scope.source == Source::Refused {
-            return Err(unknown());
-        }
-        match scope.tenant_for(name) {
-            Some(tenant) => self
+        match scope.lookup(name) {
+            Lookup::Tenant(tenant) => self
                 .tenant_oauth_provider(tenant, name)
                 .await?
                 .ok_or_else(unknown),
-            None => self
+            Lookup::Global => self
                 .inner
                 .oauth_providers
                 .load()
                 .get(name)
                 .cloned()
                 .ok_or_else(unknown),
+            Lookup::Nowhere => Err(unknown()),
+        }
+    }
+
+    /// [`scoped_provider`](Self::scoped_provider) with the kind the rows of a
+    /// call through it record, both from one read: one snapshot of the
+    /// global registration, or one call to the tenant source
+    /// ([`provider_with_kind`](crate::federation::oauth_tenant::TenantOAuthProviders::provider_with_kind)).
+    /// Read apart, a reload between the two reads would have a row name a
+    /// kind the provider called was not configured with.
+    pub(crate) async fn scoped_provider_with_kind(
+        &self,
+        scope: &Scope,
+        name: &str,
+    ) -> Result<(Arc<dyn OAuthProvider>, FederatedProvider), OAuthError> {
+        let unknown = || super::unknown_provider(name);
+        match scope.lookup(name) {
+            Lookup::Tenant(tenant) => match &self.inner.tenant_oauth_providers {
+                Some(source) => source
+                    .provider_with_kind(tenant, name)
+                    .await?
+                    .ok_or_else(unknown),
+                None => Err(unknown()),
+            },
+            Lookup::Global => {
+                let registry = self.inner.oauth_providers.load();
+                let provider = registry.get(name).cloned().ok_or_else(unknown)?;
+                Ok((provider, registry.provider_kind(name)))
+            }
+            Lookup::Nowhere => Err(unknown()),
         }
     }
 }
@@ -169,22 +215,38 @@ where
 {
     /// The kind the rows and the session record for the provider `name`
     /// under `scope`: the tenant's provider's when the scope has a tenant for
-    /// that name, the global registration's otherwise, and `Custom(name)`
-    /// under a refusing scope.
+    /// that name, the global registration's under a global scope, and
+    /// `Custom(name)` where the scope reads no provider of that name.
     pub(crate) async fn scoped_provider_kind(
         &self,
         scope: &Scope,
         name: &str,
     ) -> FederatedProvider {
-        if scope.source == Source::Refused {
-            return FederatedProvider::Custom(name.to_string());
-        }
-        match scope.tenant_for(name) {
-            Some(tenant) => match &self.inner.tenant_oauth_providers {
+        match scope.lookup(name) {
+            Lookup::Tenant(tenant) => match &self.inner.tenant_oauth_providers {
                 Some(source) => source.provider_kind(tenant, name).await,
                 None => FederatedProvider::Custom(name.to_string()),
             },
-            None => self.inner.oauth_providers.load().provider_kind(name),
+            Lookup::Global => self.inner.oauth_providers.load().provider_kind(name),
+            Lookup::Nowhere => FederatedProvider::Custom(name.to_string()),
+        }
+    }
+
+    /// The kind a failure row records before the name `name` resolved: a
+    /// configured kind, which is the configuration's and not the caller's
+    /// text, as it is; `Custom` of the name otherwise, escaped and cut as a
+    /// span carries it, since until it resolves the name is only the
+    /// caller's text.
+    pub(crate) async fn unresolved_provider_kind(
+        &self,
+        scope: &Scope,
+        name: &str,
+    ) -> FederatedProvider {
+        match self.scoped_provider_kind(scope, name).await {
+            FederatedProvider::Custom(_) => {
+                FederatedProvider::Custom(super::logged_provider_name(name))
+            }
+            configured => configured,
         }
     }
 }
@@ -222,12 +284,40 @@ where
     /// [`oauth_for_session`](Self::oauth_for_session), which reads the
     /// tenant's provider when the login used one; the global registration
     /// read for such a session would send its token to another provider of
-    /// the same name. The audit rows of the helpers carry no user and no
-    /// tenant unless [`ScopedOAuth::attributed_to`] names one.
+    /// the same name. A request of a session that logged in through a
+    /// tenant's provider and means a global provider says so with
+    /// [`oauth_global_for_session`](Self::oauth_global_for_session): the
+    /// session's own scope reaches no other provider. The audit rows of the
+    /// helpers carry no user and no tenant unless
+    /// [`ScopedOAuth::attributed_to`] names one.
     pub fn oauth_global(&self) -> ScopedOAuth<'_, I, F> {
         ScopedOAuth {
             authn: self,
             scope: Scope::global(),
+        }
+    }
+
+    /// The OAuth helpers for the global registration, whose audit rows
+    /// name the user and the tenant of `session`.
+    ///
+    /// Use it where a request of a session that logged in through a
+    /// tenant's provider calls a provider of the global registration, one
+    /// every tenant shares: the session's own scope
+    /// ([`oauth_for_session`](Self::oauth_for_session)) reaches only the
+    /// provider its login ran against, and the rows of
+    /// [`oauth_global`](Self::oauth_global) name no tenant, so a tenant's own
+    /// audit query, which leaves out rows of no tenant unless it asks for
+    /// them, would not show the call. The provider is read from the global
+    /// registration, whatever the session logged in through; only the rows
+    /// follow the session, as those of `oauth_for_session` do.
+    pub async fn oauth_global_for_session(&self, session: &AuthSession) -> ScopedOAuth<'_, I, F> {
+        ScopedOAuth {
+            authn: self,
+            scope: Scope {
+                user: session.user_id().await,
+                audit_tenant: session.tenant_id().await,
+                ..Scope::global()
+            },
         }
     }
 
@@ -236,8 +326,18 @@ where
     /// When the session's login was begun with
     /// [`begin_oauth_login_with_tenant_provider`](crate::authn::service::AuthnService::begin_oauth_login_with_tenant_provider),
     /// the helpers resolve that provider from the tenant the server recorded
-    /// at login; for a login begun with `begin_oauth_login`, or a session
-    /// that has no OAuth login, they read the global registration.
+    /// at login, and that provider only: any other name answers
+    /// [`OAuthError::UnknownProvider`], a provider of the global registration
+    /// included, since the session's token was issued by the tenant's
+    /// identity provider and is not for another. Call
+    /// [`oauth_global_for_session`](Self::oauth_global_for_session) for the
+    /// global registration, which keeps the session's user and tenant on
+    /// the rows. For
+    /// a login begun with `begin_oauth_login`, or a session that has no OAuth
+    /// login, the helpers read the global registration. A login-tenant
+    /// record that does not read (a tenant that is not an id, a provider
+    /// name that is missing or empty) refuses every name
+    /// ([`ScopedOAuth::is_refused`]).
     ///
     /// The audit rows of the helpers name the session's user and tenant when
     /// it is authenticated.
@@ -255,10 +355,11 @@ where
 ///
 /// Obtained from
 /// [`RequestAuthnService::oauth_for_session`],
-/// [`RequestAuthnService::oauth_in_tenant`] or
-/// [`RequestAuthnService::oauth_global`]. The helpers exist only here: each
-/// resolves the provider it is given by name under the scope, as described
-/// on those three methods, and a name the scope cannot resolve is
+/// [`RequestAuthnService::oauth_in_tenant`],
+/// [`RequestAuthnService::oauth_global`] or
+/// [`RequestAuthnService::oauth_global_for_session`]. The helpers exist only
+/// here: each resolves the provider it is given by name under the scope, as
+/// described on those methods, and a name the scope cannot resolve is
 /// [`OAuthError::UnknownProvider`].
 pub struct ScopedOAuth<'a, I, F>
 where
@@ -329,7 +430,7 @@ where
     /// * `dpop_key`: The key the login's tokens are bound to, for a provider
     ///   that binds them to a DPoP key: the one the login returned in
     ///   [`OAuthClaims::dpop_key`](axess_factors::oauth::OAuthClaims::dpop_key),
-    ///   or restored with `DpopKey::from_seed`. The refresh request carries a
+    ///   or restored with `DpopKey::from_bytes`. The refresh request carries a
     ///   proof signed by it, and the rotated access token is bound to the
     ///   same key. `None` for a provider that does not bind.
     ///
@@ -343,9 +444,11 @@ where
     /// # Errors
     ///
     /// [`OAuthError::DpopKeyRequired`]
-    /// when the provider binds tokens and `dpop_key` is `None`, refused
-    /// before anything is sent and audited as `token_refresh_dpop_key_missing`;
-    /// the provider's own errors otherwise.
+    /// when the provider binds tokens and `dpop_key` is `None`, and
+    /// [`OAuthError::DpopKeyAlgorithm`] when the FAPI profile binds them and
+    /// `dpop_key` is not on P-256, both refused before anything is sent and
+    /// audited as `token_refresh_dpop_key_missing`; the provider's own errors
+    /// otherwise.
     pub async fn refresh_oauth_token(
         &self,
         provider_name: &str,
@@ -388,16 +491,25 @@ where
     ///   proof signed by it that names the token's hash. `None` for a
     ///   provider that does not bind.
     ///
+    /// Each failure writes a `LoginAttempt` failure row naming the provider
+    /// and the scope's user and tenant, with a reason that says which
+    /// (`UserinfoNoToken`, `UserinfoUnknownProvider`,
+    /// `UserinfoSubjectMismatch`, `UserinfoDpopKeyMissing`,
+    /// `UserinfoProviderRejected`); a success writes none.
+    ///
     /// # Errors
     ///
     /// * [`OAuthError::DpopKeyRequired`]: the provider binds tokens to a DPoP key
     ///   and `dpop_key` is `None`; nothing is sent.
+    /// * [`OAuthError::DpopKeyAlgorithm`]: the FAPI profile binds tokens to a
+    ///   DPoP key and `dpop_key` is not on P-256; nothing is sent.
     /// * [`OAuthError::SubjectMismatch`]: the response is about another subject.
     /// * [`OAuthError::NoAccessToken`]: empty access token.
     /// * [`OAuthError::UnknownProvider`]: provider not registered.
     /// * [`OAuthError::AccessTokenExpired`]: token expired or invalid (HTTP 401).
     /// * [`OAuthError::InsufficientScope`]: missing required scope (HTTP 403).
     /// * [`OAuthError::UserInfo`]: other HTTP or parse errors.
+    /// * [`OAuthError::AuditStore`]: the failure's row could not be written.
     pub async fn fetch_userinfo(
         &self,
         provider_name: &str,
@@ -433,8 +545,9 @@ where
     /// and sharing a `request_id`: the request, a `Failure` with the reason
     /// [`OAUTH_REVOCATION_REQUESTED_REASON`](crate::authn::service::OAUTH_REVOCATION_REQUESTED_REASON),
     /// before the provider is asked; then the outcome, a `Success` when the
-    /// provider revoked the token, or a `Failure` with its refusal or marked
-    /// unconfirmed when it did not answer. A row the audit pipeline sheds
+    /// provider revoked the token, or a `Failure` with its refusal (the
+    /// provider's text escaped and cut at 1024 bytes) or marked unconfirmed
+    /// when it did not answer. A row the audit pipeline sheds
     /// ([`AuditOutcome::Shed`](crate::authn::store::AuditOutcome::Shed))
     /// counts as written, as it does in every audited flow.
     ///
@@ -503,6 +616,31 @@ where
         Ok(provider.build_end_session_url(id_token_hint, post_logout_redirect_uri, state))
     }
 
+    /// A fresh DPoP key for one session with `provider_name`, drawn from
+    /// the service's injected [`SecureRng`](axess_rng::SecureRng), on the
+    /// curve of the algorithm the provider signs its proofs with
+    /// ([`OAuthProvider::dpop_algorithm`](axess_factors::oauth::OAuthProvider::dpop_algorithm)).
+    ///
+    /// RFC 9449 binds an access token to one key (`cnf.jkt`) and requires
+    /// every proof presented with that token to be signed by it. Make one key
+    /// when the session starts, keep it for the token's life (`to_bytes`
+    /// exports it), and pass it to every
+    /// [`generate_dpop_proof`](Self::generate_dpop_proof) call. A login
+    /// against a provider that binds its tokens makes its own key and
+    /// returns it in
+    /// [`OAuthClaims::dpop_key`](axess_factors::oauth::OAuthClaims::dpop_key).
+    ///
+    /// # Errors
+    ///
+    /// [`OAuthError::UnknownProvider`] for a name the scope cannot resolve;
+    /// the source's own error when it fails.
+    pub async fn new_dpop_key(
+        &self,
+        provider_name: &str,
+    ) -> Result<axess_factors::oauth::DpopKey, OAuthError> {
+        self.authn.dpop_key_scoped(&self.scope, provider_name).await
+    }
+
     /// Generate a DPoP proof JWT for an API call to a resource server.
     ///
     /// The proof is signed with `key`, the one key the token is bound to, so
@@ -519,7 +657,8 @@ where
     ///
     /// [`OAuthError::UnknownProvider`] for a name the scope cannot resolve;
     /// the source's own error when it fails; the provider's error when the
-    /// proof cannot be signed.
+    /// proof cannot be signed, [`OAuthError::DpopKeyAlgorithm`] among them
+    /// when the FAPI profile binds tokens and `key` is not on P-256.
     pub async fn generate_dpop_proof(
         &self,
         provider_name: &str,
@@ -563,6 +702,14 @@ mod login_tenant_scope_tests {
             let scope = Scope::from_login_tenant(Some(&value));
             assert_eq!(scope.source, Source::Refused, "{value} must refuse");
         }
+    }
+
+    #[test]
+    fn an_empty_provider_in_the_login_tenant_refuses() {
+        let tenant = crate::authn::ids::testing::tenant("t1");
+        let value = json!({ "tenant": tenant.to_string(), "provider": "" });
+        let scope = Scope::from_login_tenant(Some(&value));
+        assert_eq!(scope.source, Source::Refused);
     }
 
     #[test]

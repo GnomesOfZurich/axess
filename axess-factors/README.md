@@ -6,69 +6,59 @@
 
 [crates.io](https://crates.io/crates/axess-factors) · [docs.rs](https://docs.rs/axess-factors) · [Book](https://gnomesofzurich.github.io/axess/) · [GitHub](https://github.com/GnomesOfZurich/axess)
 
-Authentication factor primitives for the [Axess](https://github.com/GnomesOfZurich/axess) library. Provides password hashing, TOTP, and HOTP verification.
+Verifiers and protocol primitives for the [Axess](https://github.com/GnomesOfZurich/axess) library: passwords and one-time codes, FIDO2, LDAP, OAuth/OIDC, JWT, mTLS and bearer tokens.
 
-This crate has no dependency on Axum or the rest of the Axess stack. You can use it standalone for credential verification in any Rust application.
+The crate holds no sessions and needs no web framework; only the `bearer` feature pulls in Axum. Most applications use it through the `axess` facade.
 
 ## Capabilities
 
-- **Password** hashing and verification via Argon2id ([password-auth](https://crates.io/crates/password-auth))
-- **TOTP** (RFC 6238) generation and verification on the in-tree HOTP core (RFC 4226), with constant-time code comparison
-- **HOTP** (RFC 4226) verification via [libreauth](https://crates.io/crates/libreauth), with constant-time code comparison
-- Secret generation, provisioning URI helpers for authenticator apps
-- All decoded secrets wrapped in `Zeroizing` (cleared from memory on drop)
+- **Password**: Argon2id hashing and verification on `argon2`, with a cost floor of 19 MiB and an optional breached-password check.
+- **TOTP** (RFC 6238) and **HOTP** (RFC 4226): SHA-1, SHA-256 and SHA-512, secret generation, `otpauth://` URIs, constant-time code comparison.
+- **Email OTP** and **recovery codes**.
+- **FIDO2 / WebAuthn**, **LDAP bind**, **OAuth 2.0 / OIDC** (with DPoP and the FAPI 2.0 client profile), **social login** over plain OAuth 2.0, **JWT** verification, **mTLS** and **bearer** tokens, each behind its feature.
+- Decoded secrets are held in `Zeroizing` buffers, wiped on drop.
 
 ## Feature flags
 
-All enabled by default.
-
-| Feature | What it enables |
-|---|---|
-| `password` | Argon2id password hashing/verification |
-| `totp` | TOTP generation and verification |
-| `hotp` | HOTP verification |
+The defaults are `password`, `totp`, `hotp`, `email_otp` and `recovery_code`. Every other feature is opt-in; the [crate documentation](https://docs.rs/axess-factors) lists them.
 
 ## Usage
 
 ```rust
 use axess_factors::{
-    hash_new_password, verify_password, PasswordRules,
-    generate_totp_secret, generate_totp_secret_with_rng, verify_totp, build_totp_uri,
-    verify_hotp,
+    hash_new_password, verify_password, Argon2Cost, PasswordRules,
+    generate_totp_secret, build_totp_uri,
 };
+use axess_rng::SystemRng;
 use std::time::Duration;
 
-// Passwords
 // A password a person just chose: refused if over MAX_PASSWORD_BYTES or if it
-// fails the rules, then hashed.
-let hash = hash_new_password("My-secure-password1", &PasswordRules::default())
+// fails the rules, then hashed at the cost the deployment verifies under.
+// Inside an axess-core service, call `AuthnService::hash_chosen_password`,
+// which hashes at the service's own cost.
+let cost = Argon2Cost::new(64 * 1024, 3, 1).expect("above the 19 MiB floor");
+let hash = hash_new_password("My-secure-password1", &PasswordRules::default(), cost)
     .expect("meets the rules");
 verify_password("My-secure-password1", &hash).expect("should match");
 
-// TOTP
-let secret = generate_totp_secret();
+// TOTP: a secret from an injected RNG, and the URI for an authenticator app.
+let secret = generate_totp_secret(&SystemRng);
 let uri = build_totp_uri("alice@example.com", "MyApp", &secret, 6, Duration::from_secs(30))
     .expect("valid digits and period");
-// verify_totp(secret, code, now, length, period, past_window, future_window) -> Option<step>
-
-// TOTP with injectable RNG (for deterministic tests)
-let secret = generate_totp_secret_with_rng(&mut my_rng);
-
-// HOTP
-// verify_hotp(secret, code, counter, length, window) -> Option<counter>
+// verify_totp(&secret, code, now, TotpVerifyParams { .. }) -> Option<step>
+// verify_hotp(&secret, code, counter, length, window, algorithm) -> Option<counter>
 ```
 
 ## Public API
 
 | Function | Purpose |
 |---|---|
-| `hash_new_password(password, &rules)` | Refuses a password over `MAX_PASSWORD_BYTES` or failing the rules, then Argon2id-hashes it (PHC string) |
-| `generate_password_hash(password)` | Argon2id hash with no checks; for a value already accepted |
-| `verify_password(password, hash)` | Constant-time verification |
-| `generate_totp_secret()` | 160-bit random secret, base32-encoded |
-| `generate_totp_secret_with_rng(rng)` | Same, with injectable RNG for DST |
-| `verify_totp(secret, code, now, ...)` | TOTP verification with configurable window |
-| `verify_hotp(secret, code, counter, ...)` | HOTP verification with look-ahead window |
+| `hash_new_password(password, &rules, cost)` | Refuses a password over `MAX_PASSWORD_BYTES` or failing the rules, then Argon2id-hashes it at `cost` (PHC string) |
+| `generate_password_hash(password)` | Argon2id hash at the pinned cost with no checks, for a value already accepted |
+| `verify_password(password, hash)` | Checks a password against its PHC hash |
+| `generate_totp_secret(rng)` | 160-bit random secret, base32-encoded |
+| `verify_totp(secret, code, now, params)` | TOTP verification with a configurable window |
+| `verify_hotp(secret, code, counter, ...)` | HOTP verification with a look-ahead window |
 | `build_totp_uri(label, issuer, secret, ...)` | `otpauth://` URI for QR codes |
 
 ## License
@@ -77,4 +67,4 @@ let secret = generate_totp_secret_with_rng(&mut my_rng);
 
 ## Security
 
-See [SECURITY.md](https://github.com/GnomesOfZurich/axess/blob/main/SECURITY.md) for vulnerability reporting.
+[SECURITY.md](https://github.com/GnomesOfZurich/axess/blob/main/SECURITY.md) says how to report a vulnerability.

@@ -99,6 +99,32 @@ pub(super) fn generate_token_value(rng: &impl SecureRng) -> String {
 }
 
 /// Per-issuance parameters for [`issue_refresh_token`].
+///
+/// A token issued from a request starts a family of its own. A token joins
+/// a family only by rotation, which carries the family's lifetime with it,
+/// so the request names no family:
+///
+/// ```
+/// use axess_core::authn::ids::{TenantId, UserId};
+/// use axess_core::session::refresh::IssueRequest;
+///
+/// fn request<'a>(user_id: &'a UserId, tenant_id: &'a TenantId) -> IssueRequest<'a> {
+///     IssueRequest { user_id, tenant_id, device_info: None, device_id: None }
+/// }
+/// ```
+///
+/// ```compile_fail,E0560
+/// use axess_core::authn::ids::{TenantId, UserId};
+/// use axess_core::session::refresh::{IssueRequest, TokenFamilyId};
+///
+/// fn graft<'a>(
+///     user_id: &'a UserId,
+///     tenant_id: &'a TenantId,
+///     family_id: Option<TokenFamilyId>,
+/// ) -> IssueRequest<'a> {
+///     IssueRequest { user_id, tenant_id, device_info: None, family_id, device_id: None }
+/// }
+/// ```
 pub struct IssueRequest<'a> {
     /// The user receiving the token.
     pub user_id: &'a UserId,
@@ -106,16 +132,25 @@ pub struct IssueRequest<'a> {
     pub tenant_id: &'a TenantId,
     /// Optional device/client identifier for token binding.
     pub device_info: Option<String>,
-    /// Token family for rotation tracking. `None` starts a new family;
-    /// `Some(parent_family_id)` inherits from the rotated-out token.
-    pub family_id: Option<TokenFamilyId>,
     /// Opaque [`DeviceId`] to associate with this token.
     ///
     /// Threaded into the persisted record so that family revocation can
     /// drive a cascade revoke of the linked devices via
-    /// [`cascade_revoke_devices_and_tokens`](crate::device::cascade_revoke_devices_and_tokens).
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`cascade_revoke_devices_and_tokens`](crate::device::cascade_revoke_devices_and_tokens)."
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`cascade_revoke_devices_and_tokens`.")]
     /// Inherited unchanged across rotation.
     pub device_id: Option<DeviceId>,
+}
+
+/// What a record is built from: the issue request, and the family the token
+/// joins. Only the replacement a rotation builds names a family; a token
+/// issued through the public functions starts its own.
+pub(super) struct Minting<'a> {
+    pub(super) request: IssueRequest<'a>,
+    pub(super) family: Option<TokenFamilyId>,
 }
 
 /// Issue a new refresh token for the given user/tenant.
@@ -196,7 +231,11 @@ async fn issue_anchored<S: RefreshTokenStore>(
             .map(|raw| device_binding::bind(&raw, req.device_id.as_ref(), config.pepper())),
         ..req
     };
-    let (plaintext, record) = build_refresh_token(req, config, rng, now, authn_time);
+    let minting = Minting {
+        request: req,
+        family: None,
+    };
+    let (plaintext, record) = build_refresh_token(minting, config, rng, now, authn_time);
 
     // The cap is enforced by the store, in the same transaction as the
     // insert: a count read here and acted on afterwards would let two
@@ -238,18 +277,10 @@ async fn handle_revoked_reuse<S: RefreshTokenStore>(
     config: &RefreshTokenConfig,
     now: Timestamp,
 ) -> RefreshError<S::Error> {
-    match record.revoked_reason {
-        Some(
-            RevocationReason::Explicit
-            | RevocationReason::Evicted
-            | RevocationReason::Compromise
-            | RevocationReason::Device,
-        ) => return RefreshError::Revoked,
-        Some(RevocationReason::Rotated) | None => {}
+    if !rotated_out(record) {
+        return RefreshError::Revoked;
     }
-    if let Some(at) = record.revoked_at
-        && now.since(at).unsigned_abs() < config.reuse_grace
-    {
+    if within_reuse_grace(record, config, now) {
         return RefreshError::ConcurrentRefresh;
     }
 
@@ -258,20 +289,50 @@ async fn handle_revoked_reuse<S: RefreshTokenStore>(
         user_id = %record.user_id,
         "rotated-out refresh token reused; revoking entire family (compromise signal)"
     );
-    revoke_compromised_family(record, store).await;
+    end_compromised_family(record, store).await;
     RefreshError::Revoked
+}
+
+/// Whether a revoked token was revoked by a rotation: its reuse means the
+/// chain that replaced it is in two hands. A token with no recorded reason
+/// is read as rotated, the strictest reading.
+fn rotated_out(record: &RefreshToken) -> bool {
+    match record.revoked_reason {
+        Some(RevocationReason::Rotated) | None => true,
+        Some(
+            RevocationReason::Explicit
+            | RevocationReason::Evicted
+            | RevocationReason::Compromise
+            | RevocationReason::Device,
+        ) => false,
+    }
+}
+
+/// Whether `now` lies within [`RefreshTokenConfig::reuse_grace`] of the
+/// token's revocation, measured either way, since `revoked_at` was written
+/// by whichever node rotated the token and its clock may be ahead of this
+/// one's.
+fn within_reuse_grace(record: &RefreshToken, config: &RefreshTokenConfig, now: Timestamp) -> bool {
+    record
+        .revoked_at
+        .is_some_and(|at| now.since(at).unsigned_abs() < config.reuse_grace)
 }
 
 /// Revoke the family of a token that is known to be in the wrong hands, and
 /// run the compromise hook with the family's devices, whether or not the
-/// revocation succeeded.
-async fn revoke_compromised_family<S: RefreshTokenStore>(record: &RefreshToken, store: &S) {
+/// revocation succeeded: a revocation that failed is logged at error before
+/// the hook runs. Answers the revocation's own result.
+async fn revoke_compromised_family<S: RefreshTokenStore>(
+    record: &RefreshToken,
+    store: &S,
+) -> Result<(), S::Error> {
     let fid = family_of(record);
     // Collect the (tenant, device) pairs linked to every member of the
     // family BEFORE revoke_family runs, so the cascade primitive stays
     // backend-agnostic.
     let compromised_devices = collect_family_device_targets(store, &fid, record).await;
-    if let Err(e) = store.revoke_family(&record.user_id, &fid).await {
+    let revoked = store.revoke_family(&record.user_id, &fid).await;
+    if let Err(e) = &revoked {
         tracing::error!(
             error = %e,
             family_id = %fid,
@@ -282,6 +343,25 @@ async fn revoke_compromised_family<S: RefreshTokenStore>(record: &RefreshToken, 
     store
         .on_token_compromise(&record.user_id, &fid, &compromised_devices)
         .await;
+    revoked
+}
+
+/// [`revoke_compromised_family`] on the refresh path, where the caller is
+/// refused whatever the store answers: a revocation that failed is logged,
+/// and the hook has run all the same.
+async fn end_compromised_family<S: RefreshTokenStore>(record: &RefreshToken, store: &S) {
+    let _ = revoke_compromised_family(record, store).await;
+}
+
+/// Say at warn that a token was presented for another tenant than its own,
+/// with the token's id and both tenants: never the token or its hash.
+fn warn_other_tenant(record: &RefreshToken, requested: &TenantId, what: &str) {
+    tracing::warn!(
+        token_id = %record.id,
+        token_tenant = %record.tenant_id,
+        request_tenant = %requested,
+        "{what}"
+    );
 }
 
 /// Gather the unique `(tenant, device)` pairs participating in a
@@ -339,13 +419,20 @@ pub(super) async fn collect_family_device_targets<S: RefreshTokenStore>(
 /// another atomically (see [`RefreshTokenStore::rotate_token`]) can build
 /// the new record up-front and persist it inside the rotation transaction.
 pub(super) fn build_refresh_token(
-    req: IssueRequest<'_>,
+    minting: Minting<'_>,
     config: &RefreshTokenConfig,
     rng: &impl SecureRng,
     now: Timestamp,
     authn_time: Option<Timestamp>,
 ) -> (String, RefreshToken) {
-    build_refresh_token_for(generate_token_value(rng), req, config, rng, now, authn_time)
+    build_refresh_token_for(
+        generate_token_value(rng),
+        minting,
+        config,
+        rng,
+        now,
+        authn_time,
+    )
 }
 
 /// [`build_refresh_token`] for a given `plaintext`: the record that stores
@@ -353,7 +440,10 @@ pub(super) fn build_refresh_token(
 /// client keeps, so it is found under the current pepper from then on.
 fn build_refresh_token_for(
     plaintext: String,
-    req: IssueRequest<'_>,
+    Minting {
+        request: req,
+        family,
+    }: Minting<'_>,
     config: &RefreshTokenConfig,
     rng: &impl SecureRng,
     now: Timestamp,
@@ -366,7 +456,7 @@ fn build_refresh_token_for(
     let id = RefreshTokenId::try_new(uuid::Uuid::from_bytes(id_bytes).to_string())
         .expect("UUID is non-empty");
 
-    let effective_family = req.family_id.unwrap_or_else(|| {
+    let effective_family = family.unwrap_or_else(|| {
         TokenFamilyId::try_new(id.to_string()).expect("UUID-derived family id is non-empty")
     });
 
@@ -396,33 +486,62 @@ fn build_refresh_token_for(
     (plaintext, record)
 }
 
-/// Revoke a single refresh token by its plaintext value.
+/// Revoke a single refresh token by its plaintext value: a logout.
 ///
 /// Takes the [`RefreshTokenConfig`] so the lookup hash is
 /// computed with the same pepper that issuance used. The store records the
-/// revocation as [`RevocationReason::Explicit`], so a later presentation of
-/// the token is refused as [`RefreshError::Revoked`] and is not read as
-/// theft.
+/// revocation of a live token as [`RevocationReason::Explicit`], so a later
+/// presentation of the token is refused as [`RefreshError::Revoked`] and is
+/// not read as theft.
+///
+/// A token that is already revoked is answered by why it was revoked, read
+/// at `now`, as a refresh reads it:
+///
+/// - rotated out (or revoked with no recorded reason, read as rotated): the
+///   chain that replaced it is live in someone's hands. Its family is
+///   revoked and [`RefreshTokenStore::on_token_compromise`] runs, as for the
+///   same token presented at a refresh. Inside
+///   [`RefreshTokenConfig::reuse_grace`] of the rotation it is a client
+///   racing its own refresh: the family is revoked, since the user asked to
+///   be signed out, and the hook does not run;
+/// - revoked for any other reason (a logout, an eviction, a family
+///   revocation, its device): nothing descends from it, and nothing is
+///   written.
+///
+/// A refresh can rotate the token after this call loads it live and before
+/// it revokes it, and the revocation then has nothing to change, since a
+/// revoked row is never overwritten. The row is read again after the
+/// revocation, and a rotation found there is answered as a rotated-out token
+/// presented. A store that records no reasons cannot tell such a rotation
+/// from the logout's own revocation, so there the race is not caught.
+///
+/// Either way the answer is `Ok` and the case is logged at warn. A family
+/// revocation the store refuses is [`RefreshError::Store`]. Outside the
+/// reuse grace the hook has run all the same; inside it the hook never
+/// runs.
 pub async fn revoke_refresh_token<S: RefreshTokenStore>(
     plaintext: &str,
     store: &S,
     config: &RefreshTokenConfig,
+    now: Timestamp,
 ) -> Result<(), RefreshError<S::Error>> {
-    revoke_scoped(plaintext, None, store, config).await
+    revoke_scoped(plaintext, None, store, config, now).await
 }
 
 /// [`revoke_refresh_token`] for a request that belongs to one tenant.
 ///
 /// A token of another tenant answers [`RefreshError::NotFound`] and is left
 /// as it is, exactly as an unknown token is, so a logout route that takes
-/// its tenant from the request cannot revoke a token issued elsewhere.
+/// its tenant from the request cannot revoke a token issued elsewhere. The
+/// refusal is logged at warn with the token's id and both tenants.
 pub async fn revoke_refresh_token_in_tenant<S: RefreshTokenStore>(
     plaintext: &str,
     tenant: &TenantId,
     store: &S,
     config: &RefreshTokenConfig,
+    now: Timestamp,
 ) -> Result<(), RefreshError<S::Error>> {
-    revoke_scoped(plaintext, Some(tenant), store, config).await
+    revoke_scoped(plaintext, Some(tenant), store, config, now).await
 }
 
 async fn revoke_scoped<S: RefreshTokenStore>(
@@ -430,6 +549,7 @@ async fn revoke_scoped<S: RefreshTokenStore>(
     tenant: Option<&TenantId>,
     store: &S,
     config: &RefreshTokenConfig,
+    now: Timestamp,
 ) -> Result<(), RefreshError<S::Error>> {
     config.check()?;
     let record = locate(plaintext, store, config)
@@ -437,14 +557,76 @@ async fn revoke_scoped<S: RefreshTokenStore>(
         .map_err(RefreshError::Store)?
         .ok_or(RefreshError::NotFound)?
         .record;
-    if tenant.is_some_and(|t| record.tenant_id != *t) {
+    if let Some(tenant) = tenant
+        && record.tenant_id != *tenant
+    {
+        warn_other_tenant(
+            &record,
+            tenant,
+            "a logout presented a refresh token of another tenant; left as it is",
+        );
         return Err(RefreshError::NotFound);
+    }
+    if record.revoked {
+        return revoke_after_revoked(&record, store, config, now)
+            .await
+            .map_err(RefreshError::Store);
     }
 
     store
         .revoke_token(&record.id)
         .await
         .map_err(RefreshError::Store)?;
+    // A refresh that rotated the token after the load above left the write
+    // nothing to change, and its child live. Only a recorded `Rotated` reads
+    // as that rotation: a store that records no reason reads this logout's
+    // own revocation as `None` too.
+    let after = store
+        .find_token(&record.token_hash)
+        .await
+        .map_err(RefreshError::Store)?;
+    match after {
+        Some(after) if after.revoked_reason == Some(RevocationReason::Rotated) => {
+            revoke_after_revoked(&after, store, config, now)
+                .await
+                .map_err(RefreshError::Store)
+        }
+        _ => Ok(()),
+    }
+}
 
-    Ok(())
+/// A logout that presents a token already revoked: see
+/// [`revoke_refresh_token`].
+async fn revoke_after_revoked<S: RefreshTokenStore>(
+    record: &RefreshToken,
+    store: &S,
+    config: &RefreshTokenConfig,
+    now: Timestamp,
+) -> Result<(), S::Error> {
+    if !rotated_out(record) {
+        tracing::warn!(
+            token_id = %record.id,
+            user_id = %record.user_id,
+            reason = record.revoked_reason.map(RevocationReason::as_str),
+            "a logout presented a refresh token already revoked; nothing to revoke"
+        );
+        return Ok(());
+    }
+    let fid = family_of(record);
+    if within_reuse_grace(record, config, now) {
+        tracing::warn!(
+            family_id = %fid,
+            user_id = %record.user_id,
+            "a logout presented a refresh token rotated out inside the reuse grace; revoking \
+             its family"
+        );
+        return store.revoke_family(&record.user_id, &fid).await;
+    }
+    tracing::warn!(
+        family_id = %fid,
+        user_id = %record.user_id,
+        "a logout presented a rotated-out refresh token; revoking the entire family \
+         (compromise signal)"
+    );
+    revoke_compromised_family(record, store).await
 }

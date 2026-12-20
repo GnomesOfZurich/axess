@@ -1,0 +1,21 @@
+error[E0423]: cannot find value `UnrecordedSessionEnds` in this scope
+ --> tests/ui/unrecorded_session_ends_has_one_constructor.rs:8:13
+  |
+8 |     let _ = UnrecordedSessionEnds;
+  |             ^^^^^^^^^^^^^^^^^^^^^ constructor is not visible here due to private fields
+  |
+  = note: a struct named `UnrecordedSessionEnds` exists in another namespace
+
+error[E0423]: cannot find value `UnrecordedSessionEnds` in this scope
+ --> tests/ui/unrecorded_session_ends_has_one_constructor.rs:9:48
+  |
+9 |     let _: Arc<dyn SessionEndAudit> = Arc::new(UnrecordedSessionEnds);
+  |                                                ^^^^^^^^^^^^^^^^^^^^^ constructor is not visible here due to private fields
+  |
+  = note: a struct named `UnrecordedSessionEnds` exists in another namespace
+
+error[E0599]: no associated function or constant named `default` found for struct `UnrecordedSessionEnds` in the current scope
+  --> tests/ui/unrecorded_session_ends_has_one_constructor.rs:10:36
+   |
+10 |     let _ = UnrecordedSessionEnds::default();
+   |                                    ^^^^^^^ associated function or constant not found in `UnrecordedSessionEnds`

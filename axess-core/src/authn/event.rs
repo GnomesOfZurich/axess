@@ -15,6 +15,74 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, net::IpAddr, str::FromStr};
 
+// ── IpSource ──────────────────────────────────────────────────────────────────
+
+/// How the client address of an audit row was arrived at: the stored form
+/// of [`client_address::Source`](crate::client_address::Source), with the
+/// value for a row that attributes no client.
+///
+/// Its four names are what audit rows hold, in a JSONL archive, a database
+/// column and an rkyv archive, and they outlive the code: the variants keep
+/// their order (rkyv numbers them by it), their serde names and their
+/// default, so a row any release wrote reads back as the variant it was
+/// written as. A rename here rewrites history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IpSource {
+    /// No client address is attributed to this row: a flow run through
+    /// `AuthnService::without_client()` (axess's own: a session the session
+    /// layer ends, an IdP back-channel logout, a provider change the
+    /// follower made), a context built with `AuditContext::default()`, or a
+    /// row a release before 0.21 wrote for a request that no address layer
+    /// had resolved.
+    #[default]
+    Unknown,
+    /// The peer the server accepted. See
+    /// [`client_address::Source::Peer`](crate::client_address::Source::Peer).
+    Peer,
+    /// The forwarded chain. See
+    /// [`client_address::Source::Forwarded`](crate::client_address::Source::Forwarded).
+    Forwarded,
+    /// The edge's own address source, or an address the application
+    /// recorded itself. See
+    /// [`client_address::Source::Supplied`](crate::client_address::Source::Supplied).
+    Supplied,
+}
+
+impl IpSource {
+    /// The wire string, for a database column or a log field: `unknown`,
+    /// `peer`, `forwarded` or `supplied`, as the serde form writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Peer => "peer",
+            Self::Forwarded => "forwarded",
+            Self::Supplied => "supplied",
+        }
+    }
+}
+
+impl fmt::Display for IpSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<crate::client_address::Source> for IpSource {
+    /// Each live source to its namesake.
+    fn from(source: crate::client_address::Source) -> Self {
+        match source {
+            crate::client_address::Source::Peer => Self::Peer,
+            crate::client_address::Source::Forwarded => Self::Forwarded,
+            crate::client_address::Source::Supplied => Self::Supplied,
+        }
+    }
+}
+
 // ── AuditContext ──────────────────────────────────────────────────────────────
 
 /// The most bytes of a `User-Agent` an audit row keeps. The header is set
@@ -38,45 +106,63 @@ pub(crate) fn cap_user_agent(user_agent: String) -> String {
     capped
 }
 
-/// Enriched context for audit events (compliance: MiFID II record-keeping, GDPR).
+/// Enriched context for audit events (compliance: MiFID II record-keeping, GDPR):
+/// the stored record.
 ///
-/// Extracted from HTTP request headers via [`AuditContext`]. Passed to
-/// [`AuthEventBuilder::with_audit_context`] to stamp every event with client
-/// metadata without threading individual header values through every call site.
+/// It is not an extractor. A request's record is the [`RequestAudit`] its
+/// extractor builds from what the stack resolved, which
+/// [`AuthnService::with_audit_context`](crate::authn::AuthnService::with_audit_context)
+/// takes and [`AuthEventBuilder::with_request_audit`] stamps onto an event;
+/// [`RequestAudit::record`] reads this stored form of it.
+/// [`AuthEventBuilder::with_recorded_context`] replays a stored record as it
+/// was. `AuditContext::default()` is the record of a row that attributes no
+/// client: no address, and `ip_source` [`IpSource::Unknown`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuditContext {
-    /// Client IP address, as resolved by
-    /// [`client_ip::layer`](crate::client_ip::layer).
+    /// Client IP address, as the edge of the stack resolved it
+    /// ([`client_address`](crate::client_address)). `None` where the row
+    /// attributes no client.
     pub ip_address: Option<IpAddr>,
     /// How [`ip_address`](Self::ip_address) was arrived at.
     ///
     /// An address is not evidence on its own. This says whether it is the
     /// peer the server accepted, an entry walked out of a forwarded chain
-    /// against a trusted peer, or a value the application supplied through
-    /// [`ClientIp::resolved`](crate::client_ip::ClientIp::resolved), which
-    /// axess cannot check. A row that says `supplied` where the rest say
-    /// `forwarded` is worth a question.
-    pub ip_source: crate::client_ip::Source,
+    /// against a trusted peer, or a value an address source of the
+    /// application's supplied
+    /// ([`Edge::supplied`](crate::stack::Edge::supplied)), which axess
+    /// cannot check. A row that says `supplied` where the rest say
+    /// `forwarded` is worth a question. [`IpSource::Unknown`] says the row
+    /// attributes no client.
+    pub ip_source: IpSource,
     /// `User-Agent` header value, capped at [`MAX_USER_AGENT_BYTES`] bytes
     /// when read from a request.
     pub user_agent: Option<String>,
     /// Request ID for log correlation.
     ///
-    /// Filled from
-    /// [`RequestId`](crate::middleware::request_id::RequestId) under the
-    /// `request-id` feature, and `None` without it. The `X-Request-Id`
-    /// header is not read directly: it is an ordinary request header that
-    /// any caller can set, to any length, and this value goes into an
-    /// audit row. To honour an id from an upstream proxy, enable
-    /// `accept-client-id`, which validates the inbound value in the layer
-    /// before it reaches here.
+    /// Filled from the id the edge assigned
+    #[cfg_attr(
+        feature = "request-id",
+        doc = "([`AssignedRequestId`](crate::middleware::request_id::AssignedRequestId))"
+    )]
+    #[cfg_attr(not(feature = "request-id"), doc = "(`AssignedRequestId`)")]
+    /// under the `request-id` feature, and `None` without it or on an edge
+    /// without request ids. The `X-Request-Id` header is not read directly:
+    /// it is an ordinary request header that any caller can set, to any
+    /// length, and this value goes into an audit row. To honour an id from
+    /// an upstream proxy, enable `accept-client-id`, which validates the
+    /// inbound value in the layer before it reaches here.
     pub request_id: Option<String>,
     /// W3C trace id, for correlating this event with a distributed trace.
     ///
     /// The request id ties an event to one service's logs; this ties it to
     /// the trace that crosses them, which is the thread an incident
-    /// responder actually pulls. Filled from
-    /// [`TraceContext`](crate::middleware::trace_context::TraceContext) under
+    /// responder pulls. Filled from the edge's trace context
+    #[cfg_attr(
+        feature = "trace-context",
+        doc = "([`Traceparent`](crate::middleware::trace_context::Traceparent))"
+    )]
+    #[cfg_attr(not(feature = "trace-context"), doc = "(`Traceparent`)")]
+    /// under
     /// the `trace-context` feature, and `None` without it: the id lives inside
     /// a `traceparent` header that has to be parsed, and guessing at it
     /// would put a malformed value in a column meant for joining.
@@ -90,111 +176,23 @@ pub struct AuditContext {
     /// audit trail: the name the session table, the registry and the logs
     /// give the session, never the value its cookie carries.
     ///
-    /// A context serialised by an earlier release holds the session id
-    /// here; it reads as the key of that id
-    /// ([`SessionKey::from_recorded`]).
-    #[serde(default, deserialize_with = "SessionKey::deserialize_recorded_option")]
-    pub session_id: Option<SessionKey>,
+    /// Stored as `session_id`, the field's name before 0.21. A context
+    /// serialised by an earlier release holds the session id there; it reads
+    /// as the key of that id ([`SessionKey::from_recorded`]).
+    #[serde(
+        rename = "session_id",
+        default,
+        deserialize_with = "SessionKey::deserialize_recorded_option"
+    )]
+    pub session_key: Option<SessionKey>,
     /// The administrator impersonating the session's user, when the request
     /// carries an impersonated session
-    /// ([`AuthSession::impersonator`](crate::session::extractor::AuthSession::impersonator)).
+    /// ([`ReadOnlySession::impersonator`](crate::session::extractor::ReadOnlySession::impersonator)).
     ///
     /// Every event built with this context names them as `actor_id` unless
     /// the event set an actor itself, so nothing done under impersonation
     /// is recorded as the user's own act.
     pub impersonator: Option<UserId>,
-}
-
-impl<S> axum::extract::FromRequestParts<S> for AuditContext
-where
-    S: Send + Sync,
-{
-    type Rejection = std::convert::Infallible;
-
-    /// Build the context from the request, rather than from parts the
-    /// caller assembles.
-    ///
-    /// The address is whatever
-    /// [`client_ip::layer`](crate::client_ip::layer) resolved,
-    /// read from the extensions. No header is consulted for it, and there
-    /// is no argument through which a different one could be supplied:
-    /// a constructor that read the address out of a header such as
-    /// `X-Real-IP` would put what a client sent into the audit row, and a
-    /// consumer would reach for it.
-    ///
-    /// Everything is optional and nothing here fails. A route mounted
-    /// outside the layer yields no address, a request with no session
-    /// yields no session, and a null column is an honest record of
-    /// what the request actually carried.
-    ///
-    /// `geo_country` stays `None`: it needs a lookup axess does not
-    /// perform. Fill it in afterwards if you run one.
-    async fn from_request_parts(
-        parts: &mut axum::http::request::Parts,
-        state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        let header = |name: &str| {
-            parts
-                .headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        };
-
-        let client_ip = parts
-            .extensions
-            .get::<crate::client_ip::ClientIp>()
-            .copied()
-            .unwrap_or_default();
-        let user_agent = header("user-agent").map(cap_user_agent);
-
-        // The typed value the request-id layer left behind, and nothing
-        // else. `X-Request-Id` is an ordinary request header: any caller
-        // can set it, to any length, and it would land in an audit row
-        // unbounded and unchecked. Accepting an upstream id is what the
-        // `accept-client-id` feature is for, where the layer validates it
-        // and then puts it here.
-        #[cfg(feature = "request-id")]
-        let request_id = parts
-            .extensions
-            .get::<crate::middleware::request_id::RequestId>()
-            .map(|id| id.0.clone());
-        #[cfg(not(feature = "request-id"))]
-        let request_id = None;
-
-        #[cfg(feature = "trace-context")]
-        let trace_id = parts
-            .extensions
-            .get::<crate::middleware::trace_context::TraceContext>()
-            .map(|ctx| ctx.trace_id.clone());
-        #[cfg(not(feature = "trace-context"))]
-        let trace_id = None;
-
-        // A request without a session is ordinary on a login route, which
-        // is the one place this context matters most, so its absence is a
-        // `None` rather than a rejection. The impersonator is read from the
-        // same session: an administrator acting in a user's name is the
-        // actor of every row the request writes.
-        let (session_id, impersonator) =
-            match crate::session::extractor::AuthSession::from_request_parts(parts, state).await {
-                Ok(session) => (
-                    Some(session.peek_session_key().await),
-                    session.impersonator().await,
-                ),
-                Err(_) => (None, None),
-            };
-
-        Ok(Self {
-            ip_address: client_ip.get(),
-            ip_source: client_ip.source(),
-            user_agent,
-            request_id,
-            trace_id,
-            geo_country: None,
-            session_id,
-            impersonator,
-        })
-    }
 }
 
 // ── AuthEventType ─────────────────────────────────────────────────────────────
@@ -268,12 +266,18 @@ pub enum AuthEventType {
     /// longer holds or one it ends while its id rotates. A session ended by
     /// other means is the adopter's to record.
     SessionInvalidated,
-    /// A new user account was created (signup started).
+    /// A signup was begun: its verification secret was minted and the
+    /// account to create waits in the session, so no account is stored yet
+    /// and a success row names the tenant and the session, not a user. A
+    /// failure is a refused signup, its reason in the row.
     SignupStarted,
-    /// A signup was submitted again from the session that started it, for
-    /// an account still waiting for verification; nothing was created.
+    /// A signup an earlier release began, whose `Candidate` account it
+    /// created, was submitted again from the session that began it: a new
+    /// secret was minted for that account and nothing was created.
     SignupResumed,
-    /// A signup workflow was completed (user activated).
+    /// A signup was completed: its account was created, already active (or,
+    /// for a signup an earlier release began, activated), and the session
+    /// authenticated.
     SignupCompleted,
     /// A user account was suspended by an admin or the system.
     AccountSuspended,
@@ -309,7 +313,12 @@ pub enum AuthEventType {
     /// A request carried a valid `device_id` cookie but the
     /// recomputed `FingerprintHash` did not match. Always
     /// `Suspicious`: canonical cookie-replay signal. **Adopter-emitted:**
-    /// it comes from your [`DeviceResolver`](crate::device::DeviceResolver),
+    /// it comes from your
+    #[cfg_attr(
+        feature = "device",
+        doc = "[`DeviceResolver`](crate::device::DeviceResolver),"
+    )]
+    #[cfg_attr(not(feature = "device"), doc = "`DeviceResolver`,")]
     /// and axess never writes it.
     DeviceFingerprintMismatch,
     /// A device key was registered on a `Device` (`Success`), or a
@@ -505,10 +514,14 @@ pub struct AuthEvent {
     /// name the session by. It is not a credential: no cookie carries it.
     /// An rkyv archive holds its 32 bytes.
     ///
-    /// An event an earlier release stored holds the session id here; it
-    /// reads as the key of that id ([`SessionKey::from_recorded`]), so two
-    /// rows of one session carry one value whichever release wrote them.
-    pub session_id: Option<SessionKey>,
+    /// Stored as `session_id`, the field's name before 0.21: the serde form,
+    /// and so a JSONL line or a column named after it, keeps that name, and
+    /// an rkyv archive, which holds its fields by position, is unchanged. An
+    /// event an earlier release stored holds the session id there; it reads
+    /// as the key of that id ([`SessionKey::from_recorded`]), so two rows of
+    /// one session carry one value whichever release wrote them.
+    #[serde(rename = "session_id")]
+    pub session_key: Option<SessionKey>,
     /// What happened.
     pub event_type: AuthEventType,
     /// Outcome of the event.
@@ -524,14 +537,15 @@ pub struct AuthEvent {
     /// Optional client IP address.
     ///
     /// Typed rather than free text so a forged or malformed value cannot
-    /// be stored at all. Resolve it with
-    /// [`TrustedProxies::client_ip`](crate::client_ip::TrustedProxies::client_ip)
-    /// against the peer your server accepted; `None` is the honest value
-    /// where no trustworthy address is available.
+    /// be stored at all. A request's row carries the address the edge of
+    /// the stack resolved
+    /// ([`TrustedProxies::resolve`](crate::client_address::TrustedProxies::resolve)
+    /// against the peer the server accepted); it is `None` where the row
+    /// attributes no client.
     pub ip_address: Option<std::net::IpAddr>,
     /// How [`ip_address`](Self::ip_address) was arrived at. See
     /// [`AuditContext::ip_source`].
-    pub ip_source: crate::client_ip::Source,
+    pub ip_source: IpSource,
     /// W3C trace id. See [`AuditContext::trace_id`].
     pub trace_id: Option<String>,
     /// Optional user agent string.
@@ -597,21 +611,26 @@ pub struct AuthEvent {
 }
 
 /// The stored shape of an [`AuthEvent`] as it is read: the current fields,
-/// `session_id` also as the session id an earlier release wrote there, read
-/// as the key of that id, and `factors_completed` also as the earlier plain
-/// list of kinds, which the conversion stamps with the event's own time.
+/// the session key under its stored name, `session_id`, also as the session
+/// id an earlier release wrote there, read as the key of that id, and
+/// `factors_completed` also as the earlier plain list of kinds, which the
+/// conversion stamps with the event's own time.
 #[derive(Deserialize)]
 struct AuthEventWire {
     user_id: Option<UserId>,
     tenant_id: Option<TenantId>,
-    #[serde(default, deserialize_with = "SessionKey::deserialize_recorded_option")]
-    session_id: Option<SessionKey>,
+    #[serde(
+        rename = "session_id",
+        default,
+        deserialize_with = "SessionKey::deserialize_recorded_option"
+    )]
+    session_key: Option<SessionKey>,
     event_type: AuthEventType,
     event_status: AuthEventStatus,
     event_time: i64,
     factor_kind: Option<FactorKind>,
     ip_address: Option<std::net::IpAddr>,
-    ip_source: crate::client_ip::Source,
+    ip_source: IpSource,
     trace_id: Option<String>,
     user_agent: Option<String>,
     request_id: Option<String>,
@@ -636,7 +655,7 @@ impl From<AuthEventWire> for AuthEvent {
         Self {
             user_id: wire.user_id,
             tenant_id: wire.tenant_id,
-            session_id: wire.session_id,
+            session_key: wire.session_key,
             event_type: wire.event_type,
             event_status: wire.event_status,
             event_time: wire.event_time,
@@ -680,7 +699,10 @@ mod failure_reason;
 pub use failure_reason::AuthFailureReason;
 
 mod builder;
+mod request_audit;
+
 pub use builder::AuthEventBuilder;
+pub use request_audit::RequestAudit;
 
 #[cfg(test)]
 mod tests;

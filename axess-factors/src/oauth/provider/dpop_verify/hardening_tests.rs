@@ -5,21 +5,27 @@ use crate::oauth::types::DpopKey;
 use axess_clock::Clock as _;
 use axess_clock::testing::{MockClock, Shift};
 use jsonwebtoken::{Algorithm, EncodingKey};
-use p256::pkcs8::EncodePrivateKey;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HTU: &str = "https://rs.example/x";
+
+/// The base64url `x` and `y` of `key`'s public half.
+fn coordinates(key: &DpopKey) -> (String, String) {
+    let jwk = key.public_key().unwrap().to_jwk();
+    let member = |name: &str| jwk[name].as_str().unwrap().to_string();
+    (member("x"), member("y"))
+}
 
 /// A proof signed by `key` over exactly `claims`.
 fn proof_over(key: &DpopKey, claims: &serde_json::Value) -> String {
     use base64::Engine as _;
     let b64 = &URL_SAFE_NO_PAD;
-    let (x, y) = key.public_coordinates().unwrap();
+    let (x, y) = coordinates(key);
     let header = serde_json::json!({
         "alg": "ES256", "typ": "dpop+jwt",
         "jwk": { "kty": "EC", "crv": "P-256", "x": x, "y": y },
     });
-    let der = key.secret_key().unwrap().to_pkcs8_der().unwrap();
+    let der = key.pkcs8_der().unwrap();
     let signing_input = format!(
         "{}.{}",
         b64.encode(header.to_string()),
@@ -27,7 +33,7 @@ fn proof_over(key: &DpopKey, claims: &serde_json::Value) -> String {
     );
     let sig = crate::jwt::sign(
         signing_input.as_bytes(),
-        &EncodingKey::from_ec_der(der.as_bytes()),
+        &EncodingKey::from_ec_der(&der),
         Algorithm::ES256,
     )
     .unwrap();
@@ -52,6 +58,7 @@ fn verify(
             access_token: None,
             max_iat_skew: Duration::from_secs(skew),
             jti_cache: cache,
+            algorithms: DpopAlgorithms::default(),
         },
         now,
     )
@@ -140,7 +147,7 @@ fn proof_with_jwk(key: &DpopKey, jwk: &serde_json::Value, claims: &serde_json::V
     use base64::Engine as _;
     let b64 = &URL_SAFE_NO_PAD;
     let header = serde_json::json!({ "alg": "ES256", "typ": "dpop+jwt", "jwk": jwk });
-    let der = key.secret_key().unwrap().to_pkcs8_der().unwrap();
+    let der = key.pkcs8_der().unwrap();
     let signing_input = format!(
         "{}.{}",
         b64.encode(header.to_string()),
@@ -148,7 +155,7 @@ fn proof_with_jwk(key: &DpopKey, jwk: &serde_json::Value, claims: &serde_json::V
     );
     let sig = crate::jwt::sign(
         signing_input.as_bytes(),
-        &EncodingKey::from_ec_der(der.as_bytes()),
+        &EncodingKey::from_ec_der(&der),
         Algorithm::ES256,
     )
     .unwrap();
@@ -165,13 +172,13 @@ fn refusal_of(jwk: serde_json::Value) -> String {
         .to_string()
 }
 
-/// The verifier signs over ES256 only, so the key must be an EC key on
-/// P-256 with 32-byte coordinates, said in so many words, before a key is
-/// built from it.
+/// The key must be an EC key on P-256 or P-384 with coordinates of its
+/// curve's length; any other is refused by name before a key is built
+/// from it.
 #[test]
-fn a_key_that_is_not_a_p256_ec_key_is_refused_by_name() {
+fn a_key_that_is_no_ec_key_of_a_named_curve_is_refused_by_name() {
     let key = DpopKey::from_seed([6; 32]);
-    let (x, y) = key.public_coordinates().unwrap();
+    let (x, y) = coordinates(&key);
     let short = URL_SAFE_NO_PAD.encode([7u8; 31]);
     let long = URL_SAFE_NO_PAD.encode([7u8; 33]);
 
@@ -186,7 +193,7 @@ fn a_key_that_is_not_a_p256_ec_key_is_refused_by_name() {
         ),
         (serde_json::json!({"crv": "P-256", "x": x, "y": y}), "kty"),
         (
-            serde_json::json!({"kty": "EC", "crv": "P-384", "x": x, "y": y}),
+            serde_json::json!({"kty": "EC", "crv": "P-521", "x": x, "y": y}),
             "crv",
         ),
         (
@@ -230,7 +237,7 @@ fn the_thumbprint_is_the_rfc_7638_digest_whatever_else_the_jwk_carries() {
     use sha2::{Digest, Sha256};
     let t = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
     let key = DpopKey::from_seed([8; 32]);
-    let (x, y) = key.public_coordinates().unwrap();
+    let (x, y) = coordinates(&key);
     let canonical = serde_json::to_string(&serde_json::json!({
         "crv": "P-256", "kty": "EC", "x": x, "y": y,
     }))
@@ -255,13 +262,13 @@ fn the_thumbprint_is_the_rfc_7638_digest_whatever_else_the_jwk_carries() {
 fn proof_with_header(key: &DpopKey, edit: impl FnOnce(&mut serde_json::Value)) -> String {
     use base64::Engine as _;
     let b64 = &URL_SAFE_NO_PAD;
-    let (x, y) = key.public_coordinates().unwrap();
+    let (x, y) = coordinates(key);
     let mut header = serde_json::json!({
         "alg": "ES256", "typ": "dpop+jwt",
         "jwk": { "kty": "EC", "crv": "P-256", "x": x, "y": y },
     });
     edit(&mut header);
-    let der = key.secret_key().unwrap().to_pkcs8_der().unwrap();
+    let der = key.pkcs8_der().unwrap();
     let signing_input = format!(
         "{}.{}",
         b64.encode(header.to_string()),
@@ -269,7 +276,7 @@ fn proof_with_header(key: &DpopKey, edit: impl FnOnce(&mut serde_json::Value)) -
     );
     let sig = crate::jwt::sign(
         signing_input.as_bytes(),
-        &EncodingKey::from_ec_der(der.as_bytes()),
+        &EncodingKey::from_ec_der(&der),
         Algorithm::ES256,
     )
     .unwrap();
@@ -375,6 +382,7 @@ fn the_request_side_of_a_mismatch_is_quoted_cut_and_escaped() {
                 access_token: None,
                 max_iat_skew: Duration::from_secs(60),
                 jti_cache: &MemoryJtiCache::new(),
+                algorithms: DpopAlgorithms::default(),
             },
             t,
         )

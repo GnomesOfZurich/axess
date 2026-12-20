@@ -1,16 +1,12 @@
-//! Payload-level encryption primitives.
+//! Payload encryption: the [`EncryptedBlob`] body and the associated data
+//! that binds it to its envelope.
 //!
-//! The envelope itself does not enforce encryption. Producers that
-//! want broker-opaque payloads wrap their value in an [`EncryptedBlob`]
-//! and place it in [`EventBody::Encrypted`];
-//! subscribers without the key still see envelope metadata (id,
-//! kind, time, tenant, subject, actor, status) for routing and
-//! auditing without ever decrypting the payload contents.
-//!
-//! Field-level tokenization for sensitive data inside an otherwise
-//! clear payload (PAN, email, factor secrets) is handled separately
-//! by axess's `PiiToken` / `DevicePiiStore` primitives; orthogonal
-//! to the envelope's encryption choice.
+//! The envelope does not require encryption. A producer that wants the
+//! payload hidden from the broker puts an [`EncryptedBlob`] in
+//! [`EventBody::Encrypted`]; a subscriber without the key still reads the
+//! id, kind, time, tenant, subject, actor and status. Single sensitive
+//! fields in a clear payload are tokenised instead, with axess-core's
+//! `PiiToken` and `DevicePiiStore`.
 
 use std::time::SystemTime;
 
@@ -130,29 +126,21 @@ pub struct EnvelopeFields<'a> {
 /// Associated data to seal an [`EncryptedBlob`] under, binding the
 /// ciphertext to the envelope it travels in: the second AAD tag.
 ///
-/// An AEAD without associated data authenticates the payload and nothing
-/// around it: a broker or store that can rewrite envelope metadata can move
-/// a valid ciphertext into another event, tenant or subject and the
-/// recipient decrypts it without complaint. Pass this value as the AAD when
-/// sealing (`aes-gcm`'s and `chacha20poly1305`'s `Payload { msg, aad }`) and
-/// again when opening, built from the envelope's own fields, and a blob
-/// whose event was changed in any field a reader acts on fails
-/// authentication: the id, kind, tenant and subject, and the status, actor,
-/// time, envelope version, trace context, and the blob's algorithm and key
-/// id. This crate does no sealing itself; the AAD an adopter's seal path
-/// passes is the AAD it asks this function, or [`envelope_aad_for`], for.
+/// Pass this value as the AAD when sealing (the `aad` of `aes-gcm`'s and
+/// `chacha20poly1305`'s `Payload`) and again when opening. A blob whose
+/// event was then changed in any of these fields fails to open: the id,
+/// kind, tenant, subject, status, actor, time, envelope version, trace
+/// context, and the blob's algorithm and key id. Without it, anyone who can
+/// write the store could move a valid ciphertext into another event or
+/// tenant. This crate does no sealing itself.
 ///
 /// The encoding is injective: every field is length-prefixed, an absent
-/// tenant, subject, actor or trace context is distinct from any present one,
-/// and a label and version lead (`axess-events/envelope-aad/v2`), so a
-/// future change to the field set cannot collide with this one.
+/// optional field differs from any present one, and the label
+/// `axess-events/envelope-aad/v2` leads.
 ///
-/// The first tag, which events sealed before 0.18.0 carry, bound only the
-/// id, kind, tenant and subject: someone who can write the event store but
-/// holds no key can rewrite the `status`, `actor` or `time_micros` of such
-/// an event and the payload still decrypts. Nothing seals under it any
-/// more, and a reader refuses it unless it names the opt-in: see
-/// [`FirstTag`] and [`open_aads_for`].
+/// Events sealed before 0.18.0 carry the first tag, which bound only the
+/// id, kind, tenant and subject. A reader refuses it unless it opts in;
+/// see [`FirstTag`] and [`open_aads_for`].
 ///
 /// # Panics
 ///
@@ -222,24 +210,22 @@ pub fn envelope_aad_for<P: EventPayload>(event: &Event<P>) -> Option<Vec<u8>> {
 /// Whether a reader tries the first AAD tag, which authenticated only id,
 /// kind, tenant and subject, when the second fails.
 ///
-/// The default is [`Reject`](Self::Reject): only an event sealed under the
-/// second tag opens. An event sealed under the first tag can have its
-/// status, actor or time rewritten at rest and still open under it, so a
-/// reader that accepts the first tag accepts such a rewrite, and says so by
-/// name: [`Accept`](Self::Accept), or [`AcceptUntil`](Self::AcceptUntil)
-/// with the instant the acceptance ends. The cutoff is on the reader's
-/// clock, not the event's own time: the first tag does not authenticate the
-/// event's time, so a cutoff on it would be rewritten with the field it is
-/// meant to protect. Both the cutoff and the reader's clock are a
-/// [`SystemTime`], not a number: a count of seconds read against a cutoff
-/// in microseconds would have accepted the first tag for good.
+/// The default, [`Reject`](Self::Reject), opens only events sealed under
+/// the second tag.
 ///
-/// # Events sealed under the first tag
+/// # Security
 ///
-/// Releases before 0.18.0 sealed under the first tag. This crate computes
-/// associated data and holds neither a key nor a store, so it cannot move
-/// such events to the second tag; the process that holds the key does, once,
-/// before its readers run under the default:
+/// An event under the first tag can have its status, actor or time
+/// rewritten at rest and still open, so [`Accept`](Self::Accept) and
+/// [`AcceptUntil`](Self::AcceptUntil) accept such a rewrite. The
+/// `AcceptUntil` cutoff is read on the reader's clock, since the first tag
+/// does not authenticate the event's own time.
+///
+/// # Re-sealing events under the first tag
+///
+/// Releases before 0.18.0 sealed under the first tag. The process that
+/// holds the key re-seals such events once, before its readers run under
+/// the default:
 ///
 /// 1. Read each stored event whose body is [`EventBody::Encrypted`] and open
 ///    it with the values `open_aads_for(&event, FirstTag::Accept, now)`
@@ -252,14 +238,11 @@ pub fn envelope_aad_for<P: EventPayload>(event: &Event<P>) -> Option<Vec<u8>> {
 /// 4. An event that opens under neither is damaged or was sealed under
 ///    another key; it is not a first-tag event and the pass does not fix it.
 ///
-/// The re-seal binds the fields as the store holds them at that moment. It
-/// cannot show that a status, an actor or a time is the one originally
-/// written, since the first tag never authenticated them; it stops them
-/// changing unnoticed from then on. Events past retention need no pass.
-/// While writers of an earlier release still seal under the first tag (a
-/// rolling upgrade), readers name [`AcceptUntil`](Self::AcceptUntil) with
-/// the end of that window and the pass runs after the last such writer is
-/// gone.
+/// The re-seal binds the fields as stored at that moment; it cannot show
+/// they were never rewritten, only stop later rewrites. Events past
+/// retention need no pass. During a rolling upgrade from a release before
+/// 0.18.0, readers use [`AcceptUntil`](Self::AcceptUntil) with the end of
+/// the upgrade, and the pass runs after the last old writer is gone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FirstTag {
     /// Never try the first tag: only an event sealed under the second
@@ -293,17 +276,12 @@ impl FirstTag {
 /// tag, then the first while the policy accepts it. `None` when the body is
 /// [`EventBody::Clear`].
 ///
-/// This is the entry for a reader that names an accepting policy. A reader
-/// under the default needs no clock and no list: it opens under the one
-/// value [`envelope_aad_for`] returns, which is also all this function
-/// lists under [`FirstTag::Reject`], whatever the clock reads. A success under
-/// the first entry means every field a reader acts on was authenticated. A
-/// success under the second, which only an accepting policy lists,
-/// authenticated only id, kind, tenant and subject, as it did when the
-/// event was sealed: a status, actor or time rewritten at rest still opens.
-/// A reader that fails to open an event under every value listed holds a
-/// rewritten event, a damaged one, or one sealed under the first tag that
-/// the policy refuses; all three are refused, by design.
+/// Under [`FirstTag::Reject`] this lists only the value
+/// [`envelope_aad_for`] returns, so a reader under the default can call that
+/// instead. Opening under the first entry authenticates every field;
+/// opening under the second authenticates only id, kind, tenant and
+/// subject. An event that opens under none was rewritten, damaged, or
+/// sealed under a first tag the policy refuses.
 #[must_use]
 pub fn open_aads_for<P: EventPayload>(
     event: &Event<P>,

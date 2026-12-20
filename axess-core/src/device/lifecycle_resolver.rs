@@ -1,32 +1,39 @@
 //! [`LifecycleDeviceResolver`]: turn-key [`DeviceResolver`] that wires
 //! a [`DeviceFingerprintExtractor`] + [`DeviceLifecycleService`] into
 //! the per-request flow the
-//! [`SessionLayer`](crate::session::SessionLayer) expects.
+//! [`Sessions`](crate::session::Sessions) expects.
 //!
 //! # Why this exists
 //!
 //! Without this, every consumer that wants device tracking has to
-//! re-implement the same glue: pull tenant, pull client IP, call the
-//! extractor, read the device cookie and the session's device, resolve by
-//! proof through the lifecycle
+//! re-implement the same glue: find the tenant, read the client address,
+//! call the extractor, read the device cookie and the session's device,
+//! resolve by proof through the lifecycle
 //! ([`resolve_or_keep`](DeviceLifecycleService::resolve_or_keep)), hand the
 //! cookie of a new device to the session layer, and return the device with
-//! whether the request proved it. That's the "SessionLayer composition
-//! glue" gap.
-//! `LifecycleDeviceResolver` collapses it to a single
-//! [`SessionLayer::with_device_resolver`](crate::session::SessionLayer::with_device_resolver)
+//! whether the request proved it. `LifecycleDeviceResolver` collapses it
+//! to a single
+//! [`Sessions::with_device_resolver`](crate::session::Sessions::with_device_resolver)
 //! call.
 //!
-//! # Customisation hooks
+//! # The tenant and the hooks
 //!
-//! Four small functions distinguish a deployment:
+//! The tenant a device is scoped to comes from the [`TenantSource`] the
+//! resolver is built with: [`TenantSource::Session`], the tenant the session
+//! runs in, or [`TenantSource::from_fn`], an asynchronous function of
+//! the request. Three hooks distinguish a deployment further. `client_ip_fn`
+//! and `user_fn` are functions of the [`ResolveContext`] the session layer
+//! hands the resolver; `new_id_fn` takes no argument and returns the id of a
+//! new device:
 //!
 //! | Hook | Default | When to override |
 //! |------|---------|------------------|
-//! | `tenant_fn` | a `TenantId` in the request extensions, else the tenant the session authenticated into ([`SessionTenant`](crate::device::SessionTenant)) | when tenant lives elsewhere (subdomain, JWT claim, …) |
-//! | `client_ip_fn` | the address [`client_ip::layer`](crate::client_ip::layer) resolved, or `None` without it (logged once at `warn`, because the address then leaves the fingerprint) | override only where the address comes from somewhere axess cannot see, such as a platform's own header |
-//! | `user_fn` | the person at the browser of an authenticated session ([`SessionUser`](crate::device::SessionUser): its user, or the administrator impersonating that user), `None` for a guest | when an upstream auth layer has already injected a `UserId` extension |
+//! | `client_ip_fn` | the client address the edge of the stack resolved ([`ResolveContext::address`]), which every served request carries | override only where the address comes from somewhere axess cannot see, such as a platform's own header |
+//! | `user_fn` | the person at the browser of an authenticated session ([`ResolveContext::session_user`]: its user, or the administrator impersonating that user), `None` for a guest | rarely: the user returned owns the device that is created |
 //! | `new_id_fn` | a UUID v4 drawn from the resolver's RNG (`with_rng`, default `SystemRng`) | when you have an id scheme of your own; for a deterministic UUID scheme under test, seed the RNG instead |
+//!
+//! [`with_tenant_fn`](LifecycleDeviceResolver::with_tenant_fn) replaces the
+//! tenant source with a function that needs no lookup.
 //!
 //! # Devices are matched by proof
 //!
@@ -52,14 +59,20 @@
 //! among the administrator's or created as the administrator's own, and no
 //! device is created, claimed or sighted for the user the session runs as.
 //!
-//! # Requests with no tenant or no fingerprint
+//! # Requests with no tenant, another tenant or no fingerprint
 //!
-//! For a guest, a `tenant_fn` that returns `None` short-circuits to
+//! For a guest, a tenant source that answers `None` short-circuits to
 //! `Ok(None)`: there is no meaningful "device" without a tenant scope
 //! (see "The per-tenant pepper" in `docs/identity/device.md` on
 //! cross-tenant correlation). For a request that carries a user it is
 //! [`LifecycleResolveError::TenantMissing`], a fault of the deployment's
-//! `tenant_fn`, and the session keeps its device.
+//! tenant source, and the session keeps its device.
+//! A lookup that answers, for a signed-in session, a tenant other than the
+//! one the session runs in resolves no device: a lookup reads the request,
+//! which the client writes, so its answer is not taken over the session's.
+//! An impersonated session runs in the impersonated user's tenant and
+//! records no tenant of the administrator's, so it is held to the user's
+//! tenant, and so is the administrator's device on its requests.
 //! A request the extractor cannot fingerprint (the default extractor needs a
 //! `User-Agent`) has no device when it is a guest's, whatever it presents.
 //! One that carries a user is resolved as any other, by the token it
@@ -68,16 +81,21 @@
 //! because a new row stores the fingerprint. A client that never sends a
 //! `User-Agent` therefore has no device at all.
 //!
-//! A guest has no tenant by the default hook and that is silent. An
-//! authenticated request with no tenant is a wiring fault, and a costly one:
-//! no device is created, no cookie is issued, and every later judgement of
-//! "a device this account has used" has nothing to stand on. The default
-//! `tenant_fn` cannot produce it, since the session layer supplies the tenant
-//! the session authenticated into; a `tenant_fn` of your own can. The first
-//! request that carries a user and yields no tenant is reported once at
-//! `error`. The first request that carries a user, cannot be fingerprinted
-//! and finds no device is reported once at `warn`: a client that sends no
-//! `User-Agent` makes one, so it need not be a fault of the deployment.
+//! A guest has no tenant under [`TenantSource::Session`] and that is silent.
+//! An authenticated request with no tenant is a wiring fault, and a costly
+//! one: no device is created, no cookie is issued, and every later judgement
+//! of "a device this account has used" has nothing to stand on.
+//! [`TenantSource::Session`] cannot produce it, since every signed-in
+//! session has a tenant; a lookup of your own can. The first request that
+//! carries a user and yields no tenant is reported once at `error`, and so is
+//! the first lookup that answers another tenant than the session's for a
+//! session that is not impersonated. Under an impersonation across tenants a
+//! lookup of the request (the tenant of its host name, say) answers the
+//! administrator's tenant; that request has no device, as expected, and is
+//! not reported, so the one report is kept for a fault. The first
+//! request that carries a user, cannot be fingerprinted and finds no device
+//! is reported once at `warn`: a client that sends no `User-Agent` makes
+//! one, so it need not be a fault of the deployment.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -85,30 +103,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axess_clock::Clock;
 use axess_rng::SecureRng;
-use axum::http::request::Parts;
 
 use crate::authn::ids::{DeviceId, TenantId, UserId};
 use crate::device::fingerprint::DeviceFingerprintExtractor;
 use crate::device::lifecycle::{DeviceLifecycleService, DeviceRequest};
-use crate::device::proof::{DeviceCookieConfig, DeviceCookieSlot, DeviceToken};
-use crate::device::resolver::{BoundDevice, DeviceResolver};
+use crate::device::proof::{DeviceCookieConfig, DeviceToken};
+use crate::device::resolver::{BoundDevice, DeviceResolver, ResolveContext};
 use crate::device::store::DeviceStore;
 
-/// Function shape: pull a [`TenantId`] from request [`Parts`]. Default
-/// reads a `TenantId` request extension, then the
-/// [`SessionTenant`](crate::device::SessionTenant) the session layer supplied.
-type TenantFn = Arc<dyn Fn(&Parts) -> Option<TenantId> + Send + Sync>;
+mod source;
 
-/// Function shape: pull the client IP from request [`Parts`]. Default
-/// returns the address [`client_ip::layer`](crate::client_ip::layer)
-/// resolved, and `None` (with one warning) when that layer is not
-/// installed; see the module docs for when to override it.
-type ClientIpFn = Arc<dyn Fn(&Parts) -> Option<IpAddr> + Send + Sync>;
+pub use source::{TenantLookup, TenantSource};
 
-/// Function shape: pull a [`UserId`] from request [`Parts`]. Default
-/// returns the [`SessionUser`](crate::device::SessionUser) the session layer
-/// supplied for an authenticated session, `None` otherwise.
-type UserFn = Arc<dyn Fn(&Parts) -> Option<UserId> + Send + Sync>;
+/// Function shape: the client IP of a request. Default returns the address
+/// the edge of the stack resolved; see the module docs for when to override
+/// it.
+type ClientIpFn = Arc<dyn Fn(&ResolveContext<'_>) -> Option<IpAddr> + Send + Sync>;
+
+/// Function shape: the user a request's device is resolved for. Default
+/// returns the person at the browser of an authenticated session, `None`
+/// otherwise.
+type UserFn = Arc<dyn Fn(&ResolveContext<'_>) -> Option<UserId> + Send + Sync>;
 
 /// Function shape: mint a fresh [`DeviceId`]. Unset by default, in which
 /// case the id is a UUID v4 drawn from the resolver's RNG.
@@ -119,8 +134,8 @@ type NewIdFn = Arc<dyn Fn() -> DeviceId + Send + Sync>;
 /// keeps the device it has.
 #[derive(Debug, thiserror::Error)]
 pub enum LifecycleResolveError<E: std::error::Error + Send + Sync + 'static> {
-    /// The request carries an authenticated user and the tenant hook
-    /// answered no tenant: a fault of the deployment's `tenant_fn`.
+    /// The request carries an authenticated user and the tenant source
+    /// answered no tenant: a fault of the deployment's tenant source.
     #[error("the device resolver found a user and no tenant")]
     TenantMissing,
     /// The device store could not answer.
@@ -129,12 +144,12 @@ pub enum LifecycleResolveError<E: std::error::Error + Send + Sync + 'static> {
 }
 
 /// Built-in [`DeviceResolver`] composing
-/// [`DeviceFingerprintExtractor`] + [`DeviceLifecycleService`] with
-/// the four pluggable hooks documented in the module-level docs.
+/// [`DeviceFingerprintExtractor`] + [`DeviceLifecycleService`] with the
+/// tenant source and the three hooks documented in the module-level docs.
 ///
 /// Cheap to clone (every field is `Arc` or `Clone`); construct once at
 /// startup, hand to
-/// [`SessionLayer::with_device_resolver`](crate::session::SessionLayer::with_device_resolver).
+/// [`Sessions::with_device_resolver`](crate::session::Sessions::with_device_resolver).
 pub struct LifecycleDeviceResolver<E, S, C>
 where
     E: DeviceFingerprintExtractor,
@@ -144,16 +159,16 @@ where
     extractor: Arc<E>,
     lifecycle: DeviceLifecycleService<S>,
     clock: Arc<C>,
-    tenant_fn: TenantFn,
+    tenant: TenantSource,
     client_ip_fn: ClientIpFn,
     user_fn: UserFn,
     new_id_fn: Option<NewIdFn>,
     rng: Arc<dyn SecureRng>,
     cookie: DeviceCookieConfig,
-    /// Set once the default client-address hook has found no address layer.
-    ip_layer_warned: Arc<AtomicBool>,
     /// Set once a request that carries a user yielded no tenant.
     tenant_missing_reported: Arc<AtomicBool>,
+    /// Set once a lookup answered another tenant than the session's.
+    tenant_mismatch_reported: Arc<AtomicBool>,
     /// Set once a request that carries a user yielded no fingerprint and
     /// found no device.
     fingerprint_missing_reported: Arc<AtomicBool>,
@@ -170,14 +185,14 @@ where
             extractor: self.extractor.clone(),
             lifecycle: self.lifecycle.clone(),
             clock: self.clock.clone(),
-            tenant_fn: self.tenant_fn.clone(),
+            tenant: self.tenant.clone(),
             client_ip_fn: self.client_ip_fn.clone(),
             user_fn: self.user_fn.clone(),
             new_id_fn: self.new_id_fn.clone(),
             rng: self.rng.clone(),
             cookie: self.cookie.clone(),
-            ip_layer_warned: self.ip_layer_warned.clone(),
             tenant_missing_reported: self.tenant_missing_reported.clone(),
+            tenant_mismatch_reported: self.tenant_mismatch_reported.clone(),
             fingerprint_missing_reported: self.fingerprint_missing_reported.clone(),
         }
     }
@@ -189,25 +204,28 @@ where
     S: DeviceStore,
     C: Clock,
 {
-    /// Construct with the three required collaborators and the
-    /// documented defaults for the four pluggable hooks. Override any
-    /// of them with `with_tenant_fn` / `with_client_ip_fn` /
-    /// `with_user_fn` / `with_new_id_fn` before passing the resolver
-    /// to the session layer.
-    pub fn new(extractor: E, lifecycle: DeviceLifecycleService<S>, clock: C) -> Self {
-        let ip_layer_warned = Arc::new(AtomicBool::new(false));
+    /// Construct with the three collaborators, the tenant source and the
+    /// documented defaults for the hooks. Override any of them with
+    /// `with_client_ip_fn` / `with_user_fn` / `with_new_id_fn` before passing
+    /// the resolver to the session layer.
+    pub fn new(
+        extractor: E,
+        lifecycle: DeviceLifecycleService<S>,
+        clock: C,
+        tenant: TenantSource,
+    ) -> Self {
         Self {
             extractor: Arc::new(extractor),
             lifecycle,
             clock: Arc::new(clock),
-            tenant_fn: default_tenant_fn(),
-            client_ip_fn: default_client_ip_fn(ip_layer_warned.clone()),
+            tenant,
+            client_ip_fn: default_client_ip_fn(),
             user_fn: default_user_fn(),
             new_id_fn: None,
             rng: Arc::new(axess_rng::SystemRng),
             cookie: DeviceCookieConfig::default(),
-            ip_layer_warned,
             tenant_missing_reported: Arc::new(AtomicBool::new(false)),
+            tenant_mismatch_reported: Arc::new(AtomicBool::new(false)),
             fingerprint_missing_reported: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -219,6 +237,13 @@ where
         self.tenant_missing_reported.load(Ordering::Relaxed)
     }
 
+    /// `true` once a lookup that answered another tenant than the
+    /// session's, for a session that is not impersonated, has been reported.
+    #[cfg(test)]
+    pub(crate) fn reported_other_tenant(&self) -> bool {
+        self.tenant_mismatch_reported.load(Ordering::Relaxed)
+    }
+
     /// `true` once a request that carried a user, could not be fingerprinted
     /// and found no device has been reported.
     #[cfg(test)]
@@ -226,42 +251,36 @@ where
         self.fingerprint_missing_reported.load(Ordering::Relaxed)
     }
 
-    /// `true` once the default client-address hook has logged that no
-    /// [`client_ip::layer`](crate::client_ip::layer) is installed.
-    #[cfg(test)]
-    pub(crate) fn warned_about_missing_ip_layer(&self) -> bool {
-        self.ip_layer_warned.load(Ordering::Relaxed)
-    }
-
-    /// Override the tenant-extraction strategy.
+    /// Take the tenant from `f`, a function of the request with no lookup to
+    /// wait on, in place of the source the resolver was built with. Its
+    /// answer is held to the session's tenant as a lookup's is. A function
+    /// that waits on a lookup goes through [`TenantSource::from_fn`].
     pub fn with_tenant_fn<F>(mut self, f: F) -> Self
     where
-        F: Fn(&Parts) -> Option<TenantId> + Send + Sync + 'static,
+        F: Fn(&ResolveContext<'_>) -> Option<TenantId> + Send + Sync + 'static,
     {
-        self.tenant_fn = Arc::new(f);
+        self.tenant = TenantSource::from_sync_fn(f);
         self
     }
 
     /// Override the client-IP extraction strategy.
     pub fn with_client_ip_fn<F>(mut self, f: F) -> Self
     where
-        F: Fn(&Parts) -> Option<IpAddr> + Send + Sync + 'static,
+        F: Fn(&ResolveContext<'_>) -> Option<IpAddr> + Send + Sync + 'static,
     {
         self.client_ip_fn = Arc::new(f);
         self
     }
 
-    /// Override the user-extraction strategy. Useful when an upstream
-    /// auth layer has already injected a [`UserId`] into the request
-    /// extensions. The default reads the user the session layer found
-    /// authenticated ([`SessionUser`](crate::device::SessionUser)), so a
-    /// device is created with its owner at the first authenticated request,
-    /// and a request with no user creates none. Return `Some` only for a
-    /// user who has proved who they are: the user returned here owns the
-    /// device that is created.
+    /// Override the user-extraction strategy. The default reads the person
+    /// at the browser of the session the layer found authenticated
+    /// ([`ResolveContext::session_user`]), so a device is created with its
+    /// owner at the first authenticated request, and a request with no user
+    /// creates none. Return `Some` only for a user who has proved who they
+    /// are: the user returned here owns the device that is created.
     pub fn with_user_fn<F>(mut self, f: F) -> Self
     where
-        F: Fn(&Parts) -> Option<UserId> + Send + Sync + 'static,
+        F: Fn(&ResolveContext<'_>) -> Option<UserId> + Send + Sync + 'static,
     {
         self.user_fn = Arc::new(f);
         self
@@ -293,6 +312,70 @@ where
         self.rng = Arc::new(rng);
         self
     }
+
+    /// The tenant the request's device is scoped to, `Err` where it has
+    /// none to be resolved under: `Ok(None)`, a guest without a tenant, and
+    /// a lookup that answered another tenant than the session's, both
+    /// resolve no device.
+    async fn tenant_of(
+        &self,
+        cx: &ResolveContext<'_>,
+        user: Option<&UserId>,
+    ) -> Result<Option<TenantId>, LifecycleResolveError<S::Error>> {
+        let tenant = match &self.tenant {
+            TenantSource::Session => cx.session_tenant(),
+            TenantSource::Lookup(lookup) => {
+                let answered = lookup.answer(cx).await;
+                // A signed-in session's device lives in the tenant the
+                // session runs in. A lookup reads the request, which the
+                // client writes, so an answer naming another tenant is not
+                // taken: no device, rather than a device scoped to a tenant
+                // other than the session's. Explained once, loudly; every
+                // such request has no device. An
+                // impersonated session is no exception: the session records
+                // no tenant of the administrator's, so nothing could bound
+                // an answer naming another tenant than the one it runs in.
+                // It is not reported, though: under an impersonation across
+                // tenants a lookup of the request answers the
+                // administrator's tenant, which is expected, and the one
+                // report is kept for a session whose answer is a fault.
+                if let (Some(answered), Some(session)) = (answered, cx.session_tenant())
+                    && answered != session
+                {
+                    if !cx.impersonated
+                        && !self.tenant_mismatch_reported.swap(true, Ordering::Relaxed)
+                    {
+                        tracing::error!(
+                            "the device resolver's tenant source answered another tenant than the \
+                             session runs in: no device is resolved for such a request; make \
+                             the source answer the session's tenant for a signed-in session, or \
+                             use `TenantSource::Session`"
+                        );
+                    }
+                    return Ok(None);
+                }
+                answered
+            }
+        };
+        // No tenant → no scoped device. Silent for a guest. For a request
+        // that carries a user it is a fault of the deployment, and a
+        // failure: the session keeps the device it has, where an answer of
+        // "no device" would take it away. It is explained once, loudly, and
+        // every such request is a failed resolution in the layer's log.
+        if tenant.is_none() && user.is_some() {
+            if !self.tenant_missing_reported.swap(true, Ordering::Relaxed) {
+                tracing::error!(
+                    "the device resolver found a user and no tenant: no device is created \
+                     and no device cookie is issued, so nothing can recognise this user's \
+                     devices; make the tenant source answer for every authenticated request, \
+                     or use `TenantSource::Session`, which reads the tenant the session \
+                     authenticated into"
+                );
+            }
+            return Err(LifecycleResolveError::TenantMissing);
+        }
+        Ok(tenant)
+    }
 }
 
 impl<E, S, C> DeviceResolver for LifecycleDeviceResolver<E, S, C>
@@ -303,41 +386,24 @@ where
 {
     type Error = LifecycleResolveError<S::Error>;
 
-    async fn resolve(&self, parts: &Parts) -> Result<Option<BoundDevice>, Self::Error> {
-        let user = (self.user_fn)(parts);
-        // No tenant → no scoped device. Silent for a guest. For a request
-        // that carries a user it is a fault of the deployment, and a
-        // failure: the session keeps the device it has, where an answer of
-        // "no device" would take it away. It is explained once, loudly, and
-        // every such request is a failed resolution in the layer's log.
-        let Some(tenant) = (self.tenant_fn)(parts) else {
-            if user.is_none() {
-                return Ok(None);
-            }
-            if !self.tenant_missing_reported.swap(true, Ordering::Relaxed) {
-                tracing::error!(
-                    "the device resolver found a user and no tenant: no device is created \
-                     and no device cookie is issued, so nothing can recognise this user's \
-                     devices; make `tenant_fn` answer for every authenticated request, or \
-                     leave the default, which reads the tenant the session authenticated into"
-                );
-            }
-            return Err(LifecycleResolveError::TenantMissing);
+    async fn resolve(&self, cx: &ResolveContext<'_>) -> Result<Option<BoundDevice>, Self::Error> {
+        let user = (self.user_fn)(cx);
+        let Some(tenant) = self.tenant_of(cx, user.as_ref()).await? else {
+            return Ok(None);
         };
-        let client_ip = (self.client_ip_fn)(parts);
+        let client_ip = (self.client_ip_fn)(cx);
         // A request too thin to fingerprint (the default extractor needs a
         // `User-Agent`): a guest's has no device. The fingerprint only goes on
         // a new row, so one that carries a user is found by its token, its key
         // or its session's device as any other, and given no new device.
-        let fingerprint = self.extractor.extract(&tenant, parts, client_ip);
+        let fingerprint =
+            self.extractor
+                .extract(&tenant, cx.headers(), client_ip, cx.ipv6_grouping());
         if fingerprint.is_none() && user.is_none() {
             return Ok(None);
         }
-        let presented = self.cookie.presented(&parts.headers);
-        let session_device = parts
-            .extensions
-            .get::<crate::device::SessionDevice>()
-            .map(|d| d.0);
+        let presented = self.cookie.presented(cx.headers());
+        let session_device = cx.session_device();
         let now = self.clock.now();
         let new_id_fn = self.new_id_fn.clone();
         let rng = self.rng.clone();
@@ -347,7 +413,7 @@ where
             fingerprint,
             presented: &presented,
             session_device: session_device.as_ref(),
-            keys: crate::device_key::KeyEnforcement::of(parts),
+            keys: cx.keys(),
         };
         let resolved = self
             .lifecycle
@@ -375,7 +441,7 @@ where
             return Ok(None);
         };
         if let Some(token) = resolved.issued() {
-            self.hand_over_cookie(parts, &resolved.id(), token, &presented);
+            self.hand_over_cookie(cx, &resolved.id(), token, &presented);
         }
         // Proven for a device the request proved; recognised, and no more,
         // for the device its session kept without presenting a token.
@@ -394,20 +460,13 @@ where
     /// request presented for the profile's other devices.
     fn hand_over_cookie(
         &self,
-        parts: &Parts,
+        cx: &ResolveContext<'_>,
         id: &DeviceId,
         token: &DeviceToken,
         presented: &[crate::device::proof::PresentedDevice],
     ) {
-        let Some(slot) = parts.extensions.get::<DeviceCookieSlot>() else {
-            tracing::warn!(
-                "a device token was issued outside the session layer: nothing sends its \
-                 cookie, so the device cannot be recognised again"
-            );
-            return;
-        };
         match self.cookie.set_cookie(id, token, presented) {
-            Some(value) => slot.set(value),
+            Some(value) => cx.set_device_cookie(value),
             None => tracing::warn!("the device cookie could not be encoded and was not sent"),
         }
     }
@@ -415,44 +474,11 @@ where
 
 // ── Defaults ─────────────────────────────────────────────────────────
 
-fn default_tenant_fn() -> TenantFn {
-    // The extension an adopter sets is the first choice; the tenant the
-    // session authenticated into is the fallback, so an adopter whose tenant
-    // is a property of the signed-in user needs no extension at all.
-    Arc::new(|parts: &Parts| {
-        parts.extensions.get::<TenantId>().cloned().or_else(|| {
-            parts
-                .extensions
-                .get::<crate::device::SessionTenant>()
-                .map(|t| t.0)
-        })
-    })
-}
-
-fn default_client_ip_fn(warned: Arc<AtomicBool>) -> ClientIpFn {
-    // Whatever `client_ip::layer` resolved, and nothing if it is not
-    // installed. It is never read from `X-Forwarded-For` here, which is
-    // the header a caller writes.
-    //
-    // Without the layer the address silently drops out of the fingerprint,
-    // so every client with the same headers anywhere in the world has one
-    // fingerprint. The first request that finds no layer says so, once.
-    Arc::new(
-        move |parts: &Parts| match parts.extensions.get::<crate::client_ip::ClientIp>() {
-            Some(ip) => ip.get(),
-            None => {
-                if !warned.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        "no client_ip layer is installed: the client address is left out of \
-                         the device fingerprint, so clients with the same headers share one \
-                         fingerprint from anywhere; install client_ip::layer or set \
-                         with_client_ip_fn"
-                    );
-                }
-                None
-            }
-        },
-    )
+fn default_client_ip_fn() -> ClientIpFn {
+    // The address the edge resolved, which every served request carries.
+    // It is never read from `X-Forwarded-For` here, which is the header a
+    // caller writes.
+    Arc::new(|cx: &ResolveContext<'_>| cx.address())
 }
 
 fn default_user_fn() -> UserFn {
@@ -461,12 +487,7 @@ fn default_user_fn() -> UserFn {
     // user. `None` for a guest, who is recognised by a valid device token
     // and otherwise has no device; an authenticated user only ever gets a
     // device they own.
-    Arc::new(|parts: &Parts| {
-        parts
-            .extensions
-            .get::<crate::device::SessionUser>()
-            .map(|u| u.0)
-    })
+    Arc::new(|cx: &ResolveContext<'_>| cx.session_user())
 }
 
 fn mint_device_id(rng: &dyn SecureRng) -> DeviceId {

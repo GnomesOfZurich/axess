@@ -1,4 +1,4 @@
-//! Phase 5a: stored delegation.
+//! Stored delegation.
 //!
 //! User-authorized OBO with a refresh token persisted at rest.
 //! Authorization flow: user → IdP (via browser redirect) → axess

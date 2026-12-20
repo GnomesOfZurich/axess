@@ -10,7 +10,9 @@
 # of an unreachable index asks a closed port on this host.
 #
 # Publish times are written relative to the moment the cases run: OLD (thirty
-# days ago), TEN (ten days ago) and YOUNG (three days ago).
+# days ago), TEN (ten days ago) and YOUNG (three days ago). The cases of an
+# index that cannot be reached read cargo's index cache from a directory
+# they lay out the way cargo does.
 #
 # Usage: ./scripts/check-lock-age-tests.sh
 
@@ -46,6 +48,11 @@ lock() {
   done
 }
 
+# lite_lock LITE: the base lockfile with lite at LITE.
+lite_lock() {
+  lock serde 1.0.0 rand 0.8.0 lite "$1"
+}
+
 # index_file NAME: the path of a crate's file in the index directory.
 index_file() {
   local lower
@@ -70,6 +77,35 @@ publish() {
   fi
 }
 
+# publish_full NAME VERSION PUBTIME YANKED DEPS: one line of the index with
+# its yanked state (true or false) and its dependencies (a JSON array).
+publish_full() {
+  local file
+  file="$(index_file "$1")"
+  mkdir -p "$(dirname "$file")"
+  printf '{"name":"%s","vers":"%s","deps":%s,"cksum":"00","features":{},"yanked":%s,"pubtime":"%s"}\n' "$1" "$2" "$5" "$4" "$3" >> "$file"
+}
+
+# cache NAME [FORM]: cargo's index cache file of NAME under $CACHE, written
+# from the crate's file in the crafted index the way cargo writes it: a
+# cache version byte (3 unless FORM is given), the index format version as
+# four bytes, the header cargo keeps and a NUL, then each version and its
+# JSON line, each ended by a NUL.
+CACHE="$WORK/cache"
+cache() {
+  local src
+  src="$(index_file "$1")"
+  mkdir -p "$(dirname "$CACHE/${src#"$INDEX"/}")"
+  python3 -I -c '
+import json, sys
+lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
+out = bytes([int(sys.argv[3])]) + (2).to_bytes(4, "little") + b"etag: \"0\"\0"
+for line in lines:
+    out += json.loads(line)["vers"].encode() + b"\0" + line.encode() + b"\0"
+open(sys.argv[2], "wb").write(out)
+' "$src" "$CACHE/${src#"$INDEX"/}" "${2:-3}"
+}
+
 # The index every case reads unless it makes its own.
 INDEX="$WORK/index"
 publish serde 1.0.0 "$OLD"
@@ -86,6 +122,34 @@ publish a 1.0.0 "$OLD"
 publish ab 1.0.0 "$OLD"
 publish abc 1.0.0 "$OLD"
 publish Abcd 1.0.0 "$OLD"
+publish rsa 0.10.0-rc.19 "$OLD"
+publish rsa 0.10.0-rc.20 "$OLD"
+publish kbkdf 0.1.0-rc.1 "$OLD"
+publish kbkdf 0.1.0-rc.2 "$OLD"
+publish wasi 0.11.1+wasi-snapshot-preview1 "$OLD"
+# Series with yanked releases: lite 0.2.0 is not yanked, 0.2.1 to 0.2.3
+# are; step 1.1.0, between two yanked releases, is not, and 1.4.0 stands
+# above the young 1.3.0; every release of gone below its young one is
+# yanked.
+publish_full lite 0.1.0 "$OLD" false '[]'
+publish_full lite 0.2.0 "$OLD" false '[]'
+publish_full lite 0.2.1 "$OLD" true '[]'
+publish_full lite 0.2.2 "$OLD" true '[]'
+publish_full lite 0.2.3 "$TEN" true '[]'
+publish_full lite 0.2.4-rc.1 "$OLD" false '[]'
+publish_full lite 0.2.4 "$YOUNG" false '[]'
+publish_full lite 0.3.0 "$OLD" false '[]'
+publish_full step 1.0.0 "$OLD" true '[]'
+publish_full step 1.1.0 "$OLD" false '[]'
+publish_full step 1.2.0 "$OLD" true '[]'
+publish_full step 1.3.0 "$YOUNG" false '[]'
+publish_full step 1.4.0 "$OLD" false '[]'
+publish_full gone 1.0.0 "$OLD" true '[]'
+publish_full gone 1.0.1 "$OLD" true '[]'
+publish_full gone 1.1.0 "$YOUNG" false '[]'
+publish_full solo 1.0.0 "$YOUNG" false '[]'
+mkdir -p "$INDEX/ga/ps"
+printf '{"name":"gaps","vers":"1.0.0","deps":[],"pubtime":"%s"}\n{"name":"gaps","vers":"1.0.1","deps":[],"yanked":false,"pubtime":"%s"}\n' "$OLD" "$YOUNG" > "$INDEX/ga/ps/gaps"
 mkdir -p "$INDEX/br/ok"
 printf '{"name":"broken","vers":"1.0.0","pubtime":"%s"}\nnot json\n' "$OLD" > "$INDEX/br/ok/broken"
 mkdir -p "$INDEX/tw/ic"
@@ -198,9 +262,9 @@ verdict "an advisory id in the subject admits nothing" 1 "REFUSED Cargo.lock: se
 new_repo; change Cargo.lock "$(lock serde 1.0.2 rand 0.8.0)" $'bump serde\n\nThis fixes RUSTSEC-2026-0001 in serde.'
 verdict "an advisory id in prose admits nothing" 1 "REFUSED Cargo.lock: serde 1.0.2"
 new_repo; change Cargo.lock "$(lock serde 1.0.2 rand 0.8.0)" $'bump serde\n\nCooldown-Exempt: RUSTSEC-2026-0001'
-verdict "a trailer with no crate admits nothing and is named" 1 "a Cooldown-Exempt trailer that admits nothing (not \`<advisory id> <crate>\`): RUSTSEC-2026-0001"
+verdict "a trailer with no crate admits nothing and is named" 1 "a Cooldown-Exempt trailer that admits nothing (not \`<advisory id> <crate>\` or \`yanked <crate>\`): RUSTSEC-2026-0001"
 new_repo; change Cargo.lock "$(lock serde 1.0.2 rand 0.8.0)" $'bump serde\n\nCooldown-Exempt: RUSTSEC-2026-0001 fixed in serde'
-verdict "a trailer with words beside the id and the crate admits nothing" 1 "admits nothing (not \`<advisory id> <crate>\`): RUSTSEC-2026-0001 fixed in serde"
+verdict "a trailer with words beside the id and the crate admits nothing" 1 "admits nothing (not \`<advisory id> <crate>\` or \`yanked <crate>\`): RUSTSEC-2026-0001 fixed in serde"
 new_repo; change Cargo.lock "$(lock serde 1.0.2 rand 0.8.0)" $'bump serde\n\nCooldown-Exempt: RUSTSEC-26-1 serde'
 verdict "a trailer whose id is malformed admits nothing" 1 "REFUSED Cargo.lock: serde 1.0.2"
 new_repo; change Cargo.lock "$(lock serde 1.0.2 rand 0.8.0)" $'bump serde\n\nCooldown-Exempt: RUSTSEC-2026-0001 serde\n\nThe release notes follow.'
@@ -214,6 +278,64 @@ verdict "a trailer does not admit an entry an earlier commit added" 1 "REFUSED C
 new_repo; git -C "$REPO" checkout -q -b side; change Cargo.lock "$(lock serde 1.0.2 rand 0.8.0)" "$TRAILER_SERDE"
 git -C "$REPO" checkout -q -; change notes "x" "beside"; git -C "$REPO" merge -q --no-edit side
 verdict "a trailer on a merged branch's commit admits its entry" 0 "admitted Cargo.lock: serde 1.0.2"
+
+# The second exception: a trailer `Cooldown-Exempt: yanked <crate>`, which
+# admits a young entry only when the index shows yanked every release of
+# its semver-compatible series from the one the base lockfile held up to
+# it, or every release of the series below it when the base held none.
+TRAILER_LITE=$'bump lite\n\nCooldown-Exempt: yanked lite'
+# held FILE TEXT: a commit that writes TEXT to FILE, tagged v0.1.1, so the
+# base lockfile holds what TEXT holds.
+held() { change "$1" "$2" "the base holds it"; git -C "$REPO" tag v0.1.1; }
+new_repo; held Cargo.lock "$(lite_lock 0.2.2)"; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+verdict "a yanked trailer admits a young entry when every release from the base's up to it is yanked" 0 "admitted Cargo.lock: lite 0.2.4"
+new_repo; held Cargo.lock "$(lite_lock 0.2.2)"; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+verdict "a release below the base's is no alternative" 0 "every release of its series from lite 0.2.2, the one the base lockfile held, up to it is yanked: 0.2.2, 0.2.3"
+new_repo; held fuzz/Cargo.lock "$(lite_lock 0.2.2)"; change fuzz/Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+verdict "a yanked trailer admits a young entry of the fuzz lock" 0 "admitted fuzz/Cargo.lock: lite 0.2.4"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 gone 1.1.0)" $'add gone\n\nCooldown-Exempt: yanked gone'
+verdict "with no base entry a series yanked whole admits" 0 "admitted Cargo.lock: gone 1.1.0"
+new_repo; held Cargo.lock "$(lite_lock 0.2.0)"; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+verdict "a yanked trailer is refused when the base's own release is not yanked" 1 "REFUSED Cargo.lock: lite 0.2.4, published $YOUNG, is younger than 7 days; the index lists lite 0.2.0 unyanked"
+new_repo; held Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 step 1.0.0)"; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 step 1.3.0)" $'bump step\n\nCooldown-Exempt: yanked step'
+verdict "a yanked trailer is refused when a release between the base's and it is not yanked" 1 "the index lists step 1.1.0 unyanked"
+new_repo; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+verdict "with no base entry the whole series below it counts" 1 "the index lists lite 0.2.0 unyanked"
+new_repo; held Cargo.lock "$(lite_lock 0.1.0)"; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+verdict "a base entry of another series is no base entry" 1 "the index lists lite 0.2.0 unyanked"
+new_repo; held Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 step 1.4.0)"; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 step 1.3.0)" $'move step\n\nCooldown-Exempt: yanked step'
+verdict "a yanked trailer does not admit a move below the base's release" 1 "the base lockfile held step 1.4.0, which is not below 1.3.0"
+new_repo; change Cargo.lock "$(lite_lock 0.2.4)" $'bump lite\n\nCooldown-Exempt: yanked serde'
+verdict "a yanked trailer naming another crate admits nothing" 1 "REFUSED Cargo.lock: lite 0.2.4, published $YOUNG, is younger than 7 days, and no commit that adds it ends with a trailer \`Cooldown-Exempt: <advisory id> lite\` or \`Cooldown-Exempt: yanked lite\`"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 solo 1.0.0)" $'add solo\n\nCooldown-Exempt: yanked solo'
+verdict "a yanked trailer is refused when its series has no earlier release" 1 "the index lists no release of solo below 1.0.0 in its series, so no yank holds it"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 gaps 1.0.1)" $'bump gaps\n\nCooldown-Exempt: yanked gaps'
+verdict "an earlier release with no yanked state is refused" 1 "the index gives no yanked state for gaps 1.0.0"
+new_repo; change Cargo.lock "$(lite_lock 0.2.4)" $'bump lite\n\nCooldown-Exempt: yanked'
+verdict "a yanked trailer with no crate admits nothing and is named" 1 "admits nothing (not \`<advisory id> <crate>\` or \`yanked <crate>\`): yanked"
+new_repo; held Cargo.lock "$(lite_lock 0.2.2)"; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+out="$("$CHECK" --root "$REPO" --cargo-config "$CONFIG" --index "https://127.0.0.1:9/" 2>"$WORK/stderr")"; status=$?; rm -rf "$REPO" "$CONFIG"
+judge "a yanked trailer is refused when the index cannot be read" 1 "and no cargo index cache is named for https://127.0.0.1:9/" "$status" "$out" "admitted"
+
+# Offline: cargo's index cache is read in the index's place.
+cache lite
+new_repo; held Cargo.lock "$(lite_lock 0.2.2)"; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+out="$("$CHECK" --root "$REPO" --cargo-config "$CONFIG" --index "https://127.0.0.1:9/" --index-cache "$CACHE" 2>"$WORK/stderr")"; status=$?; rm -rf "$REPO" "$CONFIG"
+judge "an index that cannot be reached is read from cargo's index cache" 0 "admitted Cargo.lock: lite 0.2.4" "$status" "$out"
+new_repo; held Cargo.lock "$(lite_lock 0.2.2)"; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+out="$("$CHECK" --root "$REPO" --cargo-config "$CONFIG" --index "https://127.0.0.1:9/" --index-cache "$CACHE" 2>"$WORK/stderr")"; status=$?; rm -rf "$REPO" "$CONFIG"
+judge "a verdict read from cargo's index cache says so" 0 "note: lite is read from cargo's index cache" "$status" "$out"
+new_repo; held Cargo.lock "$(lite_lock 0.2.2)"; change Cargo.lock "$(lite_lock 0.2.4)
+[[package]]
+name = \"solo\"
+version = \"1.0.0\"
+source = \"$REGISTRY\"" "$TRAILER_LITE"
+out="$("$CHECK" --root "$REPO" --cargo-config "$CONFIG" --index "https://127.0.0.1:9/" --index-cache "$CACHE" 2>"$WORK/stderr")"; status=$?; rm -rf "$REPO" "$CONFIG"
+judge "a crate neither the index nor the cache holds is refused" 1 "and cargo's index cache holds no file for solo" "$status" "$out"
+cache lite 9
+new_repo; held Cargo.lock "$(lite_lock 0.2.2)"; change Cargo.lock "$(lite_lock 0.2.4)" "$TRAILER_LITE"
+out="$("$CHECK" --root "$REPO" --cargo-config "$CONFIG" --index "https://127.0.0.1:9/" --index-cache "$CACHE" 2>"$WORK/stderr")"; status=$?; rm -rf "$REPO" "$CONFIG"
+judge "a cache file in a form this check does not read is refused" 1 "is in a form this check does not read (cache version 9)" "$status" "$out" "admitted"
 
 # What cannot be read is refused.
 new_repo; change Cargo.lock "$(lock serde 1.0.4 rand 0.8.0)" "bump serde"
@@ -246,6 +368,29 @@ name = 1" "broken"
 verdict "a lockfile that is not TOML is refused" 1 "Cargo.lock is not a lockfile this check reads"
 new_repo; change notes "x" "after the tag"; rm "$REPO/fuzz/Cargo.lock"
 verdict "a tracked lockfile missing from the tree is refused" 1 "fuzz/Cargo.lock cannot be read"
+
+# Pre-releases: each lockfile is read whole, and a pre-release passes only as
+# the crate and version PRE_RELEASES names.
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 kbkdf 0.1.0-rc.1)" "fido2"
+verdict "a named pre-release passes, with the reason it is held" 0 "pre-release Cargo.lock: kbkdf 0.1.0-rc.1, held because crypto-glue 0.2.3 requires"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 kbkdf 0.1.0-rc.2)" "a later candidate"
+verdict "a later candidate of a named crate is refused" 1 "REFUSED Cargo.lock: kbkdf 0.1.0-rc.2 is a pre-release, and PRE_RELEASES in scripts/lib/lock_age.py does not name it"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 kbkdf 0.1.0-rc.1 kbkdf 0.1.0-rc.2)" "a second candidate"
+verdict "a second candidate beside the named one is refused" 1 "REFUSED Cargo.lock: kbkdf 0.1.0-rc.2 is a pre-release"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 rsa 0.10.0-rc.19 kbkdf 0.1.0-rc.1)" "an rsa candidate"
+verdict "a pre-release of a crate PRE_RELEASES does not name is refused" 1 "REFUSED Cargo.lock: rsa 0.10.0-rc.19 is a pre-release"
+new_repo; change fuzz/Cargo.lock "$(lock serde 1.0.0 rsa 0.10.0-rc.20)" "a candidate in the fuzz lock"
+verdict "a pre-release of the fuzz lock is refused" 1 "REFUSED fuzz/Cargo.lock: rsa 0.10.0-rc.20 is a pre-release"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 kbkdf 0.1.0-rc.2)" "a candidate"; git -C "$REPO" tag v0.1.1; change notes "x" "after the tag"
+verdict "a pre-release the base already held is refused" 1 "REFUSED Cargo.lock: kbkdf 0.1.0-rc.2 is a pre-release"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 rsa 0.10.0-rc.20)" "a later candidate"
+verdict "a refused pre-release says how to resolve it" 1 "ERROR: the lockfiles hold a pre-release this check does not name"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 wasi 0.11.1+wasi-snapshot-preview1)" "build metadata"
+verdict "build metadata is no pre-release" 0 "ok Cargo.lock: wasi 0.11.1+wasi-snapshot-preview1"
+new_repo; change Cargo.lock "$(lock serde 1.0.1 rand 0.8.0)" "no fido2"
+verdict "a named pre-release no lockfile holds is reported" 0 "note: PRE_RELEASES names kbkdf 0.1.0-rc.1, which no lockfile holds; take it out"
+new_repo; change Cargo.lock "$(lock serde 1.0.0 rand 0.8.0 serde 1.0)" "a short version"
+verdict "a version that is not semver is refused" 1 "REFUSED Cargo.lock: serde 1.0 is not a semver version"
 
 # The cargo configuration.
 new_repo -; change Cargo.lock "$(lock serde 1.0.1 rand 0.8.0)" "bump serde"

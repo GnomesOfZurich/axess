@@ -2,8 +2,8 @@
 //! tenant's rules, then the breached-password check the service was built
 //! with, under its policy for an outage.
 //!
-//! The password reset runs this; an application that sets a password itself
-//! (signup, a change form, an enrolment) calls
+//! The password reset and `begin_signup` run this; an application that sets
+//! a password itself (a change form, an enrolment) calls
 //! [`AuthnService::check_chosen_password`] or
 //! [`AuthnService::hash_chosen_password`] so the one configured check and
 //! policy hold on every path, and the application carries no copy of either.
@@ -83,8 +83,9 @@ where
     /// ([`NewPasswordError::BreachCheckUnavailable`]). History reuse needs
     /// the stored hashes and is the reset's own concern. Each refusal's
     /// `Display` is a sentence fit to show the person; nothing in it says
-    /// what the check saw. Call it from a signup or change form before the
-    /// account is touched, so a refused password creates nothing.
+    /// what the check saw. Call it from a change form before the account is
+    /// touched, so a refused password changes nothing; `begin_signup`
+    /// applies it to the password it is given.
     pub async fn check_chosen_password(
         &self,
         password: &str,
@@ -134,16 +135,20 @@ where
         rules: &PasswordRules,
     ) -> Result<String, ChosenPasswordError> {
         self.check_chosen_password(password, rules).await?;
+        Ok(self.hash_admitted_password(password).await?)
+    }
+
+    /// Hash a password already admitted, at the service's current cost, on
+    /// its KDF executor with a salt from its RNG: one Argon2id run, one job.
+    pub(crate) async fn hash_admitted_password(&self, password: &str) -> Result<String, KdfError> {
         let salt = axess_factors::generate_password_salt(&self.inner.rng);
         let candidate = zeroize::Zeroizing::new(password.to_owned());
         let cost = self.inner.hardening.argon2_cost;
-        let hash = self
-            .inner
+        self.inner
             .kdf
             .run(move || {
                 axess_factors::hash_password_with_salt_and_cost(candidate.as_str(), &salt, cost)
             })
-            .await?;
-        Ok(hash)
+            .await
     }
 }

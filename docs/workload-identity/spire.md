@@ -96,8 +96,9 @@ The builder's settings, with their defaults:
 | `with_jwt_refresh_percent` | 50 | how far into a JWT SVID's lifetime the next is asked for |
 | `with_recheck_percent` | 75 | when a source asks beside its open stream: a share of an X.509 SVID's lifetime, and of the maximum bundle age |
 | `with_max_bundle_age` | 1 h | how long a bundle set is served after the agent last confirmed it |
-| `with_withdrawal_grace` | zero | how long what the agent refuses with `PERMISSION_DENIED` is still served, never past its expiry |
-| `with_max_message_bytes` | 4 MiB | the largest message read |
+| `with_withdrawal_grace` | zero | how long what the agent refuses with `PERMISSION_DENIED` is still served, at most one hour and never past its expiry |
+| `with_max_message_bytes` | 4 MiB | the largest message read, at least 4 KiB |
+| `with_crypto_provider` | `axess::tls::default_provider()` | with `outbound-mtls`, the rustls provider that loads each X.509 SVID's private key to show it is the certificate's |
 
 An agent returns one SVID for each registration entry that matches
 the workload. `SvidSelector` says which of those identities the
@@ -109,8 +110,10 @@ the client checks the answer itself: a client built for one identity
 never presents another's token, and an answer without the selected
 identity is refused with nothing taken in its place. A selector that
 names a SPIFFE ID in a trust domain other than the client's is
-refused before the agent is asked. A workload that acts under two
-identities builds two clients.
+refused before the agent is asked, and so is an empty hint
+(`SpireError::Request`): an SVID whose entry has no hint has an empty
+one, so an empty hint would select whichever such SVID came first. A
+workload that acts under two identities builds two clients.
 
 ## One call
 
@@ -138,7 +141,7 @@ agent. Called outside a runtime it answers `SpireError::NoRuntime`.
 
 ```rust,ignore
 let x509 = client.watch_x509()?;
-x509.ready().await;                 // the first SVID has arrived
+x509.ready_within(Duration::from_secs(30)).await?; // the first SVID, or why none came
 
 let svid = x509.svid()?;            // the current one, at once
 ```
@@ -151,10 +154,9 @@ synchronous and safe on a request path.
 
 **The SVID is replaced before it expires.** An agent pushes a rotated
 X.509 SVID on the open stream, and the source takes it as it arrives.
-The agent's setting, not the client's, decides when the agent rotates. A
-SPIRE agent's default is about half the SVID's lifetime; the tests here
-do not measure that figure against a real agent. The source
-does not rely on the push alone. Past the recheck point of the SVID
+The agent's setting decides when the agent rotates; a SPIRE agent's
+default is about half the SVID's lifetime. The source does not rely on
+the push alone. Past the recheck point of the SVID
 it holds (three quarters of its lifetime, unless
 `with_recheck_percent` says otherwise) it asks the agent on a second
 request, beside the open stream. The point lies clearly after the
@@ -194,9 +196,9 @@ the Workload Endpoint standard has a client report it and not retry
 (section 6): the watcher asks no more, reports `Stopped`, and what it
 holds is served until it runs out.
 
-This is the default: it takes the fail-closed reading of the standard,
-which says a client SHOULD cease using what the agent has redacted. It has a cost: the agent's `PERMISSION_DENIED` does not
-say why. A registration entry that tooling deletes and creates again
+This default is the fail-closed reading of the standard, which says a
+client SHOULD cease using what the agent has redacted. Its cost: the
+agent's `PERMISSION_DENIED` does not say why. A registration entry that tooling deletes and creates again
 a moment later reads the same as one an operator removed, and a
 healthy workload is without its identity until the agent issues it
 again. A deployment that would rather ride that out has one option,
@@ -243,7 +245,13 @@ timeout: the confirmation is asked for at the first check at or after
 the recheck point, and has to arrive in what remains of the age (a
 quarter of it by default).
 
-`ready()` waits for the first value. `generation()` counts the
+`ready_within(wait)` waits for the first value for at most `wait`. A
+source still empty then answers what a read would: `SpireError::NotYetFetched`
+while the agent has not answered, or the agent's status once the watcher
+asks no more. The watcher goes on asking, so a later wait may succeed;
+a start uses this, and stops with the error rather than hang on a node
+whose agent never comes up. `ready()` waits with no bound, for a caller
+that bounds the wait itself. `generation()` counts the
 changes, and `updated(after)` waits for the next one, which is how a
 component that has to rebuild something on rotation learns of it. The
 task stops when the last clone of the source is dropped.
@@ -275,7 +283,7 @@ a `WorkloadCredentialKind` (`x509_svid`, `jwt_svid`, `x509_bundles`,
 | `RotationMetrics` method | Fires when | Alert on |
 |---|---|---|
 | `workload_credential_rotated(kind)` | the source took a new SVID or bundle set | a rate of zero over an SVID's lifetime |
-| `workload_credential_refresh_failed(kind)` | a refresh failed and will be retried | a rate that does not fall back to zero |
+| `workload_credential_refresh_failed(kind)` | a refresh failed and will be retried, or the agent sent an X.509 SVID that is not valid yet and the source holds it until it is | a rate that does not fall back to zero |
 | `workload_credential_expired(kind)` | the source stopped serving what it held with no replacement: an SVID expired, a bundle set went stale, or the agent withdrew it | any count: the workload has no identity, or cannot verify its peers |
 | `workload_credential_withdrawal_deferred(kind)` | the agent answered `PERMISSION_DENIED` for what the source holds, and the source serves it on under the withdrawal grace | any count: what is served is something the agent no longer issues |
 | `workload_bundle_skipped(kind)` | a bundle of another trust domain did not read and was left out | any count: that trust domain's peers cannot be verified |
@@ -305,16 +313,26 @@ configuration that presents the source's SVID and verifies servers
 against the source's bundles.
 
 ```rust,ignore
-use axess::workload::spire::installed_provider;
-
 let config = x509.rustls_client_config(
-    installed_provider()?,
+    axess::tls::default_provider(),
     [TrustDomain::new("prod.example.com")?],   // the servers admitted
 )?;
 let http = reqwest::Client::builder()
-    .use_preconfigured_tls(config)
+    .tls_backend_preconfigured(config)
     .build()?;
 ```
+
+Each configuration, and each verifier and resolver below, takes the
+rustls `CryptoProvider` it is built with as an argument, and none reads
+the provider the process installed. `axess::tls::default_provider()`
+is aws-lc-rs, the provider axess is built and tested with; a process
+that runs on another passes that one. The client's check that an
+SVID's private key is its certificate's, made before the SVID is
+served, loads the key with the provider given to
+`SpireClientBuilder::with_crypto_provider`, and with
+`axess::tls::default_provider()` when none is. A resolver whose
+provider cannot load a key it was handed presents no certificate and
+logs an error.
 
 The configuration is built once and follows the agent: it reads the
 source at every handshake, so the next connection presents a rotated SVID and verifies against
@@ -333,21 +351,52 @@ built by hand around `SvidCertResolver` and the two verifiers has to
 turn resumption off as well; the module's own documentation lists the
 settings.
 
-An authority in a bundle is a trust anchor until its own `notAfter`.
-rustls does not read the validity of a root it is handed, so the
-bundle does: `X509Bundle::valid_at` gives the authorities that have
-not expired, the verifiers build their roots from those at every
-handshake, and a bundle with none left is refused with
-`SpireError::AuthoritiesExpired`. A peer whose chain ends in an
-expired authority is refused although the bundle still lists it.
+The client and server configurations speak TLS 1.3 only: a peer that
+speaks only TLS 1.2 is refused in the handshake, and a provider that
+cannot build a TLS 1.3 configuration is refused with
+`SpireError::UnusableProvider`. A configuration built by hand around
+`SvidCertResolver` and the two verifiers takes whichever versions it is
+given. The strict provider, `axess::tls::cnsa_transition_provider()`,
+verifies only ECDSA P-384 with SHA-384 and ML-DSA-87 signatures, so it
+refuses SPIRE's default P-256 SVIDs. A deployment on it issues P-384:
+`ca_key_type = "ec-p384"` on the SPIRE server and
+`workload_x509_svid_key_type = "ec-p384"` on the agent. The server's
+JWT SVIDs are then ES384 as well, unless its `jwt_key_type` names
+another key type.
+
+An authority in a bundle is a trust anchor from its own `notBefore`
+to its own `notAfter`. rustls does not read the validity of a root it
+is handed, so the bundle does: `X509Bundle::valid_at` gives the
+authorities valid at that moment, the verifiers build their roots
+from those at every handshake, and a bundle with none left is refused
+with `SpireError::AuthoritiesExpired`. A peer whose chain ends in an
+expired authority, or in one listed ahead of its `notBefore`, is
+refused although the bundle lists it.
 
 A SPIFFE peer is identified by the SPIFFE ID in its certificate, not
 by a DNS name. `SpiffeServerCertVerifier` verifies the server's chain
 against the bundle of the trust domain its SPIFFE ID names, and that
 the trust domain is one the caller admits; it does not compare the
 certificate with the name that was dialled.
-`SpiffeServerCertVerifier::with_peer_id` narrows that to one SPIFFE
-ID, for a client that calls one known service.
+`SpiffeServerCertVerifier::with_peer_ids` narrows that to the SPIFFE
+IDs it names, for a client that calls known services, and
+`X509Source::rustls_client_config_with` builds the configuration on
+such a verifier:
+
+```rust,ignore
+use std::sync::Arc;
+
+use axess::workload::spire::SpiffeServerCertVerifier;
+
+let provider = axess::tls::default_provider();
+let verifier = SpiffeServerCertVerifier::new(
+    Arc::new(x509.clone()),
+    provider.clone(),
+    [TrustDomain::new("prod.example.com")?],
+)
+.with_peer_ids([WorkloadId::parse("spiffe://prod.example.com/payments/acme")?]);
+let config = x509.rustls_client_config_with(provider, verifier)?;
+```
 
 `OutboundMtlsClient` takes the SVID as well, for a downstream that is
 verified the way a web server is, by its DNS name:
@@ -368,7 +417,7 @@ paths take a token.
 
 ```rust,ignore
 let partner = client.watch_jwt_svid(["https://api.partner.example"])?;
-partner.ready().await;
+partner.ready_within(Duration::from_secs(30)).await?;
 
 // As a bearer token:
 let response = http
@@ -401,7 +450,7 @@ built once follows the agent's key rotation.
 use axess::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
 
 let bundles = client.watch_jwt_bundles()?;
-bundles.ready().await;
+bundles.ready_within(Duration::from_secs(30)).await?;
 
 let verifier = Arc::new(
     JwtVerifier::new(bundles.key_set(&trust_domain))
@@ -433,11 +482,11 @@ keys come from. Points to know:
   for such a token), and one with a `kid` against that key alone.
   Every other JWT path of axess still requires a `kid`.
   `AgentJwtSvidResolver`, below, leaves the matter to the agent.
-- A token signed with an algorithm the standard does not list
-  (section 2.1 lists RS256, RS384, RS512, ES256, ES384, ES512, PS256,
-  PS384 and PS512) is refused by `JwtSvidResolver`, whatever the
-  verifier's own allowlist admits. `ES512` is refused too: the JOSE
-  library has no such algorithm.
+- `JwtSvidResolver` accepts the algorithms that both the verifier's
+  `JwsPolicy` and the standard (section 2.1: RS256, RS384, RS512,
+  ES256, ES384, ES512, PS256, PS384, PS512, ML-DSA-44, ML-DSA-65 and
+  ML-DSA-87) name, under the policy's RSA floor. `ES512` and ML-DSA
+  are refused: the JOSE library has neither.
 - A key set holds no key until the source has a bundle for its trust
   domain, none again when the agent stops serving one, and none while
   the source's bundle set is stale. Tokens of a trust domain without
@@ -453,17 +502,12 @@ key marked `sig` or not marked is kept as it is, and a key marked for
 anything else (`x509-svid`, `wit-svid`, a use the client does not
 know) is left out, since it signs no JWT SVID.
 
-A key with no `use` is kept on purpose. The rule that every key
-carries a `use` is a rule of the SPIFFE bundle document (Trust
-Domain and Bundle standard, section 4.2.2). What the Workload API
-hands a workload is not that document: its JWT bundles are JWK Sets
-as RFC 7517 defines them, holding the JWT SVID signing keys of a
-trust domain and no key with another use (Workload API standard,
-section 6.2.2), and in a JWK Set `use` is optional. The crate reads
-no SPIFFE bundle document anywhere, from a file or from a bundle
-endpoint: every bundle it holds came from the Workload API. A reader
-of bundle documents, were one added, would hold each key to the
-strict rule.
+A key with no `use` is kept: the Workload API's JWT bundles are JWK Sets
+(RFC 7517) holding only a trust domain's JWT SVID signing keys
+(Workload API standard, section 6.2.2), and in a JWK Set `use` is
+optional. The SPIFFE bundle document's rule that every key carries a
+`use` (Trust Domain and Bundle standard, section 4.2.2) does not apply:
+the crate reads no bundle document, only the Workload API.
 
 ### Verifying X.509 SVIDs in the terminator
 
@@ -475,7 +519,7 @@ is that verifier for rustls, on the agent's bundles.
 
 ```rust,ignore
 let config = x509.rustls_server_config(
-    installed_provider()?,
+    axess::tls::default_provider(),
     [TrustDomain::new("prod.example.com")?],   // the clients admitted
 )?;
 ```
@@ -490,6 +534,31 @@ names one trust domain and was signed by another's authority fails
 the third step, whichever bundles are held. After the handshake the
 application hands the peer certificate to `MtlsResolver` as before.
 
+A service that answers known callers only narrows the verifier to
+their SPIFFE IDs with `SpiffeClientCertVerifier::with_peer_ids`, and
+builds the configuration on it with
+`X509Source::rustls_server_config_with`. A client certificate of an
+admitted trust domain whose SPIFFE ID is not listed is refused in the
+handshake, before any handler runs; an empty list admits no client.
+
+```rust,ignore
+use std::sync::Arc;
+
+use axess::workload::spire::SpiffeClientCertVerifier;
+
+let provider = axess::tls::default_provider();
+let verifier = SpiffeClientCertVerifier::new(
+    Arc::new(x509.clone()),
+    provider.clone(),
+    [TrustDomain::new("prod.example.com")?],
+)
+.with_peer_ids([
+    WorkloadId::parse("spiffe://prod.example.com/billing/acme")?,
+    WorkloadId::parse("spiffe://prod.example.com/reports/acme")?,
+]);
+let config = x509.rustls_server_config_with(provider, verifier)?;
+```
+
 A service that presents no X.509 SVID of its own builds the verifier
 on an `X509BundleSource` instead:
 `SpiffeClientCertVerifier::new(Arc::new(bundles), provider, admitted)`.
@@ -499,8 +568,11 @@ on an `X509BundleSource` instead:
 `SpireClient::validate_jwt_svid` asks the agent to validate a token:
 the agent checks the signature against the bundle of the token's
 trust domain, the audience and the expiry, and answers with the
-SPIFFE ID and the claims. `AgentJwtSvidResolver` turns that into a
-`Principal::Workload`.
+SPIFFE ID and the claims. The client checks the answer against the
+question: the claims must name the SPIFFE ID the agent states in
+`sub`, and hold the audience asked about in `aud`, or the answer is
+refused (`SpireError::Refused`). `AgentJwtSvidResolver` turns that into
+a `Principal::Workload`.
 
 ```rust,ignore
 use axess::workload::spire::AgentJwtSvidResolver;
@@ -541,7 +613,9 @@ admits by name:
 
 - `rustls_client_config`, `rustls_server_config` and the two
   verifiers take the list of admitted trust domains, and a peer of
-  any other is refused although its bundle is held.
+  any other is refused although its bundle is held. A verifier
+  narrowed with `with_peer_ids` admits only the workloads it names,
+  each of an admitted trust domain.
 - `JwtBundleSource::key_set` is asked for one trust domain, and a
   verifier built on it checks tokens against that trust domain's
   keys alone. Verifying a partner's tokens is one more verifier, on
@@ -566,6 +640,18 @@ could not be a valid answer:
 - an SVID that has expired by the client's clock, and one whose
   validity ends before it begins (a leaf whose `notAfter` is before
   its `notBefore`, a token whose `iat` is after its `exp`);
+- an X.509 SVID whose `notBefore` lies more than a minute ahead of the
+  client's clock. An agent backdates what it issues, so such a start
+  means the clocks disagree, and a peer would refuse the certificate.
+  A one-shot fetch refuses it. A source holds it, goes on serving the
+  SVID it holds, and takes the held SVID at the first check at which it
+  is valid, since the agent does not send it again before the next
+  rotation. The bundles that come with it are served at once, and each
+  answer that holds it confirms them and ends a withdrawal under grace.
+  The hold is reported once as a failed refresh, with a
+  `RefreshFailed` event and a `workload_credential_refresh_failed`
+  count. An SVID the selector did not choose that is not valid yet is
+  left out;
 - an X.509 SVID whose leaf does not carry exactly one URI name, whose
   URI name is not the SPIFFE ID the agent states, or whose leaf may
   sign certificates;
@@ -581,11 +667,13 @@ could not be a valid answer:
   path is a trust domain's, which only a signing certificate carries
   (X509-SVID standard, sections 3.1 and 5.2), and the verifiers refuse
   such a peer as well;
-- an answer to a validation that holds no claims, and a validation
-  asked for with no token;
-- a bundle of the workload's own trust domain that does not read, or
-  in which every authority has expired
-  (`SpireError::AuthoritiesExpired`);
+- an answer to a validation that holds no claims, or whose claims name
+  another subject than its SPIFFE ID or lack the audience asked about,
+  and a validation asked for with no token;
+- a bundle of the workload's own trust domain that does not read, in
+  which every authority has expired
+  (`SpireError::AuthoritiesExpired`), or in which no authority is
+  valid yet (`SpireError::AuthoritiesNotYetValid`);
 - a bundle answer with no bundle for the workload's own trust domain,
   an empty answer included: an agent always serves a workload its own
   trust domain's bundle, so such an answer never replaces the set a
@@ -611,11 +699,15 @@ to the configured limit and no further, and a response with more than
 The private key is checked in two ways. The public key a PKCS#8
 private key carries is compared with the certificate's, which needs
 no cryptography. With `outbound-mtls` in the build the key is also
-loaded by the TLS stack that will sign with it, which refuses bytes
+loaded by the rustls provider given to
+`SpireClientBuilder::with_crypto_provider`, or by
+`axess::tls::default_provider()` when none is, which refuses bytes
 that are not a usable key and derives the public key of a key that
-carries none. A build without `outbound-mtls` has nothing to derive
-it with, and refuses a key that carries no public key: it cannot be
-shown to be the certificate's.
+carries none. That need not be the provider that will sign with it: a
+resolver whose own provider cannot load the key presents no
+certificate and logs an error. A build without `outbound-mtls` has
+nothing to derive it with, and refuses a key that carries no public
+key: it cannot be shown to be the certificate's.
 
 A private key is held in memory that is wiped when the SVID is
 dropped, and so are the copies the client makes on the way to it: the
@@ -631,36 +723,23 @@ The client speaks gRPC over HTTP/2 directly, on the `h2` crate, and
 reads the Workload API's messages with a small protobuf reader of its
 own. `h2` is already in the workspace's lockfile, where `hyper` brings
 it in for the features that make HTTP requests, so `spire` adds no
-crate to the lockfile and none to vet; a build that had no `hyper`
-before compiles `h2` and its few dependencies once `spire` is on. The
-alternatives were the upstream SPIFFE crates or generated code on
-`tonic` and `prost`; both bring a gRPC stack new to the lockfile for
-five messages that are each a few strings and byte strings.
+crate to the lockfile; a build that had no `hyper` compiles `h2` and its
+few dependencies once `spire` is on. No `tonic` or `prost` is needed for
+five messages of a few strings and byte strings each.
 
 Each call opens its own connection to the socket: a call is either one
 long-lived stream or rare, and a connection that carries one stream
 has one thing that can fail.
 
-## What the tests cover
+### The protocol
 
-The test suite proves the client against `FakeSpireAgent`, an
-in-process agent that speaks the Workload API on a real socket, a
-Unix domain socket or a loopback TCP port. The fake writes the method
-paths and the metadata key itself and takes neither from the client,
-and two tests hold both sides to those names written out as literals:
-one compares the constants of each, one reads what the client puts on
-the wire. The fake's encoders and the client's decoders each write
-the field numbers below for themselves.
-
-The names, the field numbers and the rules in the list below are
-those of the SPIFFE standards, compared clause by clause with the
-code: the Workload API standard and its `workloadapi.proto`, the
-Workload Endpoint standard, and the SPIFFE-ID, X.509-SVID, JWT-SVID
-and Trust Domain and Bundle standards. The last item of the
-list, and the timing of the push in the item before it, are how an
-agent behaves and are not in the standards; *Against
-a real agent*, below, is where an agent is asked. What the client and
-the fake agree on is this:
+The names, field numbers and rules below are those of the SPIFFE
+standards (the Workload API standard and its `workloadapi.proto`, the
+Workload Endpoint standard, and the SPIFFE-ID, X.509-SVID, JWT-SVID and
+Trust Domain and Bundle standards), except the last item and the timing
+in the one before it, which are how a SPIRE agent behaves. The client
+and `FakeSpireAgent` (*Testing without SPIRE*) each write them out for
+themselves:
 
 - The service is `SpiffeWorkloadAPI`, declared without a protobuf
   package, so a method is called at `/SpiffeWorkloadAPI/<Method>`.
@@ -698,16 +777,15 @@ the fake agree on is this:
   take a tenth of that half unless the agent is configured with an
   availability target, as the source of SPIRE 1.16.0 has it.
 
-### Against a real agent
+## Against a real agent
 
-A second suite runs the client against a SPIRE server and agent: the
-ignored tests of `axess-core/tests/spire_live.rs`. CI's SPIRE
-Workload API job runs them on Linux with the SPIRE release it names
-by version and digest, and the release gate needs that job.
-`scripts/spire-live.sh` starts the server and the agent, registers
-two identities for the uid it runs as, runs the tests through
-`scripts/check-live-stores.sh spire`, and deletes a registration
-entry each time a test asks for it. The tests
+The ignored tests of `axess-core/tests/spire_live.rs` run the client
+against a SPIRE server and agent; CI's SPIRE Workload API job runs them
+on Linux with the SPIRE release it names by version and digest.
+`scripts/spire-live.sh` starts the server and the agent, registers two
+identities for the uid it runs as, runs the tests through
+`scripts/check-live-stores.sh spire`, and deletes a registration entry
+when a test asks for it. The tests
 
 - take an X.509 SVID with the bundle of its trust domain, compare
   that bundle with the one `fetch_x509_bundles` answers, and run a
@@ -726,14 +804,10 @@ entry each time a test asks for it. The tests
   `PERMISSION_DENIED`, the source answers `SpireError::Withdrawn`,
   and a request for a JWT SVID is refused with the same code.
 
-No test reads the machine's clock: each runs on the time the agent's
-host stamps on a token minted as the test starts, carried forward by
-a stopwatch. The suite does not measure when in an SVID's lifetime
-the agent rotates, it has no federated trust domain, and it sets no
-withdrawal grace. It runs where a SPIRE agent runs beside the tests:
-SPIRE publishes Linux binaries, and an agent attests a workload on
-its own host, so the release preflight on another system leaves it
-to CI. On a Linux host:
+The suite does not measure when in an SVID's lifetime the agent
+rotates, has no federated trust domain and sets no withdrawal grace. It
+needs a SPIRE agent beside the tests, so it runs on Linux. On a Linux
+host:
 
 ```sh
 ./scripts/spire-live.sh /path/to/spire/bin
@@ -757,6 +831,11 @@ Run the client against your own agent before relying on it. The
   the verifier is built on has none, so `JwtSvidResolver` refuses a
   JWT SVID signed with it. The agent's own validation is not
   affected. The roadmap has the entry, under *Awaiting upstream*.
+- **ML-DSA JWT SVIDs.** SPIRE's main branch adds `ml-dsa-*` key
+  types, which no SPIRE release has. A server whose `jwt_key_type`, or
+  failing that `ca_key_type`, is one signs JWT SVIDs that
+  `JwtSvidResolver` refuses, for the same reason;
+  `AgentJwtSvidResolver` is not affected. The roadmap has the entry.
 - **Revocation lists.** The agent may send certificate revocation
   lists with the bundles. They are handed on by
   `X509BundleSet::crls`; the verifiers of this module do not consult
@@ -789,7 +868,7 @@ async fn the_partner_token_is_rotated() {
 
     agent.set_jwt_svids(&[FakeJwtSvid { spiffe_id: id(), token: first(), hint: String::new() }]);
     let source = client.watch_jwt_svid(["https://api.partner.example"]).unwrap();
-    source.ready().await;
+    source.ready_within(Duration::from_secs(5)).await.unwrap();
 
     agent.set_jwt_svids(&[FakeJwtSvid { spiffe_id: id(), token: second(), hint: String::new() }]);
     clock.advance_secs(200);            // past the refresh point
@@ -809,13 +888,11 @@ call named; given SVIDs for several identities, the fixture answers a
 call that names one with that identity's alone.
 
 A test on a paused tokio runtime (`start_paused`) needs one more
-thing. Paused,
-tokio moves its time to the next timer whenever it has nothing to run,
-and a task waiting for the fake agent's socket counts as nothing to
-run: one exchange can move the time far enough to fire the client's
-call timeout. Keep a short timer running beside the test, a task that
-sleeps 10 ms in a loop, so that no single move is longer than that.
-The library's own tests do this.
+thing. Paused, tokio moves its time to the next timer whenever it has
+nothing to run, and a task waiting for the fake agent's socket counts
+as nothing to run: one exchange can move the time far enough to fire
+the client's call timeout. Keep a task that sleeps 10 ms in a loop
+running beside the test, so that no single move is longer than that.
 
 ## Troubleshooting
 

@@ -3,10 +3,9 @@
 After an inbound resolver authenticates a workload, the application
 may need to call AWS, GCP or Azure APIs on the workload's behalf. The
 cloud-native way is to exchange the workload's identity for short-lived
-cloud credentials at the provider's Security Token Service. All three
-major clouds support this under similar names (AWS STS
-`AssumeRoleWithWebIdentity`, GCP Workload Identity Federation, Azure
-Federated Identity Credentials), and axess provides an adapter for each.
+cloud credentials at the provider's Security Token Service: AWS STS
+`AssumeRoleWithWebIdentity`, GCP Workload Identity Federation or Azure
+Federated Identity Credentials. Axess has an adapter for each.
 
 The feature flags are `aws-sts`, `gcp-wif`, and `azure-fic`, plus
 an umbrella `cloud-sts` that enables all three. All are off by
@@ -14,12 +13,10 @@ default.
 
 ## The pattern
 
-The pattern is the same on every cloud. The application holds a
-validated workload identity (a JWT-SVID, a federated OIDC token, a
-GitHub Actions OIDC token) and needs to call a cloud API on the
-workload's behalf. Instead of giving the workload a long-lived cloud
-key, it exchanges that identity at the cloud's STS endpoint for a
-short-lived credential bound to one cloud role.
+The application holds a validated workload identity (a JWT-SVID, a
+federated OIDC token, a GitHub Actions OIDC token) and exchanges it at
+the cloud's STS endpoint for a short-lived credential bound to one cloud
+role, in place of a long-lived cloud key.
 
 ```text
    workload identity      STS exchange       short-lived cloud credential
@@ -29,18 +26,31 @@ short-lived credential bound to one cloud role.
                                               cloud API call
 ```
 
-The exchange happens at the application layer, server-side. The
-workload's identity token goes only to the STS endpoint, never to
-the cloud API; the short-lived cloud credential is what makes the
-actual cloud API call. The benefit is that no long-lived cloud key
-ever sits on the workload's filesystem, and a workload that can no
+The workload's identity token goes only to the STS endpoint, never to
+the cloud API; the short-lived credential makes the API call. No
+long-lived cloud key sits on the workload's filesystem, and a workload that can no
 longer get identity tokens from its issuer can no longer get cloud
 credentials once the tokens it holds expire, without any cloud-side
 action. A credential already issued stays valid until it expires.
 
 ## The three clouds
 
-The same exchange, spelled three ways.
+The same exchange, spelled three ways. Each client's HTTP client runs on
+the rustls crypto provider the process installed: call
+`axess::tls::install_default_provider()` at start and stop when it returns
+`OtherProviderInstalled` (see
+[Security posture](../production/security-posture.md#tls-crypto-provider)).
+With none installed, the constructor returns `ClientBuild` naming the
+missing provider.
+
+The constructor builds that client, so it also fixes whom the client
+believes: `new` takes the operating system's trust store, and is refused
+with `ClientBuild` where the store holds no certificate (a container
+with no CA bundle). `new_with_trust_anchors` takes the anchors instead
+(`TrustAnchors::bundled()` behind `bundled-roots`, or
+`TrustAnchors::from_pem` for a private authority, see
+[Security posture](../production/security-posture.md#trust-anchors)), and
+`with_client_settings` keeps them when it builds the client again.
 
 ### AWS STS
 
@@ -55,7 +65,8 @@ use axess_core::workload::outbound::cloud_sts::aws::{
 // Defaults to the global endpoint; `with_endpoint` pins a regional one
 // (or LocalStack), `with_client_settings` names a User-Agent, a private
 // root or an outbound-mTLS certificate; a proxy comes from HTTPS_PROXY.
-// Every call times out after 30 s; `with_timeout` adjusts that. The
+// Every call times out after 30 s; `with_timeout` adjusts that, and it
+// and a timeout in the client settings are held to two minutes. The
 // constructor fails when the default HTTP client cannot be built, rather
 // than fall back to one that follows redirects.
 let client = AwsStsClient::new()?;
@@ -219,15 +230,12 @@ configured permissions.
 The credentials from all three STS endpoints carry an explicit
 expiry, and the application's call path must respect it.
 
-The simple shape is one exchange per cloud call. The application
-exchanges, makes the call and discards the credential. The latency
-overhead is one STS round-trip per call (typically 50 to 200 ms
-depending on the cloud), which is acceptable for one-off
-operations.
+The simple shape is one exchange per cloud call: exchange, call,
+discard. It costs one STS round-trip per call (typically 50 to 200 ms),
+which suits one-off operations.
 
-The optimised shape caches the exchanged credential while it is valid. The application exchanges once, caches
-the credential, uses it for subsequent calls until it nears
-expiry, then re-exchanges. The cache key is the workload identity
+The cached shape exchanges once and uses the credential until it nears
+expiry, then exchanges again. The cache key is the workload identity
 plus the target role; the cache value is the credential plus its
 expiry.
 
@@ -245,14 +253,10 @@ the next call re-exchanges, before the credential does.
 
 ## Multi-cloud deployments
 
-A deployment that uses several clouds (for example, a workload that
-calls both AWS and GCP) configures one client per cloud. The
-two are independent; they share the workload identity as input
-but produce cloud-specific credentials as output.
-
-The application holds a workload principal and whichever of
-`AwsStsClient`, `GcpStsClient` and `AzureFicClient` it needs; calls to
-each cloud go through that cloud's client, with no cross-cloud coupling.
+A deployment that calls several clouds holds one client per cloud
+(`AwsStsClient`, `GcpStsClient`, `AzureFicClient`). They are
+independent: each takes the workload identity and returns its cloud's
+credential.
 
 ## Threat model
 

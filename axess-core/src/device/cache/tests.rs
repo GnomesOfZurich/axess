@@ -502,6 +502,26 @@ async fn the_cache_and_a_wrapper_around_it_keep_the_conditional_writes_single() 
     shared::two_claims_of_one_unowned_device_have_one_winner(WrappedCache(cached())).await;
 }
 
+/// The cache keeps the bound on `Unknown` devices under concurrent first
+/// sightings whose calls interleave beneath it.
+#[tokio::test]
+async fn the_cache_keeps_the_device_bound_when_calls_interleave() {
+    use crate::device::store::consistency as shared;
+    use crate::device::store::interleaving::Interleaved;
+    let cached = CachedDeviceStore::new(Interleaved(MemoryDeviceStore::new()))
+        .with_clock(fixed_clock() as _);
+    shared::concurrent_first_sightings_at_the_bound_settle_back_to_it(cached).await;
+}
+
+/// The cache answers a write to a missing device as the store beneath it
+/// does: a delete succeeds and a trust change is an error.
+#[tokio::test]
+async fn the_cache_answers_a_write_to_a_missing_device_as_the_store_does() {
+    use crate::device::store::consistency as shared;
+    let cached = CachedDeviceStore::new(MemoryDeviceStore::new()).with_clock(fixed_clock() as _);
+    shared::a_missing_device_deletes_quietly_and_refuses_a_trust_change(cached).await;
+}
+
 /// A store wrapped around the cache, implementing what the trait requires
 /// and nothing else, reads through on `load_fresh`: a revocation made on
 /// the backing store (as another instance makes it) is seen at once, not

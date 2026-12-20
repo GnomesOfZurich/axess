@@ -22,9 +22,8 @@ const NANOS_PER_SECOND: i128 = 1_000_000_000;
 ///
 /// # Text
 ///
-/// `Display` writes the span as a count of seconds in the ISO 8601 form
-/// earlier releases printed: `PT7200S`, `PT1.5S`, `-PT0.25S`, and `P0D` for
-/// the span of no time. The fraction has the fewest digits that hold it.
+/// `Display` writes the span as a count of seconds in ISO 8601 form:
+/// `PT7200S`, `PT1.5S`, `-PT0.25S`, and `P0D` for the span of no time. The fraction has the fewest digits that hold it.
 /// The text is for a message or a log line; no reader for it is provided.
 ///
 /// ```
@@ -215,14 +214,15 @@ impl SignedDuration {
     }
 
     /// The span divided into `divisor` equal parts, or `None` when the
-    /// divisor is zero.
+    /// divisor is zero or the quotient is outside the range.
     ///
-    /// The quotient is exact: the whole span is divided at once, in
-    /// nanoseconds, and rounded towards zero, so it is never a nanosecond
-    /// off, as a division of the seconds and the fraction apart can be. A
-    /// third of one second is 333,333,333 nanoseconds, and a third of minus
-    /// one second is the same span backwards. A negative divisor turns the
-    /// span round. No quotient is outside the range.
+    /// The whole span is divided in nanoseconds and rounded towards zero:
+    /// a third of one second is 333,333,333 nanoseconds. A negative divisor
+    /// reverses the span.
+    ///
+    /// The range is one second longer backwards than forwards, so a span
+    /// from [`SignedDuration::MIN`] to `SignedDuration::seconds(i64::MIN)`
+    /// divided by -1 is `None`. Every other quotient is inside the range.
     ///
     /// ```
     /// use axess_clock::SignedDuration;
@@ -230,12 +230,20 @@ impl SignedDuration {
     /// let lifetime = SignedDuration::hours(1);
     /// assert_eq!(lifetime.checked_div(100), Some(SignedDuration::seconds(36)));
     /// assert_eq!(lifetime.checked_div(0), None);
+    /// assert_eq!(SignedDuration::MIN.checked_div(-1), None);
+    /// assert_eq!(SignedDuration::seconds(i64::MIN).checked_div(-1), None);
+    /// assert_eq!(
+    ///     SignedDuration::seconds(i64::MIN + 1).checked_div(-1),
+    ///     Some(SignedDuration::seconds(i64::MAX))
+    /// );
     /// ```
     pub const fn checked_div(self, divisor: i32) -> Option<SignedDuration> {
         if divisor == 0 {
             return None;
         }
-        // A quotient is no larger than the span it is taken from.
+        // The size of a quotient is at most the size of the span it is taken
+        // from. That fits the range for every span but one of `i64::MIN`
+        // whole seconds divided by -1, whose size is past the longest span.
         SignedDuration::from_total_nanoseconds(self.total_nanoseconds() / divisor as i128)
     }
 }

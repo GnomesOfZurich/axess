@@ -46,6 +46,8 @@ fn record(issuer: &str, credential: TenantClientCredential) -> TenantOAuthProvid
         credential,
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -165,6 +167,7 @@ async fn stored(directory: &Directory) -> bool {
 /// refuses any other secret as `invalid_client`.
 #[tokio::test]
 async fn each_refusal_of_the_grant_proves_the_client_and_the_record_is_stored() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     for error in [
         "invalid_grant",
@@ -188,6 +191,7 @@ async fn each_refusal_of_the_grant_proves_the_client_and_the_record_is_stored() 
 /// client carries it escaped.
 #[tokio::test]
 async fn a_proven_records_name_reaches_the_log_escaped() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let server = idp_authenticating(oauth_error(400, "invalid_grant")).await;
     let directory = directory(&clock, TokenEndpointProbe::new());
@@ -218,6 +222,7 @@ async fn a_proven_records_name_reaches_the_log_escaped() {
 /// is stored.
 #[tokio::test]
 async fn invalid_client_refuses_the_record_and_stores_nothing() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let server = idp_answering(oauth_error(401, "invalid_client")).await;
     let directory = directory(&clock, TokenEndpointProbe::new());
@@ -244,6 +249,7 @@ async fn invalid_client_refuses_the_record_and_stores_nothing() {
 /// a host learns nothing of what answered there.
 #[tokio::test]
 async fn an_answer_that_proves_nothing_is_refused_as_unproven() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let cases = [
         (oauth_error(400, "invalid_request"), "`invalid_request`"),
@@ -297,6 +303,7 @@ async fn an_answer_that_proves_nothing_is_refused_as_unproven() {
 /// secret, a junk one and a key alike.
 #[tokio::test]
 async fn a_provider_that_refuses_the_grant_whatever_the_credential_proves_nothing() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let (der, _, _) = oauth_generate_rsa_keypair();
     let credentials = [
@@ -340,6 +347,7 @@ async fn a_provider_that_refuses_the_grant_whatever_the_credential_proves_nothin
 /// client's answer proves it.
 #[tokio::test]
 async fn the_control_request_presents_a_secret_that_is_not_the_clients() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let server = idp_answering(oauth_error(401, "invalid_client")).await;
     Mock::given(method("POST"))
@@ -375,6 +383,7 @@ async fn the_control_request_presents_a_secret_that_is_not_the_clients() {
 /// endpoint) is not read as one, and the record is refused as unproven.
 #[tokio::test]
 async fn a_grant_error_under_a_status_other_than_400_is_unproven() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     for status in [401, 403, 404, 503] {
         let server = idp_answering(oauth_error(status, "invalid_grant")).await;
@@ -391,6 +400,7 @@ async fn a_grant_error_under_a_status_other_than_400_is_unproven() {
 /// under any other status proves nothing.
 #[tokio::test]
 async fn invalid_client_is_read_under_400_and_401_only() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     for (status, named) in [
         (400, "did not authenticate the client"),
@@ -411,6 +421,7 @@ async fn invalid_client_is_read_under_400_and_401_only() {
 /// A token endpoint that does not answer proves nothing either.
 #[tokio::test]
 async fn a_token_endpoint_that_does_not_answer_is_unproven() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let server = MockServer::start().await;
     let closed = {
@@ -443,6 +454,7 @@ async fn a_token_endpoint_that_does_not_answer_is_unproven() {
 /// a code the endpoint never issued.
 #[tokio::test]
 async fn the_probe_presents_the_secret_as_configured() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let server = idp_answering(oauth_error(401, "invalid_client")).await;
     Mock::given(method("POST"))
@@ -478,6 +490,7 @@ async fn the_probe_presents_the_secret_as_configured() {
 /// refused.
 #[tokio::test]
 async fn a_private_key_jwt_client_proves_itself_with_an_assertion() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let (der, jwk, _) = oauth_generate_rsa_keypair();
     let server = idp_answering(oauth_error(401, "invalid_client")).await;
@@ -506,6 +519,7 @@ async fn a_private_key_jwt_client_proves_itself_with_an_assertion() {
 /// name and makes no request.
 #[tokio::test]
 async fn the_probe_refuses_a_public_client_without_a_request() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let server = idp_answering(oauth_error(400, "invalid_grant")).await;
     let directory = directory(&clock, TokenEndpointProbe::new());

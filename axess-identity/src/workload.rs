@@ -26,14 +26,11 @@ const SCHEME: &str = "spiffe://";
 ///   `[A-Za-z0-9._-]+` (section 2.2)
 /// - full URI length ≤ 2048 characters
 ///
-/// Constructors:
-/// - [`WorkloadId::build`] builds from the three platform components
-///   used by `CliResolver` (trust domain, service name, tenant slug).
-/// - [`WorkloadId::parse`] validates an arbitrary string. Used when
-///   loading from external sources (JWT-SVID `sub` claim, mTLS SAN, etc.).
-///
-/// Taken apart again by [`WorkloadId::trust_domain`], which every SPIFFE ID
-/// has, and [`WorkloadId::components`], for an ID of the platform's shape.
+/// [`WorkloadId::build`] builds `spiffe://<trust_domain>/<service>/<tenant_slug>`
+/// from its three parts, as `CliResolver` does. [`WorkloadId::parse`]
+/// validates any string, such as a JWT-SVID `sub` or an mTLS URI SAN.
+/// [`WorkloadId::trust_domain`] reads the trust domain of any ID, and
+/// [`WorkloadId::components`] the three parts of an ID of that shape.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,7 +40,7 @@ impl WorkloadId {
     /// Maximum URI length per the SPIFFE-ID spec.
     pub const MAX_LEN: usize = 2048;
 
-    /// Build a SPIFFE-ID URI from the platform identity components.
+    /// Build a SPIFFE ID from a trust domain, a service and a tenant slug.
     ///
     /// Format: `spiffe://<trust_domain>/<service>/<tenant_slug>`.
     /// Validates `service` and `tenant_slug` as SPIFFE path segments;
@@ -152,15 +149,13 @@ impl WorkloadId {
         TrustDomain(self.authority_and_path().0.to_owned())
     }
 
-    /// The ID taken apart into the three platform components
-    /// [`build`](Self::build) puts together: the trust domain, the service
-    /// name and the tenant slug.
+    /// The trust domain, service and tenant slug that
+    /// [`build`](Self::build) puts together.
     ///
-    /// The platform's shape is `spiffe://<trust_domain>/<service>/<tenant_slug>`.
-    /// An ID of any other shape (no path, one segment, more than two) is a
-    /// valid SPIFFE ID and not one of the platform's, and is refused with
-    /// [`IdentityError::InvalidSpiffeId`]. Every resolver that reads a
-    /// service and a tenant out of a SPIFFE ID reads them here.
+    /// # Errors
+    ///
+    /// [`IdentityError::InvalidSpiffeId`] for an ID whose path is not
+    /// exactly `<service>/<tenant_slug>`.
     ///
     /// ```
     /// use axess_identity::{TrustDomain, WorkloadId};
@@ -198,7 +193,7 @@ impl WorkloadId {
     }
 }
 
-/// A SPIFFE ID of the platform's shape, taken apart: what
+/// A SPIFFE ID of the `<service>/<tenant_slug>` shape, taken apart: what
 /// [`WorkloadId::components`] returns, and what [`WorkloadId::build`] takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkloadIdComponents<'a> {

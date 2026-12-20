@@ -105,7 +105,7 @@ case_() {
   out="$("$CHECK" "$@" 2>"$WORK/stderr")"
   status=$?
   judge "$name" "$want" "$fragment" "$status" "$out"
-  rm -f "$FAKE_GH"/*
+  rm -f "${FAKE_GH:?}"/*
 }
 # asked NAME LINE: the stand-in was asked for that line.
 asked() {
@@ -133,7 +133,7 @@ green "$R"
 "$CHECK" --tag v1.1.0 >/dev/null 2>&1
 asked "the runs of Hardening are asked for on the release commit" "api repos/{owner}/{repo}/actions/workflows/hardening.yml/runs?head_sha=$R&per_page=100"
 asked "the runs of Mutants are asked for on the release commit" "api repos/{owner}/{repo}/actions/workflows/mutants.yml/runs?head_sha=$R&per_page=100"
-rm -f "$FAKE_GH"/*
+rm -f "${FAKE_GH:?}"/*
 green "$X"
 case_ "green runs on the parent of the release commit do not count" 1 "Hardening: no run on $R that counts" --tag v1.1.0
 green "$M0"
@@ -163,7 +163,7 @@ else
   echo "FAIL: both red workflows are named: got:" >&2
   sed 's/^/    /' "$WORK/stderr" >&2
 fi
-rm -f "$FAKE_GH"/*
+rm -f "${FAKE_GH:?}"/*
 
 # The newest run that counts decides, and only runs that ran the commit count.
 answer hardening.yml "$(ok 1 "$R" push "$T")" "$(run 3 "$R" workflow_dispatch completed failure "$T2")"
@@ -194,10 +194,10 @@ case_ "a run the answer gives for another commit does not count" 1 "Hardening: n
 # No run: the check says how to start one.
 answer hardening.yml
 answer mutants.yml "$(ok 2 "$R" push "$T")"
-case_ "no Hardening run says how to start one on the release branch" 1 "start one: gh workflow run hardening.yml --ref release/next" --tag v1.1.0
+case_ "no Hardening run says how to start one on the release branch" 1 "Start one: gh workflow run hardening.yml --ref release/next" --tag v1.1.0
 answer hardening.yml "$(ok 1 "$R" push "$T")"
 answer mutants.yml
-case_ "no Mutants run says how to start the full sweep" 1 "start one: gh workflow run mutants.yml --ref release/next -f full_sweep=true" --tag v1.1.0
+case_ "no Mutants run says how to start the full sweep" 1 "Start one: gh workflow run mutants.yml --ref release/next -f full_sweep=true" --tag v1.1.0
 answer hardening.yml
 answer mutants.yml "$(ok 2 "$T1" push "$T")"
 case_ "a tag on a patch line is judged by its own commit" 1 "gh workflow run hardening.yml --ref release/1.0.x" --tag v1.0.1
@@ -269,7 +269,7 @@ green "$R"
 case_ "report-only: green runs pass and Mutants is still read" 0 "OK: Mutants: $URL/2 (push, success, $T) on $R." --tag v1.1.0 "$RO"
 answer hardening.yml "$(ok 1 "$R" push "$T")"
 answer mutants.yml
-case_ "report-only: no Mutants run is reported and does not stop" 0 "REPORTED, NOT REQUIRED: Mutants: no run on $R that counts. Push the release commit to its release branch, or start one: gh workflow run mutants.yml --ref release/next -f full_sweep=true" --tag v1.1.0 "$RO"
+case_ "report-only: no Mutants run is reported and does not stop" 0 "REPORTED, NOT REQUIRED: Mutants: no run on $R that counts. Start one: gh workflow run mutants.yml --ref release/next -f full_sweep=true" --tag v1.1.0 "$RO"
 answer hardening.yml "$(ok 1 "$R" push "$T")"
 answer mutants.yml "$(run 2 "$R" push in_progress "" "$T")"
 case_ "report-only: a Mutants run still going is reported with its address and does not stop" 0 "REPORTED, NOT REQUIRED: Mutants: the newest run on $R has not ended (in_progress): wait for run $URL/2" --tag v1.1.0 "$RO"
@@ -310,7 +310,7 @@ else
   printf '%s\n' "$out" | sed 's/^/    /' >&2
   sed 's/^/    /' "$WORK/stderr" >&2
 fi
-rm -f "$FAKE_GH"/*
+rm -f "${FAKE_GH:?}"/*
 answer hardening.yml "$(ok 1 "$X" push "$T")"
 answer mutants.yml "$(run 2 "$X" push completed failure "$T")"
 case_ "report-only: --commit takes it too" 0 "REPORTED, NOT REQUIRED: Mutants: the newest run on $X ended failure: $URL/2" --commit "$X" "$RO"
@@ -332,7 +332,7 @@ answer hardening.yml.main "$(ok 5 "$M0" schedule "$T")"
 answer mutants.yml.main "$(ok 6 "$M0" schedule "$T2")"
 "$CHECK" --report >/dev/null 2>&1
 asked "the report asks for the newest ended run on main" "api repos/{owner}/{repo}/actions/workflows/mutants.yml/runs?branch=main&status=completed&per_page=1"
-rm -f "$FAKE_GH"/*
+rm -f "${FAKE_GH:?}"/*
 answer hardening.yml.main "$(run 5 "$M0" schedule completed failure "$T3")"
 answer mutants.yml.main "$(ok 6 "$M0" schedule "$T2")"
 printf '{"jobs":[{"name":"Supply chain","conclusion":"failure"},{"name":"Miri","conclusion":"success"}]}\n{"jobs":[{"name":"Fuzz (decode)","conclusion":"cancelled"},{"name":"Fuzz (other)","conclusion":"skipped"}]}\n' > "$FAKE_GH/jobs-5.json"

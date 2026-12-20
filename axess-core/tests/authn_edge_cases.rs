@@ -6,6 +6,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     error::AuthnError,
     factor::{FactorCredential, FactorKind, ZeroizedString},
@@ -50,7 +51,7 @@ async fn empty_factor_chain() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let outcome = service
@@ -71,7 +72,7 @@ async fn verify_factor_without_begin_returns_no_flow() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let result = service
@@ -94,7 +95,7 @@ async fn prepare_factor_without_begin_returns_no_flow() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let result = service.prepare_factor(&session).await;
@@ -146,7 +147,7 @@ async fn suspended_user_cannot_login() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let outcome = service.begin_login("alice", "default", &session).await;
@@ -181,7 +182,7 @@ async fn unknown_tenant_is_indistinguishable_from_bad_credentials() {
     )
     .with_clock(clock.clone())
     .build()
-    .with_audit_context(AuditContext::default())
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
     .begin_login("alice", "nonexistent", &session)
     .await;
 
@@ -194,7 +195,7 @@ async fn unknown_tenant_is_indistinguishable_from_bad_credentials() {
     )
     .with_clock(clock.clone())
     .build()
-    .with_audit_context(AuditContext::default())
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
     .begin_login("alice", "default", &session)
     .await;
 

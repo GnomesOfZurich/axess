@@ -10,6 +10,7 @@ use axess_core::testing::fixtures as common;
 use axess_clock::SignedDuration;
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::service::{AuthnService, FactorOutcome, RequestAuthnService};
@@ -35,7 +36,7 @@ fn svc(clock: &MockClock) -> Svc {
     AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 /// The service with a password `alice` can step up with.
@@ -51,7 +52,7 @@ fn svc_with_password(clock: &MockClock) -> Svc {
         .with_clock(clock.clone())
         .with_kdf_executor(std::sync::Arc::new(KdfExecutor::inline()))
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 #[tokio::test]

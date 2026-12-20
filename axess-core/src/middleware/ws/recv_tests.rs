@@ -86,7 +86,10 @@ async fn a_signalled_revocation_beats_messages_already_sent() {
     let registry = MemorySessionRegistry::new();
     let user = axess_identity::testing::user("ws-user");
     let session = SessionKey::from_bytes([7; 32]);
-    registry.register(&user, &session).await.expect("register");
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .expect("register");
     registry
         .invalidate_session(&user, &session)
         .await

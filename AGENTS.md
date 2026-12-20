@@ -13,7 +13,7 @@ If project guidance changes, update this file first and only keep tool-specific 
 
 axess is a modular, policy-driven authentication and authorization library for the Axum web framework in Rust. Multi-factor authentication with an explicit session state machine, Cedar Policy authorization (RBAC + ABAC + ReBAC), and deterministic simulation testing (DST) from the ground up.
 
-Rust edition `2024`, MSRV `1.95.0` (`rust-version` in `[workspace.package]` is the single source), toolchain pinned in `rust-toolchain.toml`.
+Rust edition `2024`, MSRV `1.95.0` (`rust-version` in `[workspace.package]` is the single source), the stable channel in `rust-toolchain.toml` (not pinned; CI also builds on the MSRV and, allowed to fail, on beta).
 
 ## Core Boundaries
 
@@ -25,7 +25,7 @@ Keep these boundaries intact:
 
 ## Repository Map
 
-11 crates. One facade + one orchestrator + one verifier crate hold most public surface; the rest are foundation / specialised carve-outs.
+10 crates. One facade + one orchestrator + one verifier crate hold most public surface; the rest are foundation / specialised carve-outs.
 
 ```
 axess/              Facade crate. Re-exports the public API from
@@ -36,6 +36,9 @@ axess-core/         Orchestrator. Session state machine, AuthnService,
                     request_id / trace_context / service_secret), session storage
                     backends, principal abstraction, workload identity,
                     LocalIdp, OBO delegated access, store unification.
+                    The gates (AuthGate, gate_fn) and the
+                    require_authz! and route_gate! macros, macro_rules!
+                    in src/macros.rs.
 
 axess-factors/      Verifiers. Every per-credential algorithm:
                     password (Argon2id), TOTP, HOTP, email OTP,
@@ -77,9 +80,6 @@ axess-testing/      Dev-dependency fixtures: tracing capture (`mock_tracing`)
                     Reachable from no production edge
                     (scripts/check-test-crate-edges.sh).
 
-axess-macros/       require_authn!, require_partial_authn!,
-                    require_authz! procedural macros.
-
 examples/
   minimal/            smallest working login, in memory
   sqlite/             reference app: SQLite sessions + full auth flow
@@ -93,6 +93,9 @@ examples/
                       and a step-up asked for by a Cedar policy
   workload-identity/  machine-caller recipes (GitHub Actions, Kubernetes,
                       shared secrets); --bin local-idp, an in-process IdP
+  dev-env/            no example: what the examples share (a server that
+                      stops when its background loop does, the cookie
+                      setting a release build ignores)
 ```
 
 A new example is a section of the crate its reader already uses, or a
@@ -228,7 +231,7 @@ All tests deterministic and reproducible, no flaky timing dependencies.
 
 ## Security Principles
 
-- **No `unsafe` code.** `#![forbid(unsafe_code)]` is declared at the root of all eleven published crates, with no exceptions (the `examples/*` members do not declare it). `axess-strings` holds its compact representation in a safe enum, not a union. A crate that needs `unsafe` needs a decision first, not an allow.
+- **No `unsafe` code.** `#![forbid(unsafe_code)]` is declared at the root of all ten published crates, with no exceptions (the `examples/*` members do not declare it). `axess-strings` holds its compact representation in a safe enum, not a union. A crate that needs `unsafe` needs a decision first, not an allow.
 - **Constant-time comparisons** (`subtle::ConstantTimeEq`): HMAC cookie verification, TOTP/HOTP codes, OAuth CSRF state, session fingerprint, refresh token device binding.
 - **Secret zeroization**: password hashes (`ZeroizedString`), TOTP/HOTP secrets (`Zeroizing`), signing and encryption keys (`Zeroizing`).
 - **Timing equalization**: `begin_login` runs dummy queries on the unknown-user path so its store calls match a known user's, but it is identifier-first: a known account answers `FactorRequired` (and names the factor kind) where an unknown one answers `InvalidCredentials`, so used alone it tells a caller whether an account exists. A combined username-and-password form uses `login_with_password`, which answers every path alike and spends one Argon2id run on each.
@@ -255,7 +258,7 @@ Every feature of the crate has a row; `scripts/check-docsrs-features.sh` holds t
 | `allow-testing-in-release` | Named opt-out for the release-build guard on `testing` |
 | `accept-client-id` | With `request-id`: a well-formed request id the client sent is kept |
 | `request-id` | `X-Request-Id` middleware |
-| `service-secret` | Shared-secret check for machine callers that cannot hold a key (`ServiceSecretLayer::signed` preferred, `bearer`/`header` weakest); weaker than `jwt`/`mtls` |
+| `service-secret` | Shared-secret check for machine callers that cannot hold a key (`stack.service_secrets` with `ServiceSecretCheck::signed` preferred, `bearer`/`header` weakest); weaker than `jwt`/`mtls` |
 | `trace-context` | W3C Trace Context (`traceparent`) middleware |
 | `sqlite` / `postgres` / `mysql` / `valkey` | Encrypted session stores (AES-256-GCM) |
 | `sqlite-unbundled` | The `sqlite` stores linked to the system's SQLite; enable it in place of `sqlite` |
@@ -269,12 +272,13 @@ Every feature of the crate has a row; `scripts/check-docsrs-features.sh` holds t
 | `jwt` | JWT verification primitives + `WorkloadResolver`; needs a backend beside it |
 | `jwt-aws-lc` / `jwt-rust-crypto` | `jwt` verifying with aws-lc-rs, or with RustCrypto: exactly one |
 | `jwt-svid` | SPIFFE JWT-SVID resolver (spec-bound) |
+| `bearer` | Routes workloads call with a bearer JWT (`stack.bearer_tokens`; pulls `axess-factors/bearer`) |
 | `social` | Plain-OAuth-2.0 user login (`SocialProvider`; weaker than OIDC, off by default) |
 | `outbound-oauth` / `outbound-mtls` | Outbound client-credential flows |
-| `client-assertion-rsa` | RSA client keys for `private_key_jwt` wherever the signature may run in `rsa` 0.9 (RUSTSEC-2023-0071): on `jwt-rust-crypto`, and where a crypto provider other than axess's aws-lc install is in place |
+| `bundled-roots` | The bundled web roots as a choice of trust anchors for the HTTP clients (pulls `axess-factors/bundled-roots`) |
 | `aws-sts` / `gcp-wif` / `azure-fic` / `cloud-sts` | Cloud workload-identity exchange |
-| `local-idp` | In-process IdP (mints workload JWTs against an adopter key store); ES256 keys, no `rsa` crate |
-| `local-idp-rsa` | RSA keys for the local IdP (compiles `rsa` 0.9, RUSTSEC-2023-0071) |
+| `local-idp` | In-process IdP (mints workload JWTs against an adopter key store); ES256 and ES384 keys, no `rsa` crate |
+| `local-idp-rsa` | RSA keys for the local IdP (compiles `rsa`) |
 | `spire` | SPIFFE Workload API client (`SpireClient`): SVIDs and trust bundles from a local SPIRE agent, kept current; in no umbrella |
 | `workload-id` | Umbrella for the workload-identity feature bundle |
 | `delegated-stored` / `delegated-exchange` / `delegated-stored-encrypted` / `delegated` | OBO access |
@@ -303,10 +307,10 @@ Every feature of the crate has a row; `scripts/check-docsrs-features.sh` holds t
 | `social` | Plain-OAuth-2.0 user login (`SocialProvider`; see module docs for the weaker security model vs OIDC) |
 | `bearer` | Bearer-token axum extractor |
 | `outbound-oauth` | Outbound OAuth client (pulls `jwt`) |
-| `client-assertion-rsa` | Lets a `private_key_jwt` client sign with an RSA key where the signature may run in `rsa` 0.9 (RUSTSEC-2023-0071): on `jwt-rust-crypto`, or where a crypto provider was installed before axess installed aws-lc; refused there without it |
 | `federation` | Umbrella over all federation + adjacent features |
 | `http-body` | Bounded reads of remote HTTP response bodies (`axess_factors::http_body`) |
 | `egress` | The screen on where the server may connect for a URL it was handed (`axess_factors::egress`) |
+| `bundled-roots` | The bundled web roots as a choice of trust anchors for the egress clients (`TrustAnchors::bundled`; pulls `egress`) |
 | `testing` | Test doubles (`oauth::MockOAuthProvider`); refused in a release build without `allow-testing-in-release` |
 | `allow-testing-in-release` | Named opt-out for the release-build guard on `testing` |
 
@@ -360,8 +364,8 @@ dated nightly of `nightly-toolchain.toml` and runs in
 | script | reads | catches |
 |---|---|---|
 | `check-doc-links.sh` | rustdoc, `-D warnings` | broken intra-doc links in Rust source |
-| `check-docsrs-build.sh` | each published crate's docs, built on the pinned nightly with its docs.rs features and `--cfg docsrs` | documentation that builds everywhere but on docs.rs: a `doc(cfg(..))` in a crate that does not switch `doc_cfg` on in its root |
-| `check-doc-identifiers.sh` | the book's prose and its fenced blocks | a chapter naming a type, method, variant or feature the workspace does not have: 108 of the book's 112 Rust blocks are ```rust,ignore, so nothing compiles them |
+| `check-docsrs-build.sh` | each published crate's docs, built on the pinned nightly with its docs.rs features and `--cfg docsrs`, `-D warnings` | documentation that builds everywhere but on docs.rs: a `doc(cfg(..))` in a crate that does not switch `doc_cfg` on in its root, or a link only the nightly cannot resolve or reports as redundant |
+| `check-doc-identifiers.sh` | the book's prose and its fenced blocks, every README, `SECURITY.md` and `CONTRIBUTING.md`, and for a name the release removes the library crates' doc comments | a page naming a type, method, variant or feature the workspace does not have: every Rust block of the book is ```rust,ignore, so nothing compiles them; and a removed name still taught outside the migration pages |
 | `check-markdown-links.sh` | every tracked `.md` | a Markdown link, relative **or** an absolute `github.com/.../blob/...` URL into this repo, pointing at a file that does not exist |
 | `check-doc-versions.sh` | version and MSRV snippets in prose | a documented `axess = { version = "..." }` that has drifted from the workspace |
 | `check-prose-style.sh` | every tracked `.rs`, `.md`, `.toml`, `.sh`, `.yml` | an em dash. The house style elaborates with a colon and joins clauses with a semicolon. En dashes are fine in numeric ranges |

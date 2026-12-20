@@ -1,145 +1,48 @@
-//! Short, hot-path string primitive for the axess workspace.
+//! Short, immutable string type for identifiers in the axess workspace.
 //!
-//! [`ShortString`] is a value type optimized for short identifiers that
-//! are hashed, compared, and cloned at high volume: event taxonomy tags,
-//! event subject identifiers, key ids, and similar.
+//! [`ShortString`] is for values that are built once and then hashed,
+//! compared and cloned often: event kinds, event subject ids, key ids.
 //!
-//! The internal representation is a 24-byte enum: strings up to 22
-//! bytes are inlined with no allocation, `&'static str` is referenced
-//! in place (also no allocation), and anything longer is an `Arc<str>`
-//! shared on clone.
+//! A value is 24 bytes and takes one of three forms:
 //!
-//! The internal layout is documented in `src/repr.rs`.
+//! - up to 22 bytes, held inline with no allocation;
+//! - a `&'static str` from [`from_static`](ShortString::from_static),
+//!   referenced in place with no allocation;
+//! - anything longer, an `Arc<str>` shared on clone.
 //!
-//! # Why not `compact_str`
+//! # Choosing between `ShortString`, `CompactString` and `Arc<str>`
 //!
-//! `compact_str` is the better-known crate in this space and the org
-//! already uses it in nomos. It is not a substitute here, because the
-//! two crates optimize opposite ends of the same trade.
+//! `CompactString` is a mutable `String` that avoids allocating for short
+//! text. Past its inline buffer, a clone allocates and copies. A
+//! `ShortString` past its inline buffer is shared, so a clone is a
+//! refcount increment, and a clone of a `from_static` value copies a
+//! pointer with no atomic operation.
 //!
-//! `CompactString` is a `String` that usually avoids allocating: it is
-//! mutable, growable, and carries no refcount. Cloning a value that
-//! exceeded its inline buffer therefore allocates a fresh buffer and
-//! copies into it, exactly as `String` does. `ShortString` is immutable,
-//! so anything past the inline buffer can be shared, and a clone is a
-//! refcount bump.
+//! The `short_string` benchmark on a 42-byte SPIFFE-derived id, which is
+//! above every inline buffer (Apple M4 Max):
 //!
-//! For identifiers that is the whole game. A subject id is built once
-//! and then cloned into every event, span, audit row and cache key that
-//! mentions it. The `short_string` benchmark measures the shape that
-//! dominates, a 42-byte SPIFFE-derived id, above both inline buffers:
-//!
-//! | 42-byte SPIFFE id | `ShortString` | `CompactString` | `Arc<str>` |
+//! | 42-byte id | `ShortString` | `CompactString` | `Arc<str>` |
 //! |---|---|---|---|
 //! | clone     | 3.75 ns | 20.9 ns | 3.85 ns |
 //! | equality  | 3.18 ns | 5.80 ns | 1.70 ns |
 //! | construct | 23.5 ns | 22.0 ns | 23.8 ns |
 //!
-//! Above the inline cap, cloning a `CompactString` costs about what
-//! cloning a `String` costs; the crate's advantage has simply run out.
-//! `ShortString` measures level with `Arc<str>` there because that is
-//! what it is. Below the cap the two are in the same low-single-digit
-//! band, and `compact_str` is marginally ahead on the shortest inputs.
+//! `Arc<str>` is 16 bytes and compares faster, but it has no `&'static
+//! str` form: every construction allocates, and none can appear in a
+//! `const`.
 //!
-//! Figures are an M4 Max; the ratio is the durable part, and it follows
-//! from the representations rather than from the timing: one allocates
-//! per clone and the other does not.
+//! Use `CompactString` for text that is pushed to, truncated or built up.
+//! Use [`ShortString`] for an identifier fixed at construction.
 //!
-//! # Why not a bare `Arc<str>`
+//! The crate forbids `unsafe`, so [`as_str`](ShortString::as_str) on an
+//! inline value checks UTF-8 on each call (about 3.6 ns against 0.6 ns
+//! for `CompactString`). The static and shared forms pay nothing extra.
+//! Equality, ordering and hashing compare bytes and do not pay it.
 //!
-//! It is 16 bytes against 24, and it compares faster: 1.53 ns against
-//! 3.05 ns at 42 bytes, because it has no discriminant to match. Those
-//! are real, and if identifiers were long, dynamic and mostly compared,
-//! `Arc<str>` would be the better type.
-//!
-//! Identifiers are mostly built from constants and cloned:
-//!
-//! | 42-byte id | `ShortString` | `Arc<str>` |
-//! |---|---|---|
-//! | build from a `&'static str` | 1.08 ns | 23.0 ns |
-//! | clone that value            | 1.65 ns | 3.61 ns |
-//! | equality                    | 3.05 ns | 1.53 ns |
-//!
-//! `Arc<str>` has no `&'static str` form. Every construction allocates
-//! and copies, and none can appear in a `const`, so a module-level id
-//! needs a `LazyLock` or an allocation at each use.
-//!
-//! Cloning a [`from_static`](ShortString::from_static) value also
-//! performs **no atomic operation**: it copies a pointer; where every
-//! `Arc` clone is a refcount increment. That is the per-message cost
-//! wherever a subject is built once and cloned into each event, and
-//! across threads sharing one id the gap is wider than the
-//! single-threaded figure, because the refcount is a contended cache
-//! line and the pointer copy touches nothing shared.
-//!
-//! The 1.5 ns equality loss is what that costs.
-//!
-//! # What `forbid(unsafe_code)` costs
-//!
-//! One thing, and it is worth knowing before anyone proposes taking the
-//! restriction off. With `unsafe` this would be `from_utf8_unchecked`
-//! and free; without it, [`as_str`](ShortString::as_str) on an *inline*
-//! value revalidates UTF-8 on every call:
-//!
-//! | `as_str` | `ShortString` | `CompactString` | `Arc<str>` |
-//! |---|---|---|---|
-//! | 7-byte, inline  | 3.61 ns  | 0.57 ns | 0.49 ns |
-//! | 22-byte, inline | 3.86 ns  | 0.62 ns | 0.52 ns |
-//! | 42-byte, shared | 0.58 ns  | 0.58 ns | 0.48 ns |
-//!
-//! The tax lands only on the inline form. `Static` and `Shared` already
-//! hold a `&str` and measure level with the alternatives. Equality,
-//! ordering and hashing work on the bytes, off this path, so what
-//! still pays is `Deref`, `Display`, and handing the value to a `&str`
-//! API.
-//!
-//! For the ids this crate exists for it is therefore zero, since at 42
-//! bytes they are in the shared form. That is the argument against
-//! reintroducing the union: it would buy back a cost the dominant
-//! workload does not pay, and its own inline buffer was 12 bytes where
-//! this one is 22.
-//!
-//! Its inline buffer is 24 bytes against 22 here, but that margin does
-//! not reach the ids this crate exists for: at 42 bytes neither inlines,
-//! so the wider buffer decides nothing. It matters only for inputs of
-//! exactly 23 or 24 bytes.
-//!
-//! Reaching 24 would require niche-packing the length into unused UTF-8
-//! bit patterns, which requires `unsafe`. That is the trade `compact_str`
-//! makes, across roughly 165 `unsafe` blocks. It is a reasonable trade
-//! for a general-purpose string; it is not one this crate needs to make
-//! for two bytes it cannot use.
-//!
-//! Both archive to [`rkyv::string::ArchivedString`], so the choice is
-//! not a wire-format commitment in either direction.
-//!
-//! **Use `CompactString` instead** when the value is mutable text that
-//! gets pushed to, truncated, or built up incrementally. Use
-//! [`ShortString`] when the value is an identifier: fixed at
-//! construction, and copied far more often than it is created.
-//!
-//! # Why this is not an Umbra string
-//!
-//! An Umbra layout is a 16-byte union with a tag bit in the length field, a
-//! hand-rolled heap allocation carrying its own `AtomicU32` refcount, and an
-//! `unsafe impl Sync`: it would be the only `unsafe` in the axess workspace.
-//!
-//! The enum above costs nothing measurable beside it on the workload that
-//! actually runs. Those 42-byte ids exceed every inline buffer in play, so
-//! the union and the enum both allocate and both bump a refcount, and they
-//! land in the same band: construct 31.2 ns against 37.2 ns for a bare
-//! `Arc<str>`, clone 4.74 ns against 4.96 ns.
-//!
-//! Where the buffer does engage, between 13 and 22 bytes, the wider one is a
-//! clear gain over a union's 12-byte limit: a 22-byte id is constructed in
-//! ~4 ns against ~24 ns and cloned in ~3.0 ns against ~7.7 ns, because it
-//! does not allocate. The union wins only on cloning ids of twelve bytes or
-//! fewer, by about 1.4 ns.
-//!
-//! What a union buys is eight bytes of struct footprint and a
-//! twelve-byte-leaner allocation header for long strings. Those are real,
-//! and they are memory rather than time; they are not worth twenty `unsafe`
-//! blocks in an authentication library.
+//! Both `ShortString` and `CompactString` archive to
+#![cfg_attr(feature = "rkyv", doc = "[`rkyv::string::ArchivedString`],")]
+#![cfg_attr(not(feature = "rkyv"), doc = "`rkyv::string::ArchivedString`,")]
+//! so switching between them does not change the archived form.
 //!
 //! # Quick start
 //!
@@ -159,16 +62,26 @@
 //!
 //! | Feature | Default | Effect |
 //! |---------|---------|--------|
-//! | `serde` | yes | [`serde::Serialize`] / [`serde::Deserialize`] forwarding to/from a string. |
-//! | `rkyv`  | no  | rkyv `Archive` / `Serialize` / `Deserialize` forwarding to [`rkyv::string::ArchivedString`]. |
+#![cfg_attr(
+    feature = "serde",
+    doc = "| `serde` | yes | [`serde::Serialize`] / [`serde::Deserialize`] forwarding to/from a string. |"
+)]
+#![cfg_attr(
+    not(feature = "serde"),
+    doc = "| `serde` | yes | `serde::Serialize` / `serde::Deserialize` forwarding to/from a string. |"
+)]
+#![cfg_attr(
+    feature = "rkyv",
+    doc = "| `rkyv`  | no  | rkyv `Archive` / `Serialize` / `Deserialize` forwarding to [`rkyv::string::ArchivedString`]. |"
+)]
+#![cfg_attr(
+    not(feature = "rkyv"),
+    doc = "| `rkyv`  | no  | rkyv `Archive` / `Serialize` / `Deserialize` forwarding to `rkyv::string::ArchivedString`. |"
+)]
 //! | `full`  | no  | Both `serde` and `rkyv`. |
 //!
-//! There is deliberately no `sqlx` feature. `compact_str` has one, and it
-//! is a fair thing to miss, but every `ShortString` in this org is an
-//! event actor or subject id travelling the rkyv path: none is bound to
-//! a query, so it would add a `sqlx` dependency to a leaf crate for no
-//! caller. Bind with [`as_str`](ShortString::as_str) in the meantime; the
-//! impls are about fifteen lines per backend if that changes.
+//! There is no `sqlx` feature. To bind a value in a query, pass
+//! [`as_str`](ShortString::as_str).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -184,82 +97,56 @@ use std::str::FromStr;
 
 use crate::repr::Repr;
 
-/// Short, hot-path string primitive.
+/// Immutable 24-byte string for identifiers.
 ///
-/// A 24-byte value in three forms:
-///
-/// - strings up to 22 bytes are inlined, with no allocation
-/// - strings constructed via [`ShortString::from_static`] reference
-///   `&'static str` memory, also without allocation
-/// - anything longer is an `Arc<str>`; cloning bumps the refcount
-///
-/// Which form a value takes is an implementation detail; see
-/// `src/repr.rs`.
+/// Up to 22 bytes are held inline, a [`from_static`](Self::from_static)
+/// value points at `'static` memory, and anything longer is a shared
+/// `Arc<str>`. Which form a value takes does not change its behaviour.
 #[derive(Clone)]
 pub struct ShortString(Repr);
 
 impl ShortString {
-    /// Construct from any string slice. Inlines if ≤ 22 bytes; allocates
-    /// a single refcounted buffer otherwise. For compile-time-known
-    /// strings prefer [`ShortString::from_static`] which never
-    /// allocates.
+    /// Construct from a string slice: inline up to 22 bytes, one shared
+    /// allocation above. For a literal, [`from_static`](Self::from_static)
+    /// never allocates.
     #[inline]
     pub fn new(s: impl AsRef<str>) -> Self {
         Self(Repr::from_str(s.as_ref()))
     }
 
-    /// Bytes that fit without allocating.
+    /// Bytes that [`new`](Self::new) holds without allocating: 22.
     ///
-    /// Twenty-two is the ceiling for a safe 24-byte value, not a tuning
-    /// choice: the two non-inline forms each hold a 16-byte fat pointer,
-    /// and a discriminant and a length byte take the rest. Reaching 24,
-    /// as `compact_str` does, needs niche-packing the length into unused
-    /// UTF-8 bit patterns, which needs `unsafe`.
-    ///
-    /// Worth checking against your own identifiers. Subject ids built
-    /// from SPIFFE URIs run to about 42 bytes and always allocate;
-    /// instrument and case ids of the `inst-aapl-123` shape do not.
+    /// A 24-byte value without `unsafe` has room for no more: the other
+    /// forms hold a 16-byte pointer, and the tag and length take a byte
+    /// each. Subject ids built from SPIFFE URIs (about 42 bytes) allocate.
     pub const INLINE_CAPACITY: usize = crate::repr::INLINE_CAP;
 
-    /// Whether this value carries its bytes in the struct itself.
+    /// Whether the value holds its bytes in the struct itself.
     ///
-    /// True exactly when the value was built from a string of at most
-    /// [`INLINE_CAPACITY`](Self::INLINE_CAPACITY) bytes by a path that
-    /// copies, such as [`new`](Self::new). **A value from
-    /// [`from_static`](Self::from_static) is never inline** whatever its
-    /// length: it points at `'static` memory instead of copying.
-    ///
-    /// To ask the question that usually matters: whether anything was
-    /// allocated: use [`is_allocated`](Self::is_allocated), which is
-    /// false for both of the allocation-free forms.
-    ///
-    /// For diagnostics and for tests pinning an id shape; nothing about
-    /// behaviour depends on it.
+    /// True when it was copied from a string of at most
+    /// [`INLINE_CAPACITY`](Self::INLINE_CAPACITY) bytes, as by
+    /// [`new`](Self::new). A [`from_static`](Self::from_static) value is
+    /// never inline. To ask whether anything was allocated, use
+    /// [`is_allocated`](Self::is_allocated).
     pub fn is_inline(&self) -> bool {
         self.0.is_inline()
     }
 
     /// Whether a heap allocation stands behind this value.
     ///
-    /// False for inline values and for [`from_static`](Self::from_static)
-    /// values alike, true only where the string exceeded
-    /// [`INLINE_CAPACITY`](Self::INLINE_CAPACITY) and had to be copied
-    /// into a shared buffer.
-    ///
-    /// This is the predicate to assert against when a test wants to fix
-    /// that some identifier shape stays allocation-free, since the two
-    /// allocation-free forms are not distinguishable by
-    /// [`is_inline`](Self::is_inline) alone.
+    /// True only when a string longer than
+    /// [`INLINE_CAPACITY`](Self::INLINE_CAPACITY) was copied into a
+    /// shared buffer; false for inline and
+    /// [`from_static`](Self::from_static) values.
     ///
     /// ```
     /// use axess_strings::ShortString;
     ///
-    /// // A 42-byte SPIFFE-derived subject id does allocate; a clone of
-    /// // it is then a refcount bump rather than a copy.
+    /// // A 42-byte id built at run time allocates; a clone shares it.
     /// let id = ShortString::new("spiffe://example.org/reporting-worker/acme");
     /// assert!(id.is_allocated());
     ///
-    /// // A compile-time-known one of the same length does not.
+    /// // The same id from a literal does not.
     /// const ID: ShortString =
     ///     ShortString::from_static("spiffe://example.org/reporting-worker/acme");
     /// assert!(!ID.is_allocated());
@@ -269,8 +156,8 @@ impl ShortString {
         self.0.is_allocated()
     }
 
-    /// Construct from a `&'static str` without allocating. `const fn` so
-    /// callers can build module-level constants regardless of length.
+    /// Construct from a `&'static str` without allocating, at any length.
+    /// Usable in a `const`.
     #[inline]
     pub const fn from_static(s: &'static str) -> Self {
         Self(Repr::from_static(s))
@@ -365,9 +252,7 @@ impl AsRef<str> for ShortString {
     }
 }
 
-/// Lets a `HashMap<ShortString, V>` be looked up with a `&str`, without
-/// constructing a `ShortString` for the key. Required by any map keyed on
-/// this type that is queried from a literal or a borrowed slice.
+/// Lets a `HashMap<ShortString, V>` be looked up with a `&str`.
 impl std::borrow::Borrow<str> for ShortString {
     fn borrow(&self) -> &str {
         self.as_str()

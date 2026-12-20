@@ -84,7 +84,10 @@ async fn run(fail: bool) -> (Vec<IdpSessionEnded>, bool, StatusCode, [SessionKey
     );
     let user = axess_identity::testing::user("user-1");
     for s in [&x, &y] {
-        registry.register(&user, s).await.unwrap();
+        registry
+            .register(&user, s, crate::Admission::immediate())
+            .await
+            .unwrap();
         sid_map.register_subject_session(ISS, "idp-sub", None, user, *s);
     }
 
@@ -110,7 +113,7 @@ async fn every_session_a_logout_ends_is_reported_once() {
     assert!(both_ended);
     assert_eq!(reported.len(), 2, "one report per session");
     assert!(reported.iter().all(|e| e.iss == ISS));
-    let mut named: Vec<SessionKey> = reported.iter().map(|e| e.session_id).collect();
+    let mut named: Vec<SessionKey> = reported.iter().map(|e| e.session_key).collect();
     named.sort();
     keys.sort();
     assert_eq!(
@@ -156,7 +159,7 @@ async fn the_service_hook_writes_a_session_invalidated_row() {
         .session_ended(&IdpSessionEnded {
             iss: ISS.to_string(),
             user_id: user,
-            session_id,
+            session_key: session_id,
         })
         .await
         .expect("audit");
@@ -167,6 +170,86 @@ async fn the_service_hook_writes_a_session_invalidated_row() {
         .find(|e| e.event_type == AuthEventType::SessionInvalidated)
         .expect("a SessionInvalidated row");
     assert_eq!(row.user_id, Some(user));
-    assert_eq!(row.session_id, Some(session_id));
+    assert_eq!(row.session_key, Some(session_id));
     assert!(row.actor_id.is_none());
+}
+
+/// A logout the IdP sends through the stack, from a peer the edge resolves,
+/// writes its row with no client address and the source `unknown`: the
+/// request comes from the IdP, not from the user whose session it ends.
+#[tokio::test]
+async fn a_logout_sent_through_the_stack_records_no_client() {
+    use crate::authn::event::{AuthEventType, IpSource};
+    use crate::authn::service::AuthnService;
+    use crate::stack::{AuthStack, Sessionless, Stacked};
+    use crate::testing::fixtures::TEST_PEER;
+    use crate::testing::mock_authn::{MockFactorStore, MockIdentityStore};
+    use tower::ServiceExt;
+
+    let record = crate::testing::user_record_at(
+        "u1",
+        "t1",
+        axess_clock::testing::MockClock::reference_time(),
+    );
+    let user = record.id;
+    let identity = MockIdentityStore::new().with_user(record);
+    let authn = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(axess_clock::testing::MockClock::at_reference())
+        .build();
+
+    let registry = MemorySessionRegistry::new();
+    let sid_map = SidMap::new();
+    let providers: Vec<Arc<dyn OAuthProvider>> = vec![Arc::new(
+        MockOAuthProvider::new("app-a")
+            .with_issuer(ISS)
+            .with_client_id("client-a"),
+    )];
+    let handler = BackChannelLogoutHandler::new(
+        &providers,
+        Arc::new(SessionRegistryAdapter(registry.clone())),
+        sid_map.clone(),
+        Arc::new(axess_clock::testing::MockClock::at_reference()),
+    )
+    .expect("handler")
+    .with_audit(authn.backchannel_logout_audit());
+    let session = SessionKey::of(&SessionId::new(&MockRng::new(5)));
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
+    sid_map.register_subject_session(ISS, "idp-sub", None, user, session);
+
+    let routes: axum::Router<Stacked<Sessionless>> = axum::Router::new()
+        .route(
+            "/logout",
+            axum::routing::post(BackChannelLogoutHandler::handle_backchannel_logout),
+        )
+        .with_state(handler);
+    let app = AuthStack::new((), crate::testing::test_edge())
+        .edge(routes)
+        .serve()
+        .into_test_router(TEST_PEER);
+    let body = format!(
+        "logout_token={}",
+        token(serde_json::json!({ "sub": "idp-sub", "jti": "j-stack" }))
+    );
+    let answer = app
+        .oneshot(
+            axum::http::Request::post("/logout")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(!registry.is_valid(&user, &session).await.unwrap());
+
+    let rows = identity.events();
+    let row = rows
+        .iter()
+        .find(|e| e.event_type == AuthEventType::SessionInvalidated)
+        .expect("a SessionInvalidated row");
+    assert_eq!(row.ip_source, IpSource::Unknown);
+    assert_eq!(row.ip_address, None);
 }

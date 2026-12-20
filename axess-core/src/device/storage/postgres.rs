@@ -30,10 +30,10 @@
 //!     ON devices (tenant_id, trust_level, last_seen_at);
 //! CREATE INDEX IF NOT EXISTS idx_devices_revoked_at
 //!     ON devices (tenant_id, revoked_at) WHERE trust_level = 'Revoked';
-//! CREATE INDEX IF NOT EXISTS idx_devices_user
-//!     ON devices (tenant_id, user_id, last_seen_at DESC);
-//! CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint
-//!     ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC);
+//! CREATE INDEX IF NOT EXISTS idx_devices_user_seen
+//!     ON devices (tenant_id, user_id, last_seen_at DESC, id);
+//! CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint_seen
+//!     ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC, id);
 //!
 //! CREATE TABLE IF NOT EXISTS device_bindings_refresh (
 //!     tenant_id TEXT NOT NULL,
@@ -68,17 +68,39 @@
 //! the first sweep after the upgrade revokes those idle for more than
 //! `seen_idle` (30 days by default), including ones demoted earlier.
 //!
-//! `find_by_fingerprint_for_user` is served by
-//! `idx_devices_user_fingerprint`. `init_schema` creates it on startup
-//! (`IF NOT EXISTS`); to add it without running `init_schema`, run:
+//! `find_for_user` is served by `idx_devices_user_seen`, and
+//! `find_by_fingerprint_for_user` by `idx_devices_user_fingerprint_seen`,
+//! each in the order the lookup returns, `id` included. `init_schema`
+//! creates them on startup (`IF NOT EXISTS`) and then drops
+//! `idx_devices_user` and `idx_devices_user_fingerprint`, the indexes of
+//! earlier releases they replace, which lack `id`. To do the same without
+//! running `init_schema`, run:
 //!
 //! ```sql
-//! CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint
-//!     ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC);
+//! CREATE INDEX IF NOT EXISTS idx_devices_user_seen
+//!     ON devices (tenant_id, user_id, last_seen_at DESC, id);
+//! CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint_seen
+//!     ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC, id);
+//! DROP INDEX IF EXISTS idx_devices_user;
+//! DROP INDEX IF EXISTS idx_devices_user_fingerprint;
 //! ```
+//!
+//! # Isolation
+//!
+//! The store is correct whatever isolation the server, role or database
+//! defaults to (`default_transaction_isolation`), and on CockroachDB. Its
+//! writes are written for READ COMMITTED, where a write that waited on a
+//! row a concurrent transaction changed checks its condition against the
+//! committed row; at REPEATABLE READ and SERIALIZABLE PostgreSQL refuses
+//! such a write as a serialization failure (SQLSTATE 40001) instead. So
+//! every transaction (a save, a bindings swap with its index, a create)
+//! begins at READ COMMITTED, and every other statement runs at the default,
+//! in one round trip, and runs again when the server refuses it, a write in
+//! a transaction begun at READ COMMITTED. CockroachDB runs a transaction at
+//! SERIALIZABLE unless READ COMMITTED is asked for and enabled on the
+//! cluster; a run it refuses runs again, up to ten times in all.
 
 use std::future::Future;
-use std::time::Duration;
 
 use axess_clock::Timestamp;
 use sqlx::PgPool;
@@ -93,6 +115,9 @@ use crate::device::store::{
 };
 use crate::device::types::{Device, DeviceBinding, DeviceTrustLevel, FingerprintHash};
 use crate::session::crypto::SessionCrypto;
+use crate::session::storage::sql_helpers::serialization::{
+    POSTGRES_ATTEMPTS, execute_postgres, retry_serialization_failures,
+};
 
 mod schema;
 mod statements;
@@ -169,12 +194,13 @@ impl DeviceStore for PostgresDeviceStore {
         let tenant = tenant_id.to_string();
         let device_id = id.to_string();
         async move {
-            let row: Option<DeviceRow> =
-                sqlx::query_as(select_devices!("WHERE tenant_id = $1 AND id = $2"))
+            let row = retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+                sqlx::query_as::<_, DeviceRow>(select_devices!("WHERE tenant_id = $1 AND id = $2"))
                     .bind(&tenant)
                     .bind(&device_id)
                     .fetch_optional(&pool)
-                    .await?;
+            })
+            .await?;
             let (device, reseal) = decode_optional(&codec, row)?;
             ops::reseal_rows::<Sql>(&pool, reseal).await;
             Ok(device)
@@ -191,13 +217,15 @@ impl DeviceStore for PostgresDeviceStore {
         let tenant = tenant_id.to_string();
         let bytes = hash.as_bytes().to_vec();
         async move {
-            let row: Option<DeviceRow> = sqlx::query_as(select_devices!(
-                "WHERE tenant_id = $1 AND fingerprint_hash = $2 \
-                 ORDER BY last_seen_at DESC, id ASC LIMIT 1"
-            ))
-            .bind(&tenant)
-            .bind(&bytes)
-            .fetch_optional(&pool)
+            let row = retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+                sqlx::query_as::<_, DeviceRow>(select_devices!(
+                    "WHERE tenant_id = $1 AND fingerprint_hash = $2 \
+                     ORDER BY last_seen_at DESC, id ASC LIMIT 1"
+                ))
+                .bind(&tenant)
+                .bind(&bytes)
+                .fetch_optional(&pool)
+            })
             .await?;
             let (device, reseal) = decode_optional(&codec, row)?;
             ops::reseal_rows::<Sql>(&pool, reseal).await;
@@ -217,14 +245,16 @@ impl DeviceStore for PostgresDeviceStore {
         let uid = user_id.to_string();
         let bytes = hash.as_bytes().to_vec();
         async move {
-            let row: Option<DeviceRow> = sqlx::query_as(select_devices!(
-                "WHERE tenant_id = $1 AND user_id = $2 AND fingerprint_hash = $3 \
-                 ORDER BY last_seen_at DESC, id ASC LIMIT 1"
-            ))
-            .bind(&tenant)
-            .bind(&uid)
-            .bind(&bytes)
-            .fetch_optional(&pool)
+            let row = retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+                sqlx::query_as::<_, DeviceRow>(select_devices!(
+                    "WHERE tenant_id = $1 AND user_id = $2 AND fingerprint_hash = $3 \
+                     ORDER BY last_seen_at DESC, id ASC LIMIT 1"
+                ))
+                .bind(&tenant)
+                .bind(&uid)
+                .bind(&bytes)
+                .fetch_optional(&pool)
+            })
             .await?;
             let (device, reseal) = decode_optional(&codec, row)?;
             ops::reseal_rows::<Sql>(&pool, reseal).await;
@@ -244,14 +274,16 @@ impl DeviceStore for PostgresDeviceStore {
         let uid = user_id.to_string();
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         async move {
-            let rows: Vec<DeviceRow> = sqlx::query_as(select_devices!(
-                "WHERE tenant_id = $1 AND user_id = $2 \
-                 ORDER BY last_seen_at DESC, id ASC LIMIT $3"
-            ))
-            .bind(&tenant)
-            .bind(&uid)
-            .bind(limit_i64)
-            .fetch_all(&pool)
+            let rows = retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+                sqlx::query_as::<_, DeviceRow>(select_devices!(
+                    "WHERE tenant_id = $1 AND user_id = $2 \
+                     ORDER BY last_seen_at DESC, id ASC LIMIT $3"
+                ))
+                .bind(&tenant)
+                .bind(&uid)
+                .bind(limit_i64)
+                .fetch_all(&pool)
+            })
             .await?;
             let (devices, reseals) = decode_all(&codec, rows)?;
             ops::reseal_rows::<Sql>(&pool, reseals).await;
@@ -269,18 +301,21 @@ impl DeviceStore for PostgresDeviceStore {
         let tenant = tenant_id.to_string();
         let family = family_id.to_string();
         async move {
-            let rows: Vec<DeviceRow> = sqlx::query_as(
-                "SELECT d.tenant_id, d.id, d.user_id, d.trust_level, d.fingerprint_hash, \
-                        d.first_seen_at, d.last_seen_at, d.revoked_at, d.demoted_at, d.bindings \
-                 FROM devices d \
-                 INNER JOIN device_bindings_refresh r \
-                   ON d.tenant_id = r.tenant_id AND d.id = r.device_id \
-                 WHERE r.tenant_id = $1 AND r.family_id = $2 \
-                 ORDER BY d.last_seen_at DESC, d.id ASC",
-            )
-            .bind(&tenant)
-            .bind(&family)
-            .fetch_all(&pool)
+            let rows = retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+                sqlx::query_as::<_, DeviceRow>(
+                    "SELECT d.tenant_id, d.id, d.user_id, d.trust_level, d.fingerprint_hash, \
+                            d.first_seen_at, d.last_seen_at, d.revoked_at, d.demoted_at, \
+                            d.bindings \
+                     FROM devices d \
+                     INNER JOIN device_bindings_refresh r \
+                       ON d.tenant_id = r.tenant_id AND d.id = r.device_id \
+                     WHERE r.tenant_id = $1 AND r.family_id = $2 \
+                     ORDER BY d.last_seen_at DESC, d.id ASC",
+                )
+                .bind(&tenant)
+                .bind(&family)
+                .fetch_all(&pool)
+            })
             .await?;
             let (devices, reseals) = decode_all(&codec, rows)?;
             ops::reseal_rows::<Sql>(&pool, reseals).await;
@@ -337,24 +372,26 @@ impl DeviceStore for PostgresDeviceStore {
         let w = TrustWrite::new(level, now);
         async move {
             // The CASE reads the row's level from before this statement's
-            // assignments.
-            let updated = sqlx::query(
-                "UPDATE devices SET trust_level = $3, \
-                        revoked_at = CASE WHEN $3::text = 'Revoked' AND trust_level = 'Revoked' \
-                                               AND revoked_at IS NOT NULL THEN revoked_at \
-                                          ELSE $4::bigint END, \
-                        demoted_at = CASE WHEN $5::bigint = 0 THEN NULL \
-                                          WHEN trust_level = 'Trusted' THEN $6::bigint \
-                                          ELSE demoted_at END \
-                 WHERE tenant_id = $1 AND id = $2",
-            )
-            .bind(&tenant)
-            .bind(&device_id)
-            .bind(w.trust)
-            .bind(w.revoked_at)
-            .bind(w.to_seen)
-            .bind(w.now)
-            .execute(&pool)
+            // assignments: at READ COMMITTED the row as committed, a change
+            // that landed while the statement waited included.
+            let updated = execute_postgres(&pool, || {
+                sqlx::query(
+                    "UPDATE devices SET trust_level = $3, \
+                            revoked_at = CASE WHEN $3::text = 'Revoked' AND trust_level = 'Revoked' \
+                                                   AND revoked_at IS NOT NULL THEN revoked_at \
+                                              ELSE $4::bigint END, \
+                            demoted_at = CASE WHEN $5::bigint = 0 THEN NULL \
+                                              WHEN trust_level = 'Trusted' THEN $6::bigint \
+                                              ELSE demoted_at END \
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(&tenant)
+                .bind(&device_id)
+                .bind(w.trust)
+                .bind(w.revoked_at)
+                .bind(w.to_seen)
+                .bind(w.now)
+            })
             .await?
             .rows_affected();
             require_row(updated, tenant, device_id)
@@ -425,15 +462,17 @@ impl DeviceStore for PostgresDeviceStore {
             // The Revoked filter is part of the WHERE clause, so it is
             // applied before ORDER BY ... LIMIT: revoked rows never use up
             // the limit.
-            let rows: Vec<DeviceRow> = sqlx::query_as(select_devices!(
-                "WHERE tenant_id = $1 AND user_id = $2 \
-                   AND trust_level <> 'Revoked' \
-                 ORDER BY last_seen_at DESC, id ASC LIMIT $3"
-            ))
-            .bind(&tenant)
-            .bind(&uid)
-            .bind(limit_i64)
-            .fetch_all(&pool)
+            let rows = retry_serialization_failures(POSTGRES_ATTEMPTS, || {
+                sqlx::query_as::<_, DeviceRow>(select_devices!(
+                    "WHERE tenant_id = $1 AND user_id = $2 \
+                       AND trust_level <> 'Revoked' \
+                     ORDER BY last_seen_at DESC, id ASC LIMIT $3"
+                ))
+                .bind(&tenant)
+                .bind(&uid)
+                .bind(limit_i64)
+                .fetch_all(&pool)
+            })
             .await?;
             let (devices, reseals) = decode_all(&codec, rows)?;
             ops::reseal_rows::<Sql>(&pool, reseals).await;
@@ -450,11 +489,14 @@ impl DeviceStore for PostgresDeviceStore {
         let tenant = tenant_id.to_string();
         let device_id = id.to_string();
         async move {
-            sqlx::query("DELETE FROM devices WHERE tenant_id = $1 AND id = $2")
-                .bind(&tenant)
-                .bind(&device_id)
-                .execute(&pool)
-                .await?;
+            // By key: it removes what a concurrent write left, and finds
+            // nothing behind a concurrent delete.
+            execute_postgres(&pool, || {
+                sqlx::query("DELETE FROM devices WHERE tenant_id = $1 AND id = $2")
+                    .bind(&tenant)
+                    .bind(&device_id)
+            })
+            .await?;
             Ok(())
         }
     }
@@ -474,23 +516,16 @@ impl DeviceStore for PostgresDeviceStore {
 // ── HealthCheck ──────────────────────────────────────────────────────
 
 use crate::health::{HealthCheck, HealthStatus};
+use crate::session::storage::sql_helpers::sql_health_probe;
 
 impl HealthCheck for PostgresDeviceStore {
     fn check(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send + '_>> {
-        Box::pin(async {
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool),
-            )
-            .await
-            {
-                Ok(Ok(_)) => HealthStatus::Healthy,
-                Ok(Err(e)) => HealthStatus::Unhealthy(format!("postgres SELECT 1 failed: {e}")),
-                Err(_) => HealthStatus::Unhealthy("postgres SELECT 1 timeout (2s)".into()),
-            }
-        })
+        Box::pin(sql_health_probe(
+            "postgres",
+            sqlx::query("SELECT 1").execute(&self.pool),
+        ))
     }
 }
 

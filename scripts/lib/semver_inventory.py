@@ -2,7 +2,7 @@
 for scripts/check-semver.sh.
 
 The report is the text `cargo semver-checks check-release` writes to its two
-streams together, read as version 0.51.0 writes it (src/check_release.rs and
+streams together, read as version 0.52.0 writes it (src/check_release.rs and
 src/config.rs of that release):
 
     Checking <crate> v<old> -> v<new> (<kind of change>)     (stderr)
@@ -22,14 +22,19 @@ adopter reads it.
 
 The report must account for itself, or it is not read (exit 2): every block
 has a `Failed in:` line and at least one place under it, every place names
-an item, every crate with a block has a Summary, and per crate the failure
-blocks number M + N of its Summary line and the warning blocks M + N of its
-Warning line (the tool prints one block per lint that found something, and
-counts the same lints). A line that holds `--- failure` or `--- warning` but
-is not a header, a tool status other than zero with no failure block, a zero
-status with one, and a report with no Checking line at all are refused the
-same way. So a changed format, a crashed run or an empty capture can never
-read as a pass.
+an item, every crate with a block has a Summary, every crate the script
+asked the tool to check has a Summary (a crate the tool errored on prints
+none, whatever the other crates report), and per crate the failure blocks
+number M + N of its Summary line and the warning blocks M + N of its Warning
+line (the tool prints one block per lint that found something, and counts
+the same lints). A line that holds `--- failure` or `--- warning` but is
+not a header, a tool status other than 0 (no deny-level lint found
+anything) or 100 (one did), the two the tool's README gives under "Exit
+status" for a check that completed (it exits 101 when it errors on any
+crate, and still prints what the other crates report), a status 100 with no
+failure block, a zero status with one, and a report with no Checking line
+at all are refused the same way. So a changed format, a crashed run or an
+empty capture can never read as a pass.
 
 Naming. The item of a place is its first path (identifiers joined by `::`,
 `.` or a lone `:`; `<` and `>` dropped), or with no path its first word that
@@ -44,7 +49,8 @@ tool reports and the release means is named on the page; one the release
 does not mean is fixed in the code.
 
 Run with `python3 -I -B semver_inventory.py --report FILE --page FILE
---status N`. Exit 0: every break named (or none). Exit 1: the breaks not
+--status N --crates NAME[,NAME...]`, the crates being those the script asked
+the tool to check. Exit 0: every break named (or none). Exit 1: the breaks not
 named, listed. Exit 2: a report this does not read.
 """
 
@@ -95,8 +101,13 @@ def item_of(place):
     return None
 
 
-def parse(text):
-    """[(crate, kind, lint, place, item)] of a report, or Unread."""
+def parse(text, asked=()):
+    """[(crate, kind, lint, place, item)] of a report, or Unread.
+
+    `asked` names the crates the script asked the tool to check. Each must
+    reach its Summary line: a crate whose check errored prints none, and a
+    run where another crate reports breaks would otherwise read as complete.
+    """
     breaks, blocks, crate, block = [], [], None, None
     summaries, warnings = {}, {}
     for number, raw in enumerate(ANSI.sub("", text).replace("\r", "").split("\n"), 1):
@@ -132,6 +143,9 @@ def parse(text):
                     block["places"].append((number, place.group(1)))
     if crate is None:
         raise Unread("the report holds no Checking line: no crate was checked")
+    for name in asked:
+        if name not in summaries:
+            raise Unread("%s was asked for and the report holds no Summary for it: its check did not finish" % name)
     for block in blocks:
         where = "line %d: %s %s of %s" % (block["line"], block["kind"], block["lint"], block["crate"])
         if not block["failed_in"] or not block["places"]:
@@ -183,19 +197,24 @@ def named(item, page_spans):
 
 def main(argv):
     args = dict(zip(argv[0::2], argv[1::2]))
-    if len(argv) % 2 or set(args) != {"--report", "--page", "--status"} or not re.fullmatch(r"[0-9]+", args["--status"]):
-        print("usage: semver_inventory.py --report FILE --page FILE --status N", file=sys.stderr)
+    if (len(argv) % 2 or set(args) != {"--report", "--page", "--status", "--crates"}
+            or not re.fullmatch(r"[0-9]+", args["--status"]) or not args["--crates"]):
+        print("usage: semver_inventory.py --report FILE --page FILE --status N --crates NAME[,NAME...]", file=sys.stderr)
         return 2
+    asked = [name for name in args["--crates"].split(",") if name]
     status = int(args["--status"])
     try:
         with open(args["--report"], encoding="utf-8", errors="replace") as handle:
             report = handle.read()
         try:
-            breaks = parse(report)
+            breaks = parse(report, asked)
         except Unread as error:
             if status != 0:
                 raise Unread("cargo-semver-checks exited %d and its report is not read: %s" % (status, error))
             raise
+        if status not in (0, 100):
+            raise Unread("cargo-semver-checks exited %d, which is neither 0 (no break) nor 100 (breaks found): "
+                         "the tool errored, and its output above says why" % status)
         failures = [b for b in breaks if b[1] == "failure"]
         if status != 0 and not failures:
             raise Unread("cargo-semver-checks exited %d and the report names no failure; its output above says why" % status)

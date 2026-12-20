@@ -4,6 +4,13 @@
 //! Verification instead builds its client from [`JwksCache`](crate::oidc::JwksCache),
 //! so the cache's maximum age and the refresh loop govern ID tokens as well
 //! as logout tokens.
+//!
+//! The ID-token verifier runs on `openidconnect`, which verifies RSA
+//! signatures with `rsa` 0.9: it keeps no floor on the key's size, and it
+//! refuses a key over [`ID_TOKEN_MAX_RSA_BITS`]. So the RSA keys under the
+//! provider's policy minimum, and those over that ceiling, are taken out of
+//! the set before it is handed over, each with a warning: an ID token signed
+//! by one fails as a token whose key the set lacks.
 
 use super::{OAuthProviderConfig, OidcClient};
 use crate::oauth::types::OAuthError;
@@ -35,18 +42,77 @@ pub(super) fn claims_error(e: ClaimsVerificationError) -> OAuthError {
     }
 }
 
+/// The largest RSA key, in bits, the ID-token verifier reads: `rsa` 0.9,
+/// which `openidconnect` verifies RSA signatures with, refuses a larger
+/// modulus. Logout tokens and JARM responses verify through `jsonwebtoken`
+/// and read keys up to [`MAX_RSA_BITS`](crate::jwt::policy::MAX_RSA_BITS).
+pub(super) const ID_TOKEN_MAX_RSA_BITS: u32 = 4096;
+
+/// The most bytes of a dropped key's `kid` a log line quotes.
+const DROPPED_KID_LOG_BYTES: usize = 128;
+
+/// Take out of the key set `value` every RSA key whose modulus is under
+/// `min_bits`, over [`ID_TOKEN_MAX_RSA_BITS`] or cannot be read, and log
+/// each one: such a key can verify no ID token the policy accepts.
+fn drop_unusable_rsa_keys(value: &mut serde_json::Value, min_bits: u32) {
+    let Some(keys) = value
+        .get_mut("keys")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    keys.retain(|key| {
+        if key.get("kty").and_then(serde_json::Value::as_str) != Some("RSA") {
+            return true;
+        }
+        let bits = key
+            .get("n")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::jwt::policy::rsa_modulus_bits);
+        if bits.is_some_and(|bits| (min_bits..=ID_TOKEN_MAX_RSA_BITS).contains(&bits)) {
+            return true;
+        }
+        let kid = key
+            .get("kid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if bits.is_some_and(|bits| bits > ID_TOKEN_MAX_RSA_BITS) {
+            tracing::warn!(
+                kid = %crate::log_text::log_safe(kid, DROPPED_KID_LOG_BYTES),
+                bits = ?bits,
+                max_bits = ID_TOKEN_MAX_RSA_BITS,
+                "an RSA key of the IdP's key set is larger than the ID-token verifier \
+                 reads; ID tokens signed by it are refused"
+            );
+        } else {
+            tracing::warn!(
+                kid = %crate::log_text::log_safe(kid, DROPPED_KID_LOG_BYTES),
+                bits = ?bits,
+                min_bits,
+                "an RSA key of the IdP's key set is under the JWS policy's minimum; \
+                 ID tokens signed by it are refused"
+            );
+        }
+        false
+    });
+}
+
 impl OAuthProviderConfig {
-    /// A client whose verifier holds the cache's current key set.
+    /// A client whose verifier holds the cache's current key set, without
+    /// the RSA keys under the JWS policy's minimum or over
+    /// [`ID_TOKEN_MAX_RSA_BITS`].
     ///
     /// Fails with [`OAuthError::JwksExpired`] when that key set is older than
     /// the cache's maximum age.
     fn client_with_cached_keys(&self) -> Result<OidcClient, OAuthError> {
+        let min_rsa_bits = self.jws_policy.min_rsa_bits();
         let handle = self.cached_jwks()?;
-        let value = {
+        let mut value = {
             let guard = handle.read().unwrap_or_else(|p| p.into_inner());
             serde_json::to_value(&*guard)
         }
         .map_err(|e| OAuthError::Discovery(format!("cached JWKS is not serialisable: {e}")))?;
+        drop_unusable_rsa_keys(&mut value, min_rsa_bits);
         let keys: CoreJsonWebKeySet = serde_json::from_value(value).map_err(|e| {
             OAuthError::Discovery(format!(
                 "cached JWKS is not a key set: {}",
@@ -104,5 +170,52 @@ mod tests {
         let message = err.to_string();
         assert!(matches!(err, OAuthError::IdTokenValidation(_)), "{err:?}");
         assert!(message.contains("RS256"), "{message}");
+    }
+
+    /// An RSA key of `bits` bits, as a JWK of the key set.
+    fn rsa_jwk(kid: &str, bits: usize) -> serde_json::Value {
+        use base64::Engine as _;
+        let mut modulus = vec![0xff_u8; bits / 8];
+        modulus[0] = 0x80;
+        serde_json::json!({
+            "kty": "RSA",
+            "kid": kid,
+            "n": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&modulus),
+            "e": "AQAB",
+        })
+    }
+
+    /// The kids left in `value`'s key set.
+    fn kids(value: &serde_json::Value) -> Vec<&str> {
+        value["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|key| key["kid"].as_str())
+            .collect()
+    }
+
+    /// The ID-token verifier reads no RSA key over 4096 bits: such a key
+    /// leaves the set with a warning naming it, as a key under the floor
+    /// does, and a key of 4096 bits and a key of another type stay.
+    #[test]
+    fn an_rsa_key_over_the_verifiers_ceiling_is_dropped_with_a_warning() {
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
+        let mut value = serde_json::json!({ "keys": [
+            rsa_jwk("rsa-2048", 2048),
+            rsa_jwk("rsa-4096", 4096),
+            rsa_jwk("rsa-6144", 6144),
+            rsa_jwk("rsa-8192", 8192),
+            { "kty": "EC", "kid": "ec", "crv": "P-256", "x": "AA", "y": "AA" },
+        ]});
+        drop_unusable_rsa_keys(&mut value, 2048);
+        assert_eq!(kids(&value), ["rsa-2048", "rsa-4096", "ec"]);
+        for dropped in ["rsa-6144", "rsa-8192"] {
+            assert!(
+                capture.contains_at_level(tracing::Level::WARN, dropped),
+                "{:?}",
+                capture.events()
+            );
+        }
     }
 }

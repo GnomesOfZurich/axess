@@ -3,38 +3,28 @@
 //! struct, and the mock implementation live in [`axess_factors::ldap`].
 
 use crate::health::{HealthCheck, HealthStatus};
-use axess_factors::ldap::LdapProviderConfig;
+use axess_factors::ldap::{LdapError, LdapProvider, LdapProviderConfig};
 
 impl HealthCheck for LdapProviderConfig {
+    /// Connects and unbinds through
+    /// [`check_reachable`](LdapProvider::check_reachable), with the transport
+    /// settings a login uses (TLS, STARTTLS and the cleartext refusal) and
+    /// within the connection timeout. No credential is sent.
     fn check(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send + '_>> {
         Box::pin(async {
-            // Attempt a TCP connection to verify the LDAP server is reachable.
-            // This does not authenticate; it only checks connectivity.
-            match tokio::time::timeout(
-                self.connection_timeout,
-                ldap3::LdapConnAsync::new(&self.url),
-            )
-            .await
-            {
-                Ok(Ok((conn, mut ldap))) => {
-                    tokio::spawn(async move { conn.drive().await });
-                    if let Err(err) = ldap.unbind().await {
-                        tracing::trace!(
-                            target: "axess::federation::ldap",
-                            ?err,
-                            "ldap unbind on health-check teardown failed",
-                        );
-                    }
-                    HealthStatus::Healthy
-                }
-                Ok(Err(e)) => HealthStatus::Unhealthy(format!("LDAP connection failed: {e}")),
-                Err(_) => HealthStatus::Unhealthy(format!(
-                    "LDAP connection timeout ({}s)",
-                    self.connection_timeout.as_secs()
+            match self.check_reachable().await {
+                Ok(()) => HealthStatus::Healthy,
+                Err(LdapError::Timeout) => HealthStatus::Unhealthy(format!(
+                    "LDAP connection timeout ({:?})",
+                    self.connection_timeout
                 )),
+                Err(error) => HealthStatus::Unhealthy(error.to_string()),
             }
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

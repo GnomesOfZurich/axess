@@ -6,6 +6,7 @@ use axess_clock::testing::Shift;
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::OAuthCallbackRoute;
 use axess_core::testing::oauth_provider::{oauth_discover_provider, oauth_setup_provider_on};
 use axess_core::{
@@ -26,6 +27,7 @@ use wiremock::MockServer;
 /// OAuth flow with CSRF mismatch should fail.
 #[tokio::test]
 async fn oauth_csrf_mismatch_rejected() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let (_, jwk, _) = oauth_generate_rsa_keypair();
@@ -40,7 +42,7 @@ async fn oauth_csrf_mismatch_rejected() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     authn
@@ -66,6 +68,7 @@ async fn oauth_csrf_mismatch_rejected() {
 /// OAuth flow with expired ceremony should fail.
 #[tokio::test]
 async fn oauth_expired_ceremony_rejected() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let (_, jwk, _) = oauth_generate_rsa_keypair();
@@ -79,7 +82,7 @@ async fn oauth_expired_ceremony_rejected() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     authn
@@ -116,6 +119,7 @@ async fn oauth_expired_ceremony_rejected() {
 /// clock needs to catch up.
 #[tokio::test]
 async fn oauth_ceremony_started_in_the_future_is_expired() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let (_, jwk, _) = oauth_generate_rsa_keypair();
@@ -129,7 +133,7 @@ async fn oauth_ceremony_started_in_the_future_is_expired() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     authn
@@ -171,6 +175,7 @@ async fn oauth_ceremony_started_in_the_future_is_expired() {
 /// the exact thing the spec is trying to prevent.
 #[tokio::test]
 async fn oauth_ceremony_capped_at_rfc_600s_even_when_provider_overrides() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let (_, jwk, _) = oauth_generate_rsa_keypair();
@@ -191,7 +196,7 @@ async fn oauth_ceremony_capped_at_rfc_600s_even_when_provider_overrides() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     authn
@@ -236,7 +241,7 @@ async fn oauth_unknown_provider_rejected() {
     let authn = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let result = authn
@@ -272,7 +277,7 @@ async fn mock_oauth_provider_returns_configured_user() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let claims = authn
         .oauth_global()
@@ -310,7 +315,7 @@ async fn mock_oauth_provider_simulates_failure() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let result = authn
         .oauth_global()

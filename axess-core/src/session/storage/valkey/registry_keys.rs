@@ -21,11 +21,22 @@ pub(super) struct UserKeys {
     /// The sorted set beside it that holds the same former keys, each
     /// scored by its place in the order the user's moves were made.
     pub(super) forward_order: String,
+    /// When the user's sessions were last ended: a sorted set whose one
+    /// member, [`ENDED_AT_MEMBER`], is scored in epoch milliseconds. A
+    /// session admitted at or before it is refused. An ending writes the
+    /// score with `GT`, so it never moves back: of two endings that
+    /// overlap, the later time stays, whichever lands last. Not among
+    /// [`all`](Self::all), which an ending removes.
+    pub(super) ended_at: String,
 }
 
+/// The one member of a user's [`ended_at`](UserKeys::ended_at) set.
+pub(super) const ENDED_AT_MEMBER: &str = "ended";
+
 impl UserKeys {
-    /// The four keys in the order the registry's scripts take them:
-    /// `[registry, registered_at, forward, forward_order]`.
+    /// The four keys of the user's entries in the order the registry's
+    /// scripts take them: `[registry, registered_at, forward,
+    /// forward_order]`.
     pub(super) fn all(&self) -> Vec<String> {
         vec![
             self.registry.clone(),
@@ -33,6 +44,14 @@ impl UserKeys {
             self.forward.clone(),
             self.forward_order.clone(),
         ]
+    }
+
+    /// The four keys of [`all`](Self::all), then the time of the user's
+    /// last ending: what the registration script takes.
+    pub(super) fn with_ended_at(&self) -> Vec<String> {
+        let mut keys = self.all();
+        keys.push(self.ended_at.clone());
+        keys
     }
 }
 
@@ -73,12 +92,14 @@ pub(super) fn user_keys(prefix: &str, user: &UserId) -> Result<UserKeys, ValkeyS
         registered_at: format!("{prefix}:reg-at:{{{user}}}"),
         forward: format!("{prefix}:fwd:{{{user}}}"),
         forward_order: format!("{prefix}:fwd-at:{{{user}}}"),
+        ended_at: format!("{prefix}:ended-at:{{{user}}}"),
     };
     let slots = [
         &keys.registry,
         &keys.registered_at,
         &keys.forward,
         &keys.forward_order,
+        &keys.ended_at,
     ]
     .map(|key| redis_keyslot(key.as_bytes()));
     if slots.iter().all(|slot| *slot == slots[0]) {

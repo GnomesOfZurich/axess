@@ -3,7 +3,6 @@ name = "axess-strings"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/axess-strings"
@@ -37,7 +36,7 @@ rkyv = ["dep:rkyv"]
 full = ["serde", "rkyv"]
 
 [dependencies]
-serde = { version = "1.0.229", optional = true, default-features = false, features = ["alloc"] }
+serde = { version = "1.0.230", optional = true, default-features = false, features = ["alloc"] }
 # axess-strings only needs `["alloc", "bytecheck"]`; the workspace pin
 # adds `uuid-1` which is harmless here (no uuid types used) but keeps
 # the feature set uniform across the workspace.

@@ -8,6 +8,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::RequestAuthnService;
 use axess_core::authn::factor::LdapBindFactorConfig;
 use axess_core::authn::factor::{FactorConfig, FactorCredential, FactorKind, ZeroizedString};
@@ -95,7 +96,7 @@ async fn at_the_ldap_step(bind_dn: &str) -> Rig {
         .with_clock(clock.clone())
         .with_ldap(directory.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
     Rig {

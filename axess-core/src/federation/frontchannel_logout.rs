@@ -27,13 +27,13 @@
 //!    GET from anywhere, a plain `<img src>` included, carrying a leaked
 //!    `?iss=…&sid=…` ends that session whatever the cookie's attributes.
 //! 4. **Rate limiting (REQUIRED).** Even with (1)+(2), a leaked sid is
-//!    a denial-of-session primitive. Wrap the route with
-//!    [`RateLimitLayer`] keyed at minimum on
-//!    [`KeyExtractor::PeerIp`](crate::middleware::ratelimit::KeyExtractor::PeerIp);
-//!    do this even on the prototype path. Recommended ceiling: 60 req /
-//!    minute per source IP.
+//!    a denial-of-session primitive. Gate the route with a
+//!    [`RateLimiter`] keyed at minimum on the client address
+//!    ([`RateLimiter::by_client_address`]); do this even on the prototype
+//!    path. Recommended ceiling: 60 req / minute per client address.
 //!
-//! [`RateLimitLayer`]: crate::middleware::ratelimit::RateLimitLayer
+//! [`RateLimiter`]: crate::middleware::ratelimit::RateLimiter
+//! [`RateLimiter::by_client_address`]: crate::middleware::ratelimit::RateLimiter::by_client_address
 //!
 //! # Setup
 //!
@@ -43,13 +43,10 @@
 //! };
 //! use axum::Router;
 //!
-//! // Bound to the caller's own session, on a route behind the session layer:
+//! // Bound to the caller's own session, on a route inside the sessions:
 //! let bound = BoundFrontChannelLogoutHandler::new(sid_map, registry, known_issuers);
-//! let app = Router::new()
-//!     .route("/auth/frontchannel-logout", axum::routing::get(
-//!         BoundFrontChannelLogoutHandler::handle_frontchannel_logout,
-//!     ))
-//!     .with_state(bound);
+//! let routes: Router<Stacked<Guarded>> =
+//!     Router::new().route("/auth/frontchannel-logout", bound.method_router());
 //!
 //! // The named opt-out: no session check, so anyone who holds an `(iss, sid)`
 //! // pair can end that session. Behind a rate limit only.
@@ -78,7 +75,7 @@ use super::backchannel_logout::SidKey;
 use super::log_field::loggable;
 use super::sid_map::SidMap;
 use super::sid_store::SidStore;
-use crate::session::extractor::AuthSession;
+use crate::session::extractor::ReadOnlySession;
 use crate::session::id::SessionKey;
 use crate::session::store::{SessionRevoker, note_revocation};
 
@@ -122,10 +119,9 @@ pub struct FrontChannelLogoutHandler {
 /// A [`FrontChannelLogoutHandler`] that ends a session only when it is the
 /// request's own, made by [`BoundFrontChannelLogoutHandler::new`].
 ///
-/// Its only route,
-/// [`handle_frontchannel_logout`](Self::handle_frontchannel_logout), takes
-/// the caller's [`AuthSession`], so it must be mounted behind the session
-/// layer; there is no route through which the session check could be
+/// Its only route, [`method_router`](Self::method_router), takes the
+/// caller's session, so it is routed only on a router of a level inside the
+/// session; there is no route through which the session check could be
 /// skipped.
 #[derive(Clone)]
 pub struct BoundFrontChannelLogoutHandler {
@@ -140,8 +136,8 @@ const MAX_PARAM_BYTES: usize = 256;
 impl BoundFrontChannelLogoutHandler {
     /// Create a front-channel logout handler bound to the caller's session:
     /// it ends the session a `sid` maps to only when that is the request's
-    /// own. Route [`handle_frontchannel_logout`](Self::handle_frontchannel_logout),
-    /// behind the session layer.
+    /// own. Route [`method_router`](Self::method_router) inside the
+    /// sessions.
     ///
     /// `known_issuers` should contain the issuer URLs of all registered OAuth
     /// providers. Requests from unknown issuers are rejected.
@@ -343,24 +339,40 @@ impl FrontChannelLogoutHandler {
 }
 
 impl BoundFrontChannelLogoutHandler {
-    /// `GET /auth/frontchannel-logout?sid=...&iss=...` for a route behind the
-    /// session layer: ends the session the `sid` maps to only when it is the
-    /// request's own session.
+    /// `GET /auth/frontchannel-logout?sid=...&iss=...` for a route inside the
+    /// sessions: ends the session the `sid` maps to only when it is the
+    /// request's own session. Route it on a router of a level inside the
+    /// session (`.route(path, bound.method_router())`), where the request's
+    /// session is read.
     ///
     /// Knowing a `sid` (it travels in browser history and referrers) is not
     /// proof of being the user it names. This route takes the caller's
     /// session from the cookie and ignores a `sid` that maps to anyone else's
     /// session, answering the same empty page either way, so the response
     /// does not say whether the `sid` exists.
-    pub async fn handle_frontchannel_logout(
-        State(bound): State<BoundFrontChannelLogoutHandler>,
-        session: AuthSession,
-        Query(params): Query<FrontChannelLogoutParams>,
+    pub fn method_router<S>(&self) -> axum::routing::MethodRouter<S>
+    where
+        S: crate::stack::StackState<Level: crate::stack::InSession>,
+    {
+        let bound = self.clone();
+        axum::routing::get(
+            move |session: ReadOnlySession, Query(params): Query<FrontChannelLogoutParams>| {
+                let bound = bound.clone();
+                async move { bound.handle(&session, &params).await }
+            },
+        )
+    }
+
+    /// The answer for `session` and `params`.
+    async fn handle(
+        &self,
+        session: &ReadOnlySession,
+        params: &FrontChannelLogoutParams,
     ) -> Response {
         // The key the registry holds the request's session under, which is
         // what the registry answers for the key the sid store holds.
         let caller = session.registered_key().await;
-        bound.handler.respond(&params, Some(&caller)).await
+        self.handler.respond(params, Some(&caller)).await
     }
 }
 

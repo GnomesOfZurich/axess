@@ -51,6 +51,27 @@ pub enum OAuthError {
     #[error("OAuth ceremony expired")]
     Expired,
 
+    /// A begin under the FAPI profile was refused: the session holds the
+    /// marker of a pushed authorization request (PAR, RFC 9126) that an
+    /// earlier begin made, still in its single-use window (the provider's
+    /// ceremony timeout, at most 600 s). The callback that ends the ceremony
+    /// the request was pushed for removes the marker, and a begin is
+    /// admitted again once the window ends; a retry before then meets the
+    /// same refusal, so this is not transient.
+    #[error(
+        "an earlier pushed authorization request of this session is still in its single-use window"
+    )]
+    ParInFlight,
+
+    /// A begin was refused: its ceremony (under the FAPI profile, with the
+    /// PAR marker written beside it) does not fit in the session's custom
+    /// data under its cap (`max_custom_bytes`), and a session written past the
+    /// cap loses its custom data, ceremony and all. The application keeps
+    /// too much there, or the cap is set too low. A retry meets the same
+    /// refusal until the custom data shrinks, so this is not transient.
+    #[error("the OAuth ceremony does not fit in the session's custom data")]
+    CeremonyTooLarge,
+
     /// Required callback parameter is missing or malformed.
     #[error("invalid OAuth callback parameter")]
     InvalidParameter,
@@ -108,9 +129,8 @@ pub enum OAuthError {
     /// A failure of a token endpoint that a retry may cure: a server-side
     /// (5xx) answer, an answer cut off before its body was complete, or no
     /// answer at all (`status` is `None`). Distinct from
-    /// [`TokenExchange`](Self::TokenExchange) so callers can distinguish
-    /// "AS rejected our request" from "AS is broken right now and a
-    /// retry might succeed".
+    /// [`TokenExchange`](Self::TokenExchange), where the server refused the
+    /// request.
     #[error("token endpoint transient failure ({})", describe_status(*status))]
     TokenEndpointTransient {
         /// HTTP status code returned by the AS (5xx range, or the status of
@@ -142,6 +162,26 @@ pub enum OAuthError {
     )]
     DpopKeyRequired,
 
+    /// The call passed a DPoP key on a curve the provider's profile does not
+    /// permit. Under the FAPI profile with
+    /// [`SenderConstraint::DPoP`](crate::oauth::SenderConstraint::DPoP)
+    /// every proof is signed `ES256`, which FAPI 2.0 permits; a P-384 key
+    /// would sign `ES384`, which it does not. Refused before anything is
+    /// sent, on every call that would sign a proof with the key. A caller
+    /// fault: a key kept from a session made before the profile was
+    /// switched on can be on P-384, and that session signs in again.
+    #[error(
+        "this provider signs DPoP proofs {} and the call passed a key that signs {}",
+        .required.name(),
+        .key.name()
+    )]
+    DpopKeyAlgorithm {
+        /// The algorithm the key passed signs with, from its curve.
+        key: super::dpop_algorithm::DpopAlgorithm,
+        /// The algorithm the provider's profile signs every proof with.
+        required: super::dpop_algorithm::DpopAlgorithm,
+    },
+
     /// The `private_key_jwt` signer could not sign the client assertion of
     /// a request. The signer signs one when it is built, so this is a
     /// runtime fault of the signing backend, not a configuration the
@@ -167,30 +207,18 @@ impl OAuthError {
         Self::TokenEndpointTransient { status }
     }
 
-    /// Hint at whether this error is worth retrying.
+    /// Whether retrying the call may succeed.
     ///
-    /// Returns `true` for failures the application can reasonably
-    /// retry: 5xx token-endpoint responses, network-shaped discovery
-    /// failures, network-shaped userinfo failures. Returns `false` for
-    /// permanent semantic rejections (CSRF mismatch, expired ceremony,
-    /// invalid parameters, unknown provider, unsupported token type).
+    /// `true` for a 5xx from the token endpoint and for network failures
+    /// of discovery and userinfo. `false` for a refusal that a retry
+    /// repeats: a state mismatch, an expired ceremony, invalid parameters,
+    /// an unknown provider, an unsupported token type, and a begin refused
+    /// while an earlier pushed request is in its single-use window (up to
+    /// ten minutes). `Config(_)`, `IdTokenValidation(_)` and `UnknownKid(_)`
+    /// are `false` too: they need a configuration change or `refresh_jwks()`
+    /// first. When in doubt the answer is `false`.
     ///
-    /// The classification is conservative: anything that *might* be a
-    /// permanent state error returns `false`. Callers building retry
-    /// loops should still apply per-call backoff and a hard attempt
-    /// cap; this is a hint, not an exponential-backoff oracle.
-    ///
-    /// `Config(_)`, `IdTokenValidation(_)`, and `UnknownKid(_)` are
-    /// *not* transient: they indicate misconfiguration or a key
-    /// rotation that requires `refresh_jwks()` first, not a blind
-    /// retry of the same call.
-    ///
-    /// # Consumer pattern: retry with capped exponential backoff
-    ///
-    /// `is_transient()` is the only contract; the caller owns the
-    /// backoff schedule, attempt cap, and any jitter. The pattern
-    /// below is what axess expects consumers to implement around
-    /// any call that can return `OAuthError`:
+    /// The caller owns the backoff and must cap the attempts:
     ///
     /// ```ignore
     /// use std::time::Duration;
@@ -217,12 +245,8 @@ impl OAuthError {
     /// }
     /// ```
     ///
-    /// **Do not retry indefinitely.** A permanent error like
-    /// `CsrfMismatch` or `Expired` returns `false` so the loop exits
-    /// immediately, but a transient classification on a misbehaving
-    /// upstream can otherwise spin forever. Always cap attempts and
-    /// emit a `tracing::warn!` on each backoff so SOC dashboards see
-    /// the upstream degradation.
+    /// A misbehaving server can answer transiently for ever, so never retry
+    /// without a cap.
     pub fn is_transient(&self) -> bool {
         match self {
             // 5xx from a token endpoint.
@@ -268,7 +292,17 @@ impl OAuthError {
             | Self::UnsupportedTokenType
             | Self::SubjectMismatch
             | Self::DpopKeyRequired
+            | Self::DpopKeyAlgorithm { .. }
             | Self::ClientAssertion(_) => false,
+
+            // A begin refused while an earlier pushed request is in its
+            // single-use window meets the same refusal until the window
+            // ends, which can be ten minutes: too long for a retry loop.
+            Self::ParInFlight => false,
+
+            // A ceremony that does not fit the session's custom data does not
+            // fit on a retry either, until the data shrinks.
+            Self::CeremonyTooLarge => false,
         }
     }
 }
@@ -315,6 +349,10 @@ mod oauth_error_is_transient_tests {
             OAuthError::UnsupportedTokenType,
             OAuthError::SubjectMismatch,
             OAuthError::DpopKeyRequired,
+            OAuthError::DpopKeyAlgorithm {
+                key: crate::oauth::DpopAlgorithm::Es384,
+                required: crate::oauth::DpopAlgorithm::Es256,
+            },
             OAuthError::UnknownProvider("p".into()),
             OAuthError::Config("c".into()),
             OAuthError::TokenExchange("t".into()),
@@ -325,5 +363,31 @@ mod oauth_error_is_transient_tests {
         ] {
             assert!(!e.is_transient(), "expected permanent: {e:?}");
         }
+    }
+
+    /// A begin refused while an earlier pushed request is in its single-use
+    /// window meets the same refusal until the window ends, which can be ten
+    /// minutes: a retry loop must not spin on it.
+    #[test]
+    fn a_par_in_flight_refusal_is_not_transient() {
+        let e = OAuthError::ParInFlight;
+        assert!(!e.is_transient());
+        assert_eq!(
+            e.to_string(),
+            "an earlier pushed authorization request of this session is still in its single-use window"
+        );
+    }
+
+    /// A begin refused because its ceremony does not fit the session's
+    /// custom data meets the same refusal until the data shrinks, and its
+    /// text names the begin's refusal, not a callback's.
+    #[test]
+    fn a_ceremony_that_does_not_fit_is_not_transient_and_names_the_begin() {
+        let e = OAuthError::CeremonyTooLarge;
+        assert!(!e.is_transient());
+        assert_eq!(
+            e.to_string(),
+            "the OAuth ceremony does not fit in the session's custom data"
+        );
     }
 }

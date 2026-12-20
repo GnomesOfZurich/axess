@@ -7,13 +7,13 @@ use crate::jwt::validation::JwtError;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 use std::sync::RwLock;
 
 fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("key generation");
     let public_key = private_key.to_public_key();
     let kid = "svid-key-1".to_string();
@@ -22,8 +22,8 @@ fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
         .expect("PKCS1 DER encode")
         .as_bytes()
         .to_vec();
-    let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+    let n = URL_SAFE_NO_PAD.encode(public_key.n_bytes());
+    let e = URL_SAFE_NO_PAD.encode(public_key.e_bytes());
     let jwk_json = serde_json::json!({
         "keys": [{
             "kty": "RSA",
@@ -512,7 +512,7 @@ fn ed25519_keypair() -> (Vec<u8>, JwkSet, String) {
 }
 
 /// JWT-SVID standard, section 2.1: an SVID is signed with RSASSA-PKCS1-v1_5,
-/// ECDSA or RSASSA-PSS, and a validator rejects any other `alg`. A verifier
+/// ECDSA, RSASSA-PSS or ML-DSA, and a validator rejects any other `alg`. A verifier
 /// may be told to accept Ed25519 for other tokens; the token below verifies
 /// on it, and the SVID resolver refuses it all the same.
 #[tokio::test]
@@ -533,7 +533,9 @@ async fn a_token_signed_with_an_algorithm_no_jwt_svid_may_carry_is_refused() {
             ))
             .with_issuer("https://idp.example.org")
             .with_audience("axess-platform")
-            .with_algorithms([Algorithm::EdDSA]),
+            .with_policy(
+                crate::jwt::policy::JwsPolicy::new([Algorithm::EdDSA]).expect("asymmetric"),
+            ),
     );
     // The control: the verifier itself accepts the token.
     let verified = verifier
@@ -782,4 +784,90 @@ async fn an_oversized_svid_is_refused_before_its_header_is_read() {
         resolved(verifier, token).await,
         Err(IdentityError::NotAuthenticated)
     ));
+}
+
+// ── The verifier's policy on JWT-SVIDs ───────────────────────────────
+
+/// A verifier held to the CNSA transition policy refuses, as a JWT-SVID, an
+/// `RS384` token whose key has 2048 bits, whether the token names its key
+/// or is tried against each key of the set, and an `ES256` token by its
+/// algorithm. The same `RS384` token resolves on a verifier under the
+/// default policy.
+#[tokio::test]
+async fn cnsa_transition_refuses_es256_and_a_2048_bit_rs384_key() {
+    let (der, mut jwks, kid) = rsa_keypair();
+    jwks.keys[0].common.key_algorithm = None;
+    let claims = svid_claims("spiffe://example.org/compute-worker/acme");
+    let rs384 = |kid: Option<String>| {
+        let mut header = Header::new(Algorithm::RS384);
+        header.kid = kid;
+        encode(&header, &claims, &EncodingKey::from_rsa_der(&der)).expect("JWT encode")
+    };
+    let es256 = format!(
+        "{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::json!({"alg": "ES256", "kid": kid}).to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string()),
+        URL_SAFE_NO_PAD.encode([0u8; 64])
+    );
+    let held_to = |policy: crate::jwt::policy::JwsPolicy| {
+        Arc::new(
+            JwtVerifier::new(Arc::new(RwLock::new(jwks.clone())))
+                .with_clock(std::sync::Arc::new(
+                    axess_clock::testing::MockClock::at_reference(),
+                ))
+                .with_issuer("https://idp.example.org")
+                .with_audience("axess-platform")
+                .with_policy(policy),
+        )
+    };
+    let cnsa = held_to(crate::jwt::policy::JwsPolicy::cnsa_transition());
+
+    for (token, names_its_key) in [(rs384(Some(kid.clone())), true), (rs384(None), false)] {
+        let result = cnsa
+            .verify_for_svid::<SvidCustomClaims>(&token, &JWT_SVID_ALGORITHMS)
+            .await;
+        if names_its_key {
+            assert!(
+                matches!(
+                    result,
+                    Err(JwtError::WeakRsaKey {
+                        bits: 2048,
+                        min_bits: 3072
+                    })
+                ),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(JwtError::VerificationFailed(_))),
+                "the only key of the set is under the floor: {result:?}"
+            );
+        }
+        let resolver = JwtSvidResolver::new(
+            Arc::clone(&cnsa),
+            TrustDomain::new("example.org").unwrap(),
+            token.clone(),
+        )
+        .without_tenant_cross_check();
+        assert!(matches!(
+            resolver.resolve().await,
+            Err(IdentityError::NotAuthenticated)
+        ));
+        JwtSvidResolver::new(
+            held_to(crate::jwt::policy::JwsPolicy::default()),
+            TrustDomain::new("example.org").unwrap(),
+            token,
+        )
+        .without_tenant_cross_check()
+        .resolve()
+        .await
+        .expect("2048 bits meet the default floor");
+    }
+    let result = cnsa
+        .verify_for_svid::<SvidCustomClaims>(&es256, &JWT_SVID_ALGORITHMS)
+        .await;
+    assert!(
+        matches!(result, Err(JwtError::DisallowedAlgorithm(Algorithm::ES256))),
+        "{result:?}"
+    );
 }

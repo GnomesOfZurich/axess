@@ -1,7 +1,9 @@
 //! [`MemorySessionRegistry`]: the in-memory [`SessionRegistry`] for tests and
 //! single-node development.
 
-use super::{CutOff, MAX_MOVE_RECORDS_PER_USER, MoveOutcome, SessionRegistry};
+use super::{
+    Admission, CutOff, MAX_MOVE_RECORDS_PER_USER, MoveOutcome, RegisterOutcome, SessionRegistry,
+};
 use crate::authn::ids::UserId;
 use crate::health::{HealthCheck, HealthStatus};
 use crate::locked::lock;
@@ -39,6 +41,12 @@ use std::time::Duration;
 /// session that is used keeps its entry: `is_valid` moves the stamp forward
 /// once half the TTL has gone. A move record lives as long as the entry it
 /// leads to. The clock is injectable with [`with_clock`](Self::with_clock).
+///
+/// [`invalidate_user`](SessionRegistry::invalidate_user) keeps the latest
+/// time it ran for a user, for the TTL, so a session admitted at or before
+/// it is refused by `register` and not held valid by `is_valid`; each entry
+/// keeps the time its session was admitted, which a move carries to the new
+/// key.
 #[derive(Clone)]
 pub struct MemorySessionRegistry {
     pub(super) valid: Arc<Mutex<HashMap<Arc<str>, UserEntries>>>,
@@ -54,8 +62,14 @@ pub struct MemorySessionRegistry {
 /// sweep's cost is spread over the registrations that fill the map.
 const MIN_SWEEP_USERS: usize = 32;
 
-/// A session's key and when it was registered or last used.
-type RegisteredSession = (SessionKey, axess_clock::Timestamp);
+/// A session's entry: its key, when it was registered or last used, and
+/// when the session was admitted ([`Admission`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RegisteredSession {
+    pub(super) key: SessionKey,
+    pub(super) seen: axess_clock::Timestamp,
+    pub(super) admitted: axess_clock::Timestamp,
+}
 
 /// A move record: the session that was under `former` is under `target`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,29 +78,49 @@ pub(super) struct MoveRecord {
     pub(super) target: SessionKey,
 }
 
-/// One user's entries, in registration order, and the records of their
-/// sessions' moves, in the order the moves were made: a record keeps its
-/// place when it is re-pointed, and a new one goes last.
+/// One user's entries, in registration order, the records of their
+/// sessions' moves, in the order the moves were made (a record keeps its
+/// place when it is re-pointed, and a new one goes last), and when the
+/// user's sessions were last ended.
 #[derive(Debug, Default)]
 pub(super) struct UserEntries {
     pub(super) sessions: Vec<RegisteredSession>,
     pub(super) moves: Vec<MoveRecord>,
+    pub(super) ended_at: Option<axess_clock::Timestamp>,
 }
 
 impl UserEntries {
-    /// Drop the entries older than `cutoff` and the records that lead to
-    /// none of the entries left.
+    /// Drop the entries older than `cutoff`, the records that lead to none
+    /// of the entries left, and the time of an ending older than `cutoff`.
     fn prune(&mut self, cutoff: axess_clock::Timestamp) {
-        self.sessions.retain(|(_, at)| *at > cutoff);
-        let held: HashSet<SessionKey> = self.sessions.iter().map(|(s, _)| *s).collect();
+        self.sessions.retain(|entry| entry.seen > cutoff);
+        let held: HashSet<SessionKey> = self.sessions.iter().map(|entry| entry.key).collect();
         self.moves.retain(|record| held.contains(&record.target));
+        self.ended_at = self.ended_at.filter(|at| *at > cutoff);
+    }
+
+    /// Whether a session admitted at `admitted` came after the user's
+    /// sessions were last ended.
+    fn admits(&self, admitted: axess_clock::Timestamp) -> bool {
+        self.ended_at.is_none_or(|ended| admitted > ended)
+    }
+
+    /// Whether the entry is live at `cutoff` and came after the user's
+    /// sessions were last ended.
+    fn holds(&self, entry: &RegisteredSession, cutoff: axess_clock::Timestamp) -> bool {
+        entry.seen > cutoff && self.admits(entry.admitted)
+    }
+
+    /// Whether nothing is left to keep: no entry and no time of an ending.
+    fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.ended_at.is_none()
     }
 
     /// Whether the entry under `session` is live at `cutoff`.
     fn live(&self, session: &SessionKey, cutoff: axess_clock::Timestamp) -> bool {
         self.sessions
             .iter()
-            .any(|(s, at)| s == session && *at > cutoff)
+            .any(|entry| entry.key == *session && self.holds(entry, cutoff))
     }
 
     /// The key the session once under `session` is under now, when live.
@@ -137,7 +171,7 @@ impl MemorySessionRegistry {
         Self::default()
     }
 
-    /// This registry as the handle [`SessionLayer::new`](crate::session::layer::SessionLayer::new)
+    /// This registry as the handle [`Sessions::new`](crate::session::layer::Sessions::new)
     /// takes.
     pub fn handle(self) -> Arc<dyn super::SessionRegistryHandle> {
         Arc::new(super::SessionRegistryAdapter(self))
@@ -177,19 +211,33 @@ pub type MemoryRegistryError = std::convert::Infallible;
 impl SessionRegistry for MemorySessionRegistry {
     type Error = MemoryRegistryError;
 
-    async fn register(&self, user_id: &UserId, session: &SessionKey) -> Result<(), Self::Error> {
+    async fn register(
+        &self,
+        user_id: &UserId,
+        session: &SessionKey,
+        admission: Admission,
+    ) -> Result<RegisterOutcome, Self::Error> {
         // Dedup-on-insert preserves FIFO semantics; a re-register of an
         // existing key keeps the original position (it renews the stamp)
         // rather than appending a duplicate. Entries past the TTL go, and so
-        // do the records that led to them.
+        // do the records that led to them. The check of the user's last
+        // ending and the write are under one hold of the lock.
         let now = self.clock.now();
         let cutoff = self.cutoff(now);
+        let admitted = admission.admitted_at(now);
         let mut valid = lock(&self.valid);
         let entry = valid.entry(Arc::from(user_id.to_string())).or_default();
         entry.prune(cutoff);
-        match entry.sessions.iter_mut().find(|(s, _)| s == session) {
-            Some((_, at)) => *at = now,
-            None => entry.sessions.push((*session, now)),
+        if !entry.admits(admitted) {
+            return Ok(RegisterOutcome::EndedSince);
+        }
+        match entry.sessions.iter_mut().find(|e| e.key == *session) {
+            Some(found) => found.seen = now,
+            None => entry.sessions.push(RegisteredSession {
+                key: *session,
+                seen: now,
+                admitted,
+            }),
         }
         // A registered key is not a former one.
         entry.moves.retain(|record| record.former != *session);
@@ -200,12 +248,12 @@ impl SessionRegistry for MemorySessionRegistry {
         if valid.len() >= self.sweep_at.load(Relaxed) {
             valid.retain(|_, entry| {
                 entry.prune(cutoff);
-                !entry.sessions.is_empty()
+                !entry.is_empty()
             });
             self.sweep_at
                 .store(valid.len().saturating_mul(2).max(MIN_SWEEP_USERS), Relaxed);
         }
-        Ok(())
+        Ok(RegisterOutcome::Registered)
     }
 
     async fn is_valid(&self, user_id: &UserId, session: &SessionKey) -> Result<bool, Self::Error> {
@@ -219,23 +267,45 @@ impl SessionRegistry for MemorySessionRegistry {
         };
         let half = axess_clock::SignedDuration::try_from(self.ttl / 2)
             .unwrap_or(axess_clock::SignedDuration::MAX);
+        let ended_at = entry.ended_at;
         Ok(entry
             .sessions
             .iter_mut()
-            .find(|(s, _)| s == session)
-            .is_some_and(|(_, at)| {
-                let live = *at > cutoff;
+            .find(|e| e.key == *session)
+            .is_some_and(|found| {
+                // An entry admitted at or before the user's last ending is
+                // not valid, whatever its age.
+                let live =
+                    found.seen > cutoff && ended_at.is_none_or(|ended| found.admitted > ended);
                 // A session that is used keeps its entry, as in the Valkey
                 // registry: the stamp moves forward once half the TTL has gone.
-                if live && now.since(*at) >= half {
-                    *at = now;
+                if live && now.since(found.seen) >= half {
+                    found.seen = now;
                 }
                 live
             }))
     }
 
     async fn invalidate_user(&self, user_id: &UserId) -> Result<(), Self::Error> {
-        lock(&self.valid).remove(user_id.to_string().as_str());
+        // The entries and the records go; the time of the ending stays, for
+        // the TTL, so a session admitted before it cannot register after.
+        // The time is read under the lock and never moves back: of two
+        // endings that overlap, or of two on a clock set back between them,
+        // the later time stays.
+        let mut valid = lock(&self.valid);
+        let now = self.clock.now();
+        let key: Arc<str> = Arc::from(user_id.to_string());
+        let ended_at = valid
+            .get(&key)
+            .and_then(|entry| entry.ended_at)
+            .map_or(now, |earlier| earlier.max(now));
+        valid.insert(
+            key,
+            UserEntries {
+                ended_at: Some(ended_at),
+                ..UserEntries::default()
+            },
+        );
         Ok(())
     }
 
@@ -254,13 +324,14 @@ impl SessionRegistry for MemorySessionRegistry {
             let target = entry.current(session, cutoff);
             entry
                 .sessions
-                .retain(|(s, _)| s != session && Some(*s) != target);
+                .retain(|e| e.key != *session && Some(e.key) != target);
             entry
                 .moves
                 .retain(|record| record.former != *session && Some(record.target) != target);
         }
-        // A user with no session left keeps no entry.
-        valid.retain(|k, v| &**k != key.as_str() || !v.sessions.is_empty());
+        // A user with no session left, and no ending to remember, keeps no
+        // entry.
+        valid.retain(|k, v| &**k != key.as_str() || !v.is_empty());
         Ok(())
     }
 
@@ -282,21 +353,30 @@ impl SessionRegistry for MemorySessionRegistry {
             let ended = entry
                 .sessions
                 .iter()
-                .filter(|(s, _)| s != keep)
-                .map(|(s, _)| *s)
+                .filter(|e| e.key != *keep)
+                .map(|e| e.key)
                 .collect();
-            entry.sessions.retain(|(s, _)| s == keep);
+            entry.sessions.retain(|e| e.key == *keep);
             entry.moves.retain(|record| record.target == *keep);
-            return Ok(CutOff::KeptOne(ended));
+            return Ok(CutOff::KeptOne {
+                ended,
+                missed: None,
+            });
         }
         if entry.current(keep, cutoff).is_none() {
             return Ok(CutOff::NotHeld);
         }
         // Another request moved the session to keep: every session of the
-        // user ends, that one included (see the trait).
-        let ended = entry.sessions.iter().map(|(s, _)| *s).collect();
-        valid.remove(key.as_str());
-        Ok(CutOff::KeptNone(ended))
+        // user ends, that one included (see the trait). The time of an
+        // earlier ending of every session stays.
+        let ended = entry.sessions.iter().map(|e| e.key).collect();
+        entry.sessions.clear();
+        entry.moves.clear();
+        valid.retain(|k, v| &**k != key.as_str() || !v.is_empty());
+        Ok(CutOff::KeptNone {
+            ended,
+            missed: None,
+        })
     }
 
     async fn move_session(
@@ -315,11 +395,15 @@ impl SessionRegistry for MemorySessionRegistry {
             return Ok(MoveOutcome::OldGone);
         };
         entry.prune(cutoff);
-        let Some(at) = entry.sessions.iter().position(|(s, _)| s == old) else {
+        let Some(at) = entry
+            .sessions
+            .iter()
+            .position(|e| e.key == *old && entry.admits(e.admitted))
+        else {
             return Ok(MoveOutcome::OldGone);
         };
         if old == new {
-            entry.sessions[at].1 = now;
+            entry.sessions[at].seen = now;
             return Ok(MoveOutcome::Moved);
         }
         if entry.moves.len() >= MAX_MOVE_RECORDS_PER_USER && !entry.give_up_one_record() {
@@ -327,14 +411,20 @@ impl SessionRegistry for MemorySessionRegistry {
         }
         // An entry already under `new` gives way: the session keeps the
         // place `old` had, which is its registration time.
-        let at = match entry.sessions.iter().position(|(s, _)| s == new) {
+        let at = match entry.sessions.iter().position(|e| e.key == *new) {
             Some(other) => {
                 entry.sessions.remove(other);
                 if other < at { at - 1 } else { at }
             }
             None => at,
         };
-        entry.sessions[at] = (*new, now);
+        // The session keeps the time it was admitted.
+        let admitted = entry.sessions[at].admitted;
+        entry.sessions[at] = RegisteredSession {
+            key: *new,
+            seen: now,
+            admitted,
+        };
         for record in &mut entry.moves {
             if record.target == *old {
                 record.target = *new;
@@ -369,8 +459,8 @@ impl SessionRegistry for MemorySessionRegistry {
                 entry
                     .sessions
                     .iter()
-                    .filter(|(_, at)| *at > cutoff)
-                    .map(|(s, _)| *s)
+                    .filter(|e| entry.holds(e, cutoff))
+                    .map(|e| e.key)
                     .collect()
             })
             .unwrap_or_default())

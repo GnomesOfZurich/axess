@@ -6,6 +6,7 @@ use axess_core::session::SessionKey;
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{FactorCredential, FactorKind, ZeroizedString},
     ids::{TenantId, UserId},
@@ -104,7 +105,7 @@ async fn oversized_otp_code_rejected() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service

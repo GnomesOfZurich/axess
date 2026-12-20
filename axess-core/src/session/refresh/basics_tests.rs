@@ -26,7 +26,6 @@ async fn issued_token_expires_after_issuance() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -66,7 +65,6 @@ async fn issue_and_refresh_roundtrip() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -113,7 +111,6 @@ async fn expired_token_rejected() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -149,7 +146,6 @@ async fn revoked_token_rejected() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -161,7 +157,7 @@ async fn revoked_token_rejected() {
     .unwrap();
 
     // Revoke it.
-    revoke_refresh_token(&plaintext, &store, &config)
+    revoke_refresh_token(&plaintext, &store, &config, now())
         .await
         .unwrap();
 
@@ -187,7 +183,6 @@ async fn rotation_invalidates_old_token() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -259,7 +254,6 @@ async fn hash_token_pepper_branch_covered() {
                 user_id: user,
                 tenant_id: tenant,
                 device_info: None,
-                family_id: None,
                 device_id: None,
             },
             &config,
@@ -344,7 +338,6 @@ async fn replayed_rotated_token_revokes_entire_family() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -408,7 +401,6 @@ async fn max_per_user_enforced() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -423,7 +415,6 @@ async fn max_per_user_enforced() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -438,7 +429,6 @@ async fn max_per_user_enforced() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -476,7 +466,6 @@ async fn revoke_user_tokens_clears_all() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -491,7 +480,6 @@ async fn revoke_user_tokens_clears_all() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &config,
@@ -536,7 +524,6 @@ async fn device_binding_mismatch_rejected() {
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: Some("iPhone/16".to_string()),
-            family_id: None,
             device_id: None,
         },
         &config,

@@ -1,24 +1,22 @@
-//! `PrincipalResolver` trait + `CliResolver` impl.
+//! The [`PrincipalResolver`] trait and the resolvers in this crate.
 //!
-//! The trait shape is the workload-identity pattern: one
-//! async method, one return type, multiple impls. Adopters select the
-//! impl appropriate to their context (CLI bootstrap for workers;
-//! session extraction provided in axess-core for HTTP handlers);
-//! downstream code consumes the resulting [`Principal`] uniformly.
+//! A resolver turns an identity source into a [`Principal`]. This crate has:
 //!
-//! Two impls land here:
+//! - [`CliResolver`]: a workload identity from command-line or environment
+//!   values, built with [`CliResolverBuilder`], which needs every field.
+#![cfg_attr(
+    feature = "testing",
+    doc = "- [`MockResolver`](crate::testing::MockResolver): testing aid; lives
+  in [`crate::testing`]."
+)]
+#![cfg_attr(
+    not(feature = "testing"),
+    doc = "- `MockResolver`: testing aid; lives
+  in `crate::testing`."
+)]
 //!
-//! - `CliResolver`: workload identity from CLI / env data, the
-//!   only resolution mode available before federated identity work
-//!   lights up. The builder shape avoids the long argument list of
-//!   a direct constructor; every field is required by the time
-//!   `build()` is called so the resulting resolver is always
-//!   complete.
-//! - [`MockResolver`](crate::testing::MockResolver): testing aid; lives
-//!   in [`crate::testing`].
-//!
-//! Session-aware resolution stays in axess-core (`SessionResolver`,
-//! depends on `AuthSession`).
+//! axess-core has `SessionResolver` for a session, and axess-factors
+//! resolves JWT-SVIDs, mTLS peers and bearer JWTs.
 
 use std::collections::BTreeMap;
 
@@ -26,29 +24,25 @@ use crate::TenantId;
 
 use crate::{IdentityError, Issuer, Principal, TrustDomain, WorkloadId, WorkloadPrincipal};
 
-/// Async resolver that produces a [`Principal`] from a context-specific
-/// identity source. See module-level docs for the dispatch model.
+/// Produces a [`Principal`] from an identity source.
 pub trait PrincipalResolver: Send + Sync {
-    /// Resolve the principal. Implementations may hit the network
-    /// (future `JwtSvidResolver`), read a session
-    /// (axess-core's `SessionResolver`), or simply return a value
-    /// built at construction (`CliResolver`, [`MockResolver`](crate::testing::MockResolver)).
+    /// Resolve the principal. An implementation may read a session
+    /// (axess-core's `SessionResolver`) or return a value built at
+    /// construction (`CliResolver`,
+    #[cfg_attr(
+        feature = "testing",
+        doc = " [`MockResolver`](crate::testing::MockResolver))."
+    )]
+    #[cfg_attr(not(feature = "testing"), doc = " `MockResolver`).")]
     fn resolve(&self)
     -> impl std::future::Future<Output = Result<Principal, IdentityError>> + Send;
 }
 
 /// CLI / environment-sourced workload-identity resolver.
 ///
-/// The operator supplies trust domain, service name, tenant slug, and
-/// the typed [`TenantId`] (matching `tenants.id` in the adopter's
-/// store; adopters with a slug↔UUID registry resolve it once at
-/// startup before constructing the resolver). Holds the resolved
-/// principal as a frozen value; every call to [`resolve`](Self::resolve)
-/// returns the same `Principal::Workload`.
-///
-/// Future swap-in for JWT-SVID / mTLS / SPIRE happens at the resolver
-/// boundary; adopter code that depends on [`PrincipalResolver`] does
-/// not change.
+/// The operator supplies the trust domain, service name, tenant slug and
+/// [`TenantId`]. Every call to [`resolve`](Self::resolve) returns the same
+/// `Principal::Workload`, built once.
 #[derive(Debug, Clone)]
 pub struct CliResolver {
     workload: WorkloadPrincipal,

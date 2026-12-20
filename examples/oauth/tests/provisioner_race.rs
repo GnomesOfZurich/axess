@@ -8,7 +8,9 @@ use axess::federation::oauth::OAuthClaims;
 use axess::testing::MockClock;
 use axess::testing::MockIdentityStore;
 use axess_example_oauth::identities::FederatedIdentities;
-use axess_example_oauth::provisioning::{Provisioner, Provisioning, TenantPolicy};
+use axess_example_oauth::provisioning::{
+    EmailVerification, Provisioner, Provisioning, TenantPolicy,
+};
 use std::sync::Arc;
 
 /// A table whose link already belongs to another login: whoever asks gets
@@ -81,7 +83,7 @@ async fn the_race_winner_is_the_user_returned_and_the_loser_is_removed() {
         TenantPolicy {
             tenant,
             provisioning: Provisioning::JustInTime,
-            require_verified_email: false,
+            email_verification: EmailVerification::NotRequired,
         },
         Arc::new(clock.clone()),
         Arc::new(SystemRng),

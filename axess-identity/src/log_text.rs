@@ -1,14 +1,11 @@
 //! Text from a remote party or a request, made safe for a log line or an
 //! error message.
 //!
-//! The one predicate of the workspace for what such text must not carry
-//! raw: [`escapes`] names the control characters, the line and paragraph
-//! separators, the bidirectional controls, the zero-width characters, the
-//! byte order mark and the Hangul fillers, and [`log_safe`] writes each as
-//! its escape and bounds the result. Every axess crate that puts outside
-//! text into a log line or an error uses these two, so the classes are
-//! decided in one place; the same classes are what an identifier may not
-//! hold.
+//! [`escapes`] decides which characters must not go raw into a log line:
+//! control characters, line and paragraph separators, bidirectional
+//! controls, zero-width characters, the byte order mark and the Hangul
+//! fillers. [`log_safe`] escapes them and cuts the result. Every axess
+//! crate uses these two, and an identifier may not hold those characters.
 
 use std::ops::RangeInclusive;
 
@@ -59,16 +56,11 @@ pub fn escapes(c: char) -> bool {
             .any(|class| class.iter().any(|range| range.contains(&c)))
 }
 
-/// Text from a remote party, made safe for an error message that is meant
-/// for a log line: a control character (a line break, an escape sequence),
-/// the Unicode line and paragraph separators, and the characters that
-/// reorder a line or hide in it (bidirectional controls, zero-width
-/// characters, the byte order mark, the Hangul fillers; see [`escapes`])
-/// are written as escapes, so one response cannot forge a log line, make it
-/// read otherwise than it is or rewrite the terminal, and the result is cut
-/// to at most `max_bytes` bytes with `...` marking the cut. No more of
-/// `text` is read than the cut can keep, so a long text costs no more than
-/// a short one.
+/// `text` with every character [`escapes`] names written as an escape,
+/// cut to at most `max_bytes` bytes with `...` marking the cut.
+///
+/// Remote text then cannot forge a log line, reorder it or drive the
+/// terminal. Only as much of `text` is read as the cut can keep.
 pub fn log_safe(text: &str, max_bytes: usize) -> String {
     // Escaping never shortens a character, so this prefix holds every
     // character the cut can keep, and runs past the cut whenever the text

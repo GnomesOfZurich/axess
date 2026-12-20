@@ -1,6 +1,6 @@
 use super::*;
 use crate::password::{
-    NewPasswordError, PasswordRules, hash_new_password_checked, verify_password,
+    Argon2Cost, NewPasswordError, PasswordRules, hash_new_password_checked, verify_password,
 };
 use sha1::Digest as _;
 
@@ -183,21 +183,41 @@ async fn the_checked_hash_refuses_rules_then_breach_then_hashes() {
     let rules = PasswordRules::default();
     let policy = BreachCheckUnavailable::Refuse;
     assert_eq!(
-        hash_new_password_checked("short1A", &rules, Some(&list), policy).await,
+        hash_new_password_checked(
+            "short1A",
+            &rules,
+            Argon2Cost::default(),
+            Some(&list),
+            policy
+        )
+        .await,
         Err(NewPasswordError::RulesNotMet)
     );
     assert_eq!(
-        hash_new_password_checked("Password123!", &rules, Some(&list), policy).await,
+        hash_new_password_checked(
+            "Password123!",
+            &rules,
+            Argon2Cost::default(),
+            Some(&list),
+            policy
+        )
+        .await,
         Err(NewPasswordError::Breached)
     );
     let long = format!("Aa1{}", "x".repeat(super::super::MAX_PASSWORD_BYTES - 2));
     assert_eq!(
-        hash_new_password_checked(&long, &rules, Some(&list), policy).await,
+        hash_new_password_checked(&long, &rules, Argon2Cost::default(), Some(&list), policy).await,
         Err(NewPasswordError::TooLong)
     );
-    let hash = hash_new_password_checked("Sample2+andmore", &rules, Some(&list), policy)
-        .await
-        .unwrap();
+    let hash = hash_new_password_checked(
+        "Sample2+andmore",
+        &rules,
+        Argon2Cost::default(),
+        Some(&list),
+        policy,
+    )
+    .await
+    .unwrap();
     assert!(verify_password("Sample2+andmore", &hash).is_ok());
 }
 
@@ -209,6 +229,7 @@ async fn the_checked_hash_refuses_an_outage_by_default_and_allows_on_opt_out() {
         hash_new_password_checked(
             "Sample2+andmore",
             &rules,
+            Argon2Cost::default(),
             Some(&outage),
             BreachCheckUnavailable::Refuse
         )
@@ -219,6 +240,7 @@ async fn the_checked_hash_refuses_an_outage_by_default_and_allows_on_opt_out() {
         hash_new_password_checked(
             "Sample2+andmore",
             &rules,
+            Argon2Cost::default(),
             Some(&outage),
             BreachCheckUnavailable::Allow
         )

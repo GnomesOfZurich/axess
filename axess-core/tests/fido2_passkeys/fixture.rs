@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorConfig, FactorKind, Fido2Config, Fido2Credential};
 use axess_core::authn::store::{AuthMethod, FactorStore, Fido2CredentialClaim, ResolvedFactor};
 use axess_core::authn::types::AuthnScope;
@@ -292,7 +293,7 @@ pub fn fixture_with(options: axess_core::authn::factor::Fido2Options) -> Fixture
         .with_fido2(AcceptingProvider(DefaultFido2Provider::new(webauthn)))
         .with_fido2_options(options)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Fixture {
         service,
         clock,
@@ -342,7 +343,7 @@ pub fn fixture_with_status(
         .with_clock(f.clock)
         .with_fido2(AcceptingProvider(DefaultFido2Provider::new(webauthn)))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (service, user)
 }
 pub fn config_of(ids: &[&str]) -> FactorConfig {

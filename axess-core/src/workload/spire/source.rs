@@ -45,7 +45,11 @@ impl X509BundleProvider for Arc<X509BundleSet> {
 /// before the first answer, [`SpireError::Expired`] once the SVID's
 /// `notAfter` has passed on the client's clock with no replacement).
 ///
-/// The SVID is served until it expires. The bundles that came with it are
+/// The SVID is served from its `notBefore` until it expires: one the agent
+/// sends whose `notBefore` lies more than a minute ahead of the client's
+/// clock is held, and the SVID the source holds is served until the held
+/// one is valid. The bundles that come with a held SVID are served at
+/// once, beside the SVID the source holds. The bundles are
 /// held to the bound of every bundle set: once the agent has not confirmed
 /// them within the client's maximum bundle age, [`bundles`](Self::bundles)
 /// and [`context`](Self::context) answer [`SpireError::Stale`], and
@@ -112,6 +116,19 @@ impl X509Source {
     /// Wait until the source holds an SVID.
     pub async fn ready(&self) {
         self.handle.ready().await;
+    }
+
+    /// Wait until the source holds an SVID, for at most `wait`. A source
+    /// still empty then answers what a read would: [`SpireError::NotYetFetched`]
+    /// while nothing has been taken (the agent has not answered, its
+    /// answers were refused, or the SVID it sent is not valid yet and is
+    /// held), or the agent's status after which the watcher asks no more.
+    /// Unless the watcher has stopped, it goes on
+    /// asking, and a later read or wait may succeed. Bound the wait at
+    /// start-up with this rather than [`ready`](Self::ready), which waits
+    /// for as long as the agent takes.
+    pub async fn ready_within(&self, wait: std::time::Duration) -> Result<(), SpireError> {
+        self.handle.ready_within(wait).await
     }
 
     /// How many times the source has changed: every rotation and every
@@ -182,6 +199,18 @@ impl X509BundleSource {
     /// Wait until the source holds a bundle set.
     pub async fn ready(&self) {
         self.handle.ready().await;
+    }
+
+    /// Wait until the source holds a bundle set, for at most `wait`. A source
+    /// still empty then answers what a read would: [`SpireError::NotYetFetched`]
+    /// while nothing has been taken (the agent has not answered, or its
+    /// answers were refused), or the agent's status after which the
+    /// watcher asks no more. Unless the watcher has stopped, it goes on
+    /// asking, and a later read or wait may succeed. Bound the wait at
+    /// start-up with this rather than [`ready`](Self::ready), which waits
+    /// for as long as the agent takes.
+    pub async fn ready_within(&self, wait: std::time::Duration) -> Result<(), SpireError> {
+        self.handle.ready_within(wait).await
     }
 
     /// How many times the bundle set has changed: every new set, and the
@@ -259,6 +288,18 @@ impl JwtBundleSource {
         self.handle.ready().await;
     }
 
+    /// Wait until the source holds a bundle set, for at most `wait`. A source
+    /// still empty then answers what a read would: [`SpireError::NotYetFetched`]
+    /// while nothing has been taken (the agent has not answered, or its
+    /// answers were refused), or the agent's status after which the
+    /// watcher asks no more. Unless the watcher has stopped, it goes on
+    /// asking, and a later read or wait may succeed. Bound the wait at
+    /// start-up with this rather than [`ready`](Self::ready), which waits
+    /// for as long as the agent takes.
+    pub async fn ready_within(&self, wait: std::time::Duration) -> Result<(), SpireError> {
+        self.handle.ready_within(wait).await
+    }
+
     /// How many times the bundle set has changed: every new set, and the
     /// set going stale, counts one.
     pub fn generation(&self) -> u64 {
@@ -323,6 +364,18 @@ impl JwtSvidSource {
     /// Wait until the source holds an SVID.
     pub async fn ready(&self) {
         self.handle.ready().await;
+    }
+
+    /// Wait until the source holds an SVID, for at most `wait`. A source
+    /// still empty then answers what a read would: [`SpireError::NotYetFetched`]
+    /// while nothing has been taken (the agent has not answered, or its
+    /// answers were refused), or the agent's status after which the
+    /// watcher asks no more. Unless the watcher has stopped, it goes on
+    /// asking, and a later read or wait may succeed. Bound the wait at
+    /// start-up with this rather than [`ready`](Self::ready), which waits
+    /// for as long as the agent takes.
+    pub async fn ready_within(&self, wait: std::time::Duration) -> Result<(), SpireError> {
+        self.handle.ready_within(wait).await
     }
 
     /// How many times the source has changed: every rotation and every

@@ -214,8 +214,7 @@ async fn a_denial_before_evaluation_emits_a_decision_event() {
 async fn an_unauthenticated_session_is_no_principal() {
     use crate::session::layer::{SessionHandle, SessionInner};
     let inner = SessionInner::detached(Arc::new(axess_rng::SystemRng));
-    let session =
-        crate::session::AuthSession(SessionHandle(Arc::new(tokio::sync::RwLock::new(inner))));
+    let session = crate::session::AuthSession::from_handle(SessionHandle::new(inner));
     let result = tenant_store().for_session(&session, NoContext).await;
     assert!(
         matches!(result, Err(AuthzError::NoPrincipal)),

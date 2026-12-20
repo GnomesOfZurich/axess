@@ -55,6 +55,7 @@ impl SessionRegistryHandle for WithoutCutOff {
         &'a self,
         _: &'a UserId,
         _: &'a SessionKey,
+        _: crate::Admission,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async { true })
     }

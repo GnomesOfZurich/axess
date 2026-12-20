@@ -1,11 +1,12 @@
-//! Tower middleware layer providing HMAC-signed session cookies and typed session data.
+//! The session stack: HMAC-signed session cookies and typed session data.
 //!
 //! # Cookie format
 //!
 //! `<session_id_base64url>.<hmac_base64url>`
 //!
-//! The HMAC-SHA256 is computed over the raw 16 bytes of the session UUID.
-//! The cookie contains *only* the session ID; session data lives in the store.
+//! The HMAC-SHA256 covers the 16 bytes of the session id, under a sub-key
+//! derived from the signing key. The cookie carries only the session id;
+//! the session data lives in the store.
 //!
 //! # Request lifecycle
 //!
@@ -19,12 +20,15 @@
 mod audit;
 #[cfg(feature = "device-keys")]
 pub(crate) mod device_keys;
+mod devices;
 mod handle;
 mod lifecycle;
 mod service;
 mod signing;
 mod swap;
 
+#[cfg(test)]
+pub(crate) use handle::HandleShared;
 pub(crate) use handle::SessionHandle;
 pub(crate) use lifecycle::mark_cookie_response;
 pub(crate) use service::FreshSession;
@@ -36,9 +40,11 @@ pub(crate) use signing::CookieSession;
 // Production callers go through `SessionHandle`, so gate the
 // re-export to avoid an unused-import warning in plain prod builds.
 pub use audit::{LayerSessionEnded, SessionEndAudit, SessionEndReason, UnrecordedSessionEnds};
+#[cfg(feature = "device")]
+pub use devices::Devices;
+pub use devices::NoDevices;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use handle::SessionInner;
-pub use service::SessionService;
 
 #[cfg(feature = "device")]
 use crate::device::resolver::{DeviceResolver, ErasedDeviceResolver};
@@ -49,11 +55,11 @@ use axess_clock::{Clock, SystemClock};
 use axess_rng::{SecureRng, SystemRng};
 use cookie::SameSite;
 use signing::SigningKeyRing;
-use std::{sync::Arc, time::Duration};
-use zeroize::Zeroize;
+pub use signing::{PreviousSigningKeyError, SigningKey, SigningKeyError};
+use std::{marker::PhantomData, sync::Arc, time::Duration};
 
-/// What the session layer does with an authenticated session when the
-/// registry given to [`SessionLayer::new`] cannot answer (it errored).
+/// What the session stack does with an authenticated session when the
+/// registry given to [`Sessions::new`] cannot answer (it errored).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnknownLiveness {
     /// Treat the request as a guest for now, leave the stored row alone and
@@ -64,78 +70,89 @@ pub enum UnknownLiveness {
     /// Trust the stored session. A registry outage then does not log anyone
     /// out, and does not enforce revocation either.
     ///
-    /// It does not keep a session whose rotation the registry could not
-    /// move (the move erred, or the registry holds too many former keys of
-    /// the user): that session is ended at once, as `session_not_tracked`.
-    /// The registry still holds the old key and not the new one, and the
-    /// cookie would carry the new one, so the first later request the
-    /// registry answers for would end the session as not registered;
-    /// keeping it would only postpone its end by a request and record a
-    /// reason that hides the cause.
+    /// A session whose rotation the registry could not move (the move
+    /// erred, or the registry holds too many former keys of the user) is
+    /// still ended at once, as `session_not_tracked`: the registry holds
+    /// only its old key, so the next answered request would end it anyway.
     Accept,
 }
 
-/// Tower layer that provides signed session cookies and typed [`crate::session::SessionData`].
+/// The session stack: HMAC-signed session cookies and typed
+/// [`crate::session::SessionData`], applied around a session assembly by
+/// its `sessions(..)` step.
 ///
-/// Add this layer to your Axum router. Handlers receive an [`super::extractor::AuthSession`] extractor
-/// which wraps the `SessionHandle` stored in request extensions.
+/// Handlers of the assembly's routes receive an
+/// [`super::extractor::AuthSession`] (or, in a slot before CSRF, a
+/// [`super::extractor::ReadOnlySession`]).
 ///
 /// ```text
-/// let app = Router::new()
-///     .route("/login", post(login_handler))
-///     .layer(SessionLayer::new(store, signing_key, registry, audit));
+/// let guarded = stack
+///     .guarded(routes)
+///     .csrf(csrf_config)
+///     .sessions(Sessions::new(store, signing_key, registry, audit), SessionPrincipals::session())?;
 /// ```
+///
+/// A deployment with an authentication service builds it from the service,
+/// with [`AuthnService::sessions`](crate::authn::service::AuthnService::sessions),
+/// which fills in the service's registry, audit sink and clock.
 ///
 /// # Configuration
 ///
 /// Cookie attributes and TTL are set via the `with_*` builder methods:
 ///
 /// ```text
-/// let layer = SessionLayer::new(store, key, registry, audit)
+/// let sessions = Sessions::new(store, key, registry, audit)
 ///     .with_ttl(Duration::from_secs(7200))
 ///     .with_secure(false)
 ///     .with_same_site(SameSite::Strict);
 /// ```
 ///
-/// # Panics
-///
 /// The setters do not check anything, because their order varies. The whole
-/// configuration is checked once, when the layer is turned into a service
-/// (`Router::layer`, `ServiceBuilder::layer`), with the same rules as
+/// configuration is checked once, by the assembly's `sessions(..)`, with the
+/// same rules as
 /// [`SessionConfigBuilder::build`](crate::session::SessionConfigBuilder::build):
 /// the TTL must be non-zero, the cookie name non-empty and made of valid
 /// characters, a `__Host-` or `__Secure-` name needs `Secure`, a `__Host-`
-/// name needs `Path=/`, and `SameSite=None` needs `Secure`. A violation
-/// panics at startup with a message naming the setting, rather than
-/// shipping a cookie browsers drop.
-#[derive(Clone)]
-pub struct SessionLayer<S> {
+/// name needs `Path=/`, and `SameSite=None` needs `Secure`. A violation is
+/// refused there with [`StackError::SessionSettings`](crate::stack::StackError::SessionSettings),
+/// naming the setting, rather than shipping a cookie browsers drop. No
+/// constructor panics: the signing key is a [`SigningKey`], which refuses a
+/// placeholder when it is made.
+///
+/// # Devices
+///
+/// `D` records whether the sessions have a device resolver: [`NoDevices`]
+/// from every constructor, `Devices` once `with_device_resolver` has given
+/// them one (feature `device`). A session assembly held to device keys
+/// takes only `Sessions<_, Devices>`, since a key is registered on, and a
+/// session bound to, the device the resolver proves; one held to none takes
+/// either.
+pub struct Sessions<S, D = NoDevices> {
     pub(super) store: S,
     pub(super) signing_keys: Arc<SigningKeyRing>,
-    /// Shared via `Arc` so the `Layer::layer` clone (per inner
-    /// service) and the per-request `Service::call` clone are both
-    /// pointer copies, not full struct copies. `SessionConfig` carries
-    /// several `Arc<str>` fields plus a number of small enums; cloning
-    /// the whole thing on every request added measurable overhead on
-    /// the middleware hot path.
+    /// Behind an `Arc`, so the per-service and per-request clones are
+    /// pointer copies.
     pub(super) config: Arc<SessionConfig>,
     pub(super) binding: Option<Arc<dyn SessionBinding>>,
     pub(super) metrics: Option<crate::metrics::MetricSinks>,
-    /// Source of every session id the layer mints (new sessions and
+    /// Source of every session id the stack mints (new sessions and
     /// rotations). Defaults to [`SystemRng`]; see [`with_rng`](Self::with_rng).
     pub(super) rng: Arc<dyn SecureRng>,
     /// Clock for the age caps and the idle refresh; defaults to [`SystemClock`].
     pub(super) clock: Arc<dyn Clock>,
-    /// Registry consulted for every authenticated record. `None` only for a
-    /// layer built by [`without_registry_insecure`](Self::without_registry_insecure).
+    /// Registry consulted for every authenticated record. `None` only for
+    /// sessions built by [`without_registry_insecure`](Self::without_registry_insecure).
     pub(super) registry: Option<Arc<dyn SessionRegistryHandle>>,
     pub(super) unknown_liveness: UnknownLiveness,
-    /// Where the layer records a session it ends by itself, before it
+    /// Where the stack records a session it ends by itself, before it
     /// removes the row. Every constructor takes it.
     pub(super) audit: Arc<dyn SessionEndAudit>,
     /// Origins a WebSocket upgrade may come from; empty means the request's
     /// own host. See [`with_websocket_origins`](Self::with_websocket_origins).
     pub(super) websocket_origins: Arc<[Arc<str>]>,
+    /// The runtime the sessions were built in, if any: where a request
+    /// dropped outside every runtime still finishes its session.
+    pub(super) runtime: Option<tokio::runtime::Handle>,
     /// Optional device resolver invoked once per request between
     /// session-data load and the inner handler. Its answer becomes
     /// [`SessionData::device_id`](crate::session::SessionData::device_id):
@@ -143,14 +160,17 @@ pub struct SessionLayer<S> {
     #[cfg(feature = "device")]
     pub(super) device_resolver: Option<Arc<dyn ErasedDeviceResolver>>,
     /// The device-key service, when sessions and devices are held to device
-    /// keys. See [`with_device_keys`](Self::with_device_keys).
+    /// keys: the one the session assembly holds them to, given when it
+    /// applies the sessions, with whether the assembly mounts its routes.
     #[cfg(feature = "device-keys")]
-    pub(super) device_keys: Option<Arc<dyn crate::device_key::erased::ErasedDeviceKeys>>,
+    pub(super) device_keys: Option<crate::device_key::erased::HeldKeys>,
+    /// Whether a device resolver was given: a record for the compiler only.
+    devices: PhantomData<fn() -> D>,
 }
 
-impl<S: SessionStore> SessionLayer<S> {
-    /// Create a session layer with the given store, 32-byte HMAC signing
-    /// key, session registry and audit sink.
+impl<S: SessionStore> Sessions<S> {
+    /// Sessions over `store`, signed with `signing_key`, held to
+    /// `registry`, with their endings recorded in `audit`.
     ///
     /// Uses [`SessionConfig::default()`]: production-safe defaults (24-hour
     /// sliding TTL, a 7-day cap from authentication and a 1-hour cap on
@@ -165,13 +185,15 @@ impl<S: SessionStore> SessionLayer<S> {
     /// registry no longer holds is deleted from the store and the request runs
     /// as a new guest, with the client's cookie replaced. Guests and part-way
     /// logins are not checked. The cost is one registry call per authenticated
-    /// request. Pass the registry the authentication service was built with.
+    /// request. Pass the registry the authentication service was built with,
+    /// or build the sessions from the service with
+    /// [`AuthnService::sessions`](crate::authn::service::AuthnService::sessions).
     /// What happens when the registry cannot answer is set by
     /// [`with_unknown_liveness`](Self::with_unknown_liveness). A deployment
     /// that truly keeps no registry builds with
     /// [`without_registry_insecure`](Self::without_registry_insecure).
     ///
-    /// `audit` is told of every session the layer ends by itself: one that
+    /// `audit` is told of every session the stack ends by itself: one that
     /// outlived an age cap, one the registry no longer holds, one revoked
     /// or untracked while its id rotated, one whose rotation the store
     /// could not make, one that device keys require and that stayed unbound
@@ -181,117 +203,80 @@ impl<S: SessionStore> SessionLayer<S> {
     /// request. Pass
     /// [`AuthnService::session_end_audit`](crate::authn::service::AuthnService::session_end_audit)
     /// for rows in the identity store beside the rest of the audit trail.
-    /// A layer that is to record none of this says so by name, with
+    /// Sessions that are to record none of this say so by name, with
     /// [`UnrecordedSessionEnds::insecure`].
     ///
     /// The signing key derives sub-keys via HKDF for the cookie HMAC and
-    /// the fingerprint HMAC (the CSRF layer takes a key of its own); keep
-    /// it in a secret store and rotate
-    /// per your key-management policy (a fresh layer is required on
-    /// rotation since the derived keys are cached).
+    /// the fingerprint HMAC (the CSRF step takes a key of its own); keep
+    /// it in a secret store and rotate it with
+    /// [`with_previous_signing_key`](Self::with_previous_signing_key).
     ///
     /// # Example
     ///
     #[cfg_attr(feature = "memory", doc = "```no_run")]
     #[cfg_attr(not(feature = "memory"), doc = "```ignore")]
-    /// use axess_core::session::{SessionLayer, UnrecordedSessionEnds};
+    /// use axess_core::session::{Sessions, SigningKey, UnrecordedSessionEnds};
     /// use axess_core::{MemorySessionRegistry, MemorySessionStore};
     /// use axess_core::session::store::SessionRegistryAdapter;
     /// use std::{sync::Arc, time::Duration};
     ///
+    /// # fn build() -> Result<(), Box<dyn std::error::Error>> {
     /// // Production: load 32 random bytes from a secret store (KMS, Vault, a
-    /// // mounted secret). A constant key such as all zeros is refused.
-    /// let signing_key: [u8; 32] = std::fs::read("/run/secrets/axess-signing-key")
-    ///     .expect("signing key file")
-    ///     .try_into()
-    ///     .expect("exactly 32 bytes");
+    /// // mounted secret). A wrong length or a constant key such as all
+    /// // zeros is refused.
+    /// let signing_key = SigningKey::try_from(
+    ///     std::fs::read("/run/secrets/axess-signing-key")?.as_slice(),
+    /// )?;
     /// let store = MemorySessionStore::default();
     /// let registry = Arc::new(SessionRegistryAdapter(MemorySessionRegistry::new()));
-    /// // Production: `authn.session_end_audit()`, the authentication
-    /// // service's sink. This example has no service, and says so.
+    /// // Production: `authn.sessions(store, signing_key)`, which takes the
+    /// // service's registry and audit sink. This example has no service,
+    /// // and says so.
     /// let audit = UnrecordedSessionEnds::insecure();
     ///
-    /// let layer = SessionLayer::new(store, signing_key, registry, audit)
+    /// let sessions = Sessions::new(store, signing_key, registry, audit)
     ///     .with_ttl(Duration::from_secs(3600))
     ///     .with_cookie_name("myapp.sid");
-    ///
-    /// // Attach to your router:
-    /// //     let app = axum::Router::new().layer(layer);
-    /// # let _ = layer;
+    /// # let _ = sessions;
+    /// # Ok(())
+    /// # }
     /// ```
-    ///
-    /// The signing key is copied into buffers that are zeroed on drop, and
-    /// the copy handed to this call is zeroed before it returns. The
-    /// caller's own copy is the caller's to wipe.
-    ///
-    /// # Panics
-    ///
-    /// On a `signing_key` that is a single repeated byte (all zeros
-    /// included), a placeholder that reached production. Use
-    /// [`try_new`](Self::try_new) to handle the refusal.
-    #[track_caller]
     pub fn new(
         store: S,
-        mut signing_key: [u8; 32],
+        signing_key: SigningKey,
         registry: Arc<dyn SessionRegistryHandle>,
         audit: Arc<dyn SessionEndAudit>,
     ) -> Self {
-        super::weak_key::refuse_constant_key("session signing key", &signing_key);
-        let layer = Self::build(store, &signing_key, Some(registry), audit);
-        signing_key.zeroize();
-        layer
+        Self::build(store, &signing_key, Some(registry), audit)
     }
 
-    /// [`new`](Self::new) without the constant-key check, for tests that use
-    /// a placeholder key.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn new_unchecked(
-        store: S,
-        mut signing_key: [u8; 32],
-        registry: Arc<dyn SessionRegistryHandle>,
-        audit: Arc<dyn SessionEndAudit>,
-    ) -> Self {
-        let layer = Self::build(store, &signing_key, Some(registry), audit);
-        signing_key.zeroize();
-        layer
-    }
-
-    /// Create a session layer that keeps no registry, so a revocation removes
-    /// the session from the registry only: the stored row stays valid on any
-    /// route not behind the validator middleware. Logs at error level once, at
-    /// build. Prefer [`new`](Self::new).
+    /// Sessions that keep no registry, so a revocation removes the session
+    /// from the registry only: the stored row stays valid on any route not
+    /// behind the validator. Logs at error level once, at build. Prefer
+    /// [`new`](Self::new).
     ///
-    /// Such a layer still ends a session at an age cap, and `audit` is told
-    /// of it as for [`new`](Self::new).
-    ///
-    /// # Panics
-    ///
-    /// On a constant `signing_key`, as [`new`](Self::new).
-    #[track_caller]
+    /// Such sessions still end at an age cap, and `audit` is told of it as
+    /// for [`new`](Self::new).
     pub fn without_registry_insecure(
         store: S,
-        mut signing_key: [u8; 32],
+        signing_key: SigningKey,
         audit: Arc<dyn SessionEndAudit>,
     ) -> Self {
-        super::weak_key::refuse_constant_key("session signing key", &signing_key);
         tracing::error!(
             target: "axess::session::layer",
-            "SessionLayer built without a registry: a revoked session (password reset, \
+            "Sessions built without a registry: a revoked session (password reset, \
              administrator kick, log-out-everywhere) stays valid in the store on every route \
-             not behind the validator middleware"
+             not behind the validator"
         );
-        let layer = Self::build(store, &signing_key, None, audit);
-        signing_key.zeroize();
-        layer
+        Self::build(store, &signing_key, None, audit)
     }
 
-    /// The layer every constructor returns. The signing key is read through
-    /// a reference, so the only copies made of it are the ones in the key
-    /// ring's own buffers; each constructor then zeroes the copy it was
-    /// handed.
+    /// The sessions every constructor returns. The signing key is read
+    /// through a reference, so the only copies made of it are the ones in
+    /// the key ring's own buffers; the key itself is zeroed as it drops.
     fn build(
         store: S,
-        signing_key: &[u8; 32],
+        signing_key: &SigningKey,
         registry: Option<Arc<dyn SessionRegistryHandle>>,
         audit: Arc<dyn SessionEndAudit>,
     ) -> Self {
@@ -302,7 +287,7 @@ impl<S: SessionStore> SessionLayer<S> {
             // replayed against the other. Rotation slot starts empty;
             // adopters opt in via
             // [`with_previous_signing_key`](Self::with_previous_signing_key).
-            signing_keys: Arc::new(SigningKeyRing::from_master(signing_key)),
+            signing_keys: Arc::new(SigningKeyRing::from_master(signing_key.bytes())),
             config: Arc::new(SessionConfig::default()),
             binding: None,
             metrics: None,
@@ -312,157 +297,125 @@ impl<S: SessionStore> SessionLayer<S> {
             unknown_liveness: UnknownLiveness::default(),
             audit,
             websocket_origins: Arc::from(Vec::new()),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             #[cfg(feature = "device")]
             device_resolver: None,
             #[cfg(feature = "device-keys")]
             device_keys: None,
+            devices: PhantomData,
         }
     }
+}
 
-    /// Like [`new`](Self::new), refusing a signing key that is a single
-    /// repeated byte.
+impl<S: SessionStore, D> Sessions<S, D> {
+    /// Set a previous signing key, for rotation without downtime.
+    ///
+    /// Cookie and fingerprint checks try the current key, then this one.
+    /// A match under the previous key re-issues the cookie under the current
+    /// key and, for the fingerprint, rewrites the stored fingerprint.
+    ///
+    /// The at-rest encryption takes a previous key the same way
+    #[cfg_attr(
+        any(
+            feature = "sqlite",
+            feature = "sqlite-unbundled",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "valkey",
+            feature = "delegated-stored-encrypted"
+        ),
+        doc = "([`SessionCrypto::with_previous_key`](crate::session::SessionCrypto::with_previous_key)),"
+    )]
+    /// and the two rotations are independent: rotate the signing key
+    /// without touching encryption, or vice versa, or plan both to overlap.
     ///
     /// # Errors
     ///
-    /// [`WeakKeyError`](super::weak_key::WeakKeyError) for a signing key that
-    /// is a single repeated byte.
-    pub fn try_new(
-        store: S,
-        mut signing_key: [u8; 32],
-        registry: Arc<dyn SessionRegistryHandle>,
-        audit: Arc<dyn SessionEndAudit>,
-    ) -> Result<Self, super::weak_key::WeakKeyError> {
-        if super::weak_key::is_constant_key(&signing_key) {
-            return Err(super::weak_key::WeakKeyError);
+    /// [`PreviousSigningKeyError`] for a previous key equal to the current
+    /// one, compared in constant time: such a rotation takes no key out of
+    /// use. A constant key never gets here, since [`SigningKey`] refuses it.
+    ///
+    /// # One previous key
+    ///
+    /// Only one previous key is kept, so run at most one rotation per
+    /// session TTL. Rotating again while a previous key is set drops the
+    /// older key: cookies signed under it fail and their holders sign in
+    /// again. See "Signing key rotation" in `OPERATIONS.md`.
+    pub fn with_previous_signing_key(
+        mut self,
+        previous: SigningKey,
+    ) -> Result<Self, PreviousSigningKeyError> {
+        if self.signing_keys.current_is(previous.bytes()) {
+            return Err(PreviousSigningKeyError);
         }
-        let layer = Self::build(store, &signing_key, Some(registry), audit);
-        signing_key.zeroize();
-        Ok(layer)
-    }
-
-    /// Configure a previous signing master key for zero-downtime
-    /// rotation.
-    ///
-    /// On every request, cookie and fingerprint verification tries the
-    /// CURRENT key first; on mismatch, falls back to this PREVIOUS key.
-    /// When the previous key produces the match, the response re-issues
-    /// the cookie under the current key and (for fingerprint fallback)
-    /// updates the stored fingerprint in the session data so subsequent
-    /// requests hit the fast path without falling back.
-    ///
-    /// Mirrors [`SessionCrypto::with_previous_key`](crate::session::SessionCrypto::with_previous_key)
-    /// for the at-rest encryption side. The two rotations are
-    /// independent: rotate the signing key without touching encryption,
-    /// or vice versa, or plan both to overlap.
-    ///
-    /// # Operational rule
-    ///
-    /// **Only one previous slot is maintained.** Plan rotations so at
-    /// most one is in flight per session-TTL window. A chained rotation
-    /// (rotate again while the previous slot is still populated) drops
-    /// the pre-first-rotation key entirely; cookies signed under it
-    /// then fail both current and previous verification and their
-    /// holders are forced to re-authenticate. This is the correct
-    /// security behavior for an emergency-rotate-again scenario
-    /// (compromised previous key must not remain valid): see
-    /// `OPERATIONS.md#signing-key-rotation`.
-    pub fn with_previous_signing_key(mut self, mut previous_master: [u8; 32]) -> Self {
         // Same "mutate before cloning" contract as `config_mut`. When
         // the Arc has been shared, `Arc::make_mut` deep-copies the
         // ring (key material included) into a fresh Arc and mutates
-        // that; the previously-cloned service keeps the un-rotated
+        // that; the previously-cloned value keeps the un-rotated
         // ring: usually not what the caller intended, and it also
         // means the master key bytes exist in two places briefly.
         // The debug_assert catches this in dev; release builds allow
         // it (matches SessionConfig setter behavior).
-        super::weak_key::warn_if_constant_key("previous session signing key", &previous_master);
         debug_assert!(
             Arc::strong_count(&self.signing_keys) == 1,
-            "SessionLayer::with_previous_signing_key called after the layer was cloned \
+            "Sessions::with_previous_signing_key called after the sessions were cloned \
              (strong_count = {}). The rotation slot will only affect this clone; the \
-             previously-cloned service keeps its original ring. Configure the layer fully \
-             before passing it to `tower::Layer` / `Router::layer`.",
+             previously-cloned value keeps its original ring. Configure the sessions fully \
+             before handing them to `sessions(..)`.",
             Arc::strong_count(&self.signing_keys),
         );
-        Arc::make_mut(&mut self.signing_keys).set_previous(&previous_master);
-        previous_master.zeroize();
-        self
+        Arc::make_mut(&mut self.signing_keys).set_previous(previous.bytes());
+        Ok(self)
     }
 
-    /// `true` when a previous signing key is configured, i.e. the
-    /// layer is currently in a signing-key rotation window. Adopters
-    /// building admin / status endpoints can use this to surface
-    /// "rotation in progress" state without inspecting the master
-    /// directly.
+    /// Whether a previous signing key is set, that is, a rotation is in
+    /// progress.
     pub fn has_previous_signing_key(&self) -> bool {
         self.signing_keys.has_previous()
     }
 
     /// Clear the previous signing key, ending the rotation window.
     ///
-    /// Companion to [`with_previous_signing_key`](Self::with_previous_signing_key):
-    /// after one session TTL has elapsed since the rotation began, no
-    /// unexpired cookie can still be signed under the previous master,
-    /// so retiring the slot is safe and prevents the previous key
-    /// material from being validated against indefinitely. See
-    /// `OPERATIONS.md#signing-key-rotation` for the procedure.
-    ///
-    /// Same "mutate before cloning" contract as
-    /// [`with_previous_signing_key`](Self::with_previous_signing_key):
-    /// invoke on the freshly-built layer, before it is handed to
-    /// `tower::Layer` / `Router::layer`; a debug build asserts on the
-    /// footgun. Calling this when no previous key is set is a no-op.
+    /// Call it once a session TTL has passed since the rotation began: no
+    /// unexpired cookie is then signed under the previous key. Call it
+    /// before the sessions are cloned or handed to `sessions(..)`; a debug
+    /// build asserts that they were not cloned. With no previous key set,
+    /// it does nothing.
     pub fn remove_previous_signing_key(mut self) -> Self {
         debug_assert!(
             Arc::strong_count(&self.signing_keys) == 1,
-            "SessionLayer::remove_previous_signing_key called after the layer was cloned \
+            "Sessions::remove_previous_signing_key called after the sessions were cloned \
              (strong_count = {}). The rotation slot will only clear on this clone; the \
-             previously-cloned service keeps its previous key. Configure the layer fully \
-             before passing it to `tower::Layer` / `Router::layer`.",
+             previously-cloned value keeps its previous key. Configure the sessions fully \
+             before handing them to `sessions(..)`.",
             Arc::strong_count(&self.signing_keys),
         );
         Arc::make_mut(&mut self.signing_keys).clear_previous();
         self
     }
 
-    /// Borrow the per-request `SessionConfig`. Mutating
-    /// setters take a fresh copy via `Arc::make_mut`, so production
-    /// builds that only mutate during the construction phase share a
-    /// single `Arc` across every cloned service.
-    ///
-    /// # Footgun
-    ///
-    /// **Mutate before cloning.** If you call `.clone()` on the layer
-    /// (or pass it through `tower::Layer`) and *then* invoke a `with_*`
-    /// setter, `Arc::make_mut` deep-copies the `SessionConfig` so your
-    /// edit only affects the new clone; the previously-cloned service
-    /// still holds the original. Always finish configuration before
-    /// the layer enters the router. Debug builds catch the surprising
-    /// case below.
+    /// The configuration, for a setter. A setter called after a clone
+    /// changes only this copy (`Arc::make_mut`); a debug build asserts that
+    /// the sessions were not cloned.
     fn config_mut(&mut self) -> &mut SessionConfig {
         debug_assert!(
             Arc::strong_count(&self.config) == 1,
-            "SessionLayer setter called after the layer was cloned (strong_count = {}). \
+            "Sessions setter called after the sessions were cloned (strong_count = {}). \
              The mutation will deep-copy SessionConfig and only affect this clone. Configure \
-             the layer fully before passing it to `tower::Layer` / `Router::layer`.",
+             the sessions fully before handing them to `sessions(..)`.",
             Arc::strong_count(&self.config),
         );
         Arc::make_mut(&mut self.config)
     }
 
-    /// Derive a 32-byte sub-key from this layer's master signing
-    /// key using a caller-supplied `info` label. Use this to feed
-    /// CSRF token signing, push-notification HMAC, or any other HMAC
-    /// site that would otherwise be tempted to reuse the raw master
-    /// key. Pick a stable byte-string label per use site (e.g.
-    /// `b"my-app.v1.csrf"`); changing the label invalidates every
-    /// value previously derived under it.
+    /// Derive a 32-byte sub-key from the current signing key for an `info`
+    /// label, for an HMAC of the application's own (a push-notification
+    /// token, say) instead of the signing key itself.
     ///
-    /// The returned bytes are wrapped in [`zeroize::Zeroizing`] so they
-    /// are wiped on drop: a compromise of any derived sub-key with a
-    /// known label lets an attacker forge against that path, so the
-    /// material is held under the same drop discipline as the master
-    /// key. Deref through `*` or `as_ref()` to access the raw `[u8; 32]`.
+    /// Keep one stable label per use (`b"my-app.v1.push"`): a new label
+    /// gives a new key. The sub-key comes from the current key only, so a
+    /// caller that must verify across a rotation keeps its own previous key.
+    /// The bytes are zeroed on drop ([`zeroize::Zeroizing`]).
     ///
     /// # Panics
     ///
@@ -486,10 +439,8 @@ impl<S: SessionStore> SessionLayer<S> {
     /// which has already checked it.
     ///
     /// Settings made by earlier `with_*` calls are overwritten; call this
-    /// first. The layer re-checks the whole configuration when it becomes a
-    /// service, whichever way it was built.
-    ///
-    /// See the `# Panics` section of [`SessionLayer`].
+    /// first. The assembly's `sessions(..)` re-checks the whole
+    /// configuration, whichever way it was built (see [`Sessions`]).
     pub fn with_config(mut self, config: SessionConfig) -> Self {
         self.config = Arc::new(config);
         self
@@ -497,21 +448,32 @@ impl<S: SessionStore> SessionLayer<S> {
 
     /// Name the origins a WebSocket upgrade may come from.
     ///
-    /// The layer checks the `Origin` of every WebSocket upgrade before it
-    /// touches the session: a page on any site can open a socket to this
-    /// server and the browser sends the session cookie with the upgrade, so
-    /// the `Origin` header is the only gate. The rule is the CSRF layer's:
-    /// with an allow-list the `Origin` must be one of `origins` (after
-    /// canonicalising, so `https://APP.example.com:443` is
-    /// `https://app.example.com`), and an upgrade without one is refused;
-    /// without one (the default) the `Origin` must be the request's own
-    /// `Host` under `https` (`http` or `https` when the cookies are not
-    /// `Secure`), and an upgrade with no `Origin`, which is not a browser's,
-    /// passes. A refused upgrade answers `403` and no handler runs.
-    ///
     /// Call this when the socket is served from another host than the page
-    /// that opens it. An entry that is not an origin is dropped, with a
-    /// warning.
+    /// that opens it.
+    ///
+    /// The browser sends the session cookie with a WebSocket upgrade from
+    /// any site, so the layer checks the upgrade's `Origin` before it
+    /// touches the session. The rule is the CSRF layer's:
+    ///
+    /// - With an allow-list, the `Origin` must be one of `origins`, compared
+    ///   canonicalised (`https://APP.example.com:443` is
+    ///   `https://app.example.com`). An upgrade without an `Origin` is
+    ///   refused.
+    /// - Without one (the default), the `Origin` must be the request's own
+    ///   `Host` under `https` (`http` or `https` when the cookies are not
+    ///   `Secure`). An upgrade with no `Origin`, which is not a browser's,
+    ///   passes.
+    /// - Under either rule, an `Origin` that is not an `http` or `https`
+    ///   origin is refused. A refused upgrade answers `403` and no handler
+    ///   runs.
+    ///
+    /// An entry is dropped, with a warning, when it is not an `http` or
+    /// `https` origin (an upgrade's `Origin` is the page's, never a `ws://`
+    /// or `wss://` URL), or when it holds more than an origin: a username
+    /// or password, a path other than `/`, a query or a fragment. It is not
+    /// reduced to its origin, since userinfo hides what that is
+    /// (`https://app.example@evil.example` is `https://evil.example`). A
+    /// list with no entry left is no allow-list: the own-host rule applies.
     #[must_use]
     pub fn with_websocket_origins(
         mut self,
@@ -519,10 +481,10 @@ impl<S: SessionStore> SessionLayer<S> {
     ) -> Self {
         let mut kept: Vec<Arc<str>> = Vec::new();
         for raw in origins {
-            match crate::middleware::csrf::normalize_origin(raw.as_ref()) {
+            match crate::middleware::csrf::CsrfConfig::strict_origin(raw.as_ref()) {
                 Some(origin) => kept.push(Arc::from(origin)),
                 None => tracing::warn!(
-                    "SessionLayer::with_websocket_origins: dropped an entry that is not an origin"
+                    "Sessions::with_websocket_origins: dropped an entry that is not an origin"
                 ),
             }
         }
@@ -537,23 +499,18 @@ impl<S: SessionStore> SessionLayer<S> {
         self
     }
 
-    /// End an authenticated session once it is older than `max_age`
-    /// measured from its login, however recently it was used and however
-    /// recently it stepped up (default: 7 days). `None` lifts the cap, so that only the sliding TTL
-    /// bounds a session. The age is read from the layer's clock; see
-    /// [`with_clock`](Self::with_clock).
+    /// End an authenticated session once `max_age` has passed since its
+    /// login, however recently it was used or stepped up (default: 7 days).
+    /// `None` lifts the cap, leaving the sliding TTL. Read on the layer's
+    /// clock ([`with_clock`](Self::with_clock)).
     pub fn with_max_session_age(mut self, max_age: Option<Duration>) -> Self {
         self.config_mut().max_authenticated_age = max_age;
         self
     }
 
-    /// End an impersonated session once the impersonation is older than
-    /// `max_age`, measured from when `begin_impersonation` made it (default: 1
-    /// hour; `None` lifts the cap). An administrator's session in a user's
-    /// name then lasts at most this long however active it is; the
-    /// administrator signs in again and impersonates afresh. Read on the
-    /// layer's clock, like
-    /// [`with_max_session_age`](Self::with_max_session_age).
+    /// End an impersonated session once `max_age` has passed since
+    /// `begin_impersonation` (default: 1 hour; `None` lifts the cap),
+    /// however active it is. Read on the layer's clock.
     pub fn with_max_impersonation_age(mut self, max_age: Option<Duration>) -> Self {
         self.config_mut().max_impersonation_age = max_age;
         self
@@ -602,7 +559,7 @@ impl<S: SessionStore> SessionLayer<S> {
     pub fn with_secure(mut self, secure: bool) -> Self {
         if !secure {
             tracing::warn!(
-                "SessionLayer: Secure cookie flag disabled; session cookies \
+                "Sessions: Secure cookie flag disabled; session cookies \
                  will be sent over plain HTTP. Do not use in production."
             );
         }
@@ -622,14 +579,12 @@ impl<S: SessionStore> SessionLayer<S> {
         self
     }
 
-    /// Override the maximum size (in bytes) of the JSON-encoded
-    /// custom-data payload. Default: 64 KiB. Set to `0` to disable
-    /// the clamp entirely (do this only if you have your own size
-    /// guarding upstream of the session layer).
+    /// Set the largest JSON-encoded size, in bytes, of the session's custom
+    /// data (default: 64 KiB; `0` lifts the cap).
     ///
-    /// When the clamp fires, the offending custom payload is
-    /// dropped to `Value::Null` and a `tracing::warn!` is emitted;
-    /// the session itself is preserved.
+    /// `AuthSession::set_custom` refuses an edit past the cap. Custom data
+    /// still past the cap when the session is written is cleared to `null`,
+    /// with a warning; the session itself is kept.
     pub fn with_max_custom_bytes(mut self, max: usize) -> Self {
         self.config_mut().max_custom_bytes = max;
         self
@@ -666,7 +621,7 @@ impl<S: SessionStore> SessionLayer<S> {
     /// ```text
     /// use axess::session::UserAgentBinding;
     ///
-    /// let layer = SessionLayer::new(store, key, registry, audit)
+    /// let sessions = Sessions::new(store, key, registry, audit)
     ///     .with_binding(UserAgentBinding);
     /// ```
     pub fn with_binding(mut self, binding: impl SessionBinding) -> Self {
@@ -704,56 +659,66 @@ impl<S: SessionStore> SessionLayer<S> {
     /// When unset (the default), `device_id` stays at whatever the loaded
     /// session carried, which for new sessions is `None`.
     ///
+    /// The sessions it returns are `Sessions<S, Devices>`: the only ones a
+    /// session assembly held to device keys takes.
+    ///
     /// See [`docs/identity/device.md`](https://github.com/GnomesOfZurich/axess/blob/main/docs/identity/device.md)
     /// for the full design.
     #[cfg(feature = "device")]
-    pub fn with_device_resolver<R>(mut self, resolver: R) -> Self
+    pub fn with_device_resolver<R>(self, resolver: R) -> Sessions<S, Devices>
     where
         R: DeviceResolver,
     {
-        self.device_resolver = Some(Arc::new(resolver));
+        let mut sessions = self.retyped();
+        sessions.device_resolver = Some(Arc::new(resolver));
+        sessions
+    }
+
+    /// The clock the authentication service reads, shared rather than
+    /// wrapped again.
+    pub(crate) fn with_shared_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
         self
     }
 
-    /// Hold sessions and devices to device keys.
+    /// The tower layer a session assembly applies, its configuration
+    /// checked once and resolved.
     ///
-    /// With a key service whose policy is not
-    /// [`Off`](crate::device_key::KeyBindingPolicy::Off), the layer:
+    /// # Errors
     ///
-    /// - verifies the request's proof cookies and hands the device resolver
-    ///   what they prove, so a device that has a key is proven only by it;
-    /// - serves a session bound to a key only to a request that proves that
-    ///   key, and any other request of it as a guest, leaving the row alone;
-    /// - binds a signed-in session inside its registration window on a
-    ///   request that proved its device by key, and offers a key
-    ///   registration to a session that has just signed in on a device that
-    ///   has none;
-    /// - under [`Require`](crate::device_key::KeyBindingPolicy::Require),
-    ///   ends a signed-in session (in a step-up too) that is still not bound
-    ///   when the registration window, counted from its login, has passed:
-    ///   the ending is recorded through the layer's audit sink before the
-    ///   row is removed, as every ending the layer makes is.
-    ///
-    /// The two paths a key is registered and proven at are answered by
-    /// [`DeviceKeyService::router`](crate::device_key::DeviceKeyService::router),
-    /// which is merged into the application's router inside this layer. A
-    /// CSRF layer between the two lets those requests through without a
-    /// token: a signature over a challenge the server chose authenticates
-    /// them. A rate limit that should cover them sits outside this layer.
-    ///
-    /// The design is in `docs/sessions/device-bound-sessions.md`.
-    #[cfg(feature = "device-keys")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "device-keys")))]
-    pub fn with_device_keys<D>(mut self, keys: crate::device_key::DeviceKeyService<D>) -> Self
-    where
-        D: crate::device::DeviceStore,
-    {
-        self.device_keys = Some(Arc::new(keys));
-        self
+    /// [`StackError::SessionSettings`](crate::stack::StackError::SessionSettings)
+    /// naming the setting no browser honours.
+    pub(crate) fn into_layer(
+        mut self,
+        principals: crate::principal::PrincipalSteps,
+    ) -> Result<SessionsLayer<S>, crate::stack::StackError> {
+        let config = (*self.config)
+            .clone()
+            .checked()
+            .map_err(crate::stack::StackError::SessionSettings)?;
+        self.config = Arc::new(config);
+        if self.runtime.is_none() {
+            self.runtime = tokio::runtime::Handle::try_current().ok();
+        }
+        let shared = handle::HandleShared::new(self.rng.clone(), principals, self.runtime.clone());
+        Ok(SessionsLayer {
+            sessions: self.retyped(),
+            shared,
+        })
     }
 }
 
-// The `config_mut` debug_assert fires when a `SessionLayer` is cloned
+/// The tower layer of a [`Sessions`], with its configuration checked: what a
+/// session assembly's `sessions(..)` applies.
+#[derive(Clone)]
+pub(crate) struct SessionsLayer<S> {
+    pub(super) sessions: Sessions<S>,
+    /// The RNG, the principal steps and the runtime every handle of these
+    /// sessions shares.
+    pub(super) shared: Arc<handle::HandleShared>,
+}
+
+// The `config_mut` debug_assert fires when a `Sessions` is cloned
 // and *then* mutated.
 // The Arc<SessionConfig> deep-copy in `Arc::make_mut` would otherwise
 // silently divorce the two layers' configs. The assertion is a debug-only
@@ -764,15 +729,10 @@ mod make_mut_tests {
     use crate::session::store::MemorySessionStore;
 
     #[test]
-    #[should_panic(expected = "SessionLayer setter called after the layer was cloned")]
+    #[should_panic(expected = "Sessions setter called after the sessions were cloned")]
     fn setter_after_clone_panics_in_debug() {
         let store = MemorySessionStore::new();
-        let layer = SessionLayer::new_unchecked(
-            store,
-            [0u8; 32],
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-        );
+        let layer = crate::testing::test_sessions(store);
         let cloned = layer.clone();
         // Cloning bumps the Arc strong count to 2; the next `with_ttl`
         // will trip the assertion before `Arc::make_mut` deep-copies.
@@ -783,77 +743,54 @@ mod make_mut_tests {
     #[test]
     fn setter_before_clone_does_not_panic() {
         let store = MemorySessionStore::new();
-        let layer = SessionLayer::new_unchecked(
-            store,
-            [0u8; 32],
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-        )
-        .with_ttl(Duration::from_secs(60))
-        .with_secure(false);
+        let layer = crate::testing::test_sessions(store)
+            .with_ttl(Duration::from_secs(60))
+            .with_secure(false);
         // Clone after setters is fine; the configuration is already finalised.
         drop(layer.clone());
     }
 }
 
-/// The constructors refuse a signing key that is a single repeated byte.
+/// The signing key is checked when it is made, so no constructor panics,
+/// and a rotation refuses a previous key that is the current one.
 #[cfg(test)]
-mod weak_signing_key_tests {
+mod signing_key_tests {
     use super::*;
     use crate::session::store::MemorySessionStore;
 
-    fn registry() -> Arc<dyn SessionRegistryHandle> {
-        crate::MemorySessionRegistry::new().handle()
+    #[test]
+    fn a_previous_signing_key_equal_to_the_current_is_refused() {
+        let sessions = crate::testing::test_sessions(MemorySessionStore::new());
+        let current = crate::testing::test_signing_key(crate::testing::TEST_SESSION_KEY_SEED);
+        let refused = sessions.with_previous_signing_key(current);
+        assert!(matches!(refused, Err(PreviousSigningKeyError)));
     }
 
     #[test]
-    #[should_panic(expected = "session signing key is a single repeated byte")]
-    fn new_refuses_a_constant_key() {
-        let _ = SessionLayer::new(
-            MemorySessionStore::new(),
-            [0u8; 32],
-            registry(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-        );
+    fn a_previous_signing_key_that_differs_is_installed() {
+        let sessions = crate::testing::test_sessions(MemorySessionStore::new())
+            .with_previous_signing_key(crate::testing::test_signing_key(200))
+            .expect("a key other than the current one");
+        assert!(sessions.has_previous_signing_key());
     }
 
     #[test]
-    #[should_panic(expected = "session signing key is a single repeated byte")]
-    fn without_registry_insecure_refuses_a_constant_key() {
-        let _ = SessionLayer::without_registry_insecure(
-            MemorySessionStore::new(),
-            [9u8; 32],
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-        );
-    }
-
-    #[test]
-    fn try_new_refuses_and_new_unchecked_accepts_a_constant_key() {
-        assert!(
-            SessionLayer::try_new(
+    fn no_constructor_panics() {
+        let made = std::panic::catch_unwind(|| {
+            let key = || crate::testing::test_signing_key(3);
+            let _ = Sessions::new(
                 MemorySessionStore::new(),
-                [0u8; 32],
-                registry(),
-                std::sync::Arc::new(crate::session::UnrecordedSessionEnds)
-            )
-            .is_err()
-        );
-        let _ = SessionLayer::new_unchecked(
-            MemorySessionStore::new(),
-            [0u8; 32],
-            registry(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-        );
-        let mixed = crate::testing::test_key(1);
-        assert!(
-            SessionLayer::try_new(
+                key(),
+                crate::MemorySessionRegistry::new().handle(),
+                Arc::new(UnrecordedSessionEnds::quiet()),
+            );
+            let _ = Sessions::without_registry_insecure(
                 MemorySessionStore::new(),
-                mixed,
-                registry(),
-                std::sync::Arc::new(crate::session::UnrecordedSessionEnds)
-            )
-            .is_ok()
-        );
+                key(),
+                Arc::new(UnrecordedSessionEnds::quiet()),
+            );
+        });
+        assert!(made.is_ok());
     }
 }
 
@@ -869,7 +806,6 @@ mod weak_signing_key_tests {
 /// for `secure=false` (the actually-dangerous configuration).
 #[cfg(test)]
 mod with_secure_warning_tests {
-    use super::*;
     use crate::session::store::MemorySessionStore;
     use axess_testing::mock_tracing::TracingCapture;
 
@@ -877,15 +813,7 @@ mod with_secure_warning_tests {
     fn with_secure_false_emits_warning() {
         let capture = TracingCapture::install();
         let store = MemorySessionStore::new();
-        drop(
-            SessionLayer::new_unchecked(
-                store,
-                [0u8; 32],
-                crate::MemorySessionRegistry::new().handle(),
-                std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-            )
-            .with_secure(false),
-        );
+        drop(crate::testing::test_sessions(store).with_secure(false));
         assert!(
             capture.contains_at_level(tracing::Level::WARN, "Secure cookie flag disabled"),
             "with_secure(false) must warn about plain-HTTP cookies"
@@ -896,15 +824,7 @@ mod with_secure_warning_tests {
     fn with_secure_true_does_not_emit_warning() {
         let capture = TracingCapture::install();
         let store = MemorySessionStore::new();
-        drop(
-            SessionLayer::new_unchecked(
-                store,
-                [0u8; 32],
-                crate::MemorySessionRegistry::new().handle(),
-                std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-            )
-            .with_secure(true),
-        );
+        drop(crate::testing::test_sessions(store).with_secure(true));
         assert!(
             !capture.contains_at_level(tracing::Level::WARN, "Secure cookie flag disabled"),
             "with_secure(true) must NOT warn; `delete !` mutation would invert this"
@@ -916,7 +836,6 @@ mod with_secure_warning_tests {
 /// name; `with_path` says so once, and stays quiet when nothing is dropped.
 #[cfg(test)]
 mod with_path_warning_tests {
-    use super::*;
     use crate::session::store::MemorySessionStore;
     use axess_testing::mock_tracing::TracingCapture;
 
@@ -931,39 +850,18 @@ mod with_path_warning_tests {
     #[test]
     fn a_non_root_path_warns_once_that_the_host_prefix_is_dropped() {
         let capture = TracingCapture::install();
-        drop(
-            SessionLayer::new_unchecked(
-                MemorySessionStore::new(),
-                [0u8; 32],
-                crate::MemorySessionRegistry::new().handle(),
-                std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-            )
-            .with_path("/app"),
-        );
+        drop(crate::testing::test_sessions(MemorySessionStore::new()).with_path("/app"));
         assert_eq!(warnings(&capture), 1, "events: {:?}", capture.events());
     }
 
     #[test]
     fn the_root_path_and_a_chosen_name_do_not_warn() {
         let capture = TracingCapture::install();
+        drop(crate::testing::test_sessions(MemorySessionStore::new()).with_path("/"));
         drop(
-            SessionLayer::new_unchecked(
-                MemorySessionStore::new(),
-                [0u8; 32],
-                crate::MemorySessionRegistry::new().handle(),
-                std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-            )
-            .with_path("/"),
-        );
-        drop(
-            SessionLayer::new_unchecked(
-                MemorySessionStore::new(),
-                [0u8; 32],
-                crate::MemorySessionRegistry::new().handle(),
-                std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-            )
-            .with_cookie_name("sid")
-            .with_path("/app"),
+            crate::testing::test_sessions(MemorySessionStore::new())
+                .with_cookie_name("sid")
+                .with_path("/app"),
         );
         assert_eq!(warnings(&capture), 0);
     }
@@ -979,19 +877,14 @@ mod with_path_warning_tests {
 /// instead of silently keeping the previous slot alive.
 #[cfg(test)]
 mod signing_key_retire_tests {
-    use super::*;
     use crate::session::store::MemorySessionStore;
 
     #[test]
     fn remove_previous_signing_key_retires_the_slot() {
         let store = MemorySessionStore::new();
-        let layer = SessionLayer::new_unchecked(
-            store,
-            [0xBB; 32],
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-        )
-        .with_previous_signing_key([0xAA; 32]);
+        let layer = crate::testing::test_sessions(store)
+            .with_previous_signing_key(crate::testing::test_signing_key(0xAA))
+            .expect("a key other than the current one");
         assert!(
             layer.has_previous_signing_key(),
             "with_previous_signing_key must install a slot the predicate observes"
@@ -1011,12 +904,7 @@ mod signing_key_retire_tests {
     #[test]
     fn remove_previous_signing_key_on_fresh_layer_is_noop() {
         let store = MemorySessionStore::new();
-        let layer = SessionLayer::new_unchecked(
-            store,
-            [0xBB; 32],
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-        );
+        let layer = crate::testing::test_sessions(store);
         assert!(!layer.has_previous_signing_key());
         let after = layer.remove_previous_signing_key();
         assert!(!after.has_previous_signing_key());

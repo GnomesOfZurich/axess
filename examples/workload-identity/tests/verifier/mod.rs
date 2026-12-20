@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, RwLock};
 
+use axess::profile::SecurityProfile;
 use axess_clock::testing::MockClock;
 use axess_factors::jwt::verifier::JwtVerifier;
 use jsonwebtoken::jwk::JwkSet;
@@ -12,7 +13,8 @@ use jsonwebtoken::jwk::JwkSet;
 /// (set to the reference instant the tokens are stamped at), so the test
 /// runs deterministically regardless of wall-clock time (e.g. on a build
 /// agent in a year where the hardcoded `now`/`exp` would otherwise be
-/// expired).
+/// expired). The verifier is put under the strict profile's clock-skew
+/// tolerance with `jwt_leeway_only`, as the recipes' wiring puts it.
 pub fn build_verifier(
     clock: &MockClock,
     jwks: JwkSet,
@@ -20,9 +22,11 @@ pub fn build_verifier(
     audience: &str,
 ) -> Arc<JwtVerifier> {
     Arc::new(
-        JwtVerifier::new(Arc::new(RwLock::new(jwks)))
-            .with_issuer(issuer)
-            .with_audience(audience)
-            .with_clock(Arc::new(clock.clone())),
+        SecurityProfile::Strict.values().jwt_leeway_only(
+            JwtVerifier::new(Arc::new(RwLock::new(jwks)))
+                .with_issuer(issuer)
+                .with_audience(audience)
+                .with_clock(Arc::new(clock.clone())),
+        ),
     )
 }

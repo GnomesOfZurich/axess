@@ -1,0 +1,100 @@
+error[E0277]: `AuthGate<true>` is not a gate that may wrap a whole router
+  --> tests/ui/placeholder_gate_in_a_slot.rs:16:15
+   |
+16 |         .gate(require_authz!(gates, "A", "Doc:{id}"));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `AuthGate<true>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+help: the trait `RouterWide` is implemented for `AuthGate<false, K>`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<K> RouterWide for AuthGate<false, K> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   | impl<A, E, K> GuardedAssembly<A, E, CsrfApplied, K>
+...
+   |     pub fn gate<G, M>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<BeforeCsrf, E, M> + RouterWide,
+   |                                         ^^^^^^^^^^ required by this bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
+
+error[E0277]: `AuthGate<true>` is not a gate that may wrap a whole router
+  --> tests/ui/placeholder_gate_in_a_slot.rs:20:15
+   |
+20 |         .gate(require_authz!(gates, "A", "Doc:{id}"));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `AuthGate<true>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+help: the trait `RouterWide` is implemented for `AuthGate<false, K>`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<K> RouterWide for AuthGate<false, K> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `SessionOnlyAssembly::<A, E, K>::gate`
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   | impl<A, E, K> SessionOnlyAssembly<A, E, K>
+...
+   |     pub fn gate<G, M>(mut self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<SessionOnly, E, M> + RouterWide,
+   |                                          ^^^^^^^^^^ required by this bound in `SessionOnlyAssembly::<A, E, K>::gate`
+
+error[E0277]: `AuthGate<true>` is not a gate that may wrap a whole router
+  --> tests/ui/placeholder_gate_in_a_slot.rs:24:15
+   |
+24 |         .gate(require_authz!(gates, "A", "Doc:{id}"));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `AuthGate<true>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+help: the trait `RouterWide` is implemented for `AuthGate<false, K>`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<K> RouterWide for AuthGate<false, K> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `EdgeAssembly::<A, E>::gate`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl<A, E> EdgeAssembly<A, E>
+...
+   |     pub fn gate<G, M>(self, g: G) -> Self
+   |     where
+   |         G: IntoGate<Sessionless, E::Bare, M> + RouterWide,
+   |                                                ^^^^^^^^^^ required by this bound in `EdgeAssembly::<A, E>::gate`
+
+error[E0277]: `Sessionless` is not a level inside the session
+  --> tests/ui/placeholder_gate_in_a_slot.rs:24:15
+   |
+24 |         .gate(require_authz!(gates, "A", "Doc:{id}"));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `InSession` is not implemented for `Sessionless`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: the session is read under the routes of `guarded(..)` or `session_without_csrf(..)`, and in the guarded assembly's slot; a sessionless router has none
+help: the following other types implement trait `InSession`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl InSession for BeforeCsrf {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BeforeCsrf`
+   | impl InSession for SessionOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SessionOnly`
+   | impl InSession for Guarded {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `Guarded`
+   = note: required for `AuthGate<true>` to implement `IntoGate<Sessionless, Edge, ()>`
+note: required by a bound in `EdgeAssembly::<A, E>::gate`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl<A, E> EdgeAssembly<A, E>
+...
+   |     pub fn gate<G, M>(self, g: G) -> Self
+   |     where
+   |         G: IntoGate<Sessionless, E::Bare, M> + RouterWide,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `EdgeAssembly::<A, E>::gate`

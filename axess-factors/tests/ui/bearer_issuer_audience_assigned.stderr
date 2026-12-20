@@ -1,0 +1,5 @@
+error[E0616]: field `audience` of struct `BearerIssuerConfig` is private
+  --> tests/ui/bearer_issuer_audience_assigned.rs:13:12
+   |
+13 |     issuer.audience = Audience::AnyDangerous;
+   |            ^^^^^^^^ private field

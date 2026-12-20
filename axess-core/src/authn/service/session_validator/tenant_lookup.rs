@@ -9,7 +9,6 @@ use crate::authn::ids::{TenantId, UserId};
 use crate::authn::types::{EntityState, Tenant, User};
 use crate::session::extractor::AuthSession;
 use crate::session::layer::{SessionHandle, SessionInner};
-use tokio::sync::RwLock;
 
 /// A lookup whose `get_user` must not be called: only the narrow tenant
 /// projection is implemented.
@@ -62,7 +61,7 @@ impl IdentityLookup for TenantOnly {
 
 async fn session_in(tenant: TenantId) -> AuthSession {
     let inner = SessionInner::detached(std::sync::Arc::new(axess_rng::SystemRng));
-    let session = AuthSession(SessionHandle(Arc::new(RwLock::new(inner))));
+    let session = AuthSession::from_handle(SessionHandle::new(inner));
     session
         .set_authenticated(
             axess_identity::testing::user("u"),
@@ -83,15 +82,16 @@ async fn the_cross_check_reads_only_the_tenant() {
     let validator = SessionValidator {
         registry: None,
         identity: Some(Arc::new(IdentityWrapper(store.clone()))),
-        audit: Arc::new(crate::session::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
 
-    assert!(validator.is_valid(&session_in(tenant).await).await);
+    let session = session_in(tenant).await;
+    assert!(validator.is_valid(&session).await);
     assert_eq!(store.tenant_calls.load(Ordering::SeqCst), 1);
 
     let other = axess_identity::testing::tenant("other");
     assert!(
-        !validator.is_valid(&session_in(other).await).await,
+        !validator.is_valid(&*session_in(other).await).await,
         "a session stating another tenant is invalid"
     );
 }

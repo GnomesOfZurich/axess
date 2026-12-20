@@ -54,20 +54,13 @@ pub fn aud_contains(payload: &serde_json::Value, client_id: &str) -> bool {
     }
 }
 
-/// When `aud` is an array, OIDC Core §2 requires the `azp`
-/// (authorized party) claim to be present and equal to the relying
-/// party's client_id. Without this check, a logout token addressed to
-/// `["this-client", "other-client"]` with `azp: "other-client"` would be
-/// accepted as if it were intended for us, letting a colluding client
-/// log our users out at will (or, in adjacent flows, escalate). Returns
-/// `true` when:
+/// Whether the token's authorised party (`azp`) admits this client.
 ///
-/// * `azp` is absent and `aud` is a single value, OR
-/// * `azp == client_id`.
-///
-/// Returns `false` (reject) when `azp` is present and is not the client,
-/// whatever `aud` holds, or when `aud` is an array with several values and
-/// `azp` is missing.
+/// Returns `false` when `azp` is present and is not `client_id`, whatever
+/// `aud` holds, and when `aud` is an array of several values and `azp` is
+/// missing (OIDC Core 3.1.3.7). Returns `true` otherwise. Without this
+/// check, a token addressed to `["this-client", "other-client"]` with
+/// `azp: "other-client"` would be taken as meant for this client.
 pub fn azp_satisfied(payload: &serde_json::Value, client_id: &str) -> bool {
     // A present `azp` must be the expected client whatever `aud` holds: a
     // token authorised for another party is not ours even when it names

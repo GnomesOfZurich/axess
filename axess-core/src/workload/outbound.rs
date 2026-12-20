@@ -1,8 +1,32 @@
 //! Outbound workload identity. axess as the *initiator* of an
 //! authentication interaction, presenting its own credentials to a 3rd
 //! party. Where the inbound resolvers under
-//! [`axess_factors::jwt::svid`], [`axess_factors::mtls`], and
-//! [`axess_factors::federation`] verify incoming workload
+#![cfg_attr(feature = "jwt-svid", doc = "[`axess_factors::jwt::svid`],")]
+#![cfg_attr(not(feature = "jwt-svid"), doc = "`axess_factors::jwt::svid`,")]
+#![cfg_attr(feature = "mtls", doc = "[`axess_factors::mtls`],")]
+#![cfg_attr(not(feature = "mtls"), doc = "`axess_factors::mtls`,")]
+//! and
+#![cfg_attr(
+    any(
+        feature = "jwt",
+        feature = "local-idp",
+        feature = "oauth",
+        feature = "outbound-oauth",
+        feature = "device-keys"
+    ),
+    doc = "[`axess_factors::federation`]"
+)]
+#![cfg_attr(
+    not(any(
+        feature = "jwt",
+        feature = "local-idp",
+        feature = "oauth",
+        feature = "outbound-oauth",
+        feature = "device-keys"
+    )),
+    doc = "`axess_factors::federation`"
+)]
+//! verify incoming workload
 //! credentials, this module mints and presents axess's own.
 //!
 //! - `oauth_client::OutboundOAuthClient`: OAuth `client_credentials`
@@ -25,7 +49,15 @@
 //! 2.0), webhook receivers, or any 3rd-party API that wants axess to
 //! authenticate as itself reach for these primitives. For "act on a
 //! user's behalf at a 3rd party" (mailbox / calendar / CRM delegation),
-//! see [`crate::delegated`].
+//! see
+#![cfg_attr(
+    any(feature = "delegated-stored", feature = "delegated-exchange"),
+    doc = "[`crate::delegated`]."
+)]
+#![cfg_attr(
+    not(any(feature = "delegated-stored", feature = "delegated-exchange")),
+    doc = "`crate::delegated`."
+)]
 
 #[cfg(any(feature = "aws-sts", feature = "gcp-wif", feature = "azure-fic"))]
 pub mod cloud_sts;

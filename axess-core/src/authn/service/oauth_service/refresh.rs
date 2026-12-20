@@ -49,42 +49,29 @@ where
         // Success continues to record `token_refresh` so the two are
         // distinguishable in the audit stream.
 
-        // Until the name resolves it is only the caller's text, and the
-        // failure rows carry it as a span does: escaped and cut. A resolved
-        // name is a registered one and is written as it is.
-        let unresolved_name = super::logged_provider_name(provider_name);
-        // A configured kind is the configuration's, not the caller's text,
-        // and is recorded as it is; a name with none is recorded escaped.
-        let unresolved_kind = match self.scoped_provider_kind(scope, provider_name).await {
-            FederatedProvider::Custom(_) => FederatedProvider::Custom(unresolved_name),
-            configured => configured,
-        };
         if refresh_token.is_empty() {
-            self.record_oauth_refresh_failure(
-                AuthFailureReason::TokenRefreshNoToken,
-                unresolved_kind,
-                scope,
-            )
-            .await?;
+            let kind = self.unresolved_provider_kind(scope, provider_name).await;
+            self.record_scoped_oauth_failure(AuthFailureReason::TokenRefreshNoToken, kind, scope)
+                .await?;
             return Err(OAuthError::NoRefreshToken);
         }
 
-        let provider = match self.scoped_provider(scope, provider_name).await {
-            Ok(provider) => provider,
+        // The provider and the kind its rows record come from one read, so a
+        // change of the configuration in between cannot mislabel a row.
+        let (provider, kind) = match self.scoped_provider_with_kind(scope, provider_name).await {
+            Ok(found) => found,
             Err(e) => {
                 let reason = if matches!(e, OAuthError::UnknownProvider(_)) {
                     AuthFailureReason::TokenRefreshUnknownProvider
                 } else {
                     AuthFailureReason::TokenRefreshProviderRejected
                 };
-                self.record_oauth_refresh_failure(reason, unresolved_kind, scope)
+                let unresolved = self.unresolved_provider_kind(scope, provider_name).await;
+                self.record_scoped_oauth_failure(reason, unresolved, scope)
                     .await?;
                 return Err(e);
             }
         };
-
-        // The name resolved: the rows from here record its configured kind.
-        let kind = self.scoped_provider_kind(scope, provider_name).await;
 
         let signer = dpop_key.map(|key| axess_factors::oauth::DpopSigner {
             key,
@@ -99,12 +86,15 @@ where
                 // A refusal before anything was sent is the caller's fault,
                 // not the IdP's verdict on the token: a SOC reading
                 // "provider rejected" would chase a stolen token.
-                let reason = if matches!(e, OAuthError::DpopKeyRequired) {
+                let reason = if matches!(
+                    e,
+                    OAuthError::DpopKeyRequired | OAuthError::DpopKeyAlgorithm { .. }
+                ) {
                     AuthFailureReason::TokenRefreshDpopKeyMissing
                 } else {
                     AuthFailureReason::TokenRefreshProviderRejected
                 };
-                self.record_oauth_refresh_failure(reason, kind, scope)
+                self.record_scoped_oauth_failure(reason, kind, scope)
                     .await?;
                 return Err(e);
             }
@@ -126,14 +116,15 @@ where
         Ok(outcome)
     }
 
-    /// Record an OAuth refresh-token failure audit event.
+    /// Record the failure of a scoped helper (a refresh or a UserInfo call)
+    /// as a `LoginAttempt` failure row with `reason`.
     ///
     /// Mirrors [`record_oauth_failure`](super::login::RequestAuthnService::record_oauth_failure)
-    /// but session-free: the refresh path is called with a provider name and
-    /// a token, and the user and tenant the scope was given. `provider` is the
-    /// resolved provider's kind, or `Custom` of the caller's name, escaped,
-    /// while the name has not resolved.
-    async fn record_oauth_refresh_failure(
+    /// but session-free: the helpers are called with a provider name and a
+    /// token, and the user and tenant the scope was given. `provider` is the
+    /// resolved provider's kind, or, while the name has not resolved,
+    /// [`unresolved_provider_kind`](Self::unresolved_provider_kind).
+    pub(super) async fn record_scoped_oauth_failure(
         &self,
         reason: AuthFailureReason,
         provider: FederatedProvider,

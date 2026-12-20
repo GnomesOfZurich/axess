@@ -1,40 +1,20 @@
-//! Empirical baselines for `ClockTtlCache` covering the hot paths that
-//! authz consumers exercise: read-on-hit, read-on-miss, insert, single-
-//! flight load, parallel reads under contention.
-//!
-//! # Why these benches exist
-//!
-//! Whether a change to the cache's design (a sharded mutex, W-TinyLFU,
-//! an async API) is worth making hinges on contention and hit-ratio
-//! data. These benches are that data and the regression target for any
-//! change: both for "did my change regress p50 latency on the hot path"
-//! and for "is the contention painful enough to justify a sharded
-//! mutex."
-//!
-//! # Running
+//! Benchmarks for `ClockTtlCache`: hit, miss, insert, invalidate,
+//! single-flight load, and reads of one key from eight threads.
 //!
 //! ```bash
 //! cargo bench -p axess-cache
 //! cargo bench -p axess-cache -- get_hit          # filter by name
 //! cargo bench -p axess-cache -- --save-baseline before
-//! # … make a change …
 //! cargo bench -p axess-cache -- --baseline before
 //! ```
 //!
-//! Criterion writes raw samples and HTML reports to `target/criterion/`
-//! (gitignored). The numbers below are *committed* documentation;
-//! a change that moves them updates this file.
+//! Criterion writes its reports to `target/criterion/`.
 //!
-//! # Baseline (Apple Silicon; default criterion timings;
-//! 3 s warmup + 5 s measurement per bench. Updates welcome on regression.)
+//! # Baseline
 //!
-//! Numbers are wall-clock per single operation unless stated. Treat as
-//! order-of-magnitude reference, not absolute targets; they vary by
-//! 10–30% across machines and warmup. The async benches in particular
-//! showed ~60% drift between runs at default timings (610 ns vs 380 ns
-//! for `single_flight_cold_async` across two back-to-back runs); the
-//! shape (relative ordering) is the more durable claim than absolute
-//! numbers.
+//! Apple Silicon, default criterion timings, time per operation. Figures
+//! vary by 10 to 30% across machines and runs, and the async benches by
+//! up to 60% between runs; the ordering is what holds.
 //!
 //! | Bench                                | p50         |
 //! |--------------------------------------|-------------|
@@ -47,30 +27,13 @@
 //! | `single_flight_cached_async`         | ~17 ns      |
 //! | `single_flight_cold_async`           | ~610 ns     |
 //!
-//! \* `insert_under_capacity` is anomalously slow vs `insert_with_eviction`
-//!    because the underlying LRU map grows its HashMap
-//!    incrementally during the bench (resize amortisation cost is
-//!    measured here); the eviction bench runs against a pre-filled
-//!    cache, so no resizing happens. Steady-state insert cost is closer
-//!    to the eviction number.
+//! \* `insert_under_capacity` includes the LRU map's growth; the eviction
+//!    bench runs on a full cache. Steady-state inserts cost about the
+//!    eviction figure.
 //!
-//! ## What the parallel number teaches us
-//!
-//! `parallel_hits_8_threads` clocks ~72 ns/op (per-thread average)
-//! against `get_hit`'s ~10 ns/op single-threaded. That's a ~7x per-
-//! thread slowdown, and total throughput across 8 threads (~14M
-//! ops/s) is *worse* than single-threaded (~103M ops/s). The single
-//! `std::sync::Mutex` serializes every read.
-//!
-//! So the contention bottleneck is real and quantified, and the cache
-//! keeps its single mutex all the same: what a sharded map buys is
-//! throughput under sustained reads of one key from many threads, and
-//! an authz entity cache is read-heavy without being that. A consumer
-//! whose profile shows this lock is the case for sharding.
-//!
-//! Treat the *shape* (hit ≈ miss < invalidate < single-flight cold;
-//! mutex contention is the dominant scaling cost) as the more durable
-//! claim than the numbers.
+//! Eight threads reading one key are about 8 times slower per read than
+//! one thread, and slower in total: the single `std::sync::Mutex`
+//! serialises every read. A sharded map would help only that workload.
 
 use axess_cache::ClockTtlCache;
 use axess_clock::Clock;

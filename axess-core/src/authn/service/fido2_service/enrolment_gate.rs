@@ -11,16 +11,6 @@ use crate::authn::{
 };
 use crate::session::extractor::AuthSession;
 
-/// What a credential change does, which decides which sessions may make it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CredentialChange {
-    /// Beginning or finishing a registration: a session pending signup for
-    /// the user may make it, so a signup enrols its first passkey.
-    Enrolment,
-    /// Deleting a credential: only a fully authenticated session may.
-    Removal,
-}
-
 impl<I, F> RequestAuthnService<I, F>
 where
     I: IdentityStore,
@@ -72,13 +62,14 @@ where
     /// Require that `session` may enrol or remove passkeys for `user`.
     ///
     /// The session must be [`Authenticated`](crate::session::data::AuthState::Authenticated)
-    /// as that very user (same id and tenant); for an
-    /// [`Enrolment`](CredentialChange::Enrolment) a session pending signup
-    /// for that user also passes, so a signup can enrol its first passkey,
-    /// where a [`Removal`](CredentialChange::Removal) needs the full
-    /// authentication. A `User` the caller built or fetched is never trusted
-    /// on its own: a handler that looks a user up by a request parameter
-    /// cannot enrol a passkey on someone else's account. An impersonated
+    /// as that very user (same id and tenant). A session pending a signup
+    /// is refused, for an enrolment as for a removal: the signup has created
+    /// no account yet, and a taken identifier leaves its session pending
+    /// under a user id that is never stored, so letting it enrol would tell
+    /// a free identifier from a taken one. A `User` the caller built or
+    /// fetched is never trusted on its own: a handler that looks a user up
+    /// by a request parameter cannot enrol a passkey on someone else's
+    /// account. An impersonated
     /// session is refused, whoever it is authenticated as, unless the service
     /// was built with
     /// [`with_impersonated_credential_changes_allowed`](crate::authn::service::AuthnServiceBuilder::with_impersonated_credential_changes_allowed):
@@ -94,9 +85,8 @@ where
         user: &crate::authn::types::User,
         session: &AuthSession,
         event: AuthEventType,
-        change: CredentialChange,
     ) -> Result<(), AuthnError<I::Error>> {
-        use crate::session::data::{AuthState, WorkflowKind};
+        use crate::session::data::AuthState;
         // An administrator impersonating the user is the user's session to
         // every other check; a factor they enrol or delete is a credential
         // change the user never made, so it is refused unless the deployment
@@ -110,18 +100,7 @@ where
                 impersonator,
                 ..
             } if user_id == user.id && tenant_id == user.tenant_id => {
-                (Some(authn_time), impersonator.map(|i| i.admin))
-            }
-            AuthState::PendingWorkflow {
-                user_id,
-                tenant_id,
-                workflow,
-            } if change == CredentialChange::Enrolment
-                && workflow.kind == WorkflowKind::Signup
-                && user_id == user.id
-                && tenant_id == user.tenant_id =>
-            {
-                (None, None)
+                (authn_time, impersonator.map(|i| i.admin))
             }
             _ => {
                 return self
@@ -146,8 +125,8 @@ where
                 )
                 .await;
         }
-        if let (Some(limit), Some(at)) = (self.inner.fido2_options.max_authn_age, authn_time) {
-            let age = self.inner.clock.now().since(at);
+        if let Some(limit) = self.inner.fido2_options.max_authn_age {
+            let age = self.inner.clock.now().since(authn_time);
             let limit = axess_clock::SignedDuration::try_from(limit)
                 .unwrap_or(axess_clock::SignedDuration::MAX);
             if age > limit {

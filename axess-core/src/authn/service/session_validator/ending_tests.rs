@@ -9,7 +9,6 @@ use crate::authn::factor::{FactorKind, FactorStep};
 use crate::session::layer::{LayerSessionEnded, SessionHandle, SessionInner};
 use crate::session::store::{MemorySessionRegistry, SessionRegistry, SessionRegistryAdapter};
 use std::sync::Mutex;
-use tokio::sync::RwLock;
 
 /// A sink that records what it is told.
 #[derive(Default)]
@@ -45,7 +44,7 @@ fn admin() -> UserId {
 
 fn session() -> AuthSession {
     let inner = SessionInner::detached(Arc::new(axess_rng::SystemRng));
-    AuthSession(SessionHandle(Arc::new(RwLock::new(inner))))
+    AuthSession::from_handle(SessionHandle::new(inner))
 }
 
 async fn signed_in(tenant: TenantId) -> AuthSession {
@@ -105,7 +104,7 @@ async fn a_revoked_session_is_recorded_once_by_the_validators_own_sink() {
     let ended = told.0.lock().unwrap().clone();
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert_eq!(ended[0].reason, SessionEndReason::NotRegistered);
-    assert_eq!(ended[0].session_id, key);
+    assert_eq!(ended[0].session_key, key);
     assert_eq!(ended[0].impersonator, Some(admin()));
     assert!(!s.is_authenticated().await);
     assert_ne!(
@@ -154,7 +153,11 @@ async fn the_validator_ends_nothing_else() {
 
     let valid = signed_in(tenant()).await;
     registry
-        .register(&user(), &valid.session_key().await)
+        .register(
+            &user(),
+            &valid.session_key().await,
+            crate::Admission::immediate(),
+        )
         .await
         .unwrap();
     let valid_key = valid.session_key().await;
@@ -174,7 +177,7 @@ async fn the_validator_ends_nothing_else() {
     let stepping = signed_in(tenant()).await;
     assert!(
         stepping
-            .0
+            .handle()
             .0
             .write()
             .await

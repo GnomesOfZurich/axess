@@ -383,6 +383,12 @@ impl FakeSpireAgent {
     /// Answer `ValidateJWTSVID` by accepting every token as `spiffe_id`
     /// with `claims`. [`validations`](Self::validations) says what was
     /// presented.
+    ///
+    /// The client checks the answer as it checks an agent's: `claims` name
+    /// `spiffe_id` in `sub` and hold the audience the validation was asked
+    /// for in `aud`, or `SpireClient::validate_jwt_svid`, and
+    /// `AgentJwtSvidResolver` with it, refuse the answer with
+    /// `SpireError::Refused`.
     pub fn accept_validations(
         &self,
         spiffe_id: &str,

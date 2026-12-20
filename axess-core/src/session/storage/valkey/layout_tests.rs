@@ -175,7 +175,9 @@ async fn valkey_a_splitting_prefix_fails_every_call_and_writes_nothing() {
     let prefix = sweep.prefix().to_owned();
     let registry = ValkeySessionRegistry::assembled(connect().await, prefix.as_str().into(), TTL);
     let (user, session) = (fixed_user(), SessionKey::of(&SessionId::new(&SystemRng)));
-    let registered = registry.register(&user, &session).await;
+    let registered = registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await;
     assert!(split_refused(&registered), "{registered:?}");
     assert!(split_refused(&registry.is_valid(&user, &session).await));
     assert!(split_refused(
@@ -309,7 +311,10 @@ async fn valkey_what_the_earlier_release_left_is_neither_read_nor_written() {
         .await
         .expect("a registry");
     let session = SessionKey::of(&SessionId::new(&SystemRng));
-    registry.register(&user, &session).await.expect("register");
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .expect("register");
     assert!(registry.is_valid(&user, &session).await.expect("is_valid"));
     assert!(
         !registry.is_valid(&user, &first).await.expect("is_valid"),
@@ -324,7 +329,10 @@ async fn valkey_what_the_earlier_release_left_is_neither_read_nor_written() {
             .invalidate_other_sessions(&user, &session)
             .await
             .expect("the cut-off"),
-        CutOff::KeptOne(Vec::new())
+        CutOff::KeptOne {
+            ended: Vec::new(),
+            missed: None,
+        }
     );
 
     let mut after = Vec::new();
@@ -361,9 +369,10 @@ fn warnings_holding(capture: &TracingCapture, needle: &str) -> usize {
 
 /// A server that stops running scripts after the registry was built (an ACL
 /// changed under it): registration, the check, a single sign-out and the
-/// listing still work; the cut-off of a user's other sessions fails and ends
-/// nothing; the orphan sweep is skipped with one warning and nothing in its
-/// place; the health check names the refusal.
+/// listing still work, and a session admitted before the ending of every
+/// session is still refused; the cut-off of a user's other sessions fails
+/// and ends nothing; the orphan sweep is skipped with one warning and
+/// nothing in its place; the health check names the refusal.
 #[tokio::test]
 #[ignore = "requires a running Valkey (VALKEY_URL)"]
 async fn valkey_a_server_that_stops_running_scripts_serves_all_but_the_cut_off() {
@@ -375,7 +384,10 @@ async fn valkey_a_server_that_stops_running_scripts_serves_all_but_the_cut_off()
     with_scripting_refused(move |admin, restricted| async move {
         let registry = ValkeySessionRegistry::assembled(restricted, prefix.as_str().into(), TTL);
         for session in [&gone, &kept, &later] {
-            registry.register(&user, session).await.expect("register");
+            registry
+                .register(&user, session, crate::Admission::immediate())
+                .await
+                .expect("register");
         }
         let keys = user_keys(&prefix, &user).expect("one slot");
         let _: i64 = admin
@@ -412,6 +424,24 @@ async fn valkey_a_server_that_stops_running_scripts_serves_all_but_the_cut_off()
             registry.active_sessions(&user).await.expect("listed"),
             vec![kept]
         );
+
+        registry
+            .invalidate_user(&user)
+            .await
+            .expect("every session ended");
+        let an_hour_old = crate::Admission::since(
+            axess_clock::Timestamp::from_unix_seconds(0).expect("in range"),
+            axess_clock::Timestamp::from_unix_seconds(3600).expect("in range"),
+        );
+        assert_eq!(
+            registry
+                .register(&user, &later, an_hour_old)
+                .await
+                .expect("register"),
+            crate::RegisterOutcome::EndedSince,
+            "a session admitted before the ending registered after it"
+        );
+        assert!(!registry.is_valid(&user, &later).await.expect("is_valid"));
 
         let health = registry.check().await;
         assert!(

@@ -6,11 +6,12 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::Clock;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{Actor, AuditContext, RequestAuthnService};
 use axess_core::authn::{service::AuthnService, types::StatusDetail};
 use axess_core::session::{
     extractor::AuthSession,
-    layer::SessionLayer,
+    layer::Sessions,
     store::{
         MemorySessionRegistry, MemorySessionStore, SessionRegistryAdapter, SessionRegistryHandle,
     },
@@ -57,53 +58,60 @@ fn rig() -> Rig {
         .with_clock(clock.clone())
         .with_registry(reg.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let handle: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(reg.clone()));
     let store = MemorySessionStore::new().with_clock(Arc::new(clock.clone()));
-    let layer = SessionLayer::new(
+    let layer = Sessions::new(
         store,
-        KEY,
+        axess_core::session::SigningKey::try_from(KEY).unwrap(),
         handle.clone(),
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_secure(false);
     let (login_admin, login_reg, login_clock) = (admin.clone(), handle, clock.clone());
     let (imp_svc, imp_admin, imp_target) = (svc.clone(), admin.clone(), target);
-    let app = Router::new()
-        .route(
-            "/login",
-            get(move |s: AuthSession| {
-                let (u, reg, at) = (login_admin.clone(), login_reg.clone(), login_clock.now());
-                async move {
-                    s.set_authenticated(u.id, u.tenant_id, at).await;
-                    reg.register(&u.id, &s.session_key().await).await;
-                    "in"
-                }
-            }),
-        )
-        .route(
-            "/impersonate",
-            get(move |s: AuthSession| {
-                let (svc, a, t) = (imp_svc.clone(), imp_admin.clone(), imp_target.clone());
-                async move {
-                    svc.begin_impersonation(&a, &t, &s)
-                        .await
-                        .map_or("refused", |()| "impersonating")
-                }
-            }),
-        )
-        .route(
-            "/whoami",
-            get(|s: AuthSession| async move {
-                match (s.user_id().await, s.impersonator().await) {
-                    (Some(_), Some(_)) => "impersonated",
-                    (Some(_), None) => "user",
-                    _ => "guest",
-                }
-            }),
-        )
-        .layer(layer);
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route(
+                "/login",
+                get(move |s: AuthSession| {
+                    let (u, reg, at) = (login_admin.clone(), login_reg.clone(), login_clock.now());
+                    async move {
+                        s.set_authenticated(u.id, u.tenant_id, at).await;
+                        reg.register(
+                            &u.id,
+                            &s.session_key().await,
+                            axess_core::Admission::immediate(),
+                        )
+                        .await;
+                        "in"
+                    }
+                }),
+            )
+            .route(
+                "/impersonate",
+                get(move |s: AuthSession| {
+                    let (svc, a, t) = (imp_svc.clone(), imp_admin.clone(), imp_target.clone());
+                    async move {
+                        svc.begin_impersonation(&a, &t, &s)
+                            .await
+                            .map_or("refused", |()| "impersonating")
+                    }
+                }),
+            )
+            .route(
+                "/whoami",
+                get(|s: AuthSession| async move {
+                    match (s.user_id().await, s.impersonator().await) {
+                        (Some(_), Some(_)) => "impersonated",
+                        (Some(_), None) => "user",
+                        _ => "guest",
+                    }
+                }),
+            ),
+        layer,
+    );
     Rig {
         app,
         clock,

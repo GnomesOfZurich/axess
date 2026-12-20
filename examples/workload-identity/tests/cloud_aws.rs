@@ -86,6 +86,7 @@ impl Service {
     fn sts_from_env(
         env: impl Fn(&str) -> Option<String>,
     ) -> Option<(AwsStsClient, String, PathBuf)> {
+        axess::tls::install_default_provider().expect("the default provider is in force");
         let role_arn = env("AWS_ROLE_ARN")?;
         let token_file = PathBuf::from(env("AWS_WEB_IDENTITY_TOKEN_FILE")?);
         let region = env("AWS_REGION")?;
@@ -336,6 +337,7 @@ fn token_file(contents: &str) -> PathBuf {
 }
 
 async fn sts_server(account: MockSts) -> (MockServer, AwsStsClient) {
+    axess::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/"))

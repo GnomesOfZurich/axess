@@ -42,6 +42,7 @@ async fn respond(server: &MockServer, status: u16, body: Vec<u8>) {
 }
 
 async fn grant(server: &MockServer) -> Result<StoredDelegation, DelegatedError> {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let provider = provider(server);
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
     complete_grant_at(
@@ -193,6 +194,7 @@ async fn code_exchange_without_scope_stores_the_requested_scopes() {
 
 #[tokio::test]
 async fn an_empty_state_is_refused_even_when_the_callback_state_is_empty_too() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     let provider = provider(&server);
     let (_, mut ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
@@ -357,6 +359,7 @@ async fn a_success_body_at_the_cap_is_read() {
 // ── what counts as a rejected refresh ────────────────────────────────────────
 
 async fn refresh_against(server: &MockServer) -> Result<super::grant::TokenGrant, DelegatedError> {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at(t0());
     super::grant::refresh_token_grant(&provider(server), "rt", &reqwest::Client::new(), &clock)
         .await

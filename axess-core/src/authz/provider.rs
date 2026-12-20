@@ -268,8 +268,8 @@ pub trait AuthzEntityProvider: Send + Sync {
 /// makes the trait non-object-safe. `RequestEntityProvider` erases the
 /// resource type to [`EntityUid`] so it can live behind
 /// `Arc<dyn RequestEntityProvider>` in an
-/// [`AuthzInstallation`](super::installation::AuthzInstallation) and be
-/// consumed generically by macros and cache decorators that don't know the
+/// [`AuthzGates`](super::gate::AuthzGates) handle and be consumed
+/// generically by the gates and cache decorators that don't know the
 /// application's concrete provider type.
 ///
 /// # When to implement
@@ -298,7 +298,7 @@ pub trait AuthzEntityProvider: Send + Sync {
 /// );
 /// ```
 ///
-/// # Why `&AuthSession` is in the signature
+/// # Why the session is in the signature, read only
 ///
 /// Cedar policies frequently key off attributes that depend on the
 /// session's current state, most commonly the active tenant in
@@ -307,9 +307,16 @@ pub trait AuthzEntityProvider: Send + Sync {
 /// `EntityUid` alone cannot convey these; the session is the natural
 /// per-request anchor for them.
 ///
+/// The provider is asked a question, so it is given the session as a
+/// [`ReadOnlySession`](crate::session::ReadOnlySession), which has none of
+/// the session's writes: a gate may stand between the session and CSRF,
+/// where a write would be one CSRF never saw. A helper that takes
+/// `&ReadOnlySession` is handed `&auth_session` from a handler, since
+/// `AuthSession` dereferences to it.
+///
 /// An implementation that needs no session state still takes the
 /// parameter, since the trait fixes it, and takes it as a bare `_`
-/// (`_: &'a AuthSession`). A name with a `_` prefix is refused by the
+/// (`_: &'a ReadOnlySession`). A name with a `_` prefix is refused by the
 /// repository's gate.
 ///
 /// # Caching contract
@@ -345,9 +352,9 @@ pub trait RequestEntityProvider: Send + Sync {
     /// request; see `AuthzEntityProvider`'s module docs for the full
     /// inclusion contract.
     ///
-    /// `session` provides access to the session-state surface
-    /// (tenant_id, user_id, custom bag) for attributes the provider
-    /// needs to set on the principal entity.
+    /// `session` gives the session's reads (tenant_id, user_id, the custom
+    /// bag) for attributes the provider needs to set on the principal
+    /// entity, and none of its writes.
     ///
     /// Returning an `Err` is treated as authorization denial (fail-closed)
     /// by callers. Errors from this method are NOT cached by the
@@ -355,7 +362,7 @@ pub trait RequestEntityProvider: Send + Sync {
     /// on the next call.
     fn entities_for<'a>(
         &'a self,
-        session: &'a crate::session::AuthSession,
+        session: &'a crate::session::ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,
@@ -380,7 +387,7 @@ pub trait RequestEntityProvider: Send + Sync {
     /// caches sees the inner provider's value.
     fn cache_discriminator<'a>(
         &'a self,
-        session: &'a crate::session::AuthSession,
+        session: &'a crate::session::ReadOnlySession,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
         let _ = session;
         Box::pin(async { None })
@@ -390,14 +397,14 @@ pub trait RequestEntityProvider: Send + Sync {
     /// behind an [`Arc`](std::sync::Arc).
     ///
     /// Callers that only evaluate policies against the set (the
-    /// `require_authz!` macro among them) use this method so that a caching
+    /// `require_authz!` gate among them) use this method so that a caching
     /// decorator can hand out the cached set without copying it. The
     /// default wraps the result of `entities_for`; the decorators in
     /// [`crate::authz::cache`] override it to return the shared cached
     /// value, and their `entities_for` clones out of it.
     fn shared_entities_for<'a>(
         &'a self,
-        session: &'a crate::session::AuthSession,
+        session: &'a crate::session::ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,

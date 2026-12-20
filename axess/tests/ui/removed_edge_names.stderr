@@ -1,0 +1,35 @@
+error[E0433]: cannot find `client_ip` in `axess`
+ --> tests/ui/removed_edge_names.rs:5:20
+  |
+5 |     let _ = axess::client_ip::TrustedProxies::default();
+  |                    ^^^^^^^^^ could not find `client_ip` in `axess`
+
+error[E0433]: cannot find `RequestIdLayer` in `request_id`
+ --> tests/ui/removed_edge_names.rs:8:32
+  |
+8 |     let _ = axess::request_id::RequestIdLayer::default();
+  |                                ^^^^^^^^^^^^^^ could not find `RequestIdLayer` in `request_id`
+
+error[E0433]: cannot find `TraceContextLayer` in `trace_context`
+  --> tests/ui/removed_edge_names.rs:10:35
+   |
+10 |     let _ = axess::trace_context::TraceContextLayer::default();
+   |                                   ^^^^^^^^^^^^^^^^^ could not find `TraceContextLayer` in `trace_context`
+
+error[E0425]: cannot find type `RequestId` in module `axess::request_id`
+ --> tests/ui/removed_edge_names.rs:6:38
+  |
+6 |     let _: Option<axess::request_id::RequestId> = None;
+  |                                      ^^^^^^^^^ not found in `axess::request_id`
+
+error[E0405]: cannot find trait `RequestIdExt` in module `axess::request_id`
+ --> tests/ui/removed_edge_names.rs:7:43
+  |
+7 |     let _: Option<&dyn axess::request_id::RequestIdExt> = None;
+  |                                           ^^^^^^^^^^^^ not found in `axess::request_id`
+
+error[E0425]: cannot find type `TraceContext` in module `axess::trace_context`
+ --> tests/ui/removed_edge_names.rs:9:41
+  |
+9 |     let _: Option<axess::trace_context::TraceContext> = None;
+  |                                         ^^^^^^^^^^^^ not found in `axess::trace_context`

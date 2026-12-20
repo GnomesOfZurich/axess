@@ -37,7 +37,7 @@ fn blob_encrypted_under_one_id_fails_under_another() {
 fn a_sealed_session_starts_with_the_second_format_marker() {
     let blob = codec().encode_bytes(&id(1), &sample()).unwrap();
     assert!(BoundFormat::SESSION.marks(&blob));
-    assert_eq!(blob[..4], [0x41, 0x58, 0x53, 0x82]);
+    assert_eq!(blob[..4], [0x41, 0x58, 0x53, 0xC2]);
 }
 
 /// Every legacy policy a `SessionCrypto` can carry.
@@ -70,8 +70,10 @@ fn earlier_blobs(n: u8) -> Vec<(&'static str, Vec<u8>)> {
     let plain = rmp_serde::to_vec_named(&sample()).unwrap();
     let (key, session) = (id(n), session_id(n));
     let unbound = crypto.encrypt_unbound(&plain).unwrap();
-    let mut marked = b"AXS\x82".to_vec();
+    let mut marked = b"AXS\xc2".to_vec();
     marked.extend_from_slice(&unbound);
+    let mut marked_as_earlier = b"AXS\x82".to_vec();
+    marked_as_earlier.extend_from_slice(&unbound);
     let mut marked_as_first = b"AXS\x81".to_vec();
     marked_as_first.extend_from_slice(&unbound);
     vec![
@@ -79,13 +81,13 @@ fn earlier_blobs(n: u8) -> Vec<(&'static str, Vec<u8>)> {
         (
             "the first session format, bound to the session id",
             crypto
-                .seal_bound(BoundFormat::SESSION_V1, session.as_bytes(), &plain)
+                .seal_bound_as_earlier_release(BoundFormat::SESSION_V1, session.as_bytes(), &plain)
                 .unwrap(),
         ),
         (
             "the first session format, bound to the key",
             crypto
-                .seal_bound(BoundFormat::SESSION_V1, key.as_bytes(), &plain)
+                .seal_bound_as_earlier_release(BoundFormat::SESSION_V1, key.as_bytes(), &plain)
                 .unwrap(),
         ),
         (
@@ -101,6 +103,10 @@ fn earlier_blobs(n: u8) -> Vec<(&'static str, Vec<u8>)> {
                 .unwrap(),
         ),
         ("the current marker before an unbound body", marked),
+        (
+            "the earlier subkeyed marker before an unbound body",
+            marked_as_earlier,
+        ),
         ("the first marker before an unbound body", marked_as_first),
     ]
 }
@@ -136,7 +142,7 @@ fn the_first_session_format_is_marked_81_and_refused() {
     let plain = rmp_serde::to_vec_named(&sample()).unwrap();
     for row_id in [session_id(1).as_bytes().as_slice(), id(1).as_bytes()] {
         let blob = SessionCrypto::new(crate::testing::test_key(8))
-            .seal_bound(BoundFormat::SESSION_V1, row_id, &plain)
+            .seal_bound_as_earlier_release(BoundFormat::SESSION_V1, row_id, &plain)
             .unwrap();
         assert_eq!(blob[..4], [0x41, 0x58, 0x53, 0x81]);
         for policy in policies() {
@@ -213,7 +219,9 @@ fn a_marked_blob_with_an_unbound_body_is_refused() {
     let body = crypto
         .encrypt_unbound(&rmp_serde::to_vec_named(&sample()).unwrap())
         .unwrap();
-    for marker in [b"AXS\x01", b"AXS\x02", b"AXS\x81", b"AXS\x82"] {
+    for marker in [
+        b"AXS\x01", b"AXS\x02", b"AXS\x81", b"AXS\x82", b"AXS\xc1", b"AXS\xc2",
+    ] {
         let mut blob = marker.to_vec();
         blob.extend_from_slice(&body);
         assert!(codec().decode_bytes(&id(1), &blob).is_err());
@@ -278,5 +286,133 @@ fn a_messagepack_session_round_trips_under_each_codec() {
         let Decoded { data, reseal } = codec.decode_bytes_checked(&id(4), &blob).unwrap();
         assert_eq!(data.custom, sample().custom);
         assert!(!reseal, "a blob in the current form needs no re-seal");
+    }
+}
+
+/// What an earlier release sealed for the session of `key`, in the
+/// per-record-subkey layout: the marker `AXS 0x82`, then a salt and a seal
+/// under a subkey derived with the configured key itself.
+fn earlier_subkeyed(key: &SessionKey, plaintext: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use hmac::Mac;
+    let aad = BoundFormat::SESSION.aad(key.as_bytes());
+    let salt = [0x33u8; 16];
+    let mut mac = crate::session::hmac::new_signer(&crate::testing::test_key(8));
+    mac.update(b"axess.subkey.v1");
+    mac.update(&[0]);
+    mac.update(&salt);
+    mac.update(&aad);
+    let subkey: [u8; 32] = mac.finalize().into_bytes().into();
+    let sealed = aes_gcm::Aes256Gcm::new_from_slice(&subkey)
+        .expect("a 32-byte key")
+        .encrypt(
+            &aes_gcm::Nonce::default(),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .expect("a seal");
+    let mut blob = b"AXS\x82".to_vec();
+    blob.extend_from_slice(&salt);
+    blob.extend_from_slice(&sealed);
+    blob
+}
+
+/// A session an earlier release stored opens for its row and is marked for
+/// a re-seal, and the re-seal writes the current form, which opens without
+/// one.
+#[test]
+fn a_session_sealed_in_the_earlier_subkeyed_layout_loads_and_is_resealed() {
+    let blob = earlier_subkeyed(&id(1), &rmp_serde::to_vec_named(&sample()).unwrap());
+    let Decoded { data, reseal } = codec()
+        .decode_bytes_checked(&id(1), &blob)
+        .expect("a session of the earlier layout loads");
+    assert_eq!(data.custom, sample().custom);
+    assert!(reseal, "a session of the earlier layout is re-sealed");
+    assert!(codec().decode_bytes(&id(2), &blob).is_err());
+
+    let resealed = codec().encode_bytes(&id(1), &data).unwrap();
+    assert_ne!(resealed[..4], *b"AXS\x82");
+    let Decoded { reseal, .. } = codec().decode_bytes_checked(&id(1), &resealed).unwrap();
+    assert!(!reseal);
+}
+
+/// A row a newer release wrote carries that release's version; saved by
+/// this release, in this release's shape, it carries this release's.
+#[test]
+fn a_row_from_a_newer_release_is_saved_with_this_releases_version() {
+    let newer = SessionData {
+        version: SESSION_DATA_VERSION + 1,
+        ..sample()
+    };
+    let plain = SessionCodec::plaintext()
+        .encode_bytes(&id(1), &newer)
+        .unwrap();
+    assert_eq!(stored_version(&plain).unwrap(), SESSION_DATA_VERSION);
+    let sealed = codec().encode_bytes(&id(1), &newer).unwrap();
+    assert_eq!(
+        codec().decode_bytes(&id(1), &sealed).unwrap().version,
+        SESSION_DATA_VERSION
+    );
+}
+
+/// A row below the version is handed up as its version, whether or not the
+/// rest of it decodes in this release's shape; a row at the version whose
+/// shape does not decode is a decode error.
+#[test]
+fn a_row_below_the_version_is_refused_for_its_version_whatever_its_shape() {
+    let packed = |row: serde_json::Value| rmp_serde::to_vec_named(&row).unwrap();
+    let below = SESSION_DATA_VERSION - 1;
+    let rows = [
+        packed(serde_json::json!({ "version": below, "auth_state": 7 })),
+        rmp_serde::to_vec_named(&SessionData {
+            version: below,
+            ..sample()
+        })
+        .unwrap(),
+    ];
+    for row in rows {
+        let sealed = SessionCrypto::new(crate::testing::test_key(8))
+            .seal_bound(BoundFormat::SESSION, id(1).as_bytes(), &row)
+            .unwrap();
+        for (codec, blob) in [(SessionCodec::plaintext(), row.clone()), (codec(), sealed)] {
+            let Decoded { data, reseal } = codec.decode_bytes_checked(&id(1), &blob).unwrap();
+            assert_eq!(data.version, below);
+            assert!(data.auth_state.is_guest() && data.custom.is_null());
+            assert!(!reseal);
+        }
+    }
+    let broken = packed(serde_json::json!({ "version": SESSION_DATA_VERSION, "auth_state": 7 }));
+    assert!(matches!(
+        SessionCodec::plaintext().decode_bytes(&id(1), &broken),
+        Err(SqlStoreError::Decode(_))
+    ));
+}
+
+/// A row a newer release wrote is served, and a read never re-seals it,
+/// even when only the previous key opens it: a re-seal writes this
+/// release's shape under this release's version, which the newer nodes
+/// would refuse as below the version.
+#[test]
+fn a_read_never_reseals_a_row_from_a_newer_release() {
+    let newer = rmp_serde::to_vec_named(&SessionData {
+        version: SESSION_DATA_VERSION + 1,
+        ..sample()
+    })
+    .unwrap();
+    let blob = SessionCrypto::new(crate::testing::test_key(8))
+        .seal_bound(BoundFormat::SESSION, id(1).as_bytes(), &newer)
+        .unwrap();
+    let rotated = SessionCodec::encrypted(
+        SessionCrypto::new(crate::testing::test_key(9))
+            .with_previous_key(crate::testing::test_key(8)),
+    );
+    let earlier = earlier_subkeyed(&id(1), &newer);
+    for (codec, blob) in [(rotated, blob), (codec(), earlier)] {
+        let Decoded { data, reseal } = codec.decode_bytes_checked(&id(1), &blob).unwrap();
+        assert_eq!(data.version, SESSION_DATA_VERSION + 1);
+        assert_eq!(data.custom, sample().custom);
+        assert!(!reseal, "a read re-sealed a row a newer release wrote");
     }
 }

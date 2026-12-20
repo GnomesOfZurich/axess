@@ -66,7 +66,7 @@ CASES = [
   ("a checkout in capitals keeps no credential", {"w.yml": R + "jobs:\n  a:\n    steps:\n      - uses: Actions/Checkout@" + SHA + " # v7\n"},
    (1, ["REFUSED: w.yml: checkout at line 6 does not set persist-credentials: false"])),
   ("a toolchain action in capitals names its toolchain", {"w.yml": R + SECRET + "      - uses: DTolnay/Rust-Toolchain@" + SHA + " # master\n      - run: echo\n"},
-   (1, ["REFUSED: w.yml: line 8: a toolchain that is not an exact version (none named) in a workflow with a job that holds a secret or an OIDC permission: name the release, X.Y.Z"])),
+   (1, ["REFUSED: w.yml: line 8: a toolchain that is not an exact version (none named) in job a, which holds a secret or an OIDC permission: name the release, X.Y.Z, or the output of a job it needs"])),
   ("a checkout of another ref with no code", {"w.yml": R + SECRET + CHECKOUT + "          ref: main\n      - run: git log -1\n"},
    (0, [])),
   ("a checkout of another ref and a build", {"w.yml": R + SECRET + CHECKOUT + "          ref: main\n      - run: cargo build --locked\n"},

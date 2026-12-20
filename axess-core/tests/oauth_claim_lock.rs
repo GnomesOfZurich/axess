@@ -5,6 +5,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::OAuthCallbackRoute;
 use axess_core::testing::registry_double::{RegistryDouble, RegistryOp, Step};
 use axess_core::{
@@ -94,7 +95,7 @@ async fn no_claim_lock_stashed_returns_no_flow() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     // No claim lock stashed; session is clean.
@@ -128,7 +129,7 @@ async fn wrong_claim_lock_returns_no_flow() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     session
@@ -169,7 +170,7 @@ async fn register_failure_returns_no_flow() {
         .with_oauth_provider(mock)
         .with_registry(failing_registry(&clock))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let claims = test_claims("idp3", "sub3");
@@ -210,7 +211,7 @@ async fn active_user_with_working_registry_returns_ok() {
         .with_oauth_provider(mock)
         .with_registry(MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone())))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let claims = test_claims("idp4", "sub4");
@@ -261,7 +262,7 @@ async fn suspended_user_post_register_returns_locked() {
         .with_oauth_provider(mock)
         .with_registry(MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone())))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let claims = test_claims("idp5", "sub5");
@@ -305,7 +306,7 @@ async fn verify_provider_issuer_mismatch_returns_csrf_mismatch() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     // Stash a full ceremony manually; MockOAuthProvider doesn't implement

@@ -1,0 +1,11 @@
+error: no rules expected `gate`
+  --> tests/ui/route_gate_arm_gate_is_a_variable.rs:14:67
+   |
+14 |     let _ = axess::route_gate!(routes, "/docs/{id}", get(page) => gate);
+   |                                                                   ^^^^ no rules expected this token in macro call
+   |
+note: while trying to match `require_authz`
+  --> $WORKSPACE/axess-core/src/macros.rs
+   |
+   |         $mr:expr $( => $(::)? $(axess ::)? require_authz ! ( $gates:expr , $action:literal , $resource:literal $(,)? )
+   |                                            ^^^^^^^^^^^^^

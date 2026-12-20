@@ -49,9 +49,9 @@ pub fn oauth_discovery_document(issuer: &str) -> serde_json::Value {
 /// PKCS#1-shape blob `jsonwebtoken::EncodingKey::from_rsa_der` expects.
 pub fn oauth_generate_rsa_keypair() -> (Vec<u8>, serde_json::Value, String) {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+    use rsa::{PrivateKey as RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
 
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
     let public_key = private_key.to_public_key();
 
@@ -63,8 +63,8 @@ pub fn oauth_generate_rsa_keypair() -> (Vec<u8>, serde_json::Value, String) {
         "use": "sig",
         "alg": "RS256",
         "kid": kid,
-        "n": URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be()),
-        "e": URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be()),
+        "n": URL_SAFE_NO_PAD.encode(public_key.n_bytes()),
+        "e": URL_SAFE_NO_PAD.encode(public_key.e_bytes()),
     });
 
     (private_der, jwk, kid)

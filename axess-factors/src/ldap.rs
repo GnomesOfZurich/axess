@@ -1,11 +1,12 @@
-//! LDAP bind authentication: verify credentials against Active Directory or
-//! any LDAP-compatible directory.
+//! LDAP simple-bind authentication (`ldap` feature): verify credentials
+//! against Active Directory or any LDAP-compatible directory.
 //!
 //! # Architecture
 //!
 //! [`LdapProvider`] is the abstraction. Production code uses
 //! [`LdapProviderConfig`] (wraps `ldap3`). Tests use `MockLdapProvider`, which is
-//! compiled under `cfg(test)` or the `testing` feature only.
+//! compiled under `cfg(test)` or the `testing` feature only. The health check
+//! lives in axess-core, as an implementation of its own trait.
 //!
 //! The provider is attached to the orchestrator's `AuthnService` via
 //! `with_ldap` and triggered when the current factor is the orchestrator's
@@ -24,14 +25,18 @@
 //! memberships. Configure [`LdapGroupSearch`] to extract groups from the
 //! directory. The groups are returned in [`LdapBindResult`]; the
 //! orchestrator's LDAP factor stores them on the session that logged in,
-//! where `AuthSession::ldap_groups` (axess-core) reads them for the
-//! application to map to roles or Cedar entities.
+//! where `ReadOnlySession::ldap_groups` (axess-core) reads them for the
+//! application to map to roles or Cedar entities. The search is bounded in
+//! entries and in the directory's time, and a result cut short at either
+//! bound refuses the login rather than return a partial list.
 //!
 //! # Health checks
 //!
 //! `LdapProviderConfig` implements axess-core's `HealthCheck` trait via
 //! an extension impl in `axess-core` (local trait, foreign type; allowed
-//! by the orphan rule). Adopters using axess-core's composite health
+//! by the orphan rule). It connects through
+//! [`check_reachable`](LdapProvider::check_reachable), with the transport
+//! settings a login uses. Adopters using axess-core's composite health
 //! aggregator see `LdapProviderConfig` participate without any extra
 //! wiring; standalone consumers of `axess-factors::ldap` get the
 //! verifier types without the axess-core HealthCheck dep.
@@ -39,6 +44,8 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
+
+mod group_search;
 
 // ── Error ────────────────────────────────────────────────────────────────────
 
@@ -163,17 +170,27 @@ pub trait LdapProvider: Send + Sync + 'static {
 
 // ── Group search config ──────────────────────────────────────────────────────
 
-/// Configuration for LDAP group membership searches after a successful bind.
-#[derive(Debug, Clone)]
-pub struct LdapGroupSearch {
-    /// Base DN for the group search (e.g. `"ou=groups,dc=example,dc=com"`).
-    pub base_dn: String,
-    /// LDAP search filter. `{dn}` is replaced with the user's bind DN,
-    /// `{user}` with the user identifier.
-    /// Example: `"(member={dn})"` or `"(memberUid={user})"`.
-    pub filter_template: String,
-    /// Attribute containing the group name (e.g. `"cn"`).
-    pub group_attr: String,
+pub use group_search::LdapGroupSearch;
+
+// ── Connection driver ────────────────────────────────────────────────────────
+
+/// Run a connection's driver on a task of its own: the `Ldap` handle makes
+/// progress only while the driver is polled. Runtime plumbing, not a clock
+/// or RNG. The task ends when the last handle is dropped, which the step
+/// timeouts do on expiry. A driver that fails (the socket, TLS, or bytes
+/// that are no LDAP message) logs why at warn, with the text escaped and cut
+/// as [`directory_text`] does, since the operation waiting on it sees only a
+/// closed connection.
+fn spawn_driver(conn: ldap3::LdapConnAsync) {
+    tokio::spawn(async move {
+        if let Err(error) = conn.drive().await {
+            tracing::warn!(
+                target: "axess::factors::ldap",
+                error = %directory_text(&error.to_string()),
+                "LDAP connection ended with an error",
+            );
+        }
+    });
 }
 
 // ── LdapProviderConfig ───────────────────────────────────────────────────────
@@ -192,6 +209,13 @@ pub struct LdapGroupSearch {
 /// private CAs (common in enterprise AD deployments), install the CA
 /// certificate in the OS trust store or use the `SSL_CERT_FILE` /
 /// `SSL_CERT_DIR` environment variables.
+///
+/// A TLS connection runs on the rustls crypto provider the process
+/// installed. With none installed it is refused with [`LdapError::Config`]
+/// before a connection is opened, rather than made on the provider rustls
+/// would pick from its crate features (or a panic, where the build names
+/// two). Install one at start; with axess-core,
+/// `axess_core::tls::install_default_provider` installs aws-lc-rs.
 ///
 /// Plain `ldap://` without STARTTLS sends credentials in cleartext. It is
 /// refused at bind time unless the host is exactly `localhost`, `127.0.0.1`
@@ -225,7 +249,8 @@ pub struct LdapProviderConfig {
     /// Upper bound on connecting and on each step after it (the bind, then
     /// the group search): a server that accepts the connection and then
     /// stops answering ends in [`LdapError::Timeout`] instead of holding the
-    /// login open. Default: 5 seconds.
+    /// login open. Rounded up to whole seconds, it is also the time limit the
+    /// group search asks the directory for. Default: 5 seconds.
     pub connection_timeout: Duration,
     /// Optional group membership search after successful bind.
     pub group_search: Option<LdapGroupSearch>,
@@ -331,45 +356,49 @@ impl LdapProviderConfig {
         self
     }
 
-    /// Perform group search using the bound connection.
-    async fn search_groups(
-        &self,
-        ldap: &mut ldap3::Ldap,
-        bind_dn: &str,
-        identifier: &str,
-    ) -> Result<Vec<String>, LdapError> {
-        let search = match &self.group_search {
-            Some(s) => s,
-            None => return Ok(Vec::new()),
-        };
+    /// True when the connection is made over TLS: an `ldaps://` URL, or
+    /// STARTTLS on an `ldap://` one. The scheme is read as the directory
+    /// client reads it, with a URL parser, which trims spaces and control
+    /// characters around the URL and drops a tab or a line break inside it,
+    /// so no spelling that connects over TLS passes as one that does not. A
+    /// URL the parser refuses connects nowhere.
+    fn uses_tls(&self) -> bool {
+        url::Url::parse(&self.url).is_ok_and(|url| match url.scheme() {
+            "ldaps" => true,
+            "ldap" => self.starttls,
+            _ => false,
+        })
+    }
 
-        // RFC 4515: escape special characters in user-controlled values
-        // before substituting into LDAP search filters.
-        let filter = expand_group_filter(&search.filter_template, bind_dn, identifier);
-
-        let (results, _) = ldap
-            .search(
-                &search.base_dn,
-                ldap3::Scope::Subtree,
-                &filter,
-                vec![search.group_attr.as_str()],
-            )
-            .await
-            .map_err(|e| LdapError::Search(directory_text(&e.to_string())))?
-            .success()
-            .map_err(|e| LdapError::Search(directory_text(&e.to_string())))?;
-
-        let groups = results
-            .into_iter()
-            .filter_map(|entry| {
-                let se = ldap3::SearchEntry::construct(entry);
-                se.attrs
-                    .get(&search.group_attr)
-                    .and_then(|vals| vals.first().cloned())
-            })
-            .collect();
-
-        Ok(groups)
+    /// Open a connection with the transport settings (TLS, STARTTLS and the
+    /// cleartext refusal) and the connection timeout, its driver running.
+    async fn connect(&self) -> Result<ldap3::Ldap, LdapError> {
+        if self.refuses_cleartext() {
+            return Err(LdapError::Config(
+                "plain ldap:// to a non-loopback host would send the password in \
+                 cleartext; use ldaps://, with_starttls(), or allow_cleartext()"
+                    .into(),
+            ));
+        }
+        if self.uses_tls() && rustls::crypto::CryptoProvider::get_default().is_none() {
+            return Err(LdapError::Config(
+                "no rustls crypto provider is installed for the process; install one at \
+                 start before connecting to a directory over TLS"
+                    .into(),
+            ));
+        }
+        let settings = ldap3::LdapConnSettings::new()
+            .set_conn_timeout(self.connection_timeout)
+            .set_starttls(self.starttls);
+        let (conn, ldap) = tokio::time::timeout(
+            self.connection_timeout,
+            ldap3::LdapConnAsync::with_settings(settings, &self.url),
+        )
+        .await
+        .map_err(|_| LdapError::Timeout)?
+        .map_err(|e| LdapError::Connection(directory_text(&e.to_string())))?;
+        spawn_driver(conn);
+        Ok(ldap)
     }
 }
 
@@ -388,30 +417,7 @@ impl LdapProvider for LdapProviderConfig {
             if password.is_empty() {
                 return Err(LdapError::InvalidCredentials);
             }
-            if self.refuses_cleartext() {
-                return Err(LdapError::Config(
-                    "plain ldap:// to a non-loopback host would send the password in \
-                     cleartext; use ldaps://, with_starttls(), or allow_cleartext()"
-                        .into(),
-                ));
-            }
-            let settings = ldap3::LdapConnSettings::new()
-                .set_conn_timeout(self.connection_timeout)
-                .set_starttls(self.starttls);
-
-            let (conn, mut ldap) = tokio::time::timeout(
-                self.connection_timeout,
-                ldap3::LdapConnAsync::with_settings(settings, &self.url),
-            )
-            .await
-            .map_err(|_| LdapError::Timeout)?
-            .map_err(|e| LdapError::Connection(directory_text(&e.to_string())))?;
-
-            // `ldap3` hands back a connection future that must be polled for
-            // the `Ldap` handle to make progress, so it needs a task of its
-            // own; runtime plumbing, not a clock or RNG. It ends when the
-            // handle is dropped, which the timeout below does on expiry.
-            tokio::spawn(async move { conn.drive().await });
+            let mut ldap = self.connect().await?;
 
             // The bind and the group search each get the connection
             // timeout; without it a server that accepts the socket and goes
@@ -435,12 +441,21 @@ impl LdapProvider for LdapProviderConfig {
 
             // Optionally search for group memberships using the original
             // identifier (not parsed from the DN; avoids fragile extraction).
-            let groups = tokio::time::timeout(
-                self.connection_timeout,
-                self.search_groups(&mut ldap, bind_dn, identifier),
-            )
-            .await
-            .map_err(|_| LdapError::Timeout)??;
+            let groups = match &self.group_search {
+                Some(search) => tokio::time::timeout(
+                    self.connection_timeout,
+                    group_search::search_groups(
+                        search,
+                        self.connection_timeout,
+                        &mut ldap,
+                        bind_dn,
+                        identifier,
+                    ),
+                )
+                .await
+                .map_err(|_| LdapError::Timeout)??,
+                None => Vec::new(),
+            };
 
             let _ = ldap.unbind().await;
 
@@ -458,24 +473,7 @@ impl LdapProvider for LdapProviderConfig {
 
     fn check_reachable(&self) -> Pin<Box<dyn Future<Output = Result<(), LdapError>> + Send + '_>> {
         Box::pin(async move {
-            if self.refuses_cleartext() {
-                return Err(LdapError::Config(
-                    "plain ldap:// to a non-loopback host would send the password in \
-                     cleartext; use ldaps://, with_starttls(), or allow_cleartext()"
-                        .into(),
-                ));
-            }
-            let settings = ldap3::LdapConnSettings::new()
-                .set_conn_timeout(self.connection_timeout)
-                .set_starttls(self.starttls);
-            let (conn, mut ldap) = tokio::time::timeout(
-                self.connection_timeout,
-                ldap3::LdapConnAsync::with_settings(settings, &self.url),
-            )
-            .await
-            .map_err(|_| LdapError::Timeout)?
-            .map_err(|e| LdapError::Connection(directory_text(&e.to_string())))?;
-            tokio::spawn(async move { conn.drive().await });
+            let mut ldap = self.connect().await?;
             let _ = ldap.unbind().await;
             Ok(())
         })

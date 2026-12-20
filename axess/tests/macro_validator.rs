@@ -1,14 +1,15 @@
-//! `require_authn!` with a validator consults the session registry and ends a
-//! revoked session; the bare form reads only the session record.
+//! `AuthGate::live` consults the session registry and ends a revoked
+//! session; `AuthGate::authenticated` reads only the session record.
 
 #![cfg(feature = "testing")]
 
 use axess::authn::AuthnService;
+use axess::prelude::*;
 use axess::testing::AuthSessionTestExt;
 use axess::testing::{MockFactorStore, MockIdentityStore};
 use axess::{
-    AuthSession, MemorySessionRegistry, MemorySessionStore, SessionLayer, SessionRegistry,
-    require_authn,
+    AuthGate, AuthSession, MemorySessionRegistry, MemorySessionStore, SessionOnly, SessionRegistry,
+    Sessions, Stacked,
 };
 use axum::{
     Router,
@@ -18,6 +19,27 @@ use axum::{
 };
 use std::time::Duration;
 use tower::ServiceExt;
+
+/// `routes` inside `sessions`, with CSRF opted out by name, served for a
+/// test.
+fn serve_session_only<St>(
+    routes: axum::Router<axess::Stacked<axess::SessionOnly>>,
+    sessions: axess::Sessions<St>,
+) -> axum::Router
+where
+    St: axess::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+{
+    let stack = axess::AuthStack::new((), axess::testing::test_edge());
+    let routes = stack
+        .session_without_csrf(routes)
+        .sessions(sessions, axess::SessionPrincipals::session())
+        .expect("the test's session settings stand");
+    stack
+        .edge(routes)
+        .serve()
+        .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)))
+}
 
 struct App {
     app: Router,
@@ -35,48 +57,49 @@ fn app() -> App {
     .with_registry(registry.clone())
     .build();
     let reg = registry.clone();
-    let session_layer = SessionLayer::without_registry_insecure(
+    let session_layer = Sessions::without_registry_insecure(
         MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-        axess::testing::test_key(42),
-        std::sync::Arc::new(axess::session::UnrecordedSessionEnds),
+        axess::testing::test_signing_key(42),
+        axess::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_ttl(Duration::from_secs(3600))
     .with_secure(false);
-    let plain = Router::new()
+    let plain: Router<Stacked<SessionOnly>> = Router::new()
         .route("/plain", get(|| async { "ok" }))
-        .route_layer(require_authn!());
-    let guarded = Router::new()
+        .gate_routes(AuthGate::authenticated());
+    let guarded: Router<Stacked<SessionOnly>> = Router::new()
         .route("/guarded", get(|| async { "ok" }))
-        .route_layer(require_authn!(validator = svc.session_validator()));
-    let redirecting = Router::new()
+        .gate_routes(AuthGate::live(svc.session_validator()));
+    let redirecting: Router<Stacked<SessionOnly>> = Router::new()
         .route("/redirecting", get(|| async { "ok" }))
-        .route_layer(require_authn!(
-            url = "/login",
-            validator = svc.session_validator()
-        ));
-    let app = Router::new()
-        .route(
-            "/login",
-            get(move |s: AuthSession| {
-                let reg = reg.clone();
-                async move {
-                    let user = axess::testing::user("u1");
-                    s.set_authenticated(
-                        user,
-                        axess::testing::tenant("t1"),
-                        axess::testing::MockClock::reference_time(),
-                    )
-                    .await;
-                    reg.register(&user, &s.session_key().await).await.unwrap();
-                    "in"
-                }
-            }),
-        )
-        .merge(plain)
-        .merge(guarded)
-        .merge(redirecting)
-        .layer(session_layer);
+        .gate_routes(AuthGate::live(svc.session_validator()).redirect_to("/login", "next"));
+    let app = serve_session_only(
+        Router::new()
+            .route(
+                "/login",
+                get(move |s: AuthSession| {
+                    let reg = reg.clone();
+                    async move {
+                        let user = axess::testing::user("u1");
+                        s.set_authenticated(
+                            user,
+                            axess::testing::tenant("t1"),
+                            axess::testing::MockClock::reference_time(),
+                        )
+                        .await;
+                        reg.register(&user, &s.session_key().await, axess::Admission::immediate())
+                            .await
+                            .unwrap();
+                        "in"
+                    }
+                }),
+            )
+            .merge(plain)
+            .merge(guarded)
+            .merge(redirecting),
+        session_layer,
+    );
     App { app, registry }
 }
 
@@ -116,7 +139,7 @@ async fn login(app: &Router) -> String {
 }
 
 #[tokio::test]
-async fn a_revoked_session_passes_the_bare_guard_and_fails_the_validator_guard() {
+async fn a_revoked_session_passes_the_authenticated_gate_and_fails_the_live_gate() {
     let a = app();
     let cookie = login(&a.app).await;
     assert_eq!(status(&a.app, &cookie, "/plain").await.0, StatusCode::OK);
@@ -130,13 +153,14 @@ async fn a_revoked_session_passes_the_bare_guard_and_fails_the_validator_guard()
     assert_eq!(
         status(&a.app, &cookie, "/plain").await.0,
         StatusCode::OK,
-        "the bare guard reads only the session record"
+        "the authenticated gate reads only the session record"
     );
     assert_eq!(
         status(&a.app, &cookie, "/guarded").await.0,
         StatusCode::UNAUTHORIZED
     );
-    // The validator ended the session: the bare guard now refuses it too.
+    // The live gate ended the session: the authenticated gate now refuses
+    // it too.
     assert_eq!(
         status(&a.app, &cookie, "/plain").await.0,
         StatusCode::UNAUTHORIZED,
@@ -145,7 +169,7 @@ async fn a_revoked_session_passes_the_bare_guard_and_fails_the_validator_guard()
 }
 
 #[tokio::test]
-async fn the_validator_guard_can_redirect() {
+async fn the_live_gate_can_redirect() {
     let a = app();
     let cookie = login(&a.app).await;
     a.registry

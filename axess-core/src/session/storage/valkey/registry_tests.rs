@@ -135,7 +135,10 @@ async fn valkey_is_valid_prune_spares_a_session_registered_again_meanwhile() {
     let first = registry_on(connect().await, &prefix, ttl)
         .await
         .with_clock(Arc::new(MockClock::at(t0)));
-    first.register(&user, &session).await.unwrap();
+    first
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
 
     let fresh = registry_on(connect().await, &prefix, ttl)
         .await
@@ -145,7 +148,9 @@ async fn valkey_is_valid_prune_spares_a_session_registered_again_meanwhile() {
         let runtime = tokio::runtime::Handle::current();
         Box::new(move || {
             tokio::task::block_in_place(|| {
-                runtime.block_on(fresh.register(&user, &session)).unwrap();
+                runtime
+                    .block_on(fresh.register(&user, &session, crate::Admission::immediate()))
+                    .unwrap();
             });
         }) as Box<dyn FnOnce() + Send>
     };
@@ -187,7 +192,9 @@ async fn valkey_registry_member_of_an_active_session_does_not_expire() {
         )
     };
     let (r0, r8, r16) = (at(0).await, at(8).await, at(16).await);
-    r0.register(&user, &session).await.unwrap();
+    r0.register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert!(r8.is_valid(&user, &session).await.unwrap());
     assert!(
         r16.is_valid(&user, &session).await.unwrap(),
@@ -213,7 +220,9 @@ async fn valkey_registry_member_of_an_idle_session_still_expires() {
         )
     };
     let (r0, r20) = (registry(0).await, registry(20).await);
-    r0.register(&user, &session).await.unwrap();
+    r0.register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert!(!r20.is_valid(&user, &session).await.unwrap());
 }
 
@@ -242,7 +251,9 @@ async fn valkey_watcher_checks_do_not_keep_an_idle_session_alive() {
         )
     };
     let (r0, r7) = (at(0).await, at(7).await);
-    r0.register(&user, &session).await.unwrap();
+    r0.register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     let key = user_keys(&prefix, &user).expect("one slot").registry;
     let score = |c: Client| {
         let (key, session) = (key.clone(), session.to_string());
@@ -306,32 +317,63 @@ pub(super) async fn client_denied(admin: &Client, name: &str, denied: &str) -> (
     (user, client)
 }
 
-/// A revocation whose push to the other nodes failed is reported: the
-/// registry entry is gone, but the watchers elsewhere were not told, and the
-/// caller must not read that as a complete revocation. The user that may
+/// An ending whose push to the other nodes failed still answers `Ok` once
+/// the registry's change is made, and the sessions are gone: the cut-off of
+/// a user's other sessions names the sessions it ended and carries the
+/// missed notice; the ending of one session and of every session answer
+/// `Ok` and log the notice they could not give at `warn`. The user that may
 /// not publish is removed when the test ends, also when it fails.
 #[tokio::test]
 #[ignore = "requires a running Valkey (VALKEY_URL)"]
-async fn valkey_revocation_reports_a_failed_publish() {
+async fn valkey_an_ending_whose_push_failed_answers_ok_once_made() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
     let admin = connect().await;
     let name = format!(
-        "nopub{}",
+        "nopubok{}",
         UserId::new(&SystemRng).to_string().replace('-', "")
     );
     let (nopub, restricted) = client_without_publish(&admin, &name).await;
-    let sweep = crate::testing::valkey_sweep::on_node("pub");
+    let sweep = crate::testing::valkey_sweep::on_node("pubok");
     let registry = registry_on(restricted, sweep.prefix(), Duration::from_secs(60)).await;
-    let (user, session) = (
-        UserId::new(&SystemRng),
-        SessionKey::of(&SessionId::new(&SystemRng)),
-    );
-    registry.register(&user, &session).await.unwrap();
-    let one = registry.invalidate_session(&user, &session).await;
-    registry.register(&user, &session).await.unwrap();
+    let user = UserId::new(&SystemRng);
+    let [keep, other, last] = [(); 3].map(|()| SessionKey::of(&SessionId::new(&SystemRng)));
+    for session in [&keep, &other] {
+        registry
+            .register(&user, session, crate::Admission::immediate())
+            .await
+            .unwrap();
+    }
+    let cut = registry.invalidate_other_sessions(&user, &keep).await;
+    let other_valid = registry.is_valid(&user, &other).await;
+    let one = registry.invalidate_session(&user, &keep).await;
+    let keep_valid = registry.is_valid(&user, &keep).await;
+    registry
+        .register(&user, &last, crate::Admission::immediate())
+        .await
+        .unwrap();
     let all = registry.invalidate_user(&user).await;
+    let left = registry.active_sessions(&user).await;
     nopub.remove(&admin).await;
-    assert!(one.is_err(), "invalidate_session hid the failed publish");
-    assert!(all.is_err(), "invalidate_user hid the failed publish");
+    match cut {
+        Ok(crate::session::store::CutOff::KeptOne {
+            ended,
+            missed: Some(_),
+        }) => assert_eq!(ended, vec![other]),
+        answer => panic!("the cut-off answered {answer:?}"),
+    }
+    assert!(!other_valid.unwrap(), "the cut-off ended the other session");
+    assert!(one.is_ok(), "the ending of one session answered {one:?}");
+    assert!(!keep_valid.unwrap(), "the session was ended");
+    assert!(all.is_ok(), "the ending of every session answered {all:?}");
+    assert_eq!(left.unwrap(), Vec::<SessionKey>::new());
+    let warned = capture
+        .events()
+        .iter()
+        .filter(|e| {
+            e.level == tracing::Level::WARN && e.message.contains("revocation was not published")
+        })
+        .count();
+    assert!(warned >= 3, "every notice that failed was logged: {warned}");
 }
 
 /// A lifetime too long for the server's expiry range still registers: the
@@ -345,7 +387,10 @@ async fn valkey_registry_with_an_enormous_ttl_still_registers() {
         UserId::new(&SystemRng),
         SessionKey::of(&SessionId::new(&SystemRng)),
     );
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert!(registry.is_valid(&user, &session).await.unwrap());
 }
 
@@ -362,7 +407,10 @@ async fn valkey_registry_scores_with_the_servers_clock() {
         UserId::new(&SystemRng),
         SessionKey::of(&SessionId::new(&SystemRng)),
     );
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
 
     let command =
         fred::types::CustomCommand::new_static("TIME", fred::types::ClusterHash::FirstKey, false);
@@ -402,8 +450,12 @@ async fn valkey_active_sessions_stays_oldest_first_after_is_valid_bump() {
         )
     };
     let (r0, r1, r7, r8) = (at(0).await, at(1).await, at(7).await, at(8).await);
-    r0.register(&user, &older).await.unwrap();
-    r1.register(&user, &newer).await.unwrap();
+    r0.register(&user, &older, crate::Admission::immediate())
+        .await
+        .unwrap();
+    r1.register(&user, &newer, crate::Admission::immediate())
+        .await
+        .unwrap();
     // Past half the lifetime, so the check moves the score forward.
     assert!(r7.is_valid(&user, &older).await.unwrap());
     assert_eq!(
@@ -425,14 +477,28 @@ async fn valkey_invalidation_removes_the_registration_times() {
         SessionKey::of(&SessionId::new(&SystemRng)),
         SessionKey::of(&SessionId::new(&SystemRng)),
     );
-    let registry = registry_on(connect().await, &prefix, Duration::from_secs(60)).await;
-    registry.register(&user, &a).await.unwrap();
-    registry.register(&user, &b).await.unwrap();
+    let clock = MockClock::at(MockClock::reference_time());
+    let registry = registry_on(connect().await, &prefix, Duration::from_secs(60))
+        .await
+        .with_clock(Arc::new(clock.clone()));
+    registry
+        .register(&user, &a, crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&user, &b, crate::Admission::immediate())
+        .await
+        .unwrap();
     registry.invalidate_session(&user, &a).await.unwrap();
     assert_eq!(registry.active_sessions(&user).await.unwrap(), vec![b]);
     registry.invalidate_user(&user).await.unwrap();
     assert!(registry.active_sessions(&user).await.unwrap().is_empty());
-    registry.register(&user, &a).await.unwrap();
+    // A sign-in after the ending: a later reading than the ending's.
+    clock.advance_secs(1);
+    registry
+        .register(&user, &a, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(registry.active_sessions(&user).await.unwrap(), vec![a]);
 }
 
@@ -452,8 +518,14 @@ async fn valkey_a_session_registered_during_active_sessions_keeps_its_registrati
     );
     let registry = registry_on(connect().await, &prefix, Duration::from_secs(60)).await;
     let keys = user_keys(&prefix, &user).expect("one slot");
-    registry.register(&user, &gone).await.unwrap();
-    registry.register(&user, &kept).await.unwrap();
+    registry
+        .register(&user, &gone, crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&user, &kept, crate::Admission::immediate())
+        .await
+        .unwrap();
     // After `active_sessions` read the live members: one session expires
     // out of the registry and another is registered. The orphan step reads
     // no snapshot, so it cannot be stale against either.
@@ -462,7 +534,10 @@ async fn valkey_a_session_registered_during_active_sessions_keeps_its_registrati
         .zrem::<(), _, _>(&keys.registry, gone.to_string())
         .await
         .unwrap();
-    registry.register(&user, &late).await.unwrap();
+    registry
+        .register(&user, &late, crate::Admission::immediate())
+        .await
+        .unwrap();
 
     registry.drop_orphan_registrations(&keys).await.unwrap();
 
@@ -503,8 +578,12 @@ async fn valkey_registering_a_session_again_keeps_its_first_registration_time() 
         )
     };
     let (r0, r5) = (at(0).await, at(5).await);
-    r0.register(&user, &sid).await.unwrap();
-    r5.register(&user, &sid).await.unwrap();
+    r0.register(&user, &sid, crate::Admission::immediate())
+        .await
+        .unwrap();
+    r5.register(&user, &sid, crate::Admission::immediate())
+        .await
+        .unwrap();
 
     let registered: Option<f64> = r5
         .client
@@ -518,5 +597,39 @@ async fn valkey_registering_a_session_again_keeps_its_first_registration_time() 
         registered,
         Some(t0.unix_millis() as f64),
         "the second registration moved the registration time"
+    );
+}
+
+/// Of two endings of a user's sessions that land out of the order they read
+/// the clock in, the later time stays: a session whose checks ran between
+/// them is refused and not valid. A clock set back stands in for the
+/// earlier ending landing last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_an_ending_that_lands_after_a_later_one_keeps_the_later_time() {
+    let sweep = crate::testing::valkey_sweep::on_node("ended_twice");
+    let prefix = sweep.prefix().to_owned();
+    let user = UserId::new(&SystemRng);
+    let session = SessionKey::of(&SessionId::new(&SystemRng));
+    let first_read = MockClock::reference_time();
+    let clock = MockClock::at(first_read.plus(axess_clock::SignedDuration::seconds(10)));
+    let registry = registry_on(connect().await, &prefix, Duration::from_secs(60))
+        .await
+        .with_clock(Arc::new(clock.clone()));
+
+    registry.invalidate_user(&user).await.unwrap();
+    clock.set(first_read);
+    registry.invalidate_user(&user).await.unwrap();
+
+    clock.set(first_read.plus(axess_clock::SignedDuration::seconds(5)));
+    let outcome = registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
+    let valid = registry.is_valid(&user, &session).await.unwrap();
+    assert_eq!(
+        (outcome, valid),
+        (crate::RegisterOutcome::EndedSince, false),
+        "a session checked before the later ending outlived it"
     );
 }

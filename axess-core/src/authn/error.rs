@@ -144,7 +144,12 @@ pub enum AuthnError<E: std::error::Error + Send + Sync + 'static> {
     /// condition, not a fault: nothing was checked, the client may try
     /// again. Suggested HTTP status `503 Service Unavailable` with a
     /// `Retry-After` of `retry_after`;
-    /// [`into_response_at`](Self::into_response_at) sends both. See
+    #[cfg_attr(
+        feature = "default-error-response",
+        doc = "[`into_response_at`](Self::into_response_at)"
+    )]
+    #[cfg_attr(not(feature = "default-error-response"), doc = "`into_response_at`")]
+    /// sends both. See
     /// [`KdfExecutor::with_max_queue`](crate::blocking::KdfExecutor::with_max_queue).
     #[error("authentication service busy")]
     Busy {
@@ -160,7 +165,12 @@ pub enum AuthnError<E: std::error::Error + Send + Sync + 'static> {
     /// [`FactorOutcome::Throttled`](crate::authn::service::FactorOutcome::Throttled).
     /// No credential was checked and nothing was counted. Suggested HTTP
     /// status `429 Too Many Requests` with `Retry-After` of `retry_after`;
-    /// [`into_response_at`](Self::into_response_at) sends both.
+    #[cfg_attr(
+        feature = "default-error-response",
+        doc = "[`into_response_at`](Self::into_response_at)"
+    )]
+    #[cfg_attr(not(feature = "default-error-response"), doc = "`into_response_at`")]
+    /// sends both.
     #[error("too many attempts")]
     Throttled {
         /// How long until a guess under this key runs again.
@@ -269,7 +279,9 @@ fn retry_secs_from(until: axess_clock::Timestamp, now: axess_clock::Timestamp) -
 #[cfg(feature = "default-error-response")]
 impl<E: std::error::Error + Send + Sync + 'static> AuthnError<E> {
     /// `IntoResponse`-shaped conversion taking the reference time
-    /// explicitly. Test code with [`MockClock`](crate::testing::MockClock)
+    /// explicitly. Test code with
+    #[cfg_attr(feature = "testing", doc = "[`MockClock`](crate::testing::MockClock)")]
+    #[cfg_attr(not(feature = "testing"), doc = "`MockClock`")]
     /// uses this to pin the `Retry-After` header against a controllable
     /// clock. The `IntoResponse` impl below delegates here with the system clock
     /// because that trait method cannot take a clock (a declared exception

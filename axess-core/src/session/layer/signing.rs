@@ -88,6 +88,87 @@ impl std::fmt::Debug for CookieSession {
     }
 }
 
+/// The 32-byte master key a [`Sessions`](super::Sessions) signs its
+/// cookies and binding fingerprints with, checked when it is made.
+///
+/// Every `Sessions` constructor and
+/// [`with_previous_signing_key`](super::Sessions::with_previous_signing_key)
+/// take one, so none of them has a key to refuse and none panics. Load
+/// 32 random bytes from a secret store and convert them with `try_from`:
+/// a slice of another length, and a key that is a single repeated byte (an
+/// all-zero placeholder copied from an example), are refused.
+///
+/// The bytes are copied into a buffer that is zeroed when the key drops.
+/// `[u8; 32]` is `Copy`, so `try_from` of an array is handed a copy: that
+/// copy is zeroed before the call returns, refused or not, and the caller's
+/// own array still holds the key and is the caller's to wipe. `Debug`
+/// prints no key material.
+pub struct SigningKey(Zeroizing<[u8; 32]>);
+
+impl SigningKey {
+    /// The key's bytes, for the key ring's own buffers.
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SigningKey(***)")
+    }
+}
+
+impl TryFrom<[u8; 32]> for SigningKey {
+    type Error = SigningKeyError;
+
+    fn try_from(mut bytes: [u8; 32]) -> Result<Self, Self::Error> {
+        let key = Zeroizing::new(bytes);
+        zeroize::Zeroize::zeroize(&mut bytes);
+        if crate::session::weak_key::is_constant_key(&key) {
+            return Err(SigningKeyError::SingleRepeatedByte);
+        }
+        Ok(Self(key))
+    }
+}
+
+impl TryFrom<&[u8]> for SigningKey {
+    type Error = SigningKeyError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        if bytes.len() != key.len() {
+            return Err(SigningKeyError::WrongLength(bytes.len()));
+        }
+        key.copy_from_slice(bytes);
+        if crate::session::weak_key::is_constant_key(&key) {
+            return Err(SigningKeyError::SingleRepeatedByte);
+        }
+        Ok(Self(key))
+    }
+}
+
+/// Why bytes were refused as a [`SigningKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SigningKeyError {
+    /// A session signing key is 32 bytes; this many were given.
+    #[error("a session signing key is 32 bytes, not {0}")]
+    WrongLength(usize),
+    /// The key is a single byte repeated (all zeros included): a
+    /// placeholder, not random key material.
+    #[error(
+        "the session signing key is a single repeated byte (a placeholder, not random key \
+         material); load 32 random bytes from a secret store"
+    )]
+    SingleRepeatedByte,
+}
+
+/// A previous signing key equal to the current one, which
+/// [`with_previous_signing_key`](super::Sessions::with_previous_signing_key)
+/// refuses: such a rotation takes no key out of use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the previous session signing key equals the current key; the rotation protects nothing")]
+pub struct PreviousSigningKeyError;
+
 /// HKDF info labels: distinct byte strings ensure the derived
 /// sub-keys are unrelated. Changing these values invalidates every
 /// existing session and fingerprint cookie; treat as a wire-format
@@ -163,15 +244,20 @@ impl SigningKeyRing {
         }
     }
 
+    /// Whether `master` is the current master, compared in constant time.
+    pub(super) fn current_is(&self, master: &[u8; 32]) -> bool {
+        bool::from(master.as_slice().ct_eq(self.current.master.as_slice()))
+    }
+
     /// Install a previous master. Called through
-    /// [`SessionLayer::with_previous_signing_key`](super::SessionLayer::with_previous_signing_key)
+    /// [`Sessions::with_previous_signing_key`](super::Sessions::with_previous_signing_key)
     /// via `Arc::make_mut` on the ring.
     pub(super) fn set_previous(&mut self, previous_master: &[u8; 32]) {
         self.previous = Some(SigningKeys::from_master(previous_master));
     }
 
     /// Clear any previous master. Called through
-    /// [`SessionLayer::remove_previous_signing_key`](super::SessionLayer::remove_previous_signing_key)
+    /// [`Sessions::remove_previous_signing_key`](super::Sessions::remove_previous_signing_key)
     /// via `Arc::make_mut` on the ring. The `SigningKeys`' sub-keys
     /// zeroize on drop.
     pub(super) fn clear_previous(&mut self) {
@@ -379,7 +465,7 @@ pub(super) fn decode_cookie_with_key(value: &str, key: &[u8; 32]) -> Option<Cook
 #[cfg(test)]
 mod subkey_derivation_tests {
     use super::*;
-    use crate::session::layer::SessionLayer;
+    use crate::session::layer::Sessions;
     use crate::session::store::MemorySessionStore;
 
     /// Different master keys MUST produce different sub-keys for the
@@ -388,17 +474,17 @@ mod subkey_derivation_tests {
     /// and `derive_subkey`.
     #[test]
     fn different_masters_yield_different_subkeys() {
-        let layer_a = SessionLayer::new_unchecked(
+        let layer_a = Sessions::new(
             MemorySessionStore::new(),
-            [0xAA; 32],
+            crate::testing::test_signing_key(0xAA),
             crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
+            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
         );
-        let layer_b = SessionLayer::new_unchecked(
+        let layer_b = Sessions::new(
             MemorySessionStore::new(),
-            [0xBB; 32],
+            crate::testing::test_signing_key(0xBB),
             crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
+            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
         );
 
         let info = b"axess.test.v1";
@@ -429,11 +515,11 @@ mod subkey_derivation_tests {
     /// that signs cookies or binds fingerprints.
     #[test]
     fn reserved_labels_do_not_return_the_layers_own_keys() {
-        let layer = SessionLayer::new_unchecked(
+        let layer = Sessions::new(
             MemorySessionStore::new(),
-            [0x42; 32],
+            crate::testing::test_signing_key(0x42),
             crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
+            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
         );
         let cookie_key = *layer.signing_keys.current.cookie;
         let fingerprint_key = *layer.signing_keys.current.fingerprint;
@@ -454,11 +540,11 @@ mod subkey_derivation_tests {
     /// of another label, so it is refused.
     #[test]
     fn a_label_in_the_reserved_namespace_is_refused() {
-        let layer = SessionLayer::new_unchecked(
+        let layer = Sessions::new(
             MemorySessionStore::new(),
-            [0x42; 32],
+            crate::testing::test_signing_key(0x42),
             crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
+            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
         );
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             layer.derive_subkey(b"axess.v1.reserved-label.axess.v1.session.cookie.hmac")
@@ -478,11 +564,11 @@ mod subkey_derivation_tests {
     /// fingerprint path because the keys are unrelated.
     #[test]
     fn different_info_labels_yield_different_subkeys() {
-        let layer = SessionLayer::new_unchecked(
+        let layer = Sessions::new(
             MemorySessionStore::new(),
-            [0x42; 32],
+            crate::testing::test_signing_key(0x42),
             crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
+            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
         );
         let key_cookie = layer.derive_subkey(b"axess.v1.session.cookie.hmac");
         let key_csrf = layer.derive_subkey(b"axess.v1.csrf");
@@ -499,11 +585,11 @@ mod subkey_derivation_tests {
     /// session cookie's HMAC depends on across requests.
     #[test]
     fn subkey_is_deterministic_under_same_inputs() {
-        let layer = SessionLayer::new_unchecked(
+        let layer = Sessions::new(
             MemorySessionStore::new(),
-            [0x77; 32],
+            crate::testing::test_signing_key(0x77),
             crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
+            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
         );
         let info = b"axess.v1.session.cookie.hmac";
         let k1 = layer.derive_subkey(info);
@@ -849,7 +935,7 @@ mod rotation_tests {
     }
 
     /// `SigningKeyRing::has_previous` reflects the runtime rotation
-    /// state: used by `SessionLayer::has_previous_signing_key` for
+    /// state: used by `Sessions::has_previous_signing_key` for
     /// operator-facing introspection.
     #[test]
     fn ring_has_previous_reflects_state() {
@@ -893,3 +979,41 @@ mod rotation_tests {
 
 #[cfg(test)]
 mod cookie_session_tests;
+
+/// A signing key is checked when it is made: a slice of another length and
+/// a single repeated byte are refused.
+#[cfg(test)]
+mod signing_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_signing_key_refuses_a_wrong_length_and_a_single_repeated_byte() {
+        assert_eq!(
+            SigningKey::try_from([0u8; 31].as_slice()).err(),
+            Some(SigningKeyError::WrongLength(31))
+        );
+        assert_eq!(
+            SigningKey::try_from([1u8; 33].as_slice()).err(),
+            Some(SigningKeyError::WrongLength(33))
+        );
+        for byte in [0u8, 7, 0xFF] {
+            assert_eq!(
+                SigningKey::try_from([byte; 32]).err(),
+                Some(SigningKeyError::SingleRepeatedByte)
+            );
+            assert_eq!(
+                SigningKey::try_from([byte; 32].as_slice()).err(),
+                Some(SigningKeyError::SingleRepeatedByte)
+            );
+        }
+        let key = crate::testing::test_key(9);
+        assert!(SigningKey::try_from(key).is_ok());
+        assert!(SigningKey::try_from(key.as_slice()).is_ok());
+    }
+
+    #[test]
+    fn a_signing_key_prints_no_key_material() {
+        let key = SigningKey::try_from(crate::testing::test_key(9)).unwrap();
+        assert_eq!(format!("{key:?}"), "SigningKey(***)");
+    }
+}

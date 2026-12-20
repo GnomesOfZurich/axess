@@ -54,6 +54,7 @@ ARITHMETIC = [
   ("f() { echo $((n)); }\nn=1\nf", ["n"]), ("n=$((n+1))", ["n"]), ("status=0\ncmd || status=$?\necho $((status))", []),
   ("echo $((RANDOM % 6 + $# + ${#s}))", []), ("y=$(expr \"$1\" + 0) || exit 1\necho $((y % 4))", []), ("echo $(( i = i + 1 ))", ["i"]),
   ("cat <<EOF\n$((x * 2))\nEOF", ["x"]), ("echo \"${v:-$((w))}\"", ["w"]),
+  ("n=$((a);(b))\necho $((n))", ["n"]), ("n=$((a) )\necho $((n))", ["n"]),
   ("builtin let i=i+1", ["i"]), ("command let x=$V", ["x"]), ("[[ -v a[$X] ]]", ["$X"]), ("[ -v \"a[$X]\" ]", ["$X"]),
   ("test -v a[$X]", ["$X"]), ("read \"a[$X]\"", ["$X"]), ("printf -v \"a[$X]\" %s v", ["$X"]), ("k=1\nread \"a[$k]\"", []),
 ]

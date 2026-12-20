@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# axess: crafted cases for the width of the mutation sweep.
+# axess: crafted cases for the width of the mutation sweep, and for the
+# compiler each of its shards records.
 #
 # mutants.yml names two widths at its top, MUTANTS_WIDTH_RELEASE for the
 # sweep a push to a release branch starts and MUTANTS_WIDTH_SWEEP for every
@@ -7,7 +8,13 @@
 # hands it to the shard jobs. These cases read the two values from the
 # workflow, resolve each trigger through the script and hold the workflow
 # to its wiring: the plan job resolves the width from the event, and every
-# `max-parallel` of the workflow is that width. Nothing builds.
+# `max-parallel` of the workflow is that width.
+#
+# rust-toolchain.toml names the stable channel, which moves, so a shard and
+# the live-store run write the compiler they ran with beside their results
+# (OUT/mutants-shard-K.toolchain). The last cases run both with a recorded
+# rustc, cargo and cargo-mutants first on the path and read that file.
+# Nothing builds.
 #
 # Usage: ./scripts/check-mutants-width-tests.sh
 
@@ -82,7 +89,7 @@ resolve "a width with a leading zero is refused" push 64 "MUTANTS_WIDTH_RELEASE 
 
 # The wiring: the triggers the release width is for, the plan job resolving
 # the width from the event, and every max-parallel taking it.
-holds "a push to the release branches starts a sweep" "    branches: [release/next, 'release/*.x']"
+holds "a push to a patch line starts a sweep" "    branches: ['release/*.x']"
 holds "the plan job reads the event" "          EVENT: \${{ github.event_name }}"
 holds "the plan job resolves the width" '          echo "width=$(scripts/mutants-sweep.sh width "$EVENT")" >> "$GITHUB_OUTPUT"'
 holds "the plan job hands the width on" "      width: \${{ steps.plan.outputs.width }}"
@@ -94,6 +101,42 @@ else
   failed=$((failed + 1))
   echo "FAIL: the shard and retry jobs take the width the plan job resolves, and no other max-parallel stands: $named of $widths do" >&2
 fi
+
+# The compiler beside the results. The recorded cargo answers `--version`
+# and runs `cargo mutants` as a shard that ran to its end and wrote nothing.
+mkdir -p "$WORK/bin"
+cat >"$WORK/bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+case "$1" in
+  --version) echo "cargo 9.8.7 (recorded 2026-08-05)" ;;
+  mutants) exit 0 ;;
+  *) echo "recorded cargo: $* is not an argument the sweep is known to pass" >&2; exit 2 ;;
+esac
+CARGO
+cat >"$WORK/bin/rustc" <<'RUSTC'
+#!/usr/bin/env bash
+if [ "$*" != "--version" ]; then echo "recorded rustc: $* is not an argument the sweep is known to pass" >&2; exit 2; fi
+echo "rustc 9.8.7 (recorded 2026-08-05)"
+RUSTC
+chmod +x "$WORK/bin/cargo" "$WORK/bin/rustc"
+RECORDED="rustc 9.8.7 (recorded 2026-08-05)
+cargo 9.8.7 (recorded 2026-08-05)"
+# compiler NAME FILE: FILE holds the recorded rustc and cargo, in that order.
+compiler() {
+  if [ -f "$2" ] && [ "$(cat "$2")" = "$RECORDED" ]; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+    echo "FAIL: $1: $2 does not hold the recorded rustc and cargo:" >&2
+    { cat "$2" 2>&1 || true; } | sed 's/^/    /' >&2
+  fi
+}
+out="$(PATH="$WORK/bin:$PATH" "$SWEEP" shard 1 2 "$WORK/shards" 2>"$WORK/stderr")"
+judge "a shard runs to its end with the recorded tools" 0 "rustc 9.8.7" "$?" "$out"
+compiler "a shard records the compiler beside its results" "$WORK/shards/mutants-shard-1.toolchain"
+out="$(PATH="$WORK/bin:$PATH" VALKEY_URL=redis://127.0.0.1:1 "$SWEEP" live "$WORK/live" 2>"$WORK/stderr")"
+judge "the live-store run runs to its end with the recorded tools" 0 "cargo 9.8.7" "$?" "$out"
+compiler "the live-store run records the compiler beside its results" "$WORK/live/mutants-shard-0.toolchain"
 
 echo "check-mutants-width crafted cases: $passed passed, $failed failed (release width $RELEASE, sweep width $SWEEP_WIDTH)"
 [ "$failed" -eq 0 ]

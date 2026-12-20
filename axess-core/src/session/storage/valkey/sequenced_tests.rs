@@ -162,3 +162,67 @@ async fn valkey_an_expired_rotation_removes_both_ids() {
     assert_eq!(revision_at(&store, &old).await, None);
     assert_eq!(revision_at(&store, &new).await, None);
 }
+
+/// The server's id of the connection of `client`.
+async fn connection_id(client: &Client) -> i64 {
+    let command =
+        fred::types::CustomCommand::new_static("CLIENT", fred::types::ClusterHash::Random, false);
+    client.custom(command, vec!["ID"]).await.expect("CLIENT ID")
+}
+
+/// The last command the server ran for connection `id`, the `cmd` that
+/// `CLIENT LIST` shows for it, read from another connection: a script is one
+/// command there, whatever it calls.
+async fn last_command(id: i64) -> String {
+    let command =
+        fred::types::CustomCommand::new_static("CLIENT", fred::types::ClusterHash::Random, false);
+    let listed: String = connect()
+        .await
+        .custom(
+            command,
+            vec!["LIST".to_owned(), "ID".to_owned(), id.to_string()],
+        )
+        .await
+        .expect("CLIENT LIST");
+    listed
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("cmd="))
+        .expect("CLIENT LIST names cmd")
+        .to_owned()
+}
+
+/// A stored session rotated by revision where both keys share a slot (a
+/// single node) ends with one script that compares the old row, writes the
+/// new one and removes the old: the connection's last command is that
+/// script, not a write of the new row after it. No moment holds neither
+/// row.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_rotation_by_revision_in_one_slot_is_one_script() {
+    let sweep = sweep();
+    let client = connect().await;
+    let store = store_on(client.clone(), sweep.prefix());
+    let (old, new) = (
+        SessionKey::of(&SessionId::new(&SystemRng)),
+        SessionKey::of(&SessionId::new(&SystemRng)),
+    );
+    store.save(&old, &revision(1), TTL).await.expect("a save");
+    let id = connection_id(&client).await;
+
+    let outcome = store
+        .cycle_if_revision(&old, &new, &revision(2), TTL, true, 1)
+        .await;
+
+    assert_eq!(outcome.expect("a rotation"), CycleOutcome::Rotated);
+    assert_eq!(
+        last_command(id).await,
+        "eval",
+        "the rotation ends with the script"
+    );
+    assert_eq!(revision_at(&store, &old).await, None, "the old id is gone");
+    assert_eq!(
+        revision_at(&store, &new).await,
+        Some(2),
+        "the new id holds it"
+    );
+}

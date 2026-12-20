@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::testing::MockClock;
+use axess_factors::jwt::policy::JwsPolicy;
 use axess_factors::jwt::verifier::JwtVerifier;
 use serde::Deserialize;
 
@@ -324,7 +325,7 @@ async fn from_ec_pem_accepts_sec1_pem() {
         .with_clock(Arc::new(clock.clone()))
         .with_audience("https://api")
         .allow_any_issuer()
-        .with_algorithms(idp.verifier_algorithms());
+        .with_policy(JwsPolicy::new(idp.verifier_algorithms()).expect("asymmetric"));
     verifier
         .verify::<CustomClaims>(&token)
         .await

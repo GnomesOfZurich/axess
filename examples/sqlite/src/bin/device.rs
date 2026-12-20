@@ -6,8 +6,9 @@
 //! `DefaultFingerprintExtractor` with a per-tenant pepper, the
 //! `CachedDeviceStore` decorator for hot-path latency, the
 //! `DeviceLifecycleService` for `ensure_device` / `promote_on_authn`,
-//! the `LifecycleDeviceResolver` driving per-request resolution, and
-//! a background task running the three-stage retention sweep.
+//! the `LifecycleDeviceResolver` the session layer drives on every request,
+//! and a background task running the three-stage retention sweep.
+//! Handlers read the device the session layer resolved from the session.
 //!
 //! Run with:
 //!
@@ -15,29 +16,31 @@
 //! cargo run -p axess-example-sqlite --bin device
 //! ```
 //!
-//! Then `curl -v http://localhost:3000/whoami` from a few different
-//! user-agents to watch new devices materialise. `GET /devices` lists
-//! the devices currently known to the test tenant.
+//! Then `curl -v http://localhost:3000/whoami` with a cookie jar
+//! (`-c jar -b jar`) to see the device cookie find the same device again,
+//! and without one to watch each request create a new device: the device
+//! cookie finds a device, never the User-Agent. `GET /devices` lists the
+//! devices of the demo user.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axess::authn::{FactorKind, LoginOutcome, TenantId, UserId};
-use axess::client_ip::{self, TrustedProxies};
+use axess::client_address::TrustedProxies;
 use axess::device::{
-    CachedDeviceStore, DefaultFingerprintExtractor, DeviceLifecycleService, DeviceResolver,
+    CachedDeviceStore, DefaultFingerprintExtractor, DeviceCookieConfig, DeviceLifecycleService,
     DeviceStore, DeviceTrustLevel, LifecycleDeviceResolver, NoopDeviceEventSink, StepUpPolicy,
-    TenantPepperResolver, decide_step_up_for_optional, decide_step_up_for_user,
+    TenantPepperResolver, TenantSource, decide_step_up_for_optional, decide_step_up_for_user,
 };
 use axess::session::SessionCrypto;
 use axess::{
-    SecureRng, SessionLayer, SystemClock,
+    ReadOnlySession, SecureRng, SessionOnly, Sessions, SigningKey, Stacked, SystemClock,
     backends::sqlite::{DeviceStore as SqliteDeviceStore, SessionStore as SqliteSessionStore},
 };
 use axum::{
     Json, Router,
-    extract::{Extension, Request},
+    extract::Extension,
     http::StatusCode,
     response::{Html, IntoResponse},
     routing::get,
@@ -49,16 +52,6 @@ use sqlx::sqlite::SqlitePoolOptions;
 /// generated ones so restarts and log lines line up.
 const DEMO_TENANT: TenantId = TenantId::from_bytes([0xd0; 16]);
 const DEMO_USER: UserId = UserId::from_bytes([0xd1; 16]);
-
-/// Concrete resolver type. Spelt out once so `Extension<AppResolver>`
-/// works without a `dyn` (the trait uses RPITIT, not dyn-safe).
-type AppResolver = Arc<
-    LifecycleDeviceResolver<
-        DefaultFingerprintExtractor,
-        CachedDeviceStore<SqliteDeviceStore>,
-        SystemClock,
-    >,
->;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -113,12 +106,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 5. resolver, scoped to the single demo tenant ────────────────────
     //
-    // An application whose tenant is stored in the session at login omits
-    // `with_tenant_fn`: the default reads the session's tenant.
+    // An application that signs its users in passes `TenantSource::Session`:
+    // the device lives in the tenant the session signed in to. This demo
+    // signs nobody in, so its source answers the demo tenant for every
+    // request, and every request runs as the demo user: devices are created
+    // for a user. A deployment leaves the user hook alone, so a device is
+    // created only for the person signed in to the session.
     let demo_tenant = DEMO_TENANT;
-    let resolver = LifecycleDeviceResolver::new(extractor, lifecycle, SystemClock)
-        .with_tenant_fn(move |_| Some(demo_tenant));
-    let resolver: AppResolver = Arc::new(resolver);
+    let resolver = LifecycleDeviceResolver::new(
+        extractor,
+        lifecycle,
+        SystemClock,
+        TenantSource::from_fn(move |_| Box::pin(async move { Some(demo_tenant) })),
+    )
+    .with_user_fn(|_| Some(DEMO_USER));
+    // The device cookie follows the session cookie: without `Secure` and the
+    // `__Host-` prefix only where the demo runs on plain HTTP.
+    // `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` in a debug build.
+    let secure = axess_example_dev_env::secure_cookies();
+    let resolver = if secure {
+        resolver
+    } else {
+        resolver.with_cookie(DeviceCookieConfig::insecure_for_local_development())
+    };
 
     // ── 6. background sweep task driving the retention ladder ────────────
     //
@@ -131,7 +141,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // reads route through the foundation crate's clock abstraction. In a DST
     // simulation the adopter swaps both call sites for a `MockClock`.
     let sweep_clock = SystemClock;
-    tokio::spawn(async move {
+    // The handle is kept: the loop is served beside the server below.
+    let sweep = tokio::spawn(async move {
         use axess::Clock;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         // A stall makes ticks late; Delay runs one sweep then, not one per
@@ -153,42 +164,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // ── 7. Axum router ───────────────────────────────────────────────────
-    let app = Router::new()
+    let routes: Router<Stacked<SessionOnly>> = Router::new()
         .route("/", get(index))
         .route("/whoami", get(whoami))
         .route("/devices", get(list_devices))
         .route("/step-up-check", get(step_up_check))
-        .layer(Extension(resolver))
         .layer(Extension(devices.clone()))
-        .layer(Extension(demo_tenant))
-        .layer(
-            // This demo never signs anyone in, so its registry stays empty
-            // and the layer has no session to end or to record the end of;
-            // a deployment that does shares the authentication service's
-            // registry and passes its `session_end_audit()`.
-            SessionLayer::new(
-                sessions,
-                signing_key,
-                axess::MemorySessionRegistry::new().handle(),
-                axess::session::UnrecordedSessionEnds::insecure(),
-            )
-            .with_secure(secure_cookies())
-            .with_ttl(Duration::from_secs(3600)),
-        );
+        .layer(Extension(demo_tenant));
+    // This demo never signs anyone in, so its registry stays empty and the
+    // sessions have no session to end or to record the end of; a deployment
+    // that does builds them from its authentication service
+    // (`AuthnService::sessions`).
+    let sessions = Sessions::new(
+        sessions,
+        SigningKey::try_from(signing_key)?,
+        axess::MemorySessionRegistry::new().handle(),
+        axess::session::UnrecordedSessionEnds::insecure(),
+    )
+    .with_secure(secure)
+    .with_ttl(Duration::from_secs(3600))
+    .with_device_resolver(resolver);
 
-    // The client address is part of the device fingerprint. Without this
-    // layer the resolver leaves it out (and logs a warning once), and every
-    // client with the same headers matches one device from anywhere. This
-    // demo trusts no proxy: the peer address is the client.
-    let app = client_ip::layer(app, TrustedProxies::loopback_only());
+    // The client address is part of the device fingerprint, and the edge
+    // of the stack resolves it for every request it serves. This demo
+    // trusts no proxy but loopback: the peer address is the client. Every
+    // route is a `GET` and nothing writes the session, so the routes stand
+    // inside the sessions without a CSRF step, as their assembly's name
+    // says.
+    let stack = axess::AuthStack::new((), axess::Edge::new(TrustedProxies::loopback_only()));
+    let app = stack
+        .session_without_csrf(routes)
+        .sessions(sessions, axess::SessionPrincipals::session())?;
+    let served = stack.edge(app).serve();
 
     let addr: SocketAddr = "127.0.0.1:3000".parse()?;
     tracing::info!(%addr, "device example listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    // `ConnectInfo` carries the peer address the `client_ip` layer reads.
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+    // The served stack's make service hands the edge the peer address of
+    // every connection. Served beside the sweep: a sweep that ends (a panic)
+    // stops the process, with the reason, rather than leave the retention
+    // ladder unrun.
+    axess_example_dev_env::serve_beside(
+        axum::serve(listener, served.into_make_service()),
+        "device sweep",
+        sweep,
     )
     .await?;
     Ok(())
@@ -215,8 +234,9 @@ in an in-memory SQLite store; the background sweep runs every few seconds.</p>
 
 <section>
 <h2>How to drive it</h2>
-<p>Hit <code>/whoami</code> from a few different user-agents (browser, curl,
-<code>curl -A "demo-agent-2"</code>, …) and watch new devices materialise.
+<p>Hit <code>/whoami</code> with a cookie jar and the device cookie finds
+the same device again; without one (plain curl, a fresh browser profile)
+each request creates a new device. The User-Agent never finds a device.
 <code>/devices</code> lists everything the tenant has seen so far.
 <code>/step-up-check</code> reports whether the resolved device would
 satisfy the sample step-up policy.</p>
@@ -233,8 +253,8 @@ satisfy the sample step-up policy.</p>
 
 <section>
 <h2>Try it with curl</h2>
-<pre><code>curl -v http://localhost:3000/whoami
-curl -v -A "demo-agent-2" http://localhost:3000/whoami
+<pre><code>curl -v -c jar -b jar http://localhost:3000/whoami
+curl -v http://localhost:3000/whoami
 curl http://localhost:3000/devices | jq .
 </code></pre>
 </section>
@@ -243,31 +263,20 @@ curl http://localhost:3000/devices | jq .
     )
 }
 
-/// Resolve the device for this request and return a JSON summary.
+/// The device the session layer resolved for this request, as a JSON
+/// summary.
 async fn whoami(
-    Extension(resolver): Extension<AppResolver>,
+    session: ReadOnlySession,
     Extension(devices): Extension<SqliteDeviceStore>,
     Extension(tenant): Extension<TenantId>,
-    req: Request,
 ) -> impl IntoResponse {
-    let (parts, _) = req.into_parts();
-    let device_id = match resolver.resolve(&parts).await {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return (
-                StatusCode::OK,
-                Json(json!({"device": null, "reason": "request too thin to fingerprint"})),
-            );
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "device resolve failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "device resolve failed"})),
-            );
-        }
+    let Some(device_id) = session.device_id().await else {
+        return (
+            StatusCode::OK,
+            Json(json!({"device": null, "reason": "no device resolved for this request"})),
+        );
     };
-    let device = match devices.load(&tenant, &device_id.id()).await {
+    let device = match devices.load(&tenant, &device_id).await {
         Ok(d) => d,
         Err(e) => {
             tracing::error!(error = %e, "device load failed");
@@ -321,7 +330,8 @@ async fn list_devices(
     }
 }
 
-/// reference flow: resolve the device, apply the default
+/// reference flow: read the device the session layer resolved, apply the
+/// default
 /// [`StepUpPolicy`], and surface the decision in a shape that mirrors
 /// what an application would substitute for a
 /// [`LoginOutcome::FactorRequired`] coming back from
@@ -331,28 +341,18 @@ async fn list_devices(
 /// instead of the standard `FactorRequired`.
 ///
 /// This route does not perform a real login; it just shows the
-/// device → policy → outcome wiring. Drive it from a few different
-/// user-agents to see how the trust level changes as the device
-/// moves through `Unknown` → `Seen` over repeated visits.
+/// device → policy → outcome wiring. Drive it with a cookie jar, so
+/// each visit finds the same device, to see how the trust level changes
+/// as the device moves through `Unknown` → `Seen` over repeated visits.
 async fn step_up_check(
-    Extension(resolver): Extension<AppResolver>,
+    session: ReadOnlySession,
     Extension(devices): Extension<SqliteDeviceStore>,
     Extension(tenant): Extension<TenantId>,
-    req: Request,
 ) -> impl IntoResponse {
-    let (parts, _) = req.into_parts();
-    let device_id = match resolver.resolve(&parts).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return unknown_device_outcome("request too thin to fingerprint"),
-        Err(e) => {
-            tracing::error!(error = %e, "device resolve failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "device resolve failed"})),
-            );
-        }
+    let Some(device_id) = session.device_id().await else {
+        return unknown_device_outcome("no device resolved for this request");
     };
-    let device = match devices.load(&tenant, &device_id.id()).await {
+    let device = match devices.load(&tenant, &device_id).await {
         Ok(Some(d)) => d,
         Ok(None) => return unknown_device_outcome("resolved id did not load"),
         Err(e) => {
@@ -449,14 +449,4 @@ fn unknown_device_outcome(reason: &str) -> (StatusCode, Json<serde_json::Value>)
             Json(json!({"outcome": "no-step-up", "reason": reason})),
         ),
     }
-}
-
-/// Cookies are `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` is set, for a
-/// browser that refuses `Secure` cookies over plain HTTP. Local use only.
-fn secure_cookies() -> bool {
-    let insecure = std::env::var("AXESS_DEV_INSECURE_COOKIES").is_ok_and(|v| v == "1");
-    if insecure {
-        eprintln!("WARNING: AXESS_DEV_INSECURE_COOKIES=1, cookies are sent without Secure");
-    }
-    !insecure
 }

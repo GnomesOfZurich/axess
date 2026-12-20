@@ -1,11 +1,7 @@
 # Publishing runbook
 
-Maintainers only. Publishing to crates.io is irreversible and versions
-cannot be reused, so the order below is not advisory.
-
-An adopter does not need this chapter. It gives the maintainer
-cutting a release a written reference, and lets a different
-maintainer follow the same procedure.
+For maintainers. Publishing to crates.io is irreversible and versions
+cannot be reused, so the order below is binding.
 
 ## The release process
 
@@ -38,11 +34,9 @@ the next release carries the fix too.
 ### Who does what
 
 Contributors and the maintainer prepare: they land work on `release/next`, do the release
-preparation below, run `./scripts/release-preflight.sh` locally, and
-the maintainer confirms that every finding the release claims to fix
-is closed in the project's issue register before the pull request is
-opened. That register is not part of this repository, so no CI job
-can read it; the check stays local.
+preparation below and run `./scripts/release-preflight.sh` locally, and
+the maintainer confirms that every issue the release fixes is closed
+before the pull request is opened.
 
 The maintainer releases: they push the release branch, open the pull request
 from it into `main` and let it merge (squash) once the required checks
@@ -64,6 +58,11 @@ with `unreleased` in place of the date:
 ```text
 Cargo.toml       [workspace.package] version = "X.Y.Z", every internal
                  axess-* entry in [workspace.dependencies] = "=X.Y.Z"
+examples/*/      the six example manifests' own version = "X.Y.Z", and
+  Cargo.toml     "=X.Y.Z" on every axess* path dependency of an example
+fuzz/Cargo.toml  version = "X.Y.Z"
+Cargo.lock       refreshed with cargo update --workspace
+fuzz/Cargo.lock  brought back in step with Cargo.lock
 CHANGELOG.md     an empty "## [Unreleased]" heading, then
                  "## [X.Y.Z] - unreleased" with the entries
 ```
@@ -93,14 +92,29 @@ On release day, still on the release branch:
    "Release version and dated changelog" step refuses an `unreleased`
    heading, a version the internal pins disagree with, and entries left
    under `[Unreleased]`.
-4. The maintainer confirms every finding the release fixes is closed in
-   the project's issue register.
-5. The maintainer opens the settings page of each of the eleven crates
-   (https://crates.io/crates/CRATE/settings) and confirms its Trusted
-   Publishing list holds the entry of settings step 5. The release
-   workflow cannot check this before it publishes ([The publish](#the-publish)
-   says why), and a crate left out stops the release at that crate, after the
-   ones before it.
+4. The maintainer confirms every issue the release fixes is closed.
+5. The maintainer runs `./scripts/check-trusted-publishing.sh` with a
+   crates.io API token in `CRATES_IO_TRUSTED_PUBLISHING_TOKEN`: scope
+   `trusted-publishing` alone, crate scopes the crates the workspace
+   publishes, from an account that owns every one, expiring the next day.
+   crates.io has no narrower scope that reads these settings, and this
+   one can also add a publisher, so the token is read without echo, kept
+   in no file and revoked after the release. The check lists every crate
+   the workspace publishes and refuses, by name, a crate whose one
+   trusted publisher is not the release job in the `crates-io`
+   environment, that holds another publisher, that is not on crates.io
+   (a crate new to the workspace needs its placeholder first, settings
+   step 5), or that still accepts API tokens:
+
+   ```bash
+   read -rs CRATES_IO_TRUSTED_PUBLISHING_TOKEN && export CRATES_IO_TRUSTED_PUBLISHING_TOKEN
+   ./scripts/check-trusted-publishing.sh
+   unset CRATES_IO_TRUSTED_PUBLISHING_TOKEN
+   ```
+
+   Do this before `gh pr merge`: the merge tags the release and starts
+   it. The publish job asks crates.io again before its first upload
+   ([The publish](#the-publish)).
 
 Three more requirements hold, and the preflight does not
 check them: the migration guide (*Migrating* in the book) has an entry for
@@ -115,45 +129,72 @@ says `publish = false`.
 ### The release pull request and its checks
 
 A pull request into `main` runs every job of
-[`ci.yml`](../../.github/workflows/ci.yml), which between them run every
+[`ci.yml`](../../.github/workflows/ci.yml) and of
+[`hardening.yml`](#the-hardening-workflow), which between them run every
 step of `scripts/release-preflight.sh` but one. The step on the
 Hardening and Mutants runs (`scripts/check-scheduled-runs.sh --report`)
 only reports their newest runs on `main`; the check on the release
-commit runs in the release workflow, before publish (step 7 below),
+commit runs in the release workflow, before publish (step 8 below),
 where the Hardening run binds and the Mutants run is reported. The crafted cases of `scripts/check-scheduled-runs.sh` run in the Source Rules job. The main branch ruleset requires
 these checks by name (the job `name:` values); renaming a job is a
 ruleset edit in the same release.
 
 | Required check | What it runs | What it prevents |
 |---|---|---|
-| Release Gate | needs every other job, matrix rows included; `scripts/check-ci-gate.sh` | a failing Build Check, Feature Isolation or Factor Isolation row, or a job added to `ci.yml` but to no gate |
+| Release Gate | needs every other job, matrix rows included; `scripts/check-ci-gate.sh` | a failing Build Check, Feature Isolation, Factor Isolation or Crate Feature Sets row, or a job added to `ci.yml` but to no gate |
 | Release Version | the pull request comes from `release/next` or `release/X.Y.x` of this repository; `scripts/check-release-version.sh` strict | a release from a topic branch or a fork; a tag, workspace version, internal pin or dated changelog section that disagree; entries left under `[Unreleased]` |
 | Format Check | `cargo fmt --check` | unformatted code |
 | Ban #[non_exhaustive] | grep of first-party crates | the attribute the project refuses |
 | Ban cargo-mutants markers | grep of first-party crates | a mutation left in the source by a local cargo-mutants run |
-| Lockfile Drift | `cargo metadata --locked` for the workspace and for the fuzz crate, `scripts/check-fuzz-lock.sh`, and `scripts/check-lock-age.sh` with its crafted cases | a `Cargo.lock` that does not match the manifests, a fuzz lock file at other versions than the workspace's, or a crates.io entry added since the last release tag that was published less than seven days ago (`.cargo/config.toml`) and is not admitted by a `Cooldown-Exempt: <advisory id> <crate>` trailer on the commit that adds it |
+| Lockfile Drift | `cargo metadata --locked` for the workspace and for the fuzz crate, `scripts/check-fuzz-lock.sh`, `scripts/check-lock-age.sh` and `scripts/check-publish-age.sh` with their crafted cases | a `Cargo.lock` that does not match the manifests, a fuzz lock file at other versions than the workspace's, a crates.io entry added since the last release tag that was published less than seven days ago (`.cargo/config.toml`) and is not admitted by a `Cooldown-Exempt: <advisory id> <crate>` trailer, or by a `Cooldown-Exempt: yanked <crate>` trailer the index bears out, on the commit that adds it, or a publish the cooldown would stop at the first crate with an internal dependency, or the exemption standing anywhere but on the per-crate package and publish |
 | Detect orphan .rs files | module reachability | a source file the compiler never reads |
-| Clippy Lints | clippy, all targets, all features, `-D warnings` | lint regressions |
+| Clippy Lints | clippy, all targets, all features, `-D warnings`; then the examples that leave `mtls` off, as `scripts/check-feature-matrix.sh` does | lint regressions, including a lint only a build without `mtls` shows |
 | Rustdoc (-D warnings) | rustdoc links, Markdown links, prose style, documented identifiers, methods, imports and versions | docs that point at names, paths, chapters or versions that do not exist |
-| Source Rules | inline test block sizes, file and function sizes, wall-clock and monotonic-clock reads outside axess-clock, `rsa::` call sites, the reason on every `#[ignore]`, the features docs.rs builds for each published crate, and the crafted cases of those scripts, of the test-log guard, of the supply-chain waiver and of the scheduled-run check | modules and functions past the size limits, a new clock read or `rsa::` site, an ignored test that does not say what it needs, a feature docs.rs would leave out or could not build, a source-rule script that no longer refuses its fixture |
-| Shell Scripts | every shell script the repository tracks read by the ShellCheck `scripts/install-shellcheck.sh` pins (`scripts/check-shellcheck.sh`), and the crafted cases of that check | a directive ShellCheck cannot parse, which hides every later finding in its file; a finding at warning or above; a sourced file ShellCheck cannot find |
+| Source Rules | inline test block sizes, file and function sizes, wall-clock and monotonic-clock reads outside axess-clock, `rsa::` call sites, the reason on every `#[ignore]`, the features docs.rs builds for each published crate, and the crafted cases of those scripts, of the test-log guard, of the supply-chain waiver and advisory database age check, of the scheduled-run check and of the trusted-publishing check | modules and functions past the size limits, a new clock read or `rsa::` site, an ignored test that does not say what it needs, a feature docs.rs would leave out or could not build, a source-rule script that no longer refuses its fixture |
 | Book | the book built and its code compiled with the pinned mdBook | a book that fails only after the merge, in the docs workflow |
 | Test Suite | every non-ignored test, then `scripts/check-live-stores.sh` against Valkey, a three-node Valkey cluster, PostgreSQL, MySQL and Keycloak | a red test, including a live-store test |
 | CockroachDB Compatibility | the PostgreSQL suite against CockroachDB | a wire-compatibility regression |
-| SPIRE Workload API | `scripts/spire-live.sh`: the ignored tests of the Workload API client against a SPIRE server and agent started on the runner | a client that a real agent's SVIDs, bundles, rotation or withdrawal break |
 | MSRV | `scripts/check-msrv.sh` | a `rust-version` promise the code no longer keeps |
 | Examples | the example applications build | an example that no longer compiles |
 | Fuzz Smoke | each target the fuzz crate lists for 30 seconds, and the Hardening matrix checked against that list | an easy crash in a decoder, or a target the Hardening workflow does not run |
 | Benchmarks | the benchmarks run | a benchmark that panics |
 | Publish Dry-Run | `cargo publish --dry-run` for leaf crates, `cargo package --list` for the rest | a crate crates.io would refuse |
 | SemVer Checks | `scripts/check-semver.sh`: cargo-semver-checks (the version ci.yml pins) against the last release tag as a minor release, every break it reports held to the migration page, and the crafted cases of that check | a breaking change in the classes cargo-semver-checks covers that the migration page does not name, or a report the check cannot read |
-| Security Audit | advisory ignore lists agree, `cargo audit`, `cargo deny` | an unpatched advisory, a banned licence, source or duplicate |
+| Security Audit | advisory ignore lists agree, `cargo audit` of `Cargo.lock` and `fuzz/Cargo.lock`, `cargo deny` | an unpatched advisory, a banned licence, source or duplicate |
 | Coverage | the instrumented suite; the committed badge within one point | a stale coverage badge |
 | Badges in sync | version and licence badges regenerated | a stale version or licence badge |
 
-The matrix rows (Build Check, Feature Isolation and Factor Isolation)
-are required through Release Gate rather than one by one, so a row
-added to the matrix is required the moment it exists.
+The matrix rows (Build Check, Feature Isolation, Factor Isolation and
+Crate Feature Sets) are required through Release Gate rather than one by
+one, so a row added to the matrix is required the moment it exists. Four
+jobs outside the matrices are required the same way:
+
+| Job | What it runs | What it prevents |
+|---|---|---|
+| Docs.rs Build | every published crate's documentation built as docs.rs builds it, on the nightly `nightly-toolchain.toml` names, with the features of the crate's `[package.metadata.docs.rs]` table and `--cfg docsrs`, warnings denied (`scripts/check-docsrs-build.sh`), and the crafted cases of that check | documentation that fails or loses a link on docs.rs alone: a `doc(cfg(..))` without `doc_cfg` switched on in the crate's root, or a link the nightly cannot resolve or reports as redundant where stable does not |
+| Validation Without Dev-Dependencies | every helper of `axess_core::validation`, run in a build of axess-core with no feature on and no dev-dependency beside it | a helper that works only because a dev-dependency turns on a feature the library needs |
+| Shell Scripts | every shell script the repository tracks read by the ShellCheck `scripts/install-shellcheck.sh` pins (`scripts/check-shellcheck.sh`), and the crafted cases of that check | a directive ShellCheck cannot parse, which hides every later finding in its file; a finding at warning or above; a sourced file ShellCheck cannot find |
+| SPIRE Workload API | `scripts/spire-live.sh`: the ignored tests of the Workload API client against a SPIRE server and agent started on the runner | a client that a real agent's SVIDs, bundles, rotation or withdrawal break |
+
+A Factor Isolation row builds axess-factors with one factor set alone:
+the library, every target, the doctests and the documentation, warnings
+denied (`cargo rustdoc -p axess-factors --lib --no-default-features
+--features <set> -- -D warnings`). A Feature Isolation row does the same
+for axess-core and the facade under its profile, and its
+`no-default-features` row for the other library crates under each of
+their features (`scripts/doctest-crates.sh`); a Crate Feature Sets row
+checks every target of its crate and builds its documentation. A doc
+link to an item of another feature resolves in the Rustdoc job and on
+docs.rs, which have every feature on, and fails in such a row.
+`scripts/check-feature-matrix.sh` runs the same legs before a push.
+
+Every job above builds with the stable channel `rust-toolchain.toml`
+names, and prints the release it resolved to; MSRV holds the floor.
+[`beta.yml`](../../.github/workflows/beta.yml) runs the clippy gate on
+the beta channel on the same pull requests and pushes, and weekly. It may
+fail: neither Release Gate nor any required check needs it, and a red
+there is a lint the next stable release brings, to be fixed before that
+release reaches Clippy Lints.
 
 A pull request into `release/next` or `release/X.Y.x` runs the same
 jobs. Only Release Version differs: it runs with `--allow-unreleased`,
@@ -163,21 +204,47 @@ not be known yet and only `## [Unreleased]` exists.
 ### The hardening workflow
 
 [`hardening.yml`](../../.github/workflows/hardening.yml) runs beside CI on
-every pull request into those branches, on every push to them and to a
-release tag, and nightly, with `contents: read` and nothing else. It runs:
+every pull request into those branches, on every push to a
+`release/X.Y.x` patch line and to a release tag, and nightly, with
+`contents: read` and nothing else. A push to `release/next` or `main`
+starts no run of CI, Hardening or Beta: the release commit is the head of
+its pull request into `main`, which runs them, and the merge into `main`
+is run at its tag by the release workflow. It runs:
 
-- `scripts/check-workflow-pins.sh`, with its crafted cases first;
-- `scripts/supply-chain.sh` (audit, deny with advisories, the unsafe
-  report, one version of each crypto crate, no `testing`, `memory`,
-  wiremock or tracing-subscriber in a release tree);
+- `scripts/check-workflow-pins.sh`, with its crafted cases first, and
+  its YAML and shell readers compared with bash and with the PyYAML
+  source `scripts/install-pyyaml.sh` pins by digest;
+- zizmor, at an exact version and offline, over the workflows and local
+  actions, with the policy in `zizmor.yml`, and actionlint, at the digest
+  `scripts/install-actionlint.sh` pins, with the ShellCheck
+  `scripts/install-shellcheck.sh` pins reading each `run:` script. Both
+  are general audits beside the pin check, not in place of it: the pin
+  check reads scripts as the shell does and holds what a job beside a
+  secret may run, which neither tool judges. `zizmor.yml` waives the
+  cache-poisoning audit for `ci.yml`, `mutants.yml` and `hardening.yml`,
+  and `scripts/check-cache-poisoning-waiver.sh`, in the Source Rules job,
+  holds the reason: those three name no secret, hold a token that reads
+  and run no publish or release step, and no job of `release.yml`
+  restores a cache. It also disables the self-repository audit, whose
+  `$/` form for a local action the pinned actionlint refuses;
+  `scripts/check-self-repository-waiver.sh`, in the actionlint job,
+  fails once that actionlint reads the form;
+- `scripts/supply-chain.sh` (audit, cargo-deny at the version floor
+  `deny.toml` needs, deny with advisories and each advisory ignore held to
+  the crates it names, the advisory databases both tools read fetched
+  within a day with the commit each read named, the unsafe report, one
+  version of each crypto crate, no `testing`, `memory`, wiremock or
+  tracing-subscriber in a release tree);
 - the compile-fail test that `axess::testing` is absent without its
   feature;
 - every fuzz target for 120 seconds;
-- Miri over the crates that contain `unsafe` and over axess-clock.
+- Miri over axess-strings, axess-identity, axess-cache and axess-clock,
+  none of which holds `unsafe`: it checks the unsafe code of the standard
+  library and the dependencies they call into.
 
-No target has an allowance: one that fails, fails the run. The workflow is
-not yet among the required checks; add it to the ruleset when it has been
-green for a week.
+No target has an allowance: one that fails, fails the run. The workflow
+is not a required check of the ruleset; the release workflow requires its
+run on the release commit (step 8 there).
 
 The workflow pin check requires, in every `.yml` and `.yaml` workflow:
 every action pinned to a commit with its release in a comment, every
@@ -185,8 +252,14 @@ image to a digest, every checkout without a stored credential, every
 `cargo install` locked to an exact version and every other install route
 refused, no flow-style `{uses: ...}` mapping, no tool installed in a job
 that names a secret, may ask for an OIDC token or holds a token that can
-write, the OIDC permission on no whole workflow, and an exact toolchain
-in a workflow that publishes.
+write, the OIDC permission on no whole workflow, in a job that names a
+secret or may ask for an OIDC token, and in every job it needs, an exact
+toolchain or the release the run resolved (the output of a job it needs,
+written by a run step that tests it as a release), with that release
+named in its `RUSTUP_TOOLCHAIN` wherever it runs cargo under the stable
+channel of `rust-toolchain.toml`, and a job that runs
+`scripts/tag-release.sh` guarded to `main` in a workflow that runs on a
+push to `main` alone.
 
 Such a job (one that names a secret, may ask for an OIDC token or holds a
 token that can write) also runs only what the check reads: the programs it names,
@@ -220,9 +293,8 @@ with what it is trusted to do (install nothing, restore no cache, run no
 script of the job's) and whether it may run beside a secret. The check
 refuses an action that is not listed, a listed one that no workflow uses
 any more, and any use that is not a full commit with its release in a
-comment. It does not read what the pinned commit runs, and neither did
-whoever wrote the list: the file says so. The control is the review of a
-bump. A pull request that moves a pin shows the old and the new commit;
+comment. It does not read what the pinned commit runs. The control is
+the reading of a bump. A pull request that moves a pin shows the old and the new commit;
 the maintainer reads the difference between them in the action's own
 repository, and what its entry point runs, before merging, and changes the
 line of the list in the same pull request when what the action does has
@@ -237,7 +309,23 @@ A tag `vX.Y.Z` starts
 checks that the workspace version has a dated changelog section and no
 tag yet, creates `v$VERSION` at the pushed commit and dispatches
 `release.yml` from the tag (a tag made with the workflow token fires no
-tag-push run by itself). If `tag.yml` fails, tag by hand:
+tag-push run by itself). It runs on that push alone: it has no manual
+trigger, its job runs for `main` alone, and a failed run is re-run from
+the Actions page at the same commit. A version already tagged at the
+pushed commit ends the run with nothing done; a version tagged at
+another commit fails it by name (`vX.Y.Z is at <commit>, not at the
+pushed commit`). A release tag cannot be moved (settings step 3), so
+find how that tag was made before anything else: it is either a
+mistake, which takes the next patch version, or a tag someone made on
+purpose, which the approval under [Before approving](#before-approving)
+keeps from publishing. The step's script is
+[`scripts/tag-release.sh`](../../scripts/tag-release.sh), and
+[`scripts/tag-release-tests.sh`](../../scripts/tag-release-tests.sh)
+runs it, as the workflow does, against a crafted repository. These
+guards stop a run started by mistake on another branch; they bind no
+one with write access, whose branch can carry its own copy of the
+workflow. The rulesets of settings steps 3 and 8 are what bind a
+writer. If `tag.yml` fails, tag by hand:
 `git tag vX.Y.Z <merge commit> && git push origin vX.Y.Z`, which starts
 the same workflow. In order:
 
@@ -246,32 +334,58 @@ the same workflow. In order:
    (`git merge-base --is-ancestor` against origin), and a tag that is
    not `v` plus the workspace version or whose version has no dated
    changelog section.
-2. **CI** runs the whole of `ci.yml` on the tagged commit.
-3. **Package the crates and the SBOM** runs `cargo package --workspace
-   --locked` from the tagged tree, records the SHA-256 of every `.crate`
-   and generates the CycloneDX SBOM from the same tree with a
+2. **Resolve the stable release** installs the channel
+   `rust-toolchain.toml` names, stable, as CI does, reads the release it
+   resolves to from `rustc --version`, and hands it on as X.Y.Z; an
+   answer that is not a release stops the run by name. The package,
+   audit, hardening and publish jobs (steps 4, 6, 7 and 9) install that
+   release by number and select it with `RUSTUP_TOOLCHAIN`, which rustup
+   takes over the file, so they build, package and publish with one
+   compiler, named in their logs, even when a stable release ships while
+   the run is under way. CI (step 3) runs `ci.yml` as a pull request does:
+   each of its jobs installs the stable channel when it starts and prints
+   the release it resolved to, so a stable release that ships during the
+   run can reach some of the gates and not the package job, and their
+   logs show which. The job holds no secret and a token that can only
+   read.
+   [`scripts/release-toolchain-tests.sh`](../../scripts/release-toolchain-tests.sh)
+   runs the resolve step, and the publish job's check of the release,
+   against a recorded rustc and cargo.
+3. **CI** runs the whole of `ci.yml` on the tagged commit, and restores
+   no cache: every cache step of `ci.yml` is skipped in a run for a tag,
+   so a cache another run wrote does not decide which tool binaries the
+   release's gates run.
+4. **Package the crates and the SBOM** runs `cargo package --workspace
+   --locked` from the tagged tree, with each member that sets
+   `publish = false` excluded (the examples and
+   `axess-check-validation-no-dev-deps`), records the SHA-256 of every
+   `.crate` and generates the CycloneDX SBOM from the same tree with a
    version-pinned `cargo-cyclonedx --locked`. It holds no secret and no
    OIDC permission, and restores no cache.
-4. **Attest the packaged crates and the SBOM** is the one job that
+5. **Attest the packaged crates and the SBOM** is the one job that
    writes attestations; the publish job also holds `id-token: write`,
    for the crates.io token exchange alone. It runs no build: it downloads the files the
    previous job made and attests the build provenance of each `.crate`
    and of the SBOM with Sigstore keyless signing, so adopters can tie a
    crate to this workflow run and this commit.
-5. **Audit the lockfile at release** runs `cargo audit` against the
-   lockfile as the advisory database stands then. It is a job of its own,
-   with no secret and no environment: `cargo install` builds and runs
-   whatever the registry serves that day, so the runner that installs the
-   tool is never the runner the registry token reaches.
+6. **Audit the lockfiles at release** runs `cargo audit` against
+   `Cargo.lock` and `fuzz/Cargo.lock` as the advisory database stands
+   then. It is a job of its own, with no secret and no environment:
+   `cargo install` builds and runs whatever the registry serves that day,
+   so the runner that installs the tool is never the runner the registry
+   token reaches.
    `scripts/check-workflow-pins.sh` refuses a job that names a secret,
    may ask for an OIDC token or holds a token that can write, and runs
    `cargo install` or anything else the check does not read.
-6. **Hardening at release** runs the workflow pin check and
+7. **Hardening at release** runs the workflow pin check and
    `scripts/supply-chain.sh` on the tagged commit, in a job with no secret
-   and no environment. `hardening.yml` runs the same gates on the tag
-   push, but one workflow cannot wait for another's run, so the publish
-   job waits for this one.
-7. **Hardening and Mutants runs on the release commit** runs
+   and no environment, and restores no cache: a cache another run wrote
+   could hold a tool binary that `cargo install` would keep. A tag that
+   `tag.yml` creates with the workflow's token starts no run of
+   `hardening.yml`; only a tag pushed by hand does, and one workflow
+   cannot wait for another's run in any case, so the publish job waits
+   for this one.
+8. **Hardening and Mutants runs on the release commit** runs
    [`scripts/check-scheduled-runs.sh`](../../scripts/check-scheduled-runs.sh)
    with the job's own token, which may read Actions and nothing more. The
    release commit is, for a tag on `release/X.Y.x`, the tagged commit,
@@ -288,17 +402,22 @@ the same workflow. In order:
    the publish (`--mutants-report-only`): the job prints its address and
    its ending, on an `OK` line when it ended in success and on a
    `REPORTED, NOT REQUIRED` line when it has not ended, ended otherwise,
-   does not exist or could not be read.
-   No full sweep has yet passed at the shard size
-   `scripts/mutants-sweep.sh` plans; once one has, the requirement
-   returns and the workflow drops the option. Both workflows run when the
-   release commit is pushed to its branch; the mutation sweep takes days
-   and the job does not wait for it.
-8. **Publish to crates.io** waits for the maintainer's approval in the
+      does not exist or could not be read. The sweep becomes required once
+   one passes at the shard size `scripts/mutants-sweep.sh` plans
+   (*Mutation testing*). It runs on the push to a patch line or on a
+   dispatch with `full_sweep` from `release/next`, takes days, and the
+   job does not wait for it.
+9. **Publish to crates.io** waits for the maintainer's approval in the
    `crates-io` environment ([Before approving](#before-approving)). It
    packages the workspace again and refuses, by name, unless the sums
    equal the attested ones, then publishes in dependency order with
-   `cargo publish --locked`. `cargo publish` packages once more before it
+   `cargo publish --locked`. Before each upload it packages that crate
+   alone, as `cargo publish` will, and refuses by name, before a token is
+   asked for, unless that file is the attested one. A crate packaged alone
+   reads the workspace crates it depends on from crates.io, published
+   minutes before, so those two per-crate commands, and only they, carry
+   the exemption from the seven-day cooldown
+   ([The publish](#the-publish)). `cargo publish` packages once more before it
    uploads and cannot upload a file made elsewhere, so after each crate
    is published, or found already there, the job reads the checksum
    crates.io's index lists for that version and refuses, by name, unless
@@ -308,13 +427,14 @@ the same workflow. In order:
    verified every crate, and this job, which may ask for an OIDC token,
    builds nothing, so no build script of a dependency runs in it. Its
    only actions are GitHub's own (checkout, download-artifact); its cargo
-   is the runner image's rustup, which reads `rust-toolchain.toml` and
-   fetches the release pinned there from static.rust-lang.org. rustup
-   installs a missing pinned toolchain by default from 1.28.1 on (1.28.0
-   alone did not), and the job sets `RUSTUP_AUTO_INSTALL=1` for a runner
-   configured not to. Its first step reads the release from
-   `rust-toolchain.toml` and stops the job by name, before anything is
-   packaged, unless `cargo -vV` reports that release. It reads cargo's
+   is the runner image's rustup, which takes the release step 2 resolved
+   from the job's `RUSTUP_TOOLCHAIN`, over `rust-toolchain.toml`, and
+   fetches it from static.rust-lang.org; the job sets
+   `RUSTUP_AUTO_INSTALL=1` so a runner configured not to install a missing
+   toolchain still does. Its
+   first step stops the job by name, before anything is packaged, unless
+   `RUSTUP_TOOLCHAIN` is a release X.Y.Z and `cargo -vV` reports that
+   release. It reads cargo's
    release, not rustc's: the job never runs rustc, rustup runs both from
    one toolchain, and the pin check lets no program it does not name run
    beside the OIDC permission. It
@@ -324,28 +444,33 @@ the same workflow. In order:
    when `cargo publish` returns. The exchange names no crate: crates.io
    answers it when any crate's settings name this repository,
    `release.yml` and the `crates-io` environment (settings step 5), and
-   the token publishes only the crates whose settings do. A run that is
+   the token publishes only the crates whose settings do. So before the
+   first upload the job takes one token and asks crates.io, for every
+   crate, whether it takes it, and stops by name, with nothing
+   published, when one is not. A run that is
    cancelled or times out during an upload revokes the token on its way
    out. The exchange is written out in the publish step with curl and
    jq, so the job runs no action and no repository script for it;
    [`scripts/release-publish-tests.sh`](../../scripts/release-publish-tests.sh)
    runs that step against a recorded curl and cargo.
-9. **GitHub Release** creates the release with generated notes and the
+10. **GitHub Release** creates the release with generated notes and the
    attested `.crate` files and SBOM as assets.
-10. **Level release/next with main** runs only for a tag on `main`:
+11. **Level release/next with main** runs only for a tag on `main`:
    when `release/next` is behind `main` or carries the same tree as the
    squashed release, the branch is moved to the released commit; when
    work landed on it since the release pull request was opened, `main`
    is merged into it; a conflict ends the job by name and the
-   maintainer merges by hand (`git checkout release/next && git merge
-   main && git push`). A tag on `release/X.Y.x` leaves `release/next`
-   alone; the patch line is merged forward by hand.
+   maintainer merges by hand (`git fetch origin && git checkout
+   release/next && git merge refs/remotes/origin/main && git push`).
+   `main` is named in full: git reads a bare `main` as a tag of that
+   name before the branch. A tag on `release/X.Y.x` leaves
+   `release/next` alone; the patch line is merged forward by hand.
 
 To re-run an existing tag (a publish that stopped part-way), dispatch
 the workflow from the tag, not from a branch:
 
 ```bash
-gh workflow run release.yml --repo GnomesOfZurich/axess --ref vX.Y.Z
+gh workflow run release.yml --repo GnomesOfZurich/axess --ref refs/tags/vX.Y.Z
 ```
 
 The publish step skips any crate whose version is already uploaded,
@@ -362,7 +487,8 @@ whose workflow was edited reaches the approval with every earlier job
 green, the tag verification included. crates.io compares the
 repository, the workflow's file name and the environment, never the
 workflow's content. So before approving a deployment to `crates-io`,
-check two things about the commit the waiting run is for.
+check two things about the commit the waiting run is for, and one about
+crates.io.
 
 It is the squash merge of the release pull request that was reviewed.
 The first command prints the run's commit; the second prints the pull
@@ -386,7 +512,7 @@ git diff --stat HEAD_REVIEWED vX.Y.Z -- .github/
 
 For a patch release the commit is the reviewed head of
 `release/X.Y.x`: the run's commit equals
-`git rev-parse origin/release/X.Y.x` as it was reviewed, and
+`git rev-parse refs/remotes/origin/release/X.Y.x` as it was reviewed, and
 `git diff vX.Y.W vX.Y.Z -- .github/`, against the tag the line was cut
 from, shows only changes that were reviewed.
 
@@ -394,7 +520,13 @@ If either check fails, reject the deployment. The tag cannot be moved
 or deleted (settings step 3); the version it names is released, if at
 all, by a later patch version from a reviewed commit.
 
-The Mutants run does not stop the publish (step 7 under
+Every crate still trusts only the release job: run
+`./scripts/check-trusted-publishing.sh` again, as in Release
+preparation step 5. Entries can change between the preparation and the
+approval, and nothing is published while the deployment waits. If it
+refuses a crate, fix that crate's settings before approving.
+
+The Mutants run does not stop the publish (step 8 under
 [The release workflow](#the-release-workflow)). The log of the job
 "Hardening and Mutants runs on the release commit" prints its address
 and its ending: an `OK: Mutants` line for a sweep that ended in
@@ -421,9 +553,8 @@ order:
    `axess-rng`)
 9. `axess-core` (depends on `axess-factors`, `axess-identity`,
    `axess-cache`, `axess-clock` and `axess-rng`)
-10. `axess-macros` (depends on `axess-core`)
-11. `axess` (the facade, depends on `axess-core`, `axess-factors`,
-    `axess-identity` and `axess-macros`)
+10. `axess` (the facade, depends on `axess-core`, `axess-factors` and
+    `axess-identity`)
 
 The release workflow publishes in this order; the maintainer should
 know it so a publish that fails part-way can be read at a
@@ -439,7 +570,7 @@ cargo publish --dry-run -p axess-strings
 cargo publish --dry-run -p axess-clock
 cargo publish --dry-run -p axess-rng
 cargo publish --dry-run -p axess-testing
-for c in axess-identity axess-events axess-cache axess-factors axess-core axess-macros axess; do
+for c in axess-identity axess-events axess-cache axess-factors axess-core axess; do
   cargo package --list -p "$c" >/dev/null
 done
 ```
@@ -458,7 +589,9 @@ instead.
 
 ## The publish
 
-The release workflow publishes; nobody runs `cargo publish` by hand.
+The release workflow publishes; nobody runs `cargo publish` by hand,
+except for the placeholder that puts a crate new to the workspace on
+crates.io before its first release (settings step 5).
 It publishes by trusted publishing (settings step 5), and once every
 crate is set to accept trusted publishing only, a token on a
 maintainer's machine could not publish anyway.
@@ -470,9 +603,33 @@ crates.io for a token of its own, so a wait cannot outlive one. If the
 run stops part-way, re-run the tag as above: crates already uploaded
 are skipped, and the rest continue in order.
 
-Of the three refusals below, the first two leave nothing to undo:
+The cooldown and the crates of the release. `.cargo/config.toml` sets
+a minimum publish age of seven days, and a crate packaged alone, as
+`cargo publish -p` packages it, reads the workspace crates it depends on
+from crates.io, where the run published them minutes before, and
+cargo refuses them as too new (`version X.Y.Z is too new (published N
+minutes ago, minimum age 7 days)`). So the step packages each crate alone
+with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`, compares the file
+with the attested one before a token is asked for, and publishes with
+the same exemption. Nothing else takes a version that new: `allow` only
+lifts the age filter; `--locked` holds every entry of `Cargo.lock` at
+its version and stops cargo when the lock would change; the internal
+crates are required at exactly the release version; and the attested
+file, packaged with the cooldown in force, holds `Cargo.lock`, so an
+entry that moved would change its SHA-256, which the step compares
+before the upload and again after it. `scripts/check-publish-age.sh`,
+in the Lockfile Drift job and the release preflight, refuses a workflow
+or runbook whose per-crate package or publish lacks the exemption or
+`--locked`, or that sets it anywhere else, and packages each crate of
+the last release against crates.io with and without it. The two `--workspace` package
+commands need no exemption: packaged together, the crates read one
+another from the packages cargo makes in that run, which carry no
+publish time.
+
+Of the four refusals below, the first two leave nothing to undo:
 the crates already uploaded stay published, and a re-run of the tag
-skips them and continues in order. The third needs a yank.
+skips them and continues in order. The third stops before the upload,
+and the fourth needs a yank.
 
 - **No crate trusts the workflow.** The exchange itself is refused: the
   job prints `refused: crates.io issued no trusted-publishing token`, the
@@ -481,22 +638,38 @@ skips them and continues in order. The third needs a yank.
   entry of settings step 5, or the repository, workflow file or
   environment changed name. Fix the settings and re-run the tag.
 - **One crate does not trust it.** The exchange names no crate, so
-  crates.io answers it as long as any crate is set up, and the workflow
-  cannot tell beforehand which one is missing (release preparation step
-  5 is that check). The crate left out is refused at its own upload:
-  `cargo publish` fails with crates.io's `403 Forbidden`, and the job
-  prints `crates.io refused the token for CRATE` and stops, after the
-  crates before it in the order. Until the re-run, the release is
-  half-published: the crates after it are missing at the new version.
-  Add the crate's entry (settings step 5) and re-run the tag.
+  crates.io answers it as long as any crate is set up. Before the first
+  upload the job asks crates.io, crate by crate, whether it takes the
+  job's token, with cargo's publish request cut short after its
+  metadata, which can publish nothing; it prints `crates.io does not
+  take this job's token for CRATE` for each crate left out, or `CRATE is
+  not on crates.io`, and stops with nothing published. Add the crate's
+  entry, for a crate new to the workspace after its placeholder (settings
+  step 5), and re-run the tag. An answer the step does not read is a
+  warning, and the crate is then refused at its own upload:
+  `cargo publish` fails with crates.io's `403 Forbidden`, and
+  the job prints `crates.io refused the token for CRATE` and stops,
+  after the crates before it in the order, as it does for an entry
+  removed between the check and the upload.
+- **cargo packages another file, or refuses a dependency as too new.**
+  Before a crate's upload the job prints `refused: cargo would upload
+  CRATE VERSION with SHA-256 ...` with both sums when the crate packaged
+  alone is not the attested file, `refused: cargo took a dependency of
+  CRATE for newer than the minimum publish age` when cargo no longer
+  honours the exemption as the step sets it, or `refused: cargo could not
+  package CRATE alone` for any other failure, and stops before that
+  crate's upload. The crates before it are published. Correct the
+  publish step of `release.yml` on `release/next` and release the next
+  patch version.
 - **crates.io holds another file.** After a crate is published or
   skipped, the job reads the checksum crates.io's index lists for that
   version and compares it with the SHA-256 of the attested file. When
   they differ it prints `refused: crates.io holds CRATE VERSION with
   SHA-256 ...` with both sums and stops before the next crate and
-  before the GitHub release. Either `cargo publish` packaged other
-  bytes than the package job did, or that version was uploaded from
-  somewhere else before this run. Do not re-run the tag: yank that
+  before the GitHub release. The file cargo packages was compared with
+  the attested one before the upload, so either `cargo publish` packaged
+  other bytes than it did a moment before, or that version was uploaded
+  from somewhere else before this run. Do not re-run the tag: yank that
   version of the crate ([Rollback](#rollback)), find out which upload
   it was, and release the next patch version. When the index does not
   list the version within ten reads, 30 seconds apart, the job prints
@@ -515,36 +688,57 @@ matches what crates.io expects. A tag's workflow cannot change, so
 correct the publish step of `release.yml` on `release/next` and release
 the next patch version.
 
-What the exchange was checked against. On 2026-11-13 the publish step
-was compared with the source of the registry's own authentication
-action (`rust-lang/crates-io-auth-action`, main branch: `main.ts`,
-`utils.ts`, `registry_url.ts`, `post.ts`). It agrees on the audience
-(`crates.io`), on the exchange (`POST` to
-`https://crates.io/api/v1/trusted_publishing/tokens` with the JSON body
-`{"jwt": ...}`, answered by `{"token": ...}`), on the revocation
-(`DELETE` on the same URL with `Authorization: Bearer`), on the shape of
-a refusal (`{"errors":[{"detail": ...}]}`) and on sending a `User-Agent`
-with both calls; here it names this workflow and repository. Not
-checked, because nothing here can reach the registry: how long the token
-lives, that one token publishes every crate whose settings match (the
-step asks for one per crate, so it does not depend on it), and cargo's
-wording when crates.io refuses a crate that does not trust the workflow
-(the step looks for `403 Forbidden`; without that match the job still
-stops, with cargo's own message and `publishing CRATE failed`).
+What the publish step relies on:
 
-The index read was checked against the registry index format in the
-Cargo book on 2026-11-13: the sparse index at `https://index.crates.io`
-keeps a crate of four or more characters under its first two, then its
-next two characters, then its name (so every crate here is under
-`ax/es/`); its file has one JSON object per line and version, with `vers`
-and `cksum`, the SHA-256 of the `.crate` file in hex; and a crate it does
-not hold is answered 404, 410 or 451. The step reads all three as "not
-listed" and reads again. The rustup behaviour above was checked against
-rustup's changelog the same day. Not checked: cargo's wording of a rate
-limit (`Please try again after <date> GMT`), which only sets how long the
-step waits; a wording it does not match makes it wait two minutes.
+- **The token exchange**, as crates.io's own authentication action
+  (`rust-lang/crates-io-auth-action`) makes it: the audience
+  `crates.io`; a `POST` to
+  `https://crates.io/api/v1/trusted_publishing/tokens` with the JSON body
+  `{"jwt": ...}`, answered by `{"token": ...}`; revocation by `DELETE` on
+  the same URL with `Authorization: Bearer`; a refusal shaped
+  `{"errors":[{"detail": ...}]}`; and a `User-Agent` on both calls, here
+  naming this workflow and repository. The step asks for one token per
+  crate, so it does not depend on how long a token lives or on one token
+  covering every crate. When cargo's refusal of an untrusted crate does
+  not contain `403 Forbidden`, the job still stops, with cargo's message
+  and `publishing CRATE failed`.
+- **The check before the first upload**, as crates.io's
+  `src/controllers/krate/publish.rs` reads a publish: the metadata first
+  (a length in four bytes, little-endian, then the JSON), then a refusal
+  of a trusted-publishing token for a crate not on crates.io ("Trusted
+  Publishing tokens do not support creating new crates") or not covered
+  by the token ("The provided access token is not valid for crate"), with
+  no rate limit on such a token, and only then the package ("invalid
+  tarball length" when there is none). The step refuses only on the two
+  refusals, so another answer costs a warning per crate, never a blocked
+  release.
+- **`scripts/check-trusted-publishing.sh`** reads the entries with
+  `GET /api/v1/trusted_publishing/github_configs` and `gitlab_configs` by
+  crate (the trusted-publishing scope and an owner of the crate), and
+  holds them to what the token exchange compares: owner and name ignoring
+  case, the owner's id, the workflow file exactly, an environment ignoring
+  case, and an entry with no environment matching any job. Its crafted
+  cases run against a local server that answers as crates.io's source
+  does; a refusal from crates.io that the settings do not explain is a
+  reading to correct in `scripts/lib/trusted_publishing.py`.
+- **The index read**, as the Cargo book gives the sparse index at
+  `https://index.crates.io`: a crate of four or more characters under its
+  first two, then its next two characters, then its name (every crate
+  here is under `ax/es/`); one JSON object per line and version, with
+  `vers` and `cksum`, the SHA-256 of the `.crate` file in hex; and 404,
+  410 or 451 for a crate it does not hold, which the step reads as "not
+  listed" and reads again. A rate-limit wording the step does not match
+  (`Please try again after <date> GMT`) makes it wait two minutes.
+- **The cooldown exemption**, as cargo 1.100.0 defines it:
+  `registry.global-min-publish-age`, `registries.<name>.min-publish-age`
+  and `resolver.incompatible-publish-age` are the only keys, with no list
+  of exempt packages; under `allow` only the publish-age filter is
+  dropped; a too-new version passes only when the previous lock or a
+  `[patch]` names it; `--locked` keeps every lock entry at its version;
+  and the packages of one `cargo package` run carry no publish time, so
+  the `--workspace` packaging needs no exemption.
 
-After the run, verify on crates.io that all eleven crates are listed at
+After the run, verify on crates.io that all ten crates are listed at
 the new version.
 
 ## The smoke test
@@ -556,7 +750,7 @@ on the published version. The shape:
 mkdir /tmp/axess-smoke
 cd /tmp/axess-smoke
 cargo new --name axess-smoke .
-echo 'axess = "0.20"' >> Cargo.toml
+echo 'axess = "=X.Y.Z"' >> Cargo.toml
 cargo build
 ```
 
@@ -583,7 +777,7 @@ with the SBOM. The GitHub releases page is the canonical announcement;
 the project's other channels mirror it.
 
 `release/next` needs no cutting: the release workflow's last job
-levelled it with `main` (release workflow, step 10), so the next change
+levelled it with `main` (release workflow, step 11), so the next change
 lands on a branch that holds this release. If that job stopped on a
 conflict, merge `main` into the branch by hand as that step says. The
 branch is never deleted: every open pull request targets it, and a
@@ -633,11 +827,7 @@ of the yanked release stays: the tag ruleset forbids moving or
 deleting it, and the yank, not a missing tag, is what says the
 version is withdrawn.
 
-In practice the rollback is needed less often than the dry-run
-suggests; the topological-publish discipline catches most issues
-before the upload. A yank is the genuine emergency response,
-typically for a security issue that warrants withdrawing a
-specific version.
+
 
 ## Post-release maintenance
 
@@ -654,9 +844,8 @@ critical bug, a security issue, a regression from the previous
 release that the migration guide did not catch. A patch release
 goes through `release/X.Y.x` (see [Branches](#branches)).
 
-The first month: summarise the patches shipped, the issues that
-surfaced and the documentation gaps the release exposed, as input to
-the next release's planning.
+The first month: list the patches shipped, the issues that surfaced and
+the documentation gaps, as input to the next release.
 
 ## Settings a repository owner applies once
 
@@ -833,7 +1022,7 @@ environment is what stops that run from publishing.
 UI: Settings, Environments, New environment, name `crates-io`.
 Deployment protection rules: tick "Required reviewers" and add
 `<maintainer-login>`; leave "Prevent self-review" unticked (one maintainer may
-both push the tag and approve); untick "Allow administrators to bypass configured
+both merge the release and approve it); untick "Allow administrators to bypass configured
 protection rules". Deployment branches and tags: "Selected branches
 and tags", Add deployment branch or tag rule, Ref type Tag, pattern
 `v*`. No environment secrets.
@@ -865,16 +1054,20 @@ reaching the approval: the approver's check is what does
 The publish job stores no registry token. It asks crates.io for a
 short-lived one in exchange for the job's GitHub OIDC token, and the
 token publishes only the crates whose settings name the workflow that
-asks. So this step is required for every crate: a crate left out is
-refused at its own upload, after the crates before it have published
-(see [The publish](#the-publish)), and release preparation step 5 checks each crate before
-every release.
+asks. So this step is required for every crate: a crate left out stops
+the publish job before its first upload (see [The publish](#the-publish)),
+and release preparation step 5 checks each crate before every release
+with `scripts/check-trusted-publishing.sh`. That check reads the four
+values below from the repository (`repository` in `Cargo.toml`, the
+workflow's file name and the publish job's environment) and refuses an
+entry with no environment and any second entry, GitHub or GitLab, since
+each is a way to publish the crate that the approval does not gate.
 
 Each crate is configured on crates.io by an owner of the crate, and
-only once the crate exists there (all eleven do). For each of
+only once the crate exists there (all ten do). For each of
 `axess-strings`, `axess-clock`, `axess-rng`, `axess-testing`,
 `axess-identity`, `axess-events`, `axess-cache`, `axess-factors`,
-`axess-core`, `axess-macros` and `axess`:
+`axess-core` and `axess`:
 
 UI: https://crates.io/crates/CRATE/settings, Trusted Publishing, Add,
 GitHub. Repository owner `GnomesOfZurich`; Repository name `axess`;
@@ -889,10 +1082,45 @@ change on every crate. They name the workflow file, not what it holds:
 crates.io issues the token to any `release.yml` of this repository
 that reaches the environment.
 
-A crate added to the workspace is published once by hand with a
-crates.io API token an owner creates for that one publish and revokes
-after it (crates.io configures trusted publishing only for a crate that
-exists), then set up as above before the next release.
+A crate added to the workspace has to be on crates.io, set up as above,
+before the release that first publishes it. crates.io configures
+trusted publishing only for a crate it holds, a trusted-publishing token
+cannot create one, and so the publish job and
+`scripts/check-trusted-publishing.sh` both refuse a crate that is not
+there. Its release version cannot go first by hand either: it depends
+on workspace crates at that version, which only the release publishes.
+So before the release pull request merges, an owner publishes a
+placeholder at version 0.0.0, with no dependency and no code, from a
+directory outside the workspace, and yanks it. The token is a crates.io
+API token with the scopes `publish-new` and `yank` alone, its crate
+scope the new crate's name alone, expiring the next day, read without
+echo and revoked after these commands:
+
+```bash
+crate=CRATE   # the new crate's name
+cd "$(mktemp -d)"
+mkdir src && : > src/lib.rs
+printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2024"\nlicense = "MIT OR Apache-2.0"\nrepository = "https://github.com/GnomesOfZurich/axess"\ndescription = "Placeholder for %s, published from the axess workspace from its first release on."\n' \
+  "$crate" "$crate" > Cargo.toml
+cargo generate-lockfile
+read -rs CARGO_REGISTRY_TOKEN && export CARGO_REGISTRY_TOKEN
+CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish --locked
+cargo yank --version 0.0.0 "$crate"
+unset CARGO_REGISTRY_TOKEN
+```
+
+The placeholder has no dependency, so the exemption and `--locked`
+admit nothing here; `scripts/check-publish-age.sh` holds every
+`cargo publish` of this runbook to that form. The yank keeps a new
+lockfile from taking the empty version. Then add the crate to the
+`crates="..."` line of the publish step in `release.yml` and to
+[Topological dependency order](#topological-dependency-order), each in
+dependency order, give it the trusted publisher above, tick "Require
+trusted publishing for all new versions" on its settings page, and run
+`scripts/check-trusted-publishing.sh`. A release tagged before all that
+stops in the publish job with `CRATE is not on crates.io` and nothing
+published: publish the placeholder, set the crate up, and re-run the
+tag.
 
 After the first release published this way, on the same settings page
 of each crate tick "Require trusted publishing for all new versions",
@@ -1004,34 +1232,111 @@ rule on `release/*.x`. They are rulesets of their own because a bypass
 actor on the rulesets of steps 3 and 6 would let an admin move or
 delete what those keep for everyone.
 
-The tag rule also refuses `tag.yml`, whose workflow token is not a
-bypass actor GitHub accepts (step 3). With the rule in force the
-maintainer creates the tag by hand after the release pull request
-merges, `git tag vX.Y.Z <merge commit> && git push origin vX.Y.Z`,
-which starts `release.yml` by itself: a third human act. To keep the
-tag automatic, register a GitHub App owned by the organisation, mint
-its installation token in `tag.yml` (`actions/create-github-app-token`)
-and add the app to the tag ruleset's bypass list; a tag pushed with
-that token also starts `release.yml` by itself.
+The tag rule also refuses the request `tag.yml` makes with its workflow
+token, which is not a bypass actor GitHub accepts (step 3): its run of
+the merge fails by name (`GitHub refused to create vX.Y.Z`). The
+repository owner then chooses one of two ways to tag.
+
+**By hand.** After the release pull request merges, the maintainer
+creates the tag, `git tag vX.Y.Z <merge commit> && git push origin
+vX.Y.Z`, which starts `release.yml` by itself: a third human act. The
+failed `tag.yml` run of the merge is expected, and a re-run of it after
+the push passes as already tagged.
+
+**By an app.** Register a GitHub App owned by the organisation, installed
+on this repository alone, with the one repository permission Contents
+(read and write) and no other, and add it to the bypass
+list of "release tags: created by admins" (`actor_type` `Integration`,
+`actor_id` the app's id, `bypass_mode` `always`). Its private key is not
+a repository secret: every workflow a writer pushes on any branch can
+read one, mint the app's token there and create a tag past the rule,
+which would then bind no one with write access. The id and the key go
+into an environment, `release-tag`, whose deployment branch policy
+admits `main` alone, so that GitHub hands them only to a job that runs
+for `main`:
+
+```bash
+gh api -X PUT repos/GnomesOfZurich/axess/environments/release-tag --input - <<'JSON'
+{ "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+JSON
+gh api -X POST repos/GnomesOfZurich/axess/environments/release-tag/deployment-branch-policies \
+  -f name=main -f type=branch
+gh variable set RELEASE_TAG_APP_ID --env release-tag --repo GnomesOfZurich/axess --body '<app-id>'
+gh secret set RELEASE_TAG_APP_KEY --env release-tag --repo GnomesOfZurich/axess < '<app-key.pem>'
+```
+
+UI: Settings, Environments, New environment `release-tag`; Deployment
+branches and tags: Selected branches and tags, add `main`; add the
+variable and the secret there. Then `tag.yml` changes in the same pull
+request that applies this: the `tag` job names `environment:
+release-tag`, its first step mints the installation token with
+`actions/create-github-app-token` (pinned to a commit and listed in
+`scripts/lib/workflow_actions.txt`) from the environment's id and key,
+and the create step takes that token as `GH_TOKEN` in place of
+`github.token`. A tag created with an app's token starts `release.yml`
+by itself, so the same change removes the step that dispatches
+`release.yml` and the job's `actions: write`, which is there for that
+step alone; the job keeps `contents: read`, and the app's token, not the
+workflow token, creates the tag. The app needs nothing beyond Contents:
+it sits in the bypass list of the tag rule, so its token is the one
+credential that passes that rule, and a token that could also dispatch,
+cancel or re-run workflows would carry more than the tag needs. The job
+then names a secret, so the workflow pin check holds it to what it reads
+and refuses any install in it; it installs nothing.
 
 Either way the approval stays the gate that binds: these rules narrow
 who can bring a run to it, to accounts that could change the rules.
+
+### 9. Optional: workflow tokens read by default
+
+Every job of this repository's workflows declares its permissions, and
+the workflow pin check refuses one that does not, so the repository's
+default for the workflow token changes nothing for them. It does decide
+what a workflow added on a branch gets when it declares none, which is
+write today. Setting it to read narrows that one case; a workflow that
+asks for write in its own `permissions:` still gets it, which is why the
+rulesets of steps 3 and 8, not this setting, are what bind a writer.
+
+UI: Settings, Actions, General, Workflow permissions: "Read repository
+contents and packages permissions"; untick "Allow GitHub Actions to
+create and approve pull requests".
+
+```bash
+gh api -X PUT repos/GnomesOfZurich/axess/actions/permissions/workflow \
+  -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
+```
 
 ### Checking what applies
 
 ```bash
 gh api repos/GnomesOfZurich/axess/rulesets --jq '.[] | [.id, .name, .target, .enforcement] | @tsv'
+for id in $(gh api repos/GnomesOfZurich/axess/rulesets --jq '.[].id'); do
+  gh api "repos/GnomesOfZurich/axess/rulesets/$id" \
+    --jq '[.name, ([.rules[].type] | join(",")), ([.bypass_actors[] | "\(.actor_type):\(.actor_id)"] | join(","))] | @tsv'
+done
 gh api repos/GnomesOfZurich/axess/rules/branches/main --jq '.[].type'
 gh api repos/GnomesOfZurich/axess/environments/crates-io \
   --jq '{protection_rules, deployment_branch_policy, can_admins_bypass}'
+gh api repos/GnomesOfZurich/axess/actions/permissions/workflow
 ```
 
-The second command lists the rules in force on `main` from every
-ruleset together: `deletion`, `non_fast_forward`,
-`required_linear_history`, `pull_request` and `required_status_checks`
-(and `update` with step 7). Read these rather than testing with a
-real push or a tag deletion, which a misapplied ruleset would let
-through.
+The first command lists the rulesets: "main: releases only" (step 2),
+"release tags: immutable" (step 3), "release tags: created by admins"
+and "release lines: cut by admins" (step 8), and "main: merged by
+admins" with step 7, each `active`. The loop prints each ruleset's
+rules and bypass list: the two of step 8 hold `creation` with
+`RepositoryRole:5` as their bypass (and, with the app, the app's
+`Integration` id on the tag one), and the immutability ruleset holds
+`update`, `deletion` and `non_fast_forward` with none. The third command
+lists the rules in force on `main` from every ruleset together:
+`deletion`, `non_fast_forward`, `required_linear_history`,
+`pull_request` and `required_status_checks` (and `update` with step 7).
+The last prints `default_workflow_permissions`, `read` with step 9.
+With the app, also read `environments/release-tag`, whose
+`deployment_branch_policy` admits custom branch policies, and its
+`deployment-branch-policies`, which name `main` alone. Read these rather
+than testing with a real push, a tag creation or a tag deletion, which a
+misapplied ruleset would let through.
 
 ## Further reading
 

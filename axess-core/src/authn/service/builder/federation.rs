@@ -153,7 +153,9 @@ where
     }
 
     /// Have [`build`](Self::build) start a background loop that refreshes the
-    /// JWKS of every registered OAuth provider every `interval`.
+    /// JWKS of every registered OAuth provider every `interval`. An interval
+    /// shorter than each provider's refresh debounce (60 seconds) is raised
+    /// to it with a warning.
     ///
     /// Cached key sets have a maximum age (24 hours by default,
     /// `JwksCache::with_max_age`), after which verification with them fails

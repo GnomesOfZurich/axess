@@ -100,6 +100,8 @@ fn record(issuer: &str, credential: TenantClientCredential) -> TenantOAuthProvid
         credential,
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -181,6 +183,7 @@ async fn directory_over_own_store(
 /// moved.
 #[tokio::test]
 async fn under_the_opt_out_a_store_without_it_keeps_serving_and_the_warning_names_the_gap() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = MockClock::at_reference();
     let server = MockServer::start().await;
     let (_, jwk, _) = oauth_generate_rsa_keypair();

@@ -185,7 +185,7 @@ pub enum DeviceBinding {
         /// The key's RFC 7638 thumbprint.
         thumbprint: crate::device_key::KeyThumbprint,
         /// The public key.
-        public_key: crate::device_key::P256PublicKey,
+        public_key: crate::device_key::DevicePublicKey,
         /// The front-end that registered it.
         shape: crate::device_key::KeyProofShape,
         /// When the key was registered (from injected

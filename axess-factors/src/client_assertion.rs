@@ -1,27 +1,21 @@
 //! RFC 7523 client assertions: the signed JWT a client presents to a token
 //! endpoint in place of a shared secret (`private_key_jwt`, OpenID Connect
-//! Core section 9).
+//! Core section 9; `oauth` or `outbound-oauth` feature).
 //!
 //! One signer serves the outbound `client_credentials` client, the user
 //! login's token requests and a tenant's stored provider (through
-//! [`SignerSpec`](crate::client_assertion::SignerSpec)), so the claims, the
-//! headers, the `jti` and the clock are decided in one place. Nothing here reads the wall clock or the system
+//! [`SignerSpec`]), so the claims, the headers, the `jti` and the clock are
+//! decided in one place. Nothing here reads the wall clock or the system
 //! random source: the caller passes both, and a test injects a `MockClock`
 //! and a seeded RNG to reproduce an assertion byte for byte.
 //!
-//! An RSA key (`RS*`, `PS*`) signs only where the build chose it. Its
-//! signature runs in whichever `jsonwebtoken` crypto provider the process
-//! installed: in aws-lc-rs where axess installed that one, which it does on
-//! the `jwt-aws-lc` backend unless another provider was installed first,
-//! and otherwise possibly in `rsa` 0.9, whose private-key operations leak
-//! timing (RUSTSEC-2023-0071). So a signer for an RSA algorithm is refused
-//! when it is built, before its key is read, unless the
-//! `client-assertion-rsa` feature names that choice or axess's own aws-lc
-//! install is the one in place. `jsonwebtoken` offers no read of which
-//! provider another crate or the application installed, so a build that
-//! installs one itself before axess does, aws-lc included, is refused as
-//! well.
+//! An RSA key (`RS*`, `PS*`) signs on either backend, in whichever
+//! `jsonwebtoken` crypto provider the process installed: in aws-lc-rs where
+//! that is `jsonwebtoken`'s aws-lc provider, which axess installs on the
+//! `jwt-aws-lc` backend unless another provider was installed first, and in
+//! `rsa` 0.10.0 where it is RustCrypto's.
 
+use crate::jwt::policy::MIN_RSA_BITS;
 use axess_clock::Clock;
 use axess_rng::SecureRng;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -81,23 +75,6 @@ pub enum ClientAssertionError {
          not {0:?}"
     )]
     Symmetric(Algorithm),
-    /// An RSA algorithm (`RS*`, `PS*`) where its signature may run in
-    /// `rsa` 0.9, whose private-key operations leak timing
-    /// (RUSTSEC-2023-0071): a build without `jwt-aws-lc`, or one with it
-    /// where a `jsonwebtoken` crypto provider was installed before axess
-    /// installed aws-lc (by the application or another crate; which one
-    /// cannot be read back, so any). Refused before the key is read. Enable
-    /// `client-assertion-rsa` to choose it, build with `jwt-aws-lc` and leave
-    /// installing the provider to axess, or sign with `ES256`, `ES384` or
-    /// `EdDSA`.
-    #[error(
-        "{0:?} signs with an RSA key, which may run in rsa 0.9 (RUSTSEC-2023-0071): the build \
-         lacks jwt-aws-lc, or a jsonwebtoken crypto provider was installed before axess \
-         installed aws-lc. Enable the `client-assertion-rsa` feature to choose it, build with \
-         `jwt-aws-lc` and leave installing the provider to axess, or sign with ES256, ES384 \
-         or EdDSA"
-    )]
-    RsaNotChosen(Algorithm),
     /// The key does not sign under the algorithm (an EC key for `RS256`).
     #[error("the key does not sign under {algorithm:?}: {reason}")]
     KeyMismatch {
@@ -105,6 +82,16 @@ pub enum ClientAssertionError {
         algorithm: Algorithm,
         /// What the signer reported.
         reason: String,
+    },
+    /// The RSA key's modulus is shorter than [`MIN_RSA_BITS`]: NIST
+    /// SP 800-131A disallows signing with it, and a verifier that holds the
+    /// floor refuses the assertion.
+    #[error("the RSA key is {bits} bits, under the {min_bits}-bit minimum for a client assertion")]
+    WeakRsaKey {
+        /// The length of the key's modulus, in bits.
+        bits: u32,
+        /// The minimum, in bits.
+        min_bits: u32,
     },
     /// Signing one assertion failed after the signer was built.
     #[error("signing the client assertion failed: {0}")]
@@ -134,7 +121,8 @@ fn checked_ttl(ttl: Duration) -> Result<Duration, ClientAssertionError> {
 /// [`ClientAssertionSigner::from_spec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignerSpec {
-    /// JWA algorithm: `RS256`, `PS256`, `ES256` or `EdDSA` are the usual.
+    /// JWA algorithm: `RS256`, `PS256` or `ES256` are the usual. `EdDSA`
+    /// is taken when named, for an IdP that verifies Ed25519 assertions.
     pub algorithm: Algorithm,
     /// `kid` header, when the IdP selects the key by it.
     #[serde(default)]
@@ -183,8 +171,16 @@ impl SignerSpec {
 /// private key, and how its assertions are shaped.
 ///
 /// The one representation of `private_key_jwt` in axess: hand it to
-/// [`OAuthProviderBuilder::with_private_key_jwt`](crate::oauth::OAuthProviderBuilder::with_private_key_jwt)
-/// to authenticate a user login's code exchange, refresh, PAR, revocation
+#[cfg_attr(
+    feature = "oauth",
+    doc = " [`OAuthProviderBuilder::with_private_key_jwt`](crate::oauth::OAuthProviderBuilder::with_private_key_jwt)"
+)]
+#[cfg_attr(
+    not(feature = "oauth"),
+    doc = " `OAuthProviderBuilder::with_private_key_jwt`"
+)]
+/// (`oauth` feature) to
+/// authenticate a user login's code exchange, refresh, PAR, revocation
 /// and `client_credentials` requests, or to the outbound client as
 /// `ClientAuthMethod::PrivateKeyJwt`; a stored configuration keeps a
 /// [`SignerSpec`] and builds one with [`from_spec`](Self::from_spec).
@@ -195,6 +191,7 @@ pub struct ClientAssertionSigner {
     header: Header,
     audience: Option<String>,
     ttl: Duration,
+    rsa_bits: Option<u32>,
 }
 
 impl std::fmt::Debug for ClientAssertionSigner {
@@ -205,6 +202,7 @@ impl std::fmt::Debug for ClientAssertionSigner {
             .field("key_id", &self.header.kid)
             .field("audience", &self.audience)
             .field("ttl", &self.ttl)
+            .field("rsa_bits", &self.rsa_bits)
             .field("key", &"<redacted>")
             .finish()
     }
@@ -226,65 +224,35 @@ fn is_asymmetric(algorithm: Algorithm) -> bool {
     )
 }
 
-/// Whether `algorithm` signs with an RSA key.
-fn is_rsa(algorithm: Algorithm) -> bool {
-    matches!(
-        algorithm,
-        Algorithm::RS256
-            | Algorithm::RS384
-            | Algorithm::RS512
-            | Algorithm::PS256
-            | Algorithm::PS384
-            | Algorithm::PS512
-    )
-}
-
-/// Whether this process signs with an RSA key: where `client-assertion-rsa`
-/// chose it whatever the provider, or where the provider in place is the
-/// aws-lc one axess installed.
-///
-/// The second half is read at run time, not from the build's features: a
-/// build that compiles `jwt-aws-lc` may still have another provider in
-/// place, installed by the application or another crate before axess
-/// installed its own, and with both backends compiled that one may be
-/// RustCrypto's, which signs RSA in `rsa` 0.9. Which provider is in place
-/// cannot be read back (see
-/// [`axess_installed_aws_lc`](crate::jwt::axess_installed_aws_lc)), so the
-/// answer is yes only where axess's own install is known to have taken,
-/// and no for every other provider, aws-lc installed by someone else
-/// included. Without `jwt-aws-lc` axess never installs aws-lc, so the
-/// question is not asked.
-fn rsa_signs() -> bool {
-    cfg!(feature = "client-assertion-rsa")
-        || (cfg!(feature = "jwt-aws-lc") && crate::jwt::axess_installed_aws_lc())
-}
-
-/// [`ClientAssertionError::RsaNotChosen`] for an RSA algorithm when
-/// `rsa_signs` is false; every other algorithm passes.
-fn check_rsa_choice(algorithm: Algorithm, rsa_signs: bool) -> Result<(), ClientAssertionError> {
-    if is_rsa(algorithm) && !rsa_signs {
-        Err(ClientAssertionError::RsaNotChosen(algorithm))
-    } else {
-        Ok(())
-    }
-}
-
 impl ClientAssertionSigner {
     /// A signer for `client_id` with `key` under `algorithm`, no `kid`, the
     /// default audience (see [`with_audience`](Self::with_audience)) and a
     /// 60 second lifetime.
     ///
     /// One throw-away assertion is signed here, so a key that does not suit
-    /// the algorithm fails at startup rather than at the first request.
+    /// the algorithm fails at startup rather than at the first request. An
+    /// RSA signature is as long as the key's modulus (RFC 8017 sections
+    /// 8.1.1 and 8.2.1), so that signature also gives an RSA key's size, in
+    /// whole bytes.
     ///
     /// # Errors
     ///
     /// [`ClientAssertionError::Symmetric`] for an algorithm that is not
-    /// asymmetric, [`ClientAssertionError::RsaNotChosen`] for an RSA
-    /// algorithm the build did not choose or the installed crypto provider
-    /// does not sign safely (see the module documentation),
-    /// both before the key is used, and [`ClientAssertionError::KeyMismatch`]
-    /// when the key does not sign under it.
+    /// asymmetric, before the key is used,
+    /// [`ClientAssertionError::KeyMismatch`] when the key does not sign under
+    /// it, and [`ClientAssertionError::WeakRsaKey`] for an RSA key whose
+    /// probe signature is shorter than 2048 bits.
+    ///
+    /// Which of the two an RSA key under 2048 bits gives depends on the
+    /// backend. On `jwt-aws-lc`, aws-lc-rs will not sign with it, so the
+    /// probe fails and the error is
+    /// [`ClientAssertionError::KeyMismatch`]. On `jwt-rust-crypto` the probe
+    /// is signed and measured in whole bytes: a modulus of 2040 bits or fewer
+    /// is [`ClientAssertionError::WeakRsaKey`], and one of 2041 to 2047 bits
+    /// reads as 2048 and is accepted. [`from_pem`](Self::from_pem) reads the
+    /// modulus exactly and refuses every RSA key under 2048 bits with
+    /// [`ClientAssertionError::WeakRsaKey`] on either backend, before the key
+    /// is used.
     pub fn new(
         client_id: impl Into<String>,
         key: EncodingKey,
@@ -293,18 +261,24 @@ impl ClientAssertionSigner {
         if !is_asymmetric(algorithm) {
             return Err(ClientAssertionError::Symmetric(algorithm));
         }
-        check_rsa_choice(algorithm, rsa_signs())?;
         let signer = Self {
             client_id: client_id.into(),
             key,
             header: Header::new(algorithm),
             audience: None,
             ttl: DEFAULT_ASSERTION_TTL,
+            rsa_bits: None,
         };
-        signer
+        let probe = signer
             .sign("probe", 0, [0; 16])
             .map_err(|reason| ClientAssertionError::KeyMismatch { algorithm, reason })?;
-        Ok(signer)
+        let rsa_bits = if is_rsa(algorithm) {
+            signature_bits(&probe)
+        } else {
+            None
+        };
+        check_rsa_bits(rsa_bits)?;
+        Ok(Self { rsa_bits, ..signer })
     }
 
     /// A signer from a PEM private key, the form a key is usually kept in.
@@ -312,15 +286,16 @@ impl ClientAssertionSigner {
     /// Accepted: `RSA PRIVATE KEY` (PKCS#1) and `PRIVATE KEY` (PKCS#8) for
     /// the RSA algorithms (`RS*`, `PS*`), and PKCS#8 `PRIVATE KEY` for
     /// `ES256`, `ES384` and `EdDSA`. An encrypted key is not: decrypt it
-    /// where it is stored.
+    /// where it is stored. An RSA key's size is read from its modulus
+    /// before the key is used.
     ///
     /// # Errors
     ///
     /// A [`ClientAssertionError`] (never containing key material) when
-    /// `algorithm` is a symmetric one or an RSA algorithm the build did not
-    /// choose or the installed provider does not sign safely (both before
-    /// the text is read), the text is not PEM, the label
-    /// does not suit the algorithm, or the key does not sign under it.
+    /// `algorithm` is a symmetric one (before the text is read), the text is
+    /// not PEM, the label does not suit the algorithm, an RSA key is under
+    /// 2048 bits ([`ClientAssertionError::WeakRsaKey`]), or the key does not
+    /// sign under it.
     pub fn from_pem(
         client_id: impl Into<String>,
         pem: &str,
@@ -329,7 +304,6 @@ impl ClientAssertionSigner {
         if !is_asymmetric(algorithm) {
             return Err(ClientAssertionError::Symmetric(algorithm));
         }
-        check_rsa_choice(algorithm, rsa_signs())?;
         let (label, der) = decode_pem(pem)?;
         let mismatch = |label: &str| ClientAssertionError::LabelMismatch {
             algorithm,
@@ -346,13 +320,21 @@ impl ClientAssertionSigner {
                     EncodingKey::from_ec_der(&der)
                 }
             }
-            _ => match label.as_str() {
-                "RSA PRIVATE KEY" => EncodingKey::from_rsa_der(&der),
-                "PRIVATE KEY" => EncodingKey::from_rsa_der(
-                    pkcs8_private_key(&der).ok_or(ClientAssertionError::MalformedPkcs8)?,
-                ),
-                other => return Err(mismatch(other)),
-            },
+            _ => {
+                let pkcs1 = match label.as_str() {
+                    "RSA PRIVATE KEY" => der.as_slice(),
+                    "PRIVATE KEY" => {
+                        pkcs8_private_key(&der).ok_or(ClientAssertionError::MalformedPkcs8)?
+                    }
+                    other => return Err(mismatch(other)),
+                };
+                let bits = pkcs1_modulus_bits(pkcs1);
+                check_rsa_bits(bits)?;
+                return Ok(Self {
+                    rsa_bits: bits,
+                    ..Self::new(client_id, EncodingKey::from_rsa_der(pkcs1), algorithm)?
+                });
+            }
         };
         Self::new(client_id, key, algorithm)
     }
@@ -439,6 +421,19 @@ impl ClientAssertionSigner {
     /// The audience fixed by [`with_audience`](Self::with_audience), if any.
     pub fn audience(&self) -> Option<&str> {
         self.audience.as_deref()
+    }
+
+    /// The algorithm the assertions are signed with.
+    pub fn algorithm(&self) -> Algorithm {
+        self.header.alg
+    }
+
+    /// The size of the RSA key in bits, for the `RS*` and `PS*` algorithms:
+    /// exact for a key read from PEM, and the probe signature's length in
+    /// whole bytes for one given as an `EncodingKey`. `None` for the other
+    /// algorithms.
+    pub fn rsa_bits(&self) -> Option<u32> {
+        self.rsa_bits
     }
 
     /// Sign one assertion for a request to `default_audience`, unless an
@@ -547,6 +542,43 @@ fn der_take(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
         (len, &rest[n..])
     };
     (rest.len() >= len).then(|| rest.split_at(len))
+}
+
+/// Whether `algorithm` signs with an RSA key.
+fn is_rsa(algorithm: Algorithm) -> bool {
+    matches!(algorithm.family(), jsonwebtoken::AlgorithmFamily::Rsa)
+}
+
+/// The length in bits of the signature a compact JWT ends with.
+fn signature_bits(jwt: &str) -> Option<u32> {
+    use base64::Engine as _;
+    let (_, signature) = jwt.rsplit_once('.')?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(signature)
+        .ok()?;
+    u32::try_from(bytes.len()).ok()?.checked_mul(8)
+}
+
+/// [`ClientAssertionError::WeakRsaKey`] for an RSA key under
+/// [`MIN_RSA_BITS`]; any other key, and one of unknown size, passes here
+/// (the backend refuses a key it cannot sign with).
+fn check_rsa_bits(bits: Option<u32>) -> Result<(), ClientAssertionError> {
+    match bits {
+        Some(bits) if bits < MIN_RSA_BITS => Err(ClientAssertionError::WeakRsaKey {
+            bits,
+            min_bits: MIN_RSA_BITS,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The length in bits of the modulus of a PKCS#1 `RSAPrivateKey`, the
+/// integer after its version (RFC 8017 appendix A.1.2).
+fn pkcs1_modulus_bits(der: &[u8]) -> Option<u32> {
+    let (key, _) = der_take(der, 0x30)?;
+    let (_, rest) = der_take(key, 0x02)?;
+    let (modulus, _) = der_take(rest, 0x02)?;
+    crate::jwt::policy::unsigned_bits(modulus)
 }
 
 /// The `privateKey` octets of a PKCS#8 `PrivateKeyInfo`: for an RSA key, its

@@ -10,7 +10,7 @@
 //! The id is read in one place, the cookie codec of the session layer,
 //! which signs it into the cookie and verifies it out of one; everything
 //! else names the session by its key. The workload-identity
-//! `HumanPrincipal { session_id }` carries the session's key
+//! `HumanPrincipal { session_key }` carries the session's key
 //! (`axess_identity::SessionKey`, which `pub use` makes the same type as
 //! [`SessionKey`] here), read from the session's
 //! [`AuthSnapshot`](crate::session::extractor::AuthSnapshot).

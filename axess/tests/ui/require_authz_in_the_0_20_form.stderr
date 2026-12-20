@@ -1,0 +1,7 @@
+error: no rules expected `validator`
+  --> tests/ui/require_authz_in_the_0_20_form.rs:10:52
+   |
+10 |     let _ = require_authz!("App", "View", "Doc:x", validator = v.clone());
+   |                                                    ^^^^^^^^^ no rules expected this token in macro call
+   |
+   = note: while trying to match sequence end

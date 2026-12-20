@@ -6,6 +6,7 @@
 use super::live_tests::live_client;
 use super::*;
 use crate::authz::cache::test_support::{guest_session, uid};
+use crate::session::AuthSession;
 use crate::testing::valkey_sweep::Swept;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -19,7 +20,7 @@ struct RecordingProvider {
 impl RequestEntityProvider for RecordingProvider {
     fn entities_for<'a>(
         &'a self,
-        _: &'a AuthSession,
+        _: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,

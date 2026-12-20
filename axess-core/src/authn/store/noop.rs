@@ -141,7 +141,11 @@ impl<L: IdentityLookup> IdentityAuthnLog for NoopAuthnLog<L> {
         Ok(AuditOutcome::Shed)
     }
 
-    async fn record_failed_attempt(&self, user_id: &UserId) -> Result<u32, Self::Error> {
+    async fn record_failed_attempt(
+        &self,
+        user_id: &UserId,
+        _: &crate::authn::types::LockoutPolicy,
+    ) -> Result<u32, Self::Error> {
         tracing::trace!(
             target: "axess::authn::noop_log",
             %user_id,
@@ -167,6 +171,7 @@ impl<L: IdentityLookup> IdentityAuthnLog for NoopAuthnLog<L> {
     async fn failed_attempts(
         &self,
         _: &UserId,
+        _: &crate::authn::types::LockoutPolicy,
     ) -> Result<(u32, Option<axess_clock::Timestamp>), Self::Error> {
         Ok((0, None))
     }

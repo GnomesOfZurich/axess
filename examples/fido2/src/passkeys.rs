@@ -1,12 +1,13 @@
 //! Managing the account's FIDO2 credentials: registering one through the
 //! ceremony its kind names, and deleting one.
 
+use axess::App;
 use axess::AuthSession;
-use axess::authn::{AuditContext, StepUp};
+use axess::authn::{RequestAudit, StepUp};
 use axess::authz::AuthzRefusal;
 use axess::federation::fido2::{Fido2Ceremony, SecurityKeyVerification};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
@@ -64,9 +65,9 @@ async fn stale_session_refusal(state: &AppState, session: &AuthSession) -> Optio
 
 /// Begin a registration of the kind the page chose.
 pub(crate) async fn begin(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Json(request): Json<Begin>,
 ) -> Response {
     let Some(user) = state.current_user(&session).await else {
@@ -88,10 +89,10 @@ pub(crate) async fn begin(
         .begin_fido2_registration_with(&user, &session, &ceremony)
         .await
     {
-        // Every user here is created with a WebAuthn handle, so none is
-        // minted. An application that creates users without one stores the
-        // id this returns on the user before the next ceremony.
-        Ok((challenge, _)) => Json(challenge).into_response(),
+        // Every user here is created with a WebAuthn handle. For a user
+        // created without one the service mints it and stores it through the
+        // identity store.
+        Ok(challenge) => Json(challenge).into_response(),
         Err(error) => {
             tracing::warn!(%error, %ceremony, "the registration could not begin");
             reply::refuse(StatusCode::FORBIDDEN, "registration_refused")
@@ -112,9 +113,9 @@ pub(crate) struct Finish {
 /// credential id that this user or another already holds, and stores the
 /// credential typed by its ceremony.
 pub(crate) async fn finish(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Json(request): Json<Finish>,
 ) -> Response {
     let Some(user) = state.current_user(&session).await else {
@@ -144,9 +145,9 @@ pub(crate) async fn finish(
 /// writes it) is in the path. The account keeps its password, so its last
 /// credential may go.
 pub(crate) async fn remove(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Path(id): Path<String>,
 ) -> Response {
     let Some(user) = state.current_user(&session).await else {

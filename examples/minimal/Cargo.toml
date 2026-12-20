@@ -19,14 +19,18 @@ workspace = true
 # `memory` for the in-process session store, `testing` for
 # `InMemoryBackend`. Both are what let this run with no database.
 # Demo built on the in-memory backend of `testing`: a debug demo, so a release build of it is refused by the guard.
-axess = { path = "../../axess", version = "=0.20.0", features = ["memory", "testing"] }
+axess = { path = "../../axess", version = "=0.21.0", features = ["memory", "testing"] }
+# What the examples share (`examples/dev-env`).
+axess-example-dev-env = { path = "../dev-env", version = "=0.21.0" }
 axum = "0.8.9"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
 [dev-dependencies]
 # `test_session` gives the login handler's test a session without a router.
-axess-core = { path = "../../axess-core", version = "=0.20.0", features = ["testing"] }
+axess-core = { path = "../../axess-core", version = "=0.21.0", features = ["testing"] }
 # `password::recording` reports the Argon2 parameters each refusal ran
 # under, for the comparison of what a known and an unknown user cost.
-axess-factors = { path = "../../axess-factors", version = "=0.20.0", features = ["testing"] }
+axess-factors = { path = "../../axess-factors", version = "=0.21.0", features = ["testing"] }
+# `oneshot`, to send the login limit's tests through the served stack.
+tower = { version = "0.5.3", features = ["util"] }

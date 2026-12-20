@@ -13,7 +13,7 @@ where
     /// Check whether the current session is valid (consults the registry if installed).
     ///
     /// The registry is asked about the key it holds the session under
-    /// ([`AuthSession::registered_key`]): after a rotation in the same
+    /// ([`ReadOnlySession::registered_key`](crate::session::ReadOnlySession::registered_key)): after a rotation in the same
     /// handler (`rotate_session`, `regenerate`, a completed step-up) it
     /// still holds the key it held before, until the response is written.
     #[tracing::instrument(skip(self, session))]
@@ -103,7 +103,20 @@ where
         let dummy_id = crate::authn::ids::UserId::try_new(self.dummy_uuid().to_string())
             .expect("a UUID is a valid UserId");
         let _ = self.inner.identity.account_status(&dummy_id).await;
-        let _ = self.inner.identity.failed_attempts(&dummy_id).await;
+        // The policy the known path reads, held the same way, so the dummy
+        // query costs what the real one does.
+        let policy = self.inner.held_lockout_policy(
+            self.inner
+                .identity
+                .lockout_policy_for_tenant(tenant_id)
+                .bounded(),
+            tenant_id,
+        );
+        let _ = self
+            .inner
+            .identity
+            .failed_attempts(&dummy_id, &policy)
+            .await;
         let _ = self
             .inner
             .factors

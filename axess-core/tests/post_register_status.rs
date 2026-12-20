@@ -9,6 +9,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::event::{AuthEvent, AuthEventStatus, AuthEventType, AuthFailureReason};
 use axess_core::authn::factor::{FactorCredential, ZeroizedString};
@@ -67,7 +68,7 @@ async fn login_while_status_becomes(
         ))
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
     let identity_events_before = identity.events().len();
@@ -154,7 +155,7 @@ async fn an_account_closed_before_the_step_is_not_active_with_the_same_row() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
     let mut closed = test_user("u1", "alice");

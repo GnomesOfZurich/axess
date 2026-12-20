@@ -1,54 +1,42 @@
 //! # axess-example-sqlite
 //!
-//! Reference example showing how to use the axess library with a SQLite backend.
-//!
-//! ## Running
+//! The reference application on a SQLite backend. The README describes each
+//! flow.
 //!
 //! ```sh
 //! cargo run -p axess-example-sqlite
 //! ```
 //!
-//! The server starts on <http://127.0.0.1:3000>.
+//! The server listens on <http://127.0.0.1:3000>.
 //!
-//! ## Test credentials
+//! ## Test accounts
 //!
-//! ### Password-only login
+//! | Username | Tenant  | Password        | Login            |
+//! |----------|---------|-----------------|------------------|
+//! | alice    | default | Sample2+Example | Password         |
+//! | bob      | default | Sample2+Example | Password and TOTP |
 //!
-//! | Username  | Tenant  | Password     |
-//! |-----------|---------|--------------|
-//! | alice     | default | Sample2+Example |
+//! A debug build seeds them, or a release build run with `EXAMPLE_SEED=1`.
+//! Bob's TOTP secret is logged at startup at debug level on the `dev_seed`
+//! target (search for "TOTP secret").
 //!
-//! ### Password + TOTP login
-//!
-//! | Username  | Tenant  | Password     |
-//! |-----------|---------|--------------|
-//! | bob       | default | Sample2+Example |
-//!
-//! The accounts are seeded by a debug build, or by a release build run with
-//! `EXAMPLE_SEED=1`.
-//!
-//! Bob's TOTP secret is printed in the server log at startup, at debug level
-//! on the `dev_seed` target (search for "TOTP secret"; it needs a debug
-//! build). Use any TOTP app (Aegis, Authy, Google Authenticator) to scan it.
-//!
-//! ### Self-service signup + TOTP enrollment
-//!
-//! 1. Visit <http://127.0.0.1:3000/signup> to create a new account.
-//! 2. After signup, click "Enroll TOTP" on the dashboard.
-//! 3. Scan the secret with your TOTP app, enter the 6-digit code to verify.
-//! 4. Future logins will require password + TOTP.
+//! To sign up instead, open <http://127.0.0.1:3000/signup>, then enroll TOTP
+//! from the dashboard; later logins ask for the password and a 6-digit code.
 //!
 //! ## Database
 //!
-//! SQLite file: `db/axess-example.db` relative to the current working directory.
-//! Migrations run automatically at startup. When seeding is on, the DB is seeded
-//! with test users on first run (idempotent; subsequent runs skip existing rows).
+//! `db/axess-example.db`, relative to the working directory. Migrations run
+//! at startup; seeding is idempotent.
 //!
-//! ## Session signing key
+//! ## Keys
 //!
-//! This example generates a random key on every restart (existing sessions
-//! become invalid). **In production, load a persistent random key from a
-//! secret store and keep it stable across restarts.**
+//! The session signing key, the session sealing key and the TOTP sealing key
+//! (with device keys, also the device store's key and the fingerprint pepper)
+//! live in owner-only files under `db/`, created on first start and read on
+//! every later one. A restart keeps a login in progress, the sealed TOTP
+//! secrets and the devices. A signed-in session still ends at a restart,
+//! because the session registry is in memory; the Valkey registry keeps it.
+//! **In production, load the keys from a secret store.**
 
 use axess::SystemClock;
 use axess_example_sqlite::{DEFAULT_LOG_FILTER, models, web};
@@ -94,7 +82,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // unless asked.
     if models::backend::seed_enabled() {
         let totp_secret =
-            models::backend::seed(&SystemClock, &pool, &web::app::factor_secret_cipher()).await?;
+            models::backend::seed(&SystemClock, &pool, &*web::app::factor_secret_cipher()?).await?;
         info!("Test accounts seeded (see the login page).");
         // The secret is a credential: it goes to the debug-level `dev_seed`
         // target, never to an info-level log.
@@ -107,11 +95,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         info!("Test accounts not seeded (set EXAMPLE_SEED=1 to create them).");
     }
 
-    let (router, session_store) = web::app::build_router(pool).await;
+    // A setting or a key file that stops the start is printed with its
+    // reason, and the process exits.
+    let (router, session_store) = web::app::build_router(pool).await?;
 
     // Background task: purge expired sessions from SQLite every hour.
     // In production, adjust the interval based on session TTL and traffic volume.
-    tokio::spawn({
+    // The handle is kept: the loop is served beside the server below.
+    let cleanup = tokio::spawn({
         let store = session_store.clone();
         async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -131,9 +122,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let listener = tokio::net::TcpListener::bind(web::app::LISTEN_ADDR).await?;
     info!("Listening on http://{}", web::app::LISTEN_ADDR);
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    // Served beside the cleanup loop: a loop that ends (a panic) stops the
+    // process, with the reason, rather than leave expired sessions piling up.
+    axess_example_dev_env::serve_beside(
+        axum::serve(listener, router.into_make_service()),
+        "session cleanup",
+        cleanup,
     )
     .await?;
 

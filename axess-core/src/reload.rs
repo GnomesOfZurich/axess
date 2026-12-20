@@ -5,9 +5,20 @@
 //! state changed, and every subscriber (itself included) is told. The notice
 //! is a hint with a label for logs; a receiver applies nothing from it and
 //! re-reads its own source. The Cedar policy reload
-//! ([`AuthzStore::follow_reloads`](crate::authz::AuthzStore::follow_reloads))
+#![cfg_attr(
+    feature = "authz",
+    doc = "([`AuthzStore::follow_reloads`](crate::authz::AuthzStore::follow_reloads))"
+)]
+#![cfg_attr(not(feature = "authz"), doc = "(`AuthzStore::follow_reloads`)")]
 //! and the authentication provider reload
-//! ([`AuthnService::follow_provider_reloads`](crate::authn::service::AuthnService::follow_provider_reloads))
+#![cfg_attr(
+    any(feature = "oauth", feature = "fido2", feature = "ldap"),
+    doc = "([`AuthnService::follow_provider_reloads`](crate::authn::service::AuthnService::follow_provider_reloads))"
+)]
+#![cfg_attr(
+    not(any(feature = "oauth", feature = "fido2", feature = "ldap")),
+    doc = "(`AuthnService::follow_provider_reloads`)"
+)]
 //! each take their own coordinator value, so their notices never mix.
 
 mod coordinator;

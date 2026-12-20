@@ -13,6 +13,12 @@ pub(crate) const LOGIN_FLOW_KEY: &str = "axess.login.flow";
 /// step-up.
 pub(crate) const STEP_UP_CEREMONY_KEY: &str = "axess.step_up.ceremony";
 
+/// Custom key under which the login service keeps the factor the person
+/// picked at the current step of a login, with the user and the step it was
+/// picked for. A passed step removes it and so does a new login, so a pick
+/// never outlives the login it was made in.
+pub(crate) const CHOSEN_FACTOR_KEY: &str = "axess.factor.chosen";
+
 /// Drop the pre-login contents of the custom bag when a session becomes
 /// authenticated, keeping the key the login service owns (the flow in
 /// flight) and the keys the application registered to be carried across.

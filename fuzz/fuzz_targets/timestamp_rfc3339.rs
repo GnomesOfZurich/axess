@@ -1,12 +1,16 @@
-// Fuzz the reader of RFC 3339 text, `axess_clock::Timestamp::parse_rfc3339`,
-// which reads every stored and sent timestamp: a session row, a stored
-// lockout, a token's lifetime.
+// Fuzz the readers of RFC 3339 text: `axess_clock::Timestamp::parse_rfc3339`,
+// which reads every stored timestamp (a session row, a stored lockout, a
+// token's lifetime), and `Timestamp::parse_rfc3339_strict`, which reads the
+// text another party sends (a cloud token endpoint's expiry).
 //
-// The reader must refuse or read any text without a panic. What it reads is
-// a reading inside the range, and that reading must survive its own text:
+// Either reader must refuse or read any text without a panic. What it reads
+// is a reading inside the range, and that reading must survive its own text:
 // written in the `Z` form or with the numeric offset and read again, it is
 // the same reading, and the text it is written as does not change on the
-// way. `FromStr` is the same reader and `Display` the same writer.
+// way. `FromStr` is the compatible reader and `Display` the same writer.
+// Every text the strict reader takes, the compatible reader reads as the
+// same reading, and the strict reader takes both written forms of every
+// reading in the years 0 to 9999, the years RFC 3339 can write.
 //
 // The input is used twice, so the second half does not wait for the fuzzer
 // to find a text that reads: once as text, and once as a count of seconds
@@ -17,6 +21,14 @@
 
 use axess_clock::Timestamp;
 use libfuzzer_sys::fuzz_target;
+
+/// 0000-01-01T00:00:00Z, the first reading whose year RFC 3339 can write,
+/// in Unix seconds.
+const START_OF_YEAR_0: i64 = -62_167_219_200;
+
+/// 9999-12-31T23:59:59Z, the last whole second whose year RFC 3339 can
+/// write, in Unix seconds.
+const LAST_SECOND_OF_YEAR_9999: i64 = 253_402_300_799;
 
 /// A reading is the reading both of its written forms name, and writing it
 /// twice gives one text.
@@ -40,6 +52,29 @@ fn reads_back_as_itself(at: Timestamp) {
         written.strip_suffix('Z'),
         "{numeric:?} and {written:?}"
     );
+
+    if (START_OF_YEAR_0..=LAST_SECOND_OF_YEAR_9999).contains(&at.unix_seconds()) {
+        assert_eq!(
+            Timestamp::parse_rfc3339_strict(&written),
+            Ok(at),
+            "{written:?}"
+        );
+        assert_eq!(
+            Timestamp::parse_rfc3339_strict(&numeric),
+            Ok(at),
+            "{numeric:?}"
+        );
+    } else {
+        // A year of five digits or with a sign is outside the grammar.
+        assert!(
+            Timestamp::parse_rfc3339_strict(&written).is_err(),
+            "{written:?}"
+        );
+        assert!(
+            Timestamp::parse_rfc3339_strict(&numeric).is_err(),
+            "{numeric:?}"
+        );
+    }
 }
 
 /// The bytes as a reading: the first eight as seconds, counted from the
@@ -59,6 +94,10 @@ fuzz_target!(|data: &[u8]| {
         let read = Timestamp::parse_rfc3339(text);
         assert_eq!(text.parse::<Timestamp>(), read, "{text:?}");
         if let Ok(at) = read {
+            reads_back_as_itself(at);
+        }
+        if let Ok(at) = Timestamp::parse_rfc3339_strict(text) {
+            assert_eq!(read, Ok(at), "{text:?}");
             reads_back_as_itself(at);
         }
     }

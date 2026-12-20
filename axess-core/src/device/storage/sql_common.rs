@@ -46,8 +46,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 ///
 /// # Binding to the device row
 ///
-/// An encrypted blob is `AXD 0x82 || salt(16) || ciphertext+tag` (marker
-/// bytes `0x41 0x58 0x44 0x82`), sealed under a key derived for the record;
+/// An encrypted blob is `AXD 0xC2 || salt(16) || ciphertext+tag` (marker
+/// bytes `0x41 0x58 0x44 0xC2`), sealed under a key derived for the record;
 /// the earlier `AXD 0x02 || nonce(12) || ciphertext+tag` under the key
 /// itself is a legacy blob. The AES-GCM additional authenticated data is
 /// `"axess.device-bindings.v2" || 0x00 || len(tenant_id) || tenant_id ||
@@ -338,25 +338,6 @@ pub(crate) fn unix_to_utc(secs: i64) -> Result<Timestamp, SqlDeviceStoreError> {
 /// The whole-second Unix form every timestamp column stores.
 pub(crate) fn utc_to_unix(dt: Timestamp) -> i64 {
     dt.unix_seconds()
-}
-
-/// The name of the lock a create of `device` serialises on, for the engines
-/// that take a named lock (`pg_advisory_xact_lock`, `GET_LOCK`): a digest of
-/// the create key `(tenant, fingerprint, owner)`, so it fits every engine's
-/// name limit and reveals nothing of the key.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
-pub(crate) fn create_lock_name(device: &Device) -> String {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    digest.update(b"axess.device-create.v1\0");
-    digest.update(device.tenant_id.to_string().as_bytes());
-    digest.update([0]);
-    digest.update(device.fingerprint_hash.as_bytes());
-    digest.update([0]);
-    if let Some(user) = device.user_id.as_ref() {
-        digest.update(user.to_string().as_bytes());
-    }
-    format!("axess-device-create:{}", BASE64.encode(digest.finalize()))
 }
 
 /// `SELECT` of every `devices` column, in [`DeviceRow`] field order,
@@ -790,6 +771,8 @@ pub(crate) fn push_family_rows<DB>(
     });
 }
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) mod create_lock;
 pub(crate) mod ops;
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use axess::authn::{
     AuthnScope, FactorConfig, FactorSecretCipher, PasswordConfig, PasswordRules, TenantId,
     TotpConfig, UserId, ZeroizedString,
 };
+use axess::profile::SecurityProfile;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -93,8 +94,15 @@ pub async fn seed(
     .execute(pool)
     .await?;
 
-    let password_hash = axess::hash_new_password(SEED_PASSWORD, &PasswordRules::default())
-        .expect("the seed password meets the default password rules");
+    // At the cost the example's service hashes and verifies under: the
+    // router builds it under the strict profile, so a seeded hash is current
+    // from the first login and is never rehashed.
+    let password_hash = axess::hash_new_password(
+        SEED_PASSWORD,
+        &PasswordRules::default(),
+        SecurityProfile::Strict.values().argon2_cost,
+    )
+    .expect("the seed password meets the default password rules");
 
     // Alice: password factor config at user scope.
     let alice_pw_config = FactorConfig::Password(PasswordConfig {

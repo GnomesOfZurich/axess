@@ -156,7 +156,7 @@ fn human(tenant: TenantId) -> Principal {
     Principal::Human(HumanPrincipal {
         user_id: UserId::from_bytes([1u8; 16]),
         tenant_id: tenant,
-        session_id: None,
+        session_key: None,
         impersonator: None,
         attributes: BTreeMap::new(),
     })

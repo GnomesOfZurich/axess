@@ -18,7 +18,8 @@ fn sample_jwks_json() -> serde_json::Value {
 }
 
 /// A client under the named opt-out, which reaches a mock on loopback.
-fn local_client() -> ScreenedClient {
+fn local_client() -> EgressClient {
+    install_provider();
     EgressPolicy::unscreened()
         .build_client(|settings| settings)
         .expect("client")
@@ -492,8 +493,9 @@ async fn a_redirected_key_set_is_refused_by_name() {
 /// which no public entry point accepts, is refused here too.
 #[tokio::test]
 async fn the_key_set_fetch_refuses_an_answer_from_another_url() {
+    install_provider();
     let (server, hidden) = redirecting_key_set().await;
-    let following = openidconnect::reqwest::Client::new();
+    let following = reqwest::Client::new();
 
     let refused = JwksCache::fetch_raw(format!("{}/jwks.json", server.uri()), &following).await;
 
@@ -513,6 +515,7 @@ async fn the_key_set_fetch_refuses_an_answer_from_another_url() {
 /// range, not by a connection error.
 #[tokio::test]
 async fn a_screened_client_refuses_a_private_key_set_url_by_name() {
+    install_provider();
     let client = EgressPolicy::screened()
         .build_client(|settings| settings.timeout(std::time::Duration::from_secs(2)))
         .expect("client");
@@ -533,6 +536,7 @@ async fn a_screened_client_refuses_a_private_key_set_url_by_name() {
 /// refreshes from the URL the policy accepted.
 #[tokio::test]
 async fn a_cache_from_parts_with_a_screened_client_refreshes_through_it() {
+    install_provider();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/jwks.json"))
@@ -549,4 +553,10 @@ async fn a_cache_from_parts_with_a_screened_client_refreshes_through_it() {
     cache.refresh().await.expect("refresh");
 
     assert_eq!(cache.handle().read().unwrap().keys.len(), 1);
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

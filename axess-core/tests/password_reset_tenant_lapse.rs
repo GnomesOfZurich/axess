@@ -10,6 +10,7 @@ use axess_clock::SignedDuration as ChronoDuration;
 use axess_clock::Timestamp;
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
 use axess_core::authn::types::{EntityState, StatusDetail, Tenant};
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
@@ -44,7 +45,7 @@ fn service(clock: &MockClock) -> RequestAuthnService<MockIdentityStore, MockFact
     AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 async fn begin(svc: &RequestAuthnService<MockIdentityStore, MockFactorStore>) -> Option<String> {

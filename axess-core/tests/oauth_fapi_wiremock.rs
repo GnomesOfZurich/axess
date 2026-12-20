@@ -11,6 +11,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::OAuthCallbackRoute;
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
 use axess_core::testing::{
@@ -18,9 +19,10 @@ use axess_core::testing::{
     test_session,
 };
 use axess_factors::client_assertion::{CLIENT_ASSERTION_TYPE_JWT_BEARER, ClientAssertionSigner};
+use axess_factors::jwt::policy::JwsPolicy;
 use axess_factors::oauth::{
-    DpopKey, FapiConfig, OAuthClaims, OAuthError, OAuthLoginOptions, OAuthProviderBuilder,
-    OAuthProviderConfig, SenderConstraint,
+    DpopAlgorithm, DpopKey, FapiConfig, OAuthClaims, OAuthError, OAuthLoginOptions,
+    OAuthProviderBuilder, OAuthProviderConfig, SenderConstraint,
 };
 use axess_testing::oauth_wiremock::{oauth_discovery_document, oauth_generate_rsa_keypair};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -142,7 +144,7 @@ impl Idp {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "keys": [jwk] })))
             .mount(&server)
             .await;
-        let client_key = rcgen::KeyPair::generate().unwrap();
+        let client_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let idp = Self {
             server,
             issuer,
@@ -213,6 +215,7 @@ impl Idp {
     }
 
     async fn provider(&self, clock: &MockClock) -> OAuthProviderBuilder {
+        axess_core::tls::install_default_provider().expect("the default provider is in force");
         OAuthProviderConfig::discover_screened(
             "test",
             &self.issuer,
@@ -303,7 +306,7 @@ fn service(clock: &MockClock, provider: OAuthProviderConfig) -> Authn {
     .with_clock(clock.clone())
     .with_oauth_provider(provider)
     .build()
-    .with_audit_context(AuditContext::default())
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 /// The nonce and state the ceremony put in the session.
@@ -454,6 +457,21 @@ async fn the_token_request_carries_a_proof_for_the_key_the_claims_return() {
     drop(authn);
 }
 
+/// Under the profile the client signs `ES256`, which FAPI 2.0 permits, even
+/// where the IdP lists `ES384` first.
+#[tokio::test]
+async fn under_fapi_the_client_signs_es256() {
+    let clock = common::test_clock();
+    let idp = Idp::start(json!({ "dpop_signing_alg_values_supported": ["ES384", "ES256"] })).await;
+    let (authn, claims) = dpop_login(&clock, &idp, "DPoP").await;
+    let key = claims.expect("login").dpop_key.expect("a DPoP key");
+    assert_eq!(key.algorithm(), DpopAlgorithm::Es256);
+    let (header, _) = proof_of(&idp.requests_to("/token")[0]);
+    assert_eq!(header["jwk"]["crv"], "P-256");
+    assert_eq!(header_thumbprint(&header), key.thumbprint().unwrap());
+    drop(authn);
+}
+
 #[tokio::test]
 async fn a_bearer_response_to_a_dpop_request_is_refused() {
     let clock = common::test_clock();
@@ -591,7 +609,7 @@ async fn a_restored_key_is_the_same_key() {
     let idp = Idp::start(json!({})).await;
     let (authn, claims) = dpop_login(&clock, &idp, "DPoP").await;
     let key = claims.expect("login").dpop_key.expect("key");
-    let restored = DpopKey::from_seed(*key.to_seed_bytes());
+    let restored = DpopKey::from_bytes(&key.to_bytes()).expect("reads back");
     assert_eq!(restored.thumbprint().unwrap(), key.thumbprint().unwrap());
     drop(authn);
 }
@@ -648,18 +666,35 @@ async fn fapi_login_refuses_only_an_nbf_in_the_future() {
     }
 }
 
+/// The profile does not accept `RS256`: against an IdP that advertises
+/// nothing else for ID tokens the build is refused, naming both lists, and
+/// with the policy widened to `RS256` the login takes its ID token. The
+/// widened policy keeps `ES256`, which the client's assertion is signed
+/// with.
 #[tokio::test]
-async fn the_profile_refuses_an_rs256_id_token_unless_the_list_is_widened() {
+async fn the_profile_refuses_an_rs256_id_token_unless_the_policy_is_widened() {
     let clock = common::test_clock();
-    for (algs, accepted) in [
-        (None, false),
-        (Some(vec!["RS256".to_string(), "PS256".to_string()]), true),
-    ] {
-        let idp = Idp::start(json!({ "id_token_signing_alg_values_supported": ["RS256"] })).await;
-        let mut config = dpop_provider_config();
-        if let Some(algs) = algs {
-            config.allowed_id_token_algs = algs;
-        }
+    let idp = Idp::start(json!({ "id_token_signing_alg_values_supported": ["RS256"] })).await;
+    match idp
+        .fapi_provider(&clock)
+        .await
+        .with_fapi(dpop_provider_config())
+        .build()
+    {
+        Err(OAuthError::Config(m)) => assert!(m.contains("RS256") && m.contains("PS256"), "{m}"),
+        other => panic!("expected Config, got {:?}", other.map(|_| ())),
+    }
+    {
+        let config = FapiConfig {
+            jws_policy: JwsPolicy::new([
+                Algorithm::RS256,
+                Algorithm::PS256,
+                Algorithm::ES256,
+                Algorithm::EdDSA,
+            ])
+            .expect("asymmetric"),
+            ..dpop_provider_config()
+        };
         let authn = service(
             &clock,
             idp.fapi_provider(&clock)
@@ -684,7 +719,7 @@ async fn the_profile_refuses_an_rs256_id_token_unless_the_list_is_widened() {
                 &session,
             )
             .await;
-        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        assert!(result.is_ok(), "{result:?}");
     }
 }
 
@@ -712,20 +747,6 @@ async fn with_fapi_refuses_what_the_profile_cannot_keep() {
         "{msg}"
     );
 
-    // An empty list accepts no ID token; a symmetric name never verifies one.
-    for algs in [vec![], vec!["HS256".to_string()], vec!["none".to_string()]] {
-        let msg = config_err(
-            idp.fapi_provider(&clock)
-                .await
-                .with_fapi(FapiConfig {
-                    allowed_id_token_algs: algs,
-                    ..Default::default()
-                })
-                .build(),
-        );
-        assert!(msg.contains("allowed_id_token_algs"), "{msg}");
-    }
-
     // The default profile is available.
     assert!(
         idp.fapi_provider(&clock)
@@ -738,6 +759,11 @@ async fn with_fapi_refuses_what_the_profile_cannot_keep() {
 
 /// A setting of the builder, applied by [`both_orders`].
 type Setting<'a> = Box<dyn Fn(OAuthProviderBuilder) -> OAuthProviderBuilder + 'a>;
+
+/// The policy of one asymmetric algorithm.
+fn only(algorithm: Algorithm) -> JwsPolicy {
+    JwsPolicy::new([algorithm]).expect("asymmetric")
+}
 
 /// `first` then `second`, and `second` then `first`, each built from
 /// `base`.
@@ -779,7 +805,8 @@ fn same_verdict(outcomes: &[Result<OAuthProviderConfig, OAuthError>; 2], refusal
 async fn every_setting_gives_one_verdict_in_either_order() {
     use axess_factors::oauth::OAuthProvider as _;
     let clock = common::test_clock();
-    let idp = Idp::start(json!({})).await;
+    let idp =
+        Idp::start(json!({ "id_token_signing_alg_values_supported": ["PS256", "ES256"] })).await;
     let fapi: Setting = Box::new(|b| b.with_fapi(FapiConfig::default()));
 
     // The signer before or after the profile: built.
@@ -818,26 +845,16 @@ async fn every_setting_gives_one_verdict_in_either_order() {
 
     // A pin the profile shares nothing with: refused both ways. One inside
     // it: built both ways.
-    let rs256: Setting = Box::new(|b| b.with_id_token_signing_algs(["RS256"]));
+    let rs256: Setting = Box::new(|b| b.with_id_token_policy(only(Algorithm::RS256)));
     same_verdict(
         &both_orders(|| idp.fapi_provider(&clock), &rs256, &fapi).await,
         Some("shares no algorithm"),
     );
-    let es256: Setting = Box::new(|b| b.with_id_token_signing_algs(["ES256"]));
+    let es256: Setting = Box::new(|b| b.with_id_token_policy(only(Algorithm::ES256)));
     same_verdict(
         &both_orders(|| idp.fapi_provider(&clock), &es256, &fapi).await,
         None,
     );
-    // A bad list on its own names the pin, not the profile.
-    match idp
-        .provider(&clock)
-        .await
-        .with_id_token_signing_algs(["HS256"])
-        .build()
-    {
-        Err(OAuthError::Config(m)) => assert!(m.contains("ID token algorithm list"), "{m}"),
-        other => panic!("expected Config, got {:?}", other.map(|_| ())),
-    }
 
     // `without_dpop` against the DPoP profile: refused both ways.
     let off: Setting = Box::new(OAuthProviderBuilder::without_dpop);
@@ -921,19 +938,25 @@ async fn the_mtls_aliases_win_over_a_named_endpoint_in_either_order() {
 }
 
 /// A pin narrows the profile and never widens it, whichever comes first:
-/// with the profile widened to `RS256` and `PS256` and the client pinned
-/// to `PS256`, an `RS256` ID token is refused both ways, and a `PS256` one
-/// from the same IdP is accepted.
+/// with the profile widened to `RS256` (keeping `ES256` for the client's
+/// assertion) and the client pinned to `PS256`, an `RS256` ID token is
+/// refused both ways, and a `PS256` one from the same IdP is accepted.
 #[tokio::test]
 async fn a_pin_narrows_the_profile_in_either_order() {
     let clock = common::test_clock();
     let widened: Setting = Box::new(|b| {
         b.with_fapi(FapiConfig {
-            allowed_id_token_algs: vec!["RS256".into(), "PS256".into()],
+            jws_policy: JwsPolicy::new([
+                Algorithm::RS256,
+                Algorithm::PS256,
+                Algorithm::ES256,
+                Algorithm::EdDSA,
+            ])
+            .expect("asymmetric"),
             ..FapiConfig::default()
         })
     });
-    let ps256: Setting = Box::new(|b| b.with_id_token_signing_algs(["PS256"]));
+    let ps256: Setting = Box::new(|b| b.with_id_token_policy(only(Algorithm::PS256)));
     for pin_first in [true, false] {
         for (alg, accepted) in [(Algorithm::PS256, true), (Algorithm::RS256, false)] {
             let idp =
@@ -1651,7 +1674,7 @@ impl ClientCert {
         let dir =
             std::env::temp_dir().join(format!("axess-fapi-mtls-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["client.example".to_string()])
             .unwrap()
             .self_signed(&key)
@@ -1959,6 +1982,130 @@ async fn revocation_sends_bare_and_carries_a_proof_when_given_the_key() {
     let (header, payload) = proof_of(&idp.requests_to("/revoke")[1]);
     assert_eq!(header_thumbprint(&header), key.thumbprint().unwrap());
     assert_eq!(payload["htm"], "POST");
+}
+
+/// FAPI 2.0 permits `ES256` proofs and not `ES384`, so a FAPI provider that
+/// binds its tokens to a DPoP key refuses a caller's P-384 key on every call
+/// that would sign with it, before anything is sent.
+#[tokio::test]
+async fn a_fapi_dpop_provider_refuses_a_p384_key_before_sending() {
+    use axess_factors::oauth::{DpopSigner, OAuthProvider as _};
+    let clock = common::test_clock();
+    let idp = Idp::start(json!({})).await;
+    grant_any(&idp, "DPoP").await;
+    idp.mount("POST", "/revoke", |_, _| ResponseTemplate::new(200))
+        .await;
+    idp.mount("GET", "/userinfo", |_, _| {
+        ResponseTemplate::new(200).set_body_json(json!({ "sub": "alice-subject" }))
+    })
+    .await;
+    let provider = idp
+        .fapi_provider(&clock)
+        .await
+        .with_fapi(dpop_provider_config())
+        .with_revocation_endpoint(format!("{}/revoke", idp.issuer))
+        .build()
+        .expect("build");
+    let rng = axess_rng::SystemRng;
+    let key = DpopKey::generate_for(DpopAlgorithm::Es384, &rng);
+    let signer = DpopSigner {
+        key: &key,
+        rng: &rng,
+    };
+
+    let refusals = [
+        provider
+            .client_credentials(&["scope-a"], Some(signer))
+            .await
+            .expect_err("client_credentials"),
+        provider
+            .refresh_token_unchecked("rt1", None, Some(signer))
+            .await
+            .expect_err("refresh"),
+        provider
+            .poll_device_token("device-code-1", 5, None, Some(signer))
+            .await
+            .expect_err("device grant"),
+        provider
+            .fetch_userinfo_unchecked("access-1", Some(signer))
+            .await
+            .expect_err("userinfo"),
+        provider
+            .revoke_token("rt1", Some("refresh_token"), Some(signer))
+            .await
+            .expect_err("revocation"),
+        provider
+            .push_authorization_request(&[("response_type", "code")], Some(signer))
+            .await
+            .expect_err("PAR"),
+        provider
+            .generate_dpop_proof(&key, "GET", "https://api.example.com/r", None, 0, [7; 16])
+            .expect_err("resource server proof"),
+    ];
+    for err in refusals {
+        assert!(
+            matches!(
+                err,
+                OAuthError::DpopKeyAlgorithm {
+                    key: DpopAlgorithm::Es384,
+                    required: DpopAlgorithm::Es256,
+                }
+            ),
+            "{err:?}"
+        );
+    }
+    for at in ["/token", "/userinfo", "/revoke", "/par"] {
+        assert!(idp.requests_to(at).is_empty(), "nothing was sent to {at}");
+    }
+}
+
+/// The service's refresh and UserInfo calls given a P-384 key by a FAPI DPoP
+/// provider are refused before anything is sent, and audited as the key
+/// missing: a caller fault, not the IdP rejecting the token.
+#[tokio::test]
+async fn a_p384_key_on_a_fapi_provider_is_audited_as_a_missing_key() {
+    use axess_core::authn::event::AuthFailureReason;
+    let clock = common::test_clock();
+    let idp = Idp::start(json!({})).await;
+    let identity = MockIdentityStore::new().with_clock(clock.clone());
+    let authn: Authn = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock.clone())
+        .with_oauth_provider(dpop_provider(&clock, &idp).await)
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let key = DpopKey::generate_for(DpopAlgorithm::Es384, &axess_rng::SystemRng);
+
+    let refresh = authn
+        .oauth_global()
+        .refresh_oauth_token("test", "rt1", "alice-subject", None, Some(&key))
+        .await
+        .expect_err("refresh");
+    let userinfo = authn
+        .oauth_global()
+        .fetch_userinfo("test", "access-1", "alice-subject", Some(&key))
+        .await
+        .expect_err("userinfo");
+    for err in [refresh, userinfo] {
+        assert!(
+            matches!(err, OAuthError::DpopKeyAlgorithm { .. }),
+            "{err:?}"
+        );
+    }
+    for at in ["/token", "/userinfo"] {
+        assert!(idp.requests_to(at).is_empty(), "nothing was sent to {at}");
+    }
+    let reasons: Vec<_> = identity
+        .events()
+        .into_iter()
+        .filter_map(|e| e.error)
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            AuthFailureReason::TokenRefreshDpopKeyMissing,
+            AuthFailureReason::UserinfoDpopKeyMissing,
+        ]
+    );
 }
 
 // ── Userinfo on a DPoP provider ──────────────────────────────────────────────
@@ -2445,4 +2592,132 @@ async fn a_signer_for_another_client_is_refused_at_build() {
         .await
         .build()
         .expect("same client id");
+}
+
+// ── The algorithm of the client assertion ────────────────────────────────────
+
+/// What the build of a provider on `clock` under `config` signing its
+/// assertions with `signer` says: `Ok` when it built, the `Config` message
+/// when it was refused.
+async fn fapi_build_with(
+    clock: &MockClock,
+    signer: ClientAssertionSigner,
+    config: FapiConfig,
+) -> Result<(), String> {
+    let idp = Idp::start(json!({})).await;
+    match idp
+        .provider(clock)
+        .await
+        .with_private_key_jwt(signer)
+        .with_fapi(config)
+        .build()
+    {
+        Ok(_) => Ok(()),
+        Err(OAuthError::Config(message)) => Err(message),
+        Err(other) => panic!("expected a Config error, got {other:?}"),
+    }
+}
+
+/// FAPI 2.0 permits `PS256`, `ES256` and `EdDSA` for every signature the
+/// profile covers, the client assertion's included: a signer under `RS256`
+/// refuses the build, naming the algorithm.
+#[tokio::test]
+async fn a_fapi_provider_refuses_an_rs256_client_assertion() {
+    let clock = common::test_clock();
+    let (der, _, _) = oauth_generate_rsa_keypair();
+    let signer =
+        ClientAssertionSigner::new(CLIENT_ID, EncodingKey::from_rsa_der(&der), Algorithm::RS256)
+            .expect("the key signs under its algorithm");
+    let message = fapi_build_with(&clock, signer, FapiConfig::default())
+        .await
+        .expect_err("RS256 is outside the profile");
+    assert!(message.contains("RS256"), "{message}");
+}
+
+/// As for `RS256`: a signer under `ES384` refuses the build, naming the
+/// algorithm, where one under `ES256` builds.
+#[tokio::test]
+async fn a_fapi_provider_refuses_an_es384_client_assertion() {
+    let clock = common::test_clock();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let signer = ClientAssertionSigner::new(
+        CLIENT_ID,
+        EncodingKey::from_ec_der(&key.serialize_der()),
+        Algorithm::ES384,
+    )
+    .expect("the key signs under its algorithm");
+    let message = fapi_build_with(&clock, signer, FapiConfig::default())
+        .await
+        .expect_err("ES384 is outside the profile");
+    assert!(message.contains("ES384"), "{message}");
+
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let signer = ClientAssertionSigner::new(
+        CLIENT_ID,
+        EncodingKey::from_ec_der(&key.serialize_der()),
+        Algorithm::ES256,
+    )
+    .expect("the key signs under its algorithm");
+    fapi_build_with(&clock, signer, FapiConfig::default())
+        .await
+        .expect("ES256 is in the profile");
+}
+
+/// The profile's RSA floor holds for the client assertion's key too: with
+/// the floor raised to 3072 bits, a `PS256` signer whose key has 2048 bits
+/// refuses the build, and one whose key has 3072 bits builds.
+#[tokio::test]
+async fn a_fapi_provider_refuses_a_client_assertion_key_under_its_rsa_floor() {
+    let clock = common::test_clock();
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let config = || FapiConfig {
+        jws_policy: JwsPolicy::fapi2()
+            .with_min_rsa_bits(3072)
+            .expect("a floor in range"),
+        ..FapiConfig::default()
+    };
+    for (bits, builds) in [(2048, false), (3072, true)] {
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, bits).expect("key generation");
+        let der = key.to_pkcs1_der().expect("PKCS1 DER encode");
+        let signer = ClientAssertionSigner::new(
+            CLIENT_ID,
+            EncodingKey::from_rsa_der(der.as_bytes()),
+            Algorithm::PS256,
+        )
+        .expect("the key signs under its algorithm");
+        match fapi_build_with(&clock, signer, config()).await {
+            Ok(()) => assert!(builds, "a {bits}-bit key built"),
+            Err(message) => {
+                assert!(!builds, "a {bits}-bit key was refused: {message}");
+                assert!(
+                    message.contains("2048") && message.contains("3072"),
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
+/// The profile forbids a client secret, and a FAPI provider drops the one it
+/// was discovered with: ID tokens keyed by the client secret have no key, so
+/// allowing them refuses the build.
+#[tokio::test]
+async fn a_fapi_provider_refuses_id_tokens_keyed_by_the_client_secret() {
+    let clock = common::test_clock();
+    let idp = Idp::start(json!({})).await;
+    match idp
+        .fapi_provider(&clock)
+        .await
+        .with_fapi(FapiConfig::default())
+        .with_client_secret_id_tokens()
+        .build()
+    {
+        Err(OAuthError::Config(message)) => {
+            assert!(message.contains("client secret"), "{message}");
+        }
+        other => panic!(
+            "expected the build to be refused, got {:?}",
+            other.map(|_| ())
+        ),
+    }
 }

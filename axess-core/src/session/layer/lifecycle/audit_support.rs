@@ -135,7 +135,7 @@ impl SessionEndAudit for Sink {
         ended: &'a LayerSessionEnded,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let watched = self.watch.unwrap_or(ended.session_id);
+            let watched = self.watch.unwrap_or(ended.session_key);
             let Ok(row) = self.store.load(&watched).await;
             self.told.lock().unwrap().push(Told {
                 ended: ended.clone(),

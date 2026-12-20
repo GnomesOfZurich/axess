@@ -228,6 +228,41 @@ fn the_cookie_name_gives_each_device_a_slot_of_its_own() {
     assert_eq!(name, proof_cookie_name(base, &tenant, &first));
 }
 
+/// The request path finds a bound device's cookie by its digest, without
+/// writing the name: the check holds for the name the layer sets and for
+/// no other spelling of it.
+#[test]
+fn the_bound_devices_cookie_is_found_by_its_digest_alone() {
+    let base = "__Host-axess_device_proof";
+    let key = proven();
+    let digest = proof_cookie_digest(&key.tenant, &key.device);
+    let name = proof_cookie_name(base, &key.tenant, &key.device);
+    // The name a cookie set before this reader existed carries: the ids as
+    // their `Display` writes them.
+    let written = Sha256::digest(format!("{}.{}", key.tenant, key.device));
+    assert_eq!(
+        name,
+        format!("{base}_{}", axess_rng::hex::encode(&written[..8]))
+    );
+    assert!(is_proof_cookie_named(&name, base, &digest));
+    let suffix = name.strip_prefix(base).unwrap();
+    let other = crate::authn::ids::testing::device("other");
+    for spelling in [
+        format!("{base}{}", suffix.to_ascii_uppercase()),
+        format!("{base}{}", &suffix[..suffix.len() - 1]),
+        format!("{name}0"),
+        format!("{base}x{}", &suffix[1..]),
+        format!("other{suffix}"),
+        proof_cookie_name(base, &key.tenant, &other),
+    ] {
+        assert_ne!(spelling, name);
+        assert!(
+            !is_proof_cookie_named(&spelling, base, &digest),
+            "{spelling}"
+        );
+    }
+}
+
 /// Two devices registered in one profile each prove their own key; cookies
 /// of other names are not read, and a forged one proves nothing.
 #[test]
@@ -247,38 +282,100 @@ fn the_proofs_of_a_request_are_read_by_name_prefix() {
         mint_proof(&keys(), &second, axess_clock::Until::At(expires)),
     );
     assert_eq!(
-        read_proofs(&keys(), &headers(&cookie), base, now(), grace()),
+        read_proofs(&keys(), &headers(&cookie), base, None, now(), grace()),
         vec![first, second]
     );
-    assert!(read_proofs(&keys(), &headers("sid=abc"), base, now(), grace()).is_empty());
+    assert!(read_proofs(&keys(), &headers("sid=abc"), base, None, now(), grace()).is_empty());
 }
 
-/// A request cannot make the layer verify an unbounded number of cookies.
+/// A value in the shape of a proof cookie whose MAC is under another key:
+/// it parses, and only its MAC check refuses it.
+fn forged() -> String {
+    let stranger = KeyCookieKeys {
+        current: [2; 32],
+        previous: None,
+    };
+    let expires = now().plus(SignedDuration::seconds(600));
+    mint_proof(&stranger, &proven(), axess_clock::Until::At(expires))
+}
+
+/// Values that are no proof cost no MAC check and count toward no bound:
+/// however many sit before a genuine proof, it is read.
 #[test]
-fn at_most_the_bound_of_proof_cookies_is_read() {
+fn junk_values_before_a_genuine_proof_do_not_hide_it() {
+    let base = "proof";
+    let expires = now().plus(SignedDuration::seconds(600));
+    let genuine = mint_proof(&keys(), &proven(), axess_clock::Until::At(expires));
+    let mut cookie = String::new();
+    for index in 0..4 * MAX_PROOF_COOKIES {
+        cookie.push_str(&format!("{base}_{index:08}=junk; "));
+    }
+    cookie.push_str(&format!("{base}_last={genuine}"));
+    assert_eq!(
+        read_proofs(&keys(), &headers(&cookie), base, None, now(), grace()),
+        vec![proven()]
+    );
+}
+
+/// A request cannot make the layer verify an unbounded number of MACs: of
+/// values that parse, at most the bound are checked, so a genuine proof
+/// past that many forgeries is not read, and one inside the bound is.
+#[test]
+fn at_most_the_bound_of_mac_checks_is_made() {
     let base = "proof";
     let expires = now().plus(SignedDuration::seconds(600));
     let genuine = mint_proof(&keys(), &proven(), axess_clock::Until::At(expires));
     let mut cookie = String::new();
     for index in 0..MAX_PROOF_COOKIES {
-        cookie.push_str(&format!("{base}_{index:08}=junk; "));
+        cookie.push_str(&format!("{base}_{index:08}={}; ", forged()));
     }
     cookie.push_str(&format!("{base}_last={genuine}"));
     assert!(
-        read_proofs(&keys(), &headers(&cookie), base, now(), grace()).is_empty(),
+        read_proofs(&keys(), &headers(&cookie), base, None, now(), grace()).is_empty(),
         "the genuine cookie sits past the bound"
     );
 
     // The last cookie inside the bound is read.
     let mut cookie = String::new();
     for index in 1..MAX_PROOF_COOKIES {
-        cookie.push_str(&format!("{base}_{index:08}=junk; "));
+        cookie.push_str(&format!("{base}_{index:08}={}; ", forged()));
     }
     cookie.push_str(&format!("{base}_last={genuine}"));
     assert_eq!(
-        read_proofs(&keys(), &headers(&cookie), base, now(), grace()),
+        read_proofs(&keys(), &headers(&cookie), base, None, now(), grace()),
         vec![proven()]
     );
+}
+
+/// The cookie named for the device a session is bound to is read before
+/// any other, so forgeries another page set beside it, however many and in
+/// whatever order, cannot push its proof past the bound.
+#[test]
+fn forgeries_before_the_bound_devices_proof_do_not_hide_it() {
+    let base = "__Host-axess_device_proof";
+    let expires = now().plus(SignedDuration::seconds(600));
+    let genuine = mint_proof(&keys(), &proven(), axess_clock::Until::At(expires));
+    let mut cookie = String::new();
+    for index in 0..2 * MAX_PROOF_COOKIES {
+        cookie.push_str(&format!("{base}_{index:016}={}; ", forged()));
+    }
+    let name = proof_cookie_name(base, &proven().tenant, &proven().device);
+    cookie.push_str(&format!("{name}={genuine}"));
+    let key = proven();
+    let bound = (&key.tenant, &key.device);
+    assert_eq!(
+        read_proofs(
+            &keys(),
+            &headers(&cookie),
+            base,
+            Some(bound),
+            now(),
+            grace()
+        ),
+        vec![proven()]
+    );
+    // Read by name prefix alone, it sits past the bound.
+    assert!(read_proofs(&keys(), &headers(&cookie), base, None, now(), grace()).is_empty());
 }
 
 #[test]

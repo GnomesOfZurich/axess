@@ -10,9 +10,13 @@
 //!
 //! A session ended here goes through the ending protocol of the load:
 //! claimed on its row under the new key, recorded, then removed. A session
-//! whose ending could not be recorded keeps its row and its cookie, and the
-//! next request that presents it meets the registry at the load, which ends
-//! a session the registry does not hold.
+//! whose ending could not be recorded keeps its row. It keeps its cookie
+//! too, and the next request that presents it meets the registry at the
+//! load, which ends a session the registry does not hold; except a session
+//! revoked while its request ran, which gets no cookie: its revoker recorded
+//! the revocation, and a cookie would let it be served again wherever the
+//! registry cannot answer and the layer accepts that. Its row, which no
+//! cookie names, lapses with the store's lifetime.
 
 use crate::session::layer::UnknownLiveness;
 use crate::session::layer::audit::{LayerSessionEnded, SessionEndAudit, SessionEndReason};
@@ -31,9 +35,10 @@ impl Rotation {
         LayerSessionEnded {
             user_id: self.user_id,
             tenant_id: self.tenant_id,
-            session_id: self.new,
+            session_key: self.new,
             impersonator: self.impersonator,
             reason,
+            claimed_at: None,
         }
     }
 }
@@ -85,8 +90,10 @@ impl<S> Copy for Settling<'_, S> {}
 ///
 /// Returns `false` when the session was ended, or found ended by another
 /// request, instead of moved: the response sets no cookie. A session whose
-/// ending could not be recorded is not ended, and the answer is `true`: it
-/// keeps its row and its cookie, and the next request ends it at the load.
+/// ending could not be recorded is not ended: it keeps its row, and the
+/// answer is `true` (it keeps its cookie, and the next request ends it at
+/// the load), except for a session revoked while its request ran, which
+/// gets no cookie (see `end_rotated`).
 pub(super) async fn move_registry_entry<S>(
     settling: Settling<'_, S>,
     registry: &dyn SessionRegistryHandle,
@@ -238,7 +245,15 @@ where
 /// Returns whether the response sets the cookie: `false` for a session that
 /// was ended, or whose row another request had moved or ended meanwhile
 /// (that request recorded what it did); `true` for one that is kept because
-/// its ending could not be recorded or its row could not be read.
+/// its ending could not be recorded or its row could not be read, unless it
+/// was revoked while its request ran
+/// ([`SessionEndReason::RevokedDuringRotation`]). Such a session gets no
+/// cookie even then: its revoker recorded the revocation, and the cookie of
+/// its new key would let it be served wherever the registry cannot answer
+/// under [`UnknownLiveness::Accept`]. Its row stays under a key no cookie
+/// names until the store's lifetime ends it. A session the registry did not
+/// track ([`SessionEndReason::NotTracked`]) keeps its cookie, and the next
+/// request ends it at the load.
 async fn end_rotated<S>(
     settling: Settling<'_, S>,
     registry: &dyn SessionRegistryHandle,
@@ -273,7 +288,7 @@ where
             false
         }
         RowEnding::Missing => false,
-        RowEnding::Kept => true,
+        RowEnding::Kept => reason != SessionEndReason::RevokedDuringRotation,
     }
 }
 

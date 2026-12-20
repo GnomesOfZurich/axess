@@ -463,7 +463,8 @@ impl FactorStore for MockFactorStore {
 /// Assemble a ready-to-login [`RequestAuthnService`](crate::authn::service::RequestAuthnService)
 /// holding a single password-authenticated user under tenant `"t1"`.
 ///
-/// The handle carries an empty [`AuditContext`](crate::authn::event::AuditContext),
+/// The handle carries an empty [`AuditContext`](crate::authn::event::AuditContext)
+/// through [`RequestAudit::for_test`](crate::authn::RequestAudit::for_test),
 /// which is the honest fixture for a test whose subject is not the client:
 /// the rows it writes record no address and say so. Tests about the address
 /// itself derive their own handle with
@@ -506,6 +507,7 @@ pub fn make_password_service_on(
     identifier: &str,
     password: &str,
 ) -> crate::authn::service::RequestAuthnService<MockIdentityStore, MockFactorStore> {
+    use crate::authn::RequestAudit;
     use crate::authn::event::AuditContext;
     use crate::authn::factor::{PasswordConfig, PasswordRules, ZeroizedString};
     use crate::authn::service::AuthnService;
@@ -542,5 +544,5 @@ pub fn make_password_service_on(
     AuthnService::builder(identity, factors)
         .with_clock(clock)
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }

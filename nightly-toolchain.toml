@@ -2,7 +2,7 @@
 # targets (cargo-fuzz), Miri, cargo-udeps and the documentation as docs.rs
 # builds it (`doc_cfg`).
 #
-# rust-toolchain.toml pins the stable release a checkout and CI build with.
+# rust-toolchain.toml names the stable channel a checkout and CI build with.
 # A few jobs need a nightly compiler, and `nightly` alone is whatever
 # nightly the runner installs that day: a job that reads it can turn red, or
 # green, with no commit responsible. They install the nightly named here

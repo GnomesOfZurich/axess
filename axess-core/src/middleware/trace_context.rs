@@ -1,26 +1,27 @@
-//! W3C Trace Context middleware for Axess.
+//! W3C Trace Context on every request the edge serves.
 //!
 //! Implements the [W3C Trace Context](https://www.w3.org/TR/trace-context/) `traceparent`
 //! header for distributed tracing. Every request gets a new trace context; an
-//! inbound `traceparent` is ignored unless the layer is told to trust it.
+//! inbound `traceparent` is ignored unless the edge is told to trust it.
 //!
 //! An inbound header is the caller's claim: its trace id can collide with or
 //! poison another trace, and its sampled flag can force sampling of every
 //! request. A service that sits behind an edge that already vetted the header
-//! (an internal hop) opts in with `TraceContextLayer::trust_inbound(true)`,
+//! (an internal hop) opts in with
+//! [`TraceContextConfig::trust_inbound(true)`](crate::middleware::trace_context::TraceContextConfig::trust_inbound),
 //! and then a valid inbound `traceparent` is propagated as a child span.
 //!
-//! The context is put in the request's extensions, where a handler reads it
-//! with `TraceContext::from_request` and the audit context takes its trace
-//! id from it, so an audit row can be matched to the trace of its request.
-//! The layer opens no `tracing` span and records no span field.
+//! The edge's trace-context layer
+//! ([`Edge::trace_context`](crate::stack::Edge::trace_context)) writes the
+//! `traceparent` to the request and the response; a handler reads it as
+//! [`Traceparent`], and the audit context takes its trace id from it, so an
+//! audit row can be matched to the trace of its request. The layer opens no
+//! `tracing` span and records no span field.
 //!
 //! # Usage
 //!
 //! ```text
-//! let app = Router::new()
-//!     .route("/api", get(handler))
-//!     .layer(TraceContextLayer::default());
+//! let edge = Edge::new(proxies).trace_context(TraceContextConfig::default());
 //! ```
 //!
 //! # Header format
@@ -43,7 +44,9 @@ use axum::{
     response::Response,
 };
 use std::{
+    cell::Cell,
     future::Future,
+    marker::PhantomData,
     pin::Pin,
     sync::{Arc, LazyLock},
     task::{Context, Poll},
@@ -52,24 +55,94 @@ use tower::{Layer, Service};
 
 static TRACEPARENT: LazyLock<HeaderName> = LazyLock::new(|| HeaderName::from_static("traceparent"));
 
-// ── TraceContext ──────────────────────────────────────────────────────────────
+// ── The trace of a request ───────────────────────────────────────────────────
 
-/// A parsed W3C traceparent value.
-///
-/// Held in request extensions so handlers can access the trace ID.
+/// A parsed W3C traceparent value, in the request extensions, where axess's
+/// own readers (the audit context, [`Traceparent`]) find it.
 #[derive(Clone, Debug)]
-pub struct TraceContext {
+pub(crate) struct Trace {
     /// The full traceparent header value.
-    pub traceparent: String,
+    pub(crate) traceparent: String,
     /// The 128-bit trace ID as a hex string (32 chars).
-    pub trace_id: String,
+    pub(crate) trace_id: String,
     /// The 64-bit parent span ID as a hex string (16 chars).
-    pub parent_id: String,
+    pub(crate) parent_id: String,
     /// Whether this trace is sampled.
-    pub sampled: bool,
+    pub(crate) sampled: bool,
 }
 
-impl TraceContext {
+/// The W3C trace context of this request: an extractor under an edge built
+/// with [`trace_context`](crate::stack::Edge::trace_context), and under no
+/// other.
+///
+/// It is not a value of the request's extensions (it is not `Sync`), so a
+/// read of it there does not compile. Its accessors hand out owned values;
+/// `Display` writes the `traceparent` value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Traceparent {
+    traceparent: String,
+    trace_id: String,
+    span_id: String,
+    sampled: bool,
+    not_sync: PhantomData<Cell<()>>,
+}
+
+impl Traceparent {
+    /// The 128-bit trace id, as 32 lowercase hex characters.
+    pub fn trace_id(&self) -> String {
+        self.trace_id.clone()
+    }
+
+    /// The 64-bit id of this request's span, as 16 lowercase hex
+    /// characters: the parent id the `traceparent` header carries onward.
+    pub fn span_id(&self) -> String {
+        self.span_id.clone()
+    }
+
+    /// Whether the trace is sampled.
+    pub fn sampled(&self) -> bool {
+        self.sampled
+    }
+}
+
+impl std::fmt::Display for Traceparent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.traceparent)
+    }
+}
+
+impl<S> axum::extract::FromRequestParts<S> for Traceparent
+where
+    S: crate::stack::StackState,
+    S::Edge: crate::stack::HasTraceContext,
+{
+    type Rejection = axum::http::StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<Trace>() {
+            Some(trace) => Ok(Self {
+                traceparent: trace.traceparent.clone(),
+                trace_id: trace.trace_id.clone(),
+                span_id: trace.parent_id.clone(),
+                sampled: trace.sampled,
+                not_sync: PhantomData,
+            }),
+            None => {
+                tracing::error!(
+                    target: "axess::trace_context",
+                    "a request reached a Traceparent reader without the trace the edge \
+                     writes; a layer rebuilt it without its extensions; answering 500"
+                );
+                Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
+    }
+}
+
+impl Trace {
     /// Generate a new trace context with a trace ID and span ID drawn from
     /// `rng`.
     fn new_root(rng: &dyn SecureRng) -> Self {
@@ -142,16 +215,18 @@ impl TraceContext {
 
 // ── TraceContextMiddleware ───────────────────────────────────────────────────
 
-/// Tower service that propagates or generates W3C `traceparent` headers.
+/// The trace-context layer's service: it propagates or generates W3C
+/// `traceparent` headers.
 ///
 /// - By default an inbound `traceparent` is ignored and a new root trace is generated.
-/// - With [`trust_inbound(true)`](TraceContextLayer::trust_inbound), a valid inbound
+/// - With [`trust_inbound(true)`](TraceContextConfig::trust_inbound), a valid inbound
 ///   `traceparent` gets a child span and is propagated; one that is absent or
 ///   invalid generates a new root trace.
 /// - The `traceparent` is set on both the request (for downstream handlers) and the response.
-/// - A [`TraceContext`] is inserted into request extensions for handler access.
+/// - The parsed trace is inserted into the request extensions, for
+///   [`Traceparent`] and the audit context.
 #[derive(Clone)]
-pub struct TraceContextMiddleware<S> {
+pub(crate) struct TraceContextMiddleware<S> {
     inner: S,
     rng: Arc<dyn SecureRng>,
     trust_inbound: bool,
@@ -189,15 +264,15 @@ where
         };
         let ctx = inbound
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| TraceContext::from_header(v, rng))
-            .unwrap_or_else(|| TraceContext::new_root(rng));
+            .and_then(|v| Trace::from_header(v, rng))
+            .unwrap_or_else(|| Trace::new_root(rng));
 
         // Set traceparent on the request for downstream middleware/handlers.
         if let Ok(hv) = HeaderValue::from_str(&ctx.traceparent) {
             req.headers_mut().insert(TRACEPARENT.clone(), hv);
         }
 
-        // Insert TraceContext into extensions for handler access.
+        // The parsed trace, for `Traceparent` and the audit context.
         req.extensions_mut().insert(ctx.clone());
 
         let mut inner = self.inner.clone();
@@ -217,38 +292,36 @@ where
     }
 }
 
-// ── TraceContextLayer ────────────────────────────────────────────────────────
+// ── TraceContextConfig ───────────────────────────────────────────────────────
 
-/// Tower layer for [`TraceContextMiddleware`].
-///
-/// Adds W3C Trace Context propagation to your Axum router:
-///
-/// ```text
-/// let app = Router::new()
-///     .route("/api", get(handler))
-///     .layer(TraceContextLayer::default());
-/// ```
+/// The trace context of an edge, given to
+/// [`Edge::trace_context`](crate::stack::Edge::trace_context). Not a tower
+/// layer: the edge applies its layer, inside the request id and outside the
+/// routes.
 #[derive(Clone)]
-pub struct TraceContextLayer {
+pub struct TraceContextConfig {
     rng: Arc<dyn SecureRng>,
     trust_inbound: bool,
 }
 
-impl std::fmt::Debug for TraceContextLayer {
+impl std::fmt::Debug for TraceContextConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TraceContextLayer").finish_non_exhaustive()
+        f.debug_struct("TraceContextConfig")
+            .field("trust_inbound", &self.trust_inbound)
+            .finish_non_exhaustive()
     }
 }
 
-impl Default for TraceContextLayer {
+impl Default for TraceContextConfig {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TraceContextLayer {
-    /// Construct a `TraceContextLayer` that draws trace and span IDs from
-    /// [`SystemRng`](axess_rng::SystemRng).
+impl TraceContextConfig {
+    /// A trace context that draws trace and span IDs from
+    /// [`SystemRng`](axess_rng::SystemRng) and ignores an inbound
+    /// `traceparent`.
     pub fn new() -> Self {
         Self {
             rng: Arc::new(axess_rng::SystemRng),
@@ -272,13 +345,29 @@ impl TraceContextLayer {
 
     /// Draw trace and span IDs from `rng` instead, so a seeded RNG makes
     /// the IDs reproducible.
+    #[must_use]
     pub fn with_rng(mut self, rng: impl SecureRng) -> Self {
         self.rng = Arc::new(rng);
         self
     }
+
+    /// The layer the edge applies.
+    pub(crate) fn layer(&self) -> TraceparentLayer {
+        TraceparentLayer {
+            rng: self.rng.clone(),
+            trust_inbound: self.trust_inbound,
+        }
+    }
 }
 
-impl<S> Layer<S> for TraceContextLayer {
+/// The tower layer of a [`TraceContextConfig`], which the edge applies.
+#[derive(Clone)]
+pub(crate) struct TraceparentLayer {
+    rng: Arc<dyn SecureRng>,
+    trust_inbound: bool,
+}
+
+impl<S> Layer<S> for TraceparentLayer {
     type Service = TraceContextMiddleware<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
@@ -287,18 +376,6 @@ impl<S> Layer<S> for TraceContextLayer {
             rng: self.rng.clone(),
             trust_inbound: self.trust_inbound,
         }
-    }
-}
-
-// ── Axum extractor ───────────────────────────────────────────────────────────
-
-/// Extract the [`TraceContext`] from the request extensions.
-///
-/// Returns `None` if `TraceContextLayer` is not installed.
-impl TraceContext {
-    /// Retrieve from request extensions (for use in handlers without the extractor).
-    pub fn from_request(req: &Request<Body>) -> Option<&TraceContext> {
-        req.extensions().get::<TraceContext>()
     }
 }
 

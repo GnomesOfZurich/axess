@@ -1,0 +1,11 @@
+error[E0599]: no method named `to_seed_bytes` found for reference `&DpopKey` in the current scope
+ --> tests/ui/dpop_key_seed_export.rs:6:10
+  |
+6 |     *key.to_seed_bytes()
+  |          ^^^^^^^^^^^^^
+  |
+help: there is a method `to_bytes` with a similar name
+  |
+6 -     *key.to_seed_bytes()
+6 +     *key.to_bytes()
+  |

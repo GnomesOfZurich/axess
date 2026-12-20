@@ -35,7 +35,7 @@ trap 'rm -rf "$ROOT"' EXIT
 # shellcheck source=lib/case_harness.sh
 . "$SCRIPT_DIR/lib/case_harness.sh"
 
-CASE_FILES=(actions installs scripts readers jobs held held-readers held-steps boundary hosts arithmetic downloads)
+CASE_FILES=(actions installs scripts readers jobs held held-readers held-steps boundary hosts arithmetic downloads tags)
 UNIT_FILES=()
 
 READ_ONLY='
@@ -91,6 +91,7 @@ cases() {
     hosts) . "$CASES/hosts.sh" ;;
     arithmetic) . "$CASES/arithmetic.sh" ;;
     downloads) . "$CASES/downloads.sh" ;;
+    tags) . "$CASES/tags.sh" ;;
     *) echo "FAIL: no file of cases is named $1" >&2; return 1 ;;
   esac
   echo "$passed $failed" > "$ROOT/$1.count"
@@ -112,6 +113,7 @@ for file in "${CASE_FILES[@]}"; do
 done
 unit workflow_yaml python3 -I -B "$SCRIPT_DIR/lib/workflow_yaml_tests.py"
 unit shell_words python3 -I -B "$SCRIPT_DIR/lib/shell_words_tests.py"
+unit shell_words_differential python3 -I -B "$SCRIPT_DIR/lib/shell_words_differential_tests.py"
 unit workflow_expressions python3 -I -B "$SCRIPT_DIR/lib/workflow_expressions_tests.py"
 unit cargo_config python3 -I -B "$SCRIPT_DIR/lib/cargo_config_tests.py"
 unit workflow_runners python3 -I -B "$SCRIPT_DIR/lib/workflow_runners_tests.py"

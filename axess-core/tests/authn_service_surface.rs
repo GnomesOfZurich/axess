@@ -10,6 +10,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_core::authn::Actor;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{EmailOtpConfig, FactorConfig, FactorCredential, FactorKind, ZeroizedString},
     service::{AuthnService, FactorOutcome, LoginOutcome, PrepareOutcome},
@@ -45,7 +46,7 @@ async fn validator_with_live_registry_passes_registered_session() {
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     session
@@ -53,7 +54,10 @@ async fn validator_with_live_registry_passes_registered_session() {
         .await;
     let sid = session.session_key().await;
     use axess_core::session::store::SessionRegistry;
-    registry.register(&uid("u1"), &sid).await.unwrap();
+    registry
+        .register(&uid("u1"), &sid, axess_core::Admission::immediate())
+        .await
+        .unwrap();
 
     let validator = svc.session_validator();
     assert!(
@@ -78,7 +82,7 @@ async fn validator_with_live_registry_rejects_unregistered_session() {
         .with_clock(clock.clone())
         .with_registry(registry)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     session
@@ -104,7 +108,7 @@ async fn has_session_registry_false_without_registry() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert!(!svc.has_session_registry());
 }
 
@@ -119,7 +123,7 @@ async fn has_session_registry_true_with_registry() {
         .with_clock(clock.clone())
         .with_registry(registry)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert!(svc.has_session_registry());
 }
 
@@ -134,7 +138,7 @@ async fn invalidate_user_sessions_no_registry_returns_err() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let result = svc
         .invalidate_user_sessions(&uid("u1"), Actor::System)
         .await;
@@ -153,14 +157,17 @@ async fn invalidate_user_sessions_with_registry_invalidates() {
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     session
         .set_authenticated(uid("u1"), tid("default"), common::start())
         .await;
     let sid = session.session_key().await;
-    registry.register(&uid("u1"), &sid).await.unwrap();
+    registry
+        .register(&uid("u1"), &sid, axess_core::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(
         registry.active_sessions(&uid("u1")).await.unwrap(),
         vec![sid]
@@ -188,7 +195,7 @@ async fn invalidate_session_no_registry_returns_err() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(uid("u1"), tid("default"), common::start())
@@ -212,7 +219,7 @@ async fn invalidate_session_with_registry_removes_target_only() {
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let s1 = test_session();
     s1.set_authenticated(uid("u1"), tid("default"), common::start())
@@ -222,8 +229,14 @@ async fn invalidate_session_with_registry_removes_target_only() {
     s2.set_authenticated(uid("u1"), tid("default"), common::start())
         .await;
     let sid2 = s2.session_key().await;
-    registry.register(&uid("u1"), &sid1).await.unwrap();
-    registry.register(&uid("u1"), &sid2).await.unwrap();
+    registry
+        .register(&uid("u1"), &sid1, axess_core::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&uid("u1"), &sid2, axess_core::Admission::immediate())
+        .await
+        .unwrap();
 
     svc.invalidate_session(&uid("u1"), &sid1, Actor::System)
         .await
@@ -245,7 +258,7 @@ async fn active_sessions_no_registry_returns_err() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let result = svc.active_sessions(&uid("u1")).await;
     assert!(result.is_err());
 }
@@ -262,14 +275,17 @@ async fn active_sessions_with_registry_returns_registry_contents() {
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     session
         .set_authenticated(uid("u1"), tid("default"), common::start())
         .await;
     let sid = session.session_key().await;
-    registry.register(&uid("u1"), &sid).await.unwrap();
+    registry
+        .register(&uid("u1"), &sid, axess_core::Admission::immediate())
+        .await
+        .unwrap();
 
     let active = svc.active_sessions(&uid("u1")).await.unwrap();
     assert_eq!(
@@ -304,15 +320,21 @@ async fn max_sessions_per_user_evicts_oldest_to_keep_under_cap() {
         .with_registry(registry.clone())
         .with_max_sessions_per_user(std::num::NonZeroUsize::new(2).unwrap())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     // Pre-populate the registry with 2 sessions for the user, so the cap is
     // exactly met before the new login.
     let rng = MockRng::new(7);
     let old1 = SessionKey::of(&SessionId::new(&rng));
     let old2 = SessionKey::of(&SessionId::new(&rng));
-    registry.register(&uid("u1"), &old1).await.unwrap();
-    registry.register(&uid("u1"), &old2).await.unwrap();
+    registry
+        .register(&uid("u1"), &old1, axess_core::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&uid("u1"), &old2, axess_core::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(
         registry.active_sessions(&uid("u1")).await.unwrap().len(),
         2,
@@ -383,7 +405,7 @@ async fn ldap_factor_completes_login_with_valid_bind_dn_override() {
         .with_clock(clock.clone())
         .with_ldap(ldap)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
@@ -425,7 +447,7 @@ async fn ldap_groups_from_the_bind_are_readable_on_the_authenticated_session() {
         .with_clock(clock.clone())
         .with_ldap(ldap)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
@@ -471,7 +493,7 @@ async fn ldap_login_with_groups(groups: Vec<&str>) -> axess_core::session::AuthS
         .with_clock(clock.clone())
         .with_ldap(ldap)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
     let cred = FactorCredential::Password(ZeroizedString::new("ldap-secret"));
@@ -552,7 +574,7 @@ async fn ldap_bind_dn_without_equals_rejected_even_if_provider_would_accept() {
         .with_clock(clock.clone())
         .with_ldap(ldap)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
@@ -599,7 +621,7 @@ async fn ldap_bind_dn_over_length_cap_rejected_even_if_provider_would_accept() {
         .with_clock(clock.clone())
         .with_ldap(ldap)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
@@ -646,7 +668,7 @@ async fn ldap_password_at_max_bytes_is_not_rejected_by_length_guard() {
         .with_clock(clock.clone())
         .with_ldap(ldap)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
@@ -684,7 +706,7 @@ async fn begin_login_identifier_at_max_bytes_is_not_rejected() {
     let svc = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let outcome = svc
@@ -722,7 +744,7 @@ async fn begin_login_tenant_identifier_at_max_bytes_is_not_rejected() {
     let svc = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let outcome = svc
@@ -771,7 +793,7 @@ mod tenant_ip_policy {
     fn context_from(ip: &str) -> AuditContext {
         AuditContext {
             ip_address: Some(ip.parse().expect("test literal")),
-            ip_source: axess_core::client_ip::Source::Forwarded,
+            ip_source: axess_core::authn::event::IpSource::Forwarded,
             ..Default::default()
         }
     }
@@ -780,7 +802,7 @@ mod tenant_ip_policy {
     #[tokio::test]
     async fn an_allowed_address_proceeds() {
         let outcome = service_with_policy(allowlist("192.168.1.0/24"))
-            .with_audit_context(context_from("192.168.1.1"))
+            .with_audit_context(RequestAudit::for_test(context_from("192.168.1.1")))
             .begin_login("alice", "default", &test_session())
             .await
             .unwrap();
@@ -796,7 +818,7 @@ mod tenant_ip_policy {
     #[tokio::test]
     async fn an_address_outside_the_allowlist_is_refused() {
         let outcome = service_with_policy(allowlist("192.168.1.0/24"))
-            .with_audit_context(context_from("203.0.113.9"))
+            .with_audit_context(RequestAudit::for_test(context_from("203.0.113.9")))
             .begin_login("alice", "default", &test_session())
             .await
             .unwrap();
@@ -808,11 +830,13 @@ mod tenant_ip_policy {
 
     /// A policy that restricts and no address to test against it cannot
     /// be satisfied, so the login fails closed rather than passing the
-    /// gate.
+    /// gate, and the error it logs names the call that makes a flow with no
+    /// client.
     #[tokio::test]
     async fn a_restricting_policy_with_no_address_fails_closed() {
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
         let outcome = service_with_policy(allowlist("192.168.1.0/24"))
-            .with_audit_context(AuditContext::default())
+            .without_client()
             .begin_login("alice", "default", &test_session())
             .await
             .unwrap();
@@ -820,6 +844,11 @@ mod tenant_ip_policy {
             matches!(outcome, LoginOutcome::InvalidCredentials),
             "a policy that cannot be evaluated must not be treated as \
              satisfied; got {outcome:?}"
+        );
+        assert!(
+            capture.contains_at_level(tracing::Level::ERROR, "AuthnService::without_client()"),
+            "{:?}",
+            capture.events()
         );
     }
 
@@ -830,7 +859,7 @@ mod tenant_ip_policy {
     #[tokio::test]
     async fn an_empty_policy_with_no_address_proceeds() {
         let outcome = service_with_policy(IpPolicy::default())
-            .with_audit_context(AuditContext::default())
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
             .begin_login("alice", "default", &test_session())
             .await
             .unwrap();
@@ -848,7 +877,7 @@ mod tenant_ip_policy {
             deny: vec!["203.0.113.0/24".into()],
         };
         let outcome = service_with_policy(policy)
-            .with_audit_context(AuditContext::default())
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
             .begin_login("alice", "default", &test_session())
             .await
             .unwrap();
@@ -885,7 +914,7 @@ async fn email_otp_cooldown_boundary_at_until_refreshes_not_alreadysent() {
         .with_clock(clock.clone())
         .with_rng(MockRng::new(42))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     service
         .begin_login("alice", "default", &session)
@@ -927,7 +956,7 @@ async fn oauth_providers_accessor_returns_live_registry() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let registry = svc.oauth_providers();
     assert_eq!(

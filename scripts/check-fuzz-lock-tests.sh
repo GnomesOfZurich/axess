@@ -68,7 +68,7 @@ case_ "the refusal says how to bring the file back in step" 1 "cp Cargo.lock fuz
   "$WORKSPACE" "$(lock tokio 1.0.0)"
 case_ "the refusal ends the recipe with the lock-age check" 1 "./scripts/check-lock-age.sh" \
   "$WORKSPACE" "$(lock tokio 1.0.0)"
-case_ "the refusal names the toolchain the recipe needs" 1 "with the cargo rust-toolchain.toml pins" \
+case_ "the refusal names the toolchain the recipe needs" 1 "with the cargo of the channel rust-toolchain.toml names" \
   "$WORKSPACE" "$(lock tokio 1.0.0)"
 case_ "a fuzz lock file that names no package is refused" 1 "names no package" \
   "$WORKSPACE" "version = 4"
@@ -85,7 +85,7 @@ fi
 
 # repo DIR FUZZ_LOCK_TEXT [FUZZ_DEPENDENCY_LINE]: a repository of path crates
 # `a` and `b` (neither depending on anything) whose fuzz/ crate `f` depends
-# on both, with the pinned toolchain of this repository.
+# on both, with the toolchain of this repository.
 repo() {
   local dir="$1"
   rm -rf "$dir"

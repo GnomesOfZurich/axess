@@ -3,7 +3,7 @@
 //! create that is cancelled does not leave it on a pooled connection.
 
 use super::*;
-use crate::device::storage::sql_common::create_lock_name;
+use crate::device::storage::sql_common::create_lock::create_lock_name;
 use crate::device::store::consistency::{at, device};
 use crate::testing::sql_live;
 use std::time::Duration;
@@ -99,17 +99,21 @@ async fn concurrent_creates_of_one_key_leave_one_live_device() {
     let store = MysqlDeviceStore::plaintext_insecure(sql_live::mysql_pool(24).await);
     store.init_schema().await.unwrap();
     for round in 0..120u8 {
-        let creators = (0..16u8).map(|n| {
-            let store = store.clone();
-            // One create key (tenant, fingerprint, owner), eight device ids.
-            let d = device(
-                &format!("race-{round}-{n}"),
-                100 + round,
-                DeviceTrustLevel::Seen,
-                at(10),
-            );
-            tokio::spawn(async move { store.create_or_find(&d, at(10)).await.unwrap().id })
-        });
+        // Every creator is spawned before the first is awaited, so they run
+        // at once.
+        let creators: Vec<_> = (0..16u8)
+            .map(|n| {
+                let store = store.clone();
+                // One create key (tenant, fingerprint, owner), sixteen device ids.
+                let d = device(
+                    &format!("race-{round}-{n}"),
+                    100 + round,
+                    DeviceTrustLevel::Seen,
+                    at(10),
+                );
+                tokio::spawn(async move { store.create_or_find(&d, at(10)).await.unwrap().id })
+            })
+            .collect();
         let mut ids = Vec::new();
         for c in creators {
             ids.push(c.await.unwrap());

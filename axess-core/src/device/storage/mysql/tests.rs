@@ -18,6 +18,13 @@ async fn store(connections: u32) -> MysqlDeviceStore {
     store
 }
 
+/// The health check answers `Healthy` from a server that is up.
+#[tokio::test]
+#[ignore = "requires a running MySQL (MYSQL_URL)"]
+async fn a_live_server_is_healthy() {
+    assert_eq!(store(1).await.check().await, HealthStatus::Healthy);
+}
+
 #[tokio::test]
 #[ignore = "requires a running MySQL (MYSQL_URL)"]
 async fn device_key_contract() {
@@ -67,6 +74,8 @@ async fn shared_contract() {
     shared::two_swaps_from_one_read_have_one_winner(store(4).await).await;
     shared::two_trust_changes_from_one_level_have_one_winner(store(4).await).await;
     shared::two_claims_of_one_unowned_device_have_one_winner(store(4).await).await;
+    shared::concurrent_first_sightings_at_the_bound_settle_back_to_it(store(4).await).await;
+    shared::a_missing_device_deletes_quietly_and_refuses_a_trust_change(store(4).await).await;
     shared::sweep_decisions_agree_to_the_second(
         store(4).await.with_sweep_config(shared::tight_config()),
     )
@@ -423,3 +432,20 @@ async fn the_sighting_lookups_read_their_index_without_a_sort() {
 mod create_lock;
 mod reseal;
 mod schema;
+
+/// A crash between the two statements of `init_schema` leaves `devices`
+/// created and the refresh-family table not; the next `init_schema`
+/// creates it. Each statement creates one table and declares its indexes
+/// and keys.
+#[tokio::test]
+#[ignore = "requires a running MySQL (MYSQL_URL)"]
+async fn init_schema_finishes_a_schema_a_crash_left_partial() {
+    use crate::testing::schema_repair::{MysqlCatalog, init_finishes_every_partial_schema};
+    let store = MysqlDeviceStore::plaintext_insecure(sql_live::mysql_pool(1).await);
+    init_finishes_every_partial_schema(
+        &MysqlCatalog(&store.pool),
+        &["devices", "device_bindings_refresh"],
+        || store.init_schema(),
+    )
+    .await;
+}

@@ -4,7 +4,7 @@
 //! to be wrong, and a refusal of the grant proves the client only when both
 //! controls were refused as `invalid_client`.
 
-use axess_factors::egress::{EgressPolicy, ScreenedClient};
+use axess_factors::egress::{EgressClient, EgressPolicy};
 use axess_factors::oauth::{ClientAuthProbe, ProbeClientAuth, probe_client_authentication};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -23,7 +23,8 @@ fn presenting(secret: &str) -> impl wiremock::Match {
     body_string_contains(format!("client_secret={secret}"))
 }
 
-fn client() -> ScreenedClient {
+fn client() -> EgressClient {
+    install_provider();
     EgressPolicy::screened_allowing_loopback_http()
         .build_client(|settings| settings)
         .expect("client")
@@ -171,4 +172,10 @@ async fn the_clients_own_secret_refused_as_invalid_client_is_not_authenticated()
 
     assert_eq!(probe(&server).await, ClientAuthProbe::NotAuthenticated);
     assert_eq!(presented(&server).await, [CONTROL_SECRET, OWNERS_SECRET]);
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

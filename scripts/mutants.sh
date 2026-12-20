@@ -23,12 +23,15 @@
 #
 # Usage:
 #   ./scripts/mutants.sh                  # full sweep
-#   ./scripts/mutants.sh --in-diff origin/main   # PR-style touch-only
+#   git diff refs/remotes/origin/main...HEAD -- > /tmp/pr.diff
+#   ./scripts/mutants.sh --in-diff /tmp/pr.diff   # PR-style touch-only
 #   ./scripts/mutants.sh --file axess-core/src/session/layer.rs
 #   ./scripts/mutants.sh --clean          # drop the worktree, then exit
 #
 # All flags after the script name are forwarded verbatim to
-# `cargo mutants` (except `--clean`, which is handled here).
+# `cargo mutants` (except `--clean`, which is handled here). It runs in
+# the worktree, so a file it is given, such as the diff for --in-diff, is
+# named by an absolute path.
 #
 # The worktree path is `.gitignore`d. It is safe to delete with
 # `git worktree remove .mutants-worktree` at any time.

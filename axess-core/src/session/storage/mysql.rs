@@ -95,8 +95,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 )
 "#;
 
-/// Backward-compatible alias: adopters can write `MysqlStoreError`
-/// for readability; the underlying type is the shared [`SqlStoreError`].
+/// [`SqlStoreError`] under the name of this store.
 pub type MysqlStoreError = SqlStoreError;
 
 /// MySQL/MariaDB session store with AES-256-GCM encryption at rest.
@@ -178,6 +177,8 @@ impl MysqlSessionStore {
     }
 
     /// Create the `sessions` table and index if they don't already exist.
+    /// Idempotent: safe to call on every startup. It is one statement, so
+    /// no crash stops it between statements.
     ///
     /// MySQL's `CREATE INDEX` is not idempotent (no `IF NOT EXISTS`
     /// for indexes before MariaDB 10.5.4 / MySQL 8.0.29), so the
@@ -188,8 +189,10 @@ impl MysqlSessionStore {
         Ok(())
     }
 
-    /// Re-seal under the current key a row whose blob only the previous key
-    /// opened. Best effort: the write is conditional on the row still
+    /// Re-seal in the current form, under the current key, a row the codec
+    /// marked for a re-seal: one whose blob only the previous key opened, or
+    /// one sealed in the form the previous release wrote. Best effort: the
+    /// write is conditional on the row still
     /// holding exactly the bytes that were read, so a save that landed
     /// meanwhile is never overwritten, and the row keeps its expiry. A
     /// failure is logged and the row is re-sealed by its next save.
@@ -565,7 +568,7 @@ impl HealthCheck for MysqlSessionStore {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send + '_>> {
         Box::pin(sql_health_probe(
             "mysql",
-            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool),
+            sqlx::query("SELECT 1").execute(&self.pool),
         ))
     }
 }

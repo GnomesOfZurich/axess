@@ -16,12 +16,19 @@
 #   cargo +NIGHTLY doc --locked -p CRATE --lib --no-deps FEATURES
 #
 # with RUSTDOCFLAGS set to `--cfg docsrs`, which docs.rs always hands
-# rustdoc and every crate's table names. NIGHTLY is the dated nightly
-# nightly-toolchain.toml names, which must be installed. A key of the table
-# the gate does not apply, or another rustdoc argument, is refused by name
-# (the helper says which), and every crate is built even when one fails, so
-# one failure does not hide another. `cargo doc` prints nothing and exits 0
-# when the docs are fresh, so each crate must also have a rendered page.
+# rustdoc and every crate's table names, and `-D warnings`. NIGHTLY is the
+# dated nightly nightly-toolchain.toml names, which must be installed. A key
+# of the table the gate does not apply, or another rustdoc argument, is
+# refused by name (the helper says which), and every crate is built even
+# when one fails, so one failure does not hide another. `cargo doc` prints
+# nothing and exits 0 when the docs are fresh, so each crate must also have
+# a rendered page.
+#
+# A warning fails the crate. docs.rs only prints it and publishes the page
+# with the fault in it: a link the nightly cannot resolve where stable can,
+# or one it reports as redundant because it reads a module's own
+# documentation in another scope than stable does, is a missing link on
+# docs.rs alone.
 #
 # What it cannot see: docs.rs builds on its own nightly, not this pin, and
 # for x86_64-unknown-linux-gnu, not the host; a crate that needs a system
@@ -68,7 +75,7 @@ while IFS='|' read -r crate features; do
   count=$((count + 1))
   read -r -a feature_args <<<"$features"
   echo "== $crate: cargo +$nightly doc -p $crate --lib --no-deps $features"
-  if ! RUSTDOCFLAGS="--cfg docsrs" cargo +"$nightly" doc --locked -p "$crate" --lib --no-deps \
+  if ! RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +"$nightly" doc --locked -p "$crate" --lib --no-deps \
       ${feature_args[@]+"${feature_args[@]}"}; then
     failed+=("$crate")
   elif [ ! -f "$DOC_ROOT/${crate//-/_}/index.html" ]; then
@@ -81,4 +88,4 @@ if [ "${#failed[@]}" -gt 0 ]; then
   echo "FAILED: the documentation of ${#failed[@]} of $count published crates does not build as docs.rs builds it: ${failed[*]}" >&2
   exit 1
 fi
-echo "OK: the documentation of all $count published crates builds as docs.rs builds it ($nightly, --cfg docsrs)."
+echo "OK: the documentation of all $count published crates builds as docs.rs builds it ($nightly, --cfg docsrs, warnings denied)."

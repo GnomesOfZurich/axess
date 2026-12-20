@@ -1,0 +1,25 @@
+error[E0631]: type mismatch in closure arguments
+  --> tests/ui/predicate_gate_reads_the_session_read_only.rs:9:13
+   |
+ 9 |       let _ = AuthGate::predicate(
+   |  _____________^
+10 | |         |session: &AuthSession| {
+   | |         ----------------------- found signature defined here
+11 | |             Box::pin(async move {
+12 | |                 session.clear().await;
+...  |
+16 | |         StatusCode::FORBIDDEN,
+17 | |     );
+   | |_____^ expected due to this
+   |
+   = note: expected closure signature `for<'a> fn(&'a ReadOnlySession) -> _`
+              found closure signature `fn(&AuthSession) -> _`
+note: required by a bound in `AuthGate::predicate`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl AuthGate {
+...
+   |     pub fn predicate<F, R>(test: F, refusal: R) -> AuthGate<false, gate_kind::Screening>
+   |     where
+   |         F: for<'a> Fn(&'a ReadOnlySession) -> CheckFuture<'a> + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `AuthGate::predicate`

@@ -68,17 +68,14 @@ async fn client_secret_post_sends_secret_in_form_body() {
         .expect("secret-in-body sent");
 }
 
-// An RSA key, so the build has to sign with RSA (the client assertion's
-// module documentation).
-#[cfg(any(feature = "jwt-aws-lc", feature = "client-assertion-rsa"))]
 #[tokio::test]
 async fn private_key_jwt_sends_the_signers_assertion_for_the_token_url() {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey as RsaPrivateKey;
     use rsa::pkcs1::EncodeRsaPrivateKey;
 
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa keygen");
     let public_key = private_key.to_public_key();
     let der = private_key
@@ -174,8 +171,8 @@ async fn private_key_jwt_sends_the_signers_assertion_for_the_token_url() {
     // in every adopter's build for one assertion.
     use rsa::traits::PublicKeyParts;
     let decoding_key = jsonwebtoken::DecodingKey::from_rsa_raw_components(
-        &public_key.n().to_bytes_be(),
-        &public_key.e().to_bytes_be(),
+        &public_key.n_bytes(),
+        &public_key.e_bytes(),
     );
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
     validation.set_audience(&[format!("{}/oauth2/token", server.uri())]);

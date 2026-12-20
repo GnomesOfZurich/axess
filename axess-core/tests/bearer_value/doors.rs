@@ -11,7 +11,7 @@ use std::time::Duration;
 use axess_clock::Timestamp;
 use axess_core::authn::ids::{TenantId, UserId};
 use axess_core::federation::backchannel_logout::{IdpSessionEnded, LogoutAudit};
-use axess_core::federation::sid_map::{DisplacedSid, SidEntry, SidKey};
+use axess_core::federation::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey};
 use axess_core::federation::sid_store::{SidFuture, SidStore};
 use axess_core::session::store::{ConditionalUpdate, SessionStore};
 use axess_core::session::{
@@ -264,10 +264,35 @@ impl SidStore for RecordingSid {
         })
     }
 
-    fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> SidFuture<'_, bool> {
+    fn restore_if_vacant(
+        &self,
+        key: SidKey,
+        displaced: DisplacedSid,
+    ) -> SidFuture<'_, RestoreOutcome> {
         self.seen.text(format!("{key:?}"));
         self.displaced(&displaced);
         self.inner.restore_if_vacant(key, displaced)
+    }
+
+    fn owed_ends_before(
+        &self,
+        cutoff: Timestamp,
+        max: usize,
+    ) -> SidFuture<'_, Vec<(String, UserId, SessionKey)>> {
+        self.seen.text(format!("{cutoff} {max}"));
+        Box::pin(async move {
+            let owed = self.inner.owed_ends_before(cutoff, max).await?;
+            for (issuer, user, session) in &owed {
+                self.seen.text(format!("{issuer} {user}"));
+                self.seen.key(session);
+            }
+            Ok(owed)
+        })
+    }
+
+    fn settle_owed_end<'a>(&'a self, session: &'a SessionKey) -> SidFuture<'a, bool> {
+        self.seen.key(session);
+        self.inner.settle_owed_end(session)
     }
 
     fn get<'a>(
@@ -409,7 +434,7 @@ impl SessionEndAudit for RecordingEnds {
         ended: &'a LayerSessionEnded,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         self.seen.text(format!("{ended:?}"));
-        self.seen.key(&ended.session_id);
+        self.seen.key(&ended.session_key);
         self.inner.session_ended(ended)
     }
 }
@@ -426,7 +451,7 @@ impl LogoutAudit for RecordingLogouts {
         ended: &'a IdpSessionEnded,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         self.seen.text(format!("{ended:?}"));
-        self.seen.key(&ended.session_id);
+        self.seen.key(&ended.session_key);
         self.inner.session_ended(ended)
     }
 }

@@ -6,9 +6,9 @@
 
 [crates.io](https://crates.io/crates/axess-clock) · [docs.rs](https://docs.rs/axess-clock) · [Book](https://gnomesofzurich.github.io/axess/) · [GitHub](https://github.com/GnomesOfZurich/axess)
 
-Injectable `Clock` trait for deterministic simulation testing (DST), and the base time types `Timestamp`, `SignedDuration`, `Until` and `UtcDate`, built on the standard library alone. Foundational primitive used by [Axess](https://github.com/GnomesOfZurich/axess) and adjacent crates.
+An injected `Clock` trait for deterministic simulation testing (DST), and the time types `Timestamp`, `SignedDuration`, `Until` and `UtcDate`, on the standard library alone. Used by [Axess](https://github.com/GnomesOfZurich/axess) and other crates.
 
-Production code depends on the `Clock` trait. Tests inject `MockClock` to make time-dependent behaviour reproducible; TTL expiry, lockout windows, OTP step counters, refresh-token rotation, audit timestamps.
+Production code takes a `Clock`. Tests inject `MockClock`, so TTL expiry, lockout windows, OTP steps, refresh-token rotation and audit timestamps are reproducible.
 
 ## Usage
 
@@ -37,7 +37,7 @@ assert_eq!(issued_at(&clock).to_rfc3339(), "2026-01-01T00:01:00Z");
 
 ```toml
 [dev-dependencies]
-axess-clock = { version = "0.20", features = ["testing"] }
+axess-clock = { version = "0.21", features = ["testing"] }
 ```
 
 `MockClock::at(time)` starts at a stated reading and `MockClock::at_reference()` at 2026-01-01T00:00:00Z; `advance`, `advance_secs` and `set` move it. `axess_clock::DeterministicClock` is the same type under another name. The module also has `Shift`, which gives test code `reading.plus(span)` and `reading.minus(span)`: the shifted reading itself, and a panic outside the range.
@@ -67,7 +67,12 @@ assert!(!end.is_past(later));
 assert!(end < Until::Forever);
 ```
 
-Arithmetic is checked: a result outside the range is `None`, never a panic or a clamped value, and none of the types reads a clock. A `Timestamp` is written as RFC 3339 text in UTC with a `Z` and the fewest of 0, 3, 6 or 9 fraction digits that hold it, and `Timestamp::parse_rfc3339` reads that text and every form earlier releases stored. With the `serde` feature a `Timestamp`, an `Until` and a `UtcDate` are written as their text and read back through their readers.
+Arithmetic is checked: a result outside the range is `None`, never a panic or a clamped value. None of the types reads a clock.
+
+- A `Timestamp` is written as RFC 3339 text in UTC with a `Z` and the fewest of 0, 3, 6 or 9 fraction digits that hold it.
+- `Timestamp::parse_rfc3339` reads that text and the forms axess stored before it.
+- `Timestamp::parse_rfc3339_strict` reads text another party wrote, by the RFC 3339 grammar alone: four-digit years, two-digit fields, no white space, and a second of 60 only at a leap second.
+- With the `serde` feature, `Timestamp`, `Until` and `UtcDate` are written as their text and read back through their readers. A field of untrusted text names `axess_clock::strict_serde` in its `#[serde(with = ...)]` attribute.
 
 ## Licence
 

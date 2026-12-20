@@ -1,0 +1,152 @@
+error[E0277]: the trait bound `RateLimiter<axess::limit_key::ClientAddress>: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/limiter_attaches_where_its_key_is_read.rs:26:63
+   |
+26 |     let _: Router<Stacked<Sessionless>> = Router::new().layer(RateLimiter::by_client_address(cfg(&clock)));
+   |                                                         ----- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `RateLimiter<axess::limit_key::ClientAddress>`
+   |                                                         |
+   |                                                         required by a bound introduced by this call
+   |
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+note: required by a bound in `Router::<S>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | impl<S> Router<S>
+...
+   |     pub fn layer<L>(self, layer: L) -> Router<S>
+   |     where
+   |         L: Layer<Route> + Clone + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `RateLimiter<axess::limit_key::ClientAddress>: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/limiter_attaches_where_its_key_is_read.rs:26:43
+   |
+26 |     let _: Router<Stacked<Sessionless>> = Router::new().layer(RateLimiter::by_client_address(cfg(&clock)));
+   |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `RateLimiter<axess::limit_key::ClientAddress>`
+   |
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+
+error[E0277]: `Sessionless` is not a level inside the session
+  --> tests/ui/limiter_attaches_where_its_key_is_read.rs:29:15
+   |
+29 |         .gate(RateLimiter::by_user(cfg(&clock)));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `InSession` is not implemented for `Sessionless`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: the session is read under the routes of `guarded(..)` or `session_without_csrf(..)`, and in the guarded assembly's slot; a sessionless router has none
+help: the following other types implement trait `InSession`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl InSession for BeforeCsrf {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BeforeCsrf`
+   | impl InSession for SessionOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SessionOnly`
+   | impl InSession for Guarded {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `Guarded`
+   = note: required for `RateLimiter<axess::limit_key::User>` to implement `IntoGate<Sessionless, Edge, ()>`
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+error[E0277]: `Sessionless` is not a level inside the session
+  --> tests/ui/limiter_attaches_where_its_key_is_read.rs:32:15
+   |
+32 |         .gate(RateLimiter::by_header(cfg(&clock), HeaderName::from_static("x-client")));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `InSession` is not implemented for `Sessionless`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: the session is read under the routes of `guarded(..)` or `session_without_csrf(..)`, and in the guarded assembly's slot; a sessionless router has none
+help: the following other types implement trait `InSession`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl InSession for BeforeCsrf {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BeforeCsrf`
+   | impl InSession for SessionOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SessionOnly`
+   | impl InSession for Guarded {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `Guarded`
+   = note: required for `RateLimiter<axess::limit_key::Header>` to implement `IntoGate<Sessionless, Edge, ()>`
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+error[E0277]: `UnixPeer` is not a peer with an IP address of its own
+  --> tests/ui/limiter_attaches_where_its_key_is_read.rs:35:15
+   |
+35 |         .gate(RateLimiter::by_peer(cfg(&clock)));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `IpPeer` is not implemented for `UnixPeer`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: a peer with no address (a Unix socket's) is served through `Edge::unix(..)`, which reads the client from the proxy's forwarded chain
+help: the trait `IpPeer` is implemented for `std::net::SocketAddr`
+  --> $WORKSPACE/axess-core/src/stack/edge.rs
+   |
+   | impl IpPeer for SocketAddr {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `RateLimiter<axess::limit_key::Peer>` to implement `IntoGate<Sessionless, Edge<UnixPeer>, ()>`
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+error[E0277]: `UnixPeer` is not a peer with an IP address of its own
+  --> tests/ui/limiter_attaches_where_its_key_is_read.rs:38:15
+   |
+38 |         .gate(AuthGate::authenticated().then(RateLimiter::by_peer(cfg(&clock))));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `IpPeer` is not implemented for `UnixPeer`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: a peer with no address (a Unix socket's) is served through `Edge::unix(..)`, which reads the client from the proxy's forwarded chain
+help: the trait `IpPeer` is implemented for `std::net::SocketAddr`
+  --> $WORKSPACE/axess-core/src/stack/edge.rs
+   |
+   | impl IpPeer for SocketAddr {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `Then<AuthGate, RateLimiter<axess::limit_key::Peer>>` to implement `IntoGate<Guarded, Edge<UnixPeer>, ()>`
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`

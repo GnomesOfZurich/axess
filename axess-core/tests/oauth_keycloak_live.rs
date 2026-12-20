@@ -20,6 +20,7 @@
 #![cfg(all(feature = "testing", feature = "oauth"))]
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::AuthnService;
 use axess_core::authn::service::OAuthCallbackRoute;
 use axess_core::testing::{
@@ -116,6 +117,7 @@ async fn register_client(http: &reqwest::Client, admin: &str, client_id: &str, j
 /// The browser leg: open the authorization URL, submit alice's credentials,
 /// and return the `code`, `state` and `iss` of the redirect to the callback.
 async fn browser_leg(auth_url: &url::Url) -> (String, String, Option<String>) {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let browser = reqwest::Client::builder()
         .cookie_store(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -185,6 +187,7 @@ async fn login_with(
     http: &reqwest::Client,
     signer: ClientAssertionSigner,
 ) -> Result<axess_factors::oauth::OAuthClaims, OAuthError> {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     clock.set(idp_now(http).await);
     let issuer = format!("{}/realms/fapi", base());
     let provider = OAuthProviderConfig::discover_screened_with_private_key_jwt(
@@ -206,7 +209,7 @@ async fn login_with(
     .with_clock(clock.clone())
     .with_oauth_provider(provider)
     .build()
-    .with_audit_context(AuditContext::default());
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let (auth_url, _) = authn
         .begin_oauth_login("keycloak", &OAuthLoginOptions::default(), &session)
@@ -230,6 +233,7 @@ async fn login_with(
 #[tokio::test]
 #[ignore = "requires a running Keycloak (KEYCLOAK_URL)"]
 async fn keycloak_authenticates_the_client_by_its_assertion() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let http = reqwest::Client::new();
     let admin = admin_token(&http).await;
     let clock = axess_clock::testing::MockClock::at(idp_now(&http).await);

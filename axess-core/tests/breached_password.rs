@@ -9,6 +9,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType, AuthFailureReason};
 use axess_core::authn::factor::{BreachCheckUnavailable, NewPasswordError, PasswordRules};
 use axess_core::authn::service::ChosenPasswordError;
@@ -60,7 +61,7 @@ fn identity(clock: &MockClock, rules: Option<PasswordRules>) -> MockIdentityStor
 fn request(
     svc: AuthnService<MockIdentityStore, MockFactorStore>,
 ) -> RequestAuthnService<MockIdentityStore, MockFactorStore> {
-    svc.with_audit_context(AuditContext::default())
+    svc.with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 async fn reset_token(svc: &RequestAuthnService<MockIdentityStore, MockFactorStore>) -> String {

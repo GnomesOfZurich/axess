@@ -1,0 +1,58 @@
+error[E0599]: no method named `clear` found for struct `ReadOnlySession` in the current scope
+  --> tests/ui/read_only_session_before_csrf.rs:21:13
+   |
+21 |     session.clear().await;
+   |             ^^^^^ method not found in `ReadOnlySession`
+
+error[E0308]: mismatched types
+  --> tests/ui/read_only_session_before_csrf.rs:25:23
+   |
+25 |     validator.enforce(&session).await
+   |               ------- ^^^^^^^^ expected `&AuthSession`, found `&ReadOnlySession`
+   |               |
+   |               arguments to this method are incorrect
+   |
+   = note: expected reference `&AuthSession`
+              found reference `&ReadOnlySession`
+note: method defined here
+  --> $WORKSPACE/axess-core/src/authn/service/session_validator.rs
+   |
+   |     pub async fn enforce(&self, session: &AuthSession) -> bool {
+   |                  ^^^^^^^
+
+error[E0277]: `GateFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {writes}, ()>` is not a gate of the level and edge it is attached at
+  --> tests/ui/read_only_session_before_csrf.rs:33:15
+   |
+33 |         .gate(gate_fn(writes));
+   |          ---- ^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = help: the trait `IntoGate<BeforeCsrf, Edge, _>` is not implemented for `GateFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {writes}, ()>`
+   = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
+   = help: `GateFn<F, T>` implements trait `IntoGate<L, E, M>`:
+             IntoGate<L, E, (T1, T2)>
+             IntoGate<L, E, (T1, T2, T3)>
+             IntoGate<L, E, (T1, T2, T3, T4)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15)>
+             IntoGate<L, E, (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16)>
+             IntoGate<L, E, (T1,)>
+note: required by a bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   | impl<A, E, K> GuardedAssembly<A, E, CsrfApplied, K>
+...
+   |     pub fn gate<G, M>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<BeforeCsrf, E, M> + RouterWide,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`

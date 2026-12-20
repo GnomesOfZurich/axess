@@ -1,0 +1,32 @@
+error[E0046]: not all trait items implemented, missing: `peer_ip`
+  --> tests/ui/unix_peer_is_no_ip_peer.rs:18:1
+   |
+18 | impl IpPeer for Listed {}
+   | ^^^^^^^^^^^^^^^^^^^^^^ missing `peer_ip` in implementation
+   |
+   = help: implement the missing item: `fn peer_ip(&self) -> IpAddr { todo!() }`
+
+error[E0277]: `UnixPeer` is not a peer with an IP address of its own
+  --> tests/ui/unix_peer_is_no_ip_peer.rs:21:31
+   |
+21 |     let _ = Edge::with_peer::<UnixPeer>(TrustedProxies::default());
+   |                               ^^^^^^^^ the trait `IpPeer` is not implemented for `UnixPeer`
+   |
+   = note: a peer with no address (a Unix socket's) is served through `Edge::unix(..)`, which reads the client from the proxy's forwarded chain
+help: the following other types implement trait `IpPeer`
+  --> tests/ui/unix_peer_is_no_ip_peer.rs:18:1
+   |
+18 | impl IpPeer for Listed {}
+   | ^^^^^^^^^^^^^^^^^^^^^^ `Listed`
+   |
+  ::: $WORKSPACE/axess-core/src/stack/edge.rs
+   |
+   | impl IpPeer for SocketAddr {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `std::net::SocketAddr`
+note: required by a bound in `Edge::with_peer`
+  --> $WORKSPACE/axess-core/src/stack/edge.rs
+   |
+   | impl Edge {
+...
+   |     pub fn with_peer<Q: IpPeer>(proxies: TrustedProxies) -> Edge<Q> {
+   |                         ^^^^^^ required by this bound in `Edge::with_peer`

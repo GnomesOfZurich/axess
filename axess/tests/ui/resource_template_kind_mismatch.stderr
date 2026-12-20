@@ -1,0 +1,74 @@
+error[E0080]: evaluation panicked: ResourceTemplate<false> takes a template whose id is a literal, `Type:literal`; this template's id is a path placeholder: write ResourceTemplate<true>, and attach its gate through route_gate!
+ --> tests/ui/resource_template_kind_mismatch.rs:8:36
+  |
+8 | const _: ResourceTemplate<false> = ResourceTemplate::checked("Doc:{id}");
+  |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+  |
+note: inside `ResourceTemplate::<false>::checked`
+ --> $RUST/core/src/panic.rs
+  |
+  |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+  |
+ ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
+  |
+  | /             panic!(
+  | |                 "ResourceTemplate<false> takes a template whose id is a literal, \
+  | |                  `Type:literal`; this template's id is a path placeholder: write \
+  | |                  ResourceTemplate<true>, and attach its gate through route_gate!"
+  | |             );
+  | |_____________- in this macro invocation
+
+error[E0080]: evaluation panicked: ResourceTemplate<true> takes a template whose id is a path placeholder, `Type:{name}`; this template's id is a literal: write ResourceTemplate<false>
+ --> tests/ui/resource_template_kind_mismatch.rs:9:35
+  |
+9 | const _: ResourceTemplate<true> = ResourceTemplate::checked("Doc:x");
+  |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+  |
+note: inside `ResourceTemplate::<true>::checked`
+ --> $RUST/core/src/panic.rs
+  |
+  |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+  |
+ ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
+  |
+  | /                 panic!(
+  | |                     "ResourceTemplate<true> takes a template whose id is a path placeholder, \
+  | |                      `Type:{{name}}`; this template's id is a literal: write ResourceTemplate<false>"
+  | |                 );
+  | |_________________- in this macro invocation
+
+error[E0080]: evaluation panicked: the resource template has a placeholder in its type: a resource is `Type:{name}`, whose id is that one path parameter's value taken whole, or `Type:literal`; to scope a resource by tenant, move the tenant into the entity and compare it in the policy
+  --> tests/ui/resource_template_kind_mismatch.rs:10:35
+   |
+10 | const _: ResourceTemplate<true> = ResourceTemplate::checked("{kind}:{id}");
+   |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `ResourceTemplate::<true>::checked`
+  --> $RUST/core/src/panic.rs
+   |
+   |         $crate::panicking::panic_display(&$arg);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+   |
+  ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
+   |
+   |             panic!("{}", fault);
+   |             ------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: the resource template has more than one placeholder in its id: a resource is `Type:{name}`, whose id is that one path parameter's value taken whole, or `Type:literal`; to scope a resource by tenant, move the tenant into the entity and compare it in the policy
+  --> tests/ui/resource_template_kind_mismatch.rs:11:35
+   |
+11 | const _: ResourceTemplate<true> = ResourceTemplate::checked("Doc:{a}/{b}");
+   |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `ResourceTemplate::<true>::checked`
+  --> $RUST/core/src/panic.rs
+   |
+   |         $crate::panicking::panic_display(&$arg);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+   |
+  ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
+   |
+   |             panic!("{}", fault);
+   |             ------------------- in this macro invocation

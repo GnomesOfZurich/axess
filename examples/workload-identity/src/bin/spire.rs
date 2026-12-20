@@ -26,23 +26,30 @@
 //! rotated x509_svid: spiffe://example.org/billing/acme until 2026-01-01T01:30:00+00:00
 //! ```
 //!
-//! With no agent on the socket the binary does not exit: it reports each
-//! failed attempt with the wait before the next, which is what a source
-//! does for a workload that starts before its agent.
+//! With no agent on the socket the binary waits at start for at most
+//! `START_WAIT` (30 seconds), reporting each failed attempt and the wait
+//! before the next, then exits with the source's error. The bound keeps a
+//! node whose agent never comes up from hanging without a word.
 //!
 //! ## What to copy
 //!
 //! The three steps of `main`: build one `SpireClient` for the process,
-//! start a source for each credential the workload uses, and read the
-//! source wherever the credential is needed. A source's read never waits
-//! for the agent and never returns an expired SVID, so it belongs on the
-//! request path; the listener is where the operator learns that a refresh
-//! is failing while there is still time to act.
+//! start a source for each credential the workload uses and wait for its
+//! first value with `ready_within`, and read the source wherever the
+//! credential is needed. A read never waits for the agent and never returns
+//! an expired SVID, so it belongs on the request path. The listener tells
+//! the operator that a refresh is failing while there is time to act.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axess::workload::spire::{Endpoint, SpireClient, WorkloadApiEvent, WorkloadApiListener};
 use axess_identity::TrustDomain;
+
+/// How long the start waits for the agent's first answer. The source goes
+/// on asking after it; the start does not, because a workload with no
+/// identity has nothing to serve.
+const START_WAIT: Duration = Duration::from_secs(30);
 
 /// Prints what the watchers report. A service would count these through
 /// `MetricSinks` and log them through `tracing` (the client does the second
@@ -120,7 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The X.509 SVID, with the bundles the workload verifies its peers with.
     let x509 = client.watch_x509()?;
-    x509.ready().await;
+    x509.ready_within(START_WAIT).await?;
     let context = x509.context()?;
     println!(
         "X.509 SVID {}, valid until {}",
@@ -139,7 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let jwt = match std::env::var("SPIFFE_JWT_AUDIENCE") {
         Ok(audience) => {
             let source = client.watch_jwt_svid([audience])?;
-            source.ready().await;
+            source.ready_within(START_WAIT).await?;
             let svid = source.svid()?;
             println!(
                 "JWT SVID for {:?}, valid until {}",

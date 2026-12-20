@@ -2,16 +2,17 @@
 //!
 //! Every refusal is one event on the `axess::service_secret` target with a
 //! `reason` field. Most are `debug`, because a wrong credential is routine;
-//! a replayed signature and a full replay cache are `warn`, because the
-//! first is evidence of a captured request and the second is the layer
-//! refusing good traffic. An event never carries the secret, the signature
-//! tag or the timestamp, only the reason, the caller's configured name
-//! where one was identified, and the peer address when one is known.
+//! a replayed signature, a full replay cache and a shared replay store that
+//! cannot answer are `warn`, because the first is evidence of a captured
+//! request and the others are the layer refusing good traffic. An event
+//! never carries the secret, the signature tag or the timestamp, only the
+//! reason, the caller's configured name where one was identified, and the
+//! client address the edge resolved.
 
-use super::ServiceCaller;
+use super::CallerName;
 use axum::http::StatusCode;
-use axum::{body::Body, extract::ConnectInfo, extract::Request};
-use std::net::{IpAddr, SocketAddr};
+use axum::{body::Body, extract::Request};
+use std::net::IpAddr;
 
 /// The tracing target of every event in this module.
 pub(super) const TARGET: &str = "axess::service_secret";
@@ -33,9 +34,12 @@ pub(super) enum Rejection {
     /// The signature matched no configured secret.
     BadSignature,
     /// The signature was valid and had been seen before.
-    Replay(ServiceCaller),
+    Replay(CallerName),
     /// The replay cache is full of live entries.
     CacheFull,
+    /// The replay store the replicas share could not answer.
+    #[cfg(feature = "jwt")]
+    StoreUnavailable,
 }
 
 impl Rejection {
@@ -44,13 +48,16 @@ impl Rejection {
         match self {
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::CacheFull => StatusCode::SERVICE_UNAVAILABLE,
+            #[cfg(feature = "jwt")]
+            Self::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::UNAUTHORIZED,
         }
     }
 
     /// Whether this refusal is logged at `warn` rather than `debug`.
     pub(super) fn warns(&self) -> bool {
-        matches!(self, Self::Replay(_) | Self::CacheFull)
+        // A replay, and every refusal of good traffic: the `503`s.
+        matches!(self, Self::Replay(_)) || self.status() == StatusCode::SERVICE_UNAVAILABLE
     }
 
     fn reason(&self) -> &'static str {
@@ -63,6 +70,8 @@ impl Rejection {
             Self::BadSignature => "bad_signature",
             Self::Replay(_) => "replay",
             Self::CacheFull => "cache_full",
+            #[cfg(feature = "jwt")]
+            Self::StoreUnavailable => "store_unavailable",
         }
     }
 
@@ -80,7 +89,7 @@ impl Rejection {
                 peer,
                 "service request refused",
             ),
-            Self::CacheFull if warn_due => tracing::warn!(
+            _ if warn_due && self.warns() => tracing::warn!(
                 target: TARGET,
                 reason,
                 peer,
@@ -96,15 +105,9 @@ impl Rejection {
     }
 }
 
-/// The address of the peer, from the resolved client address when the
-/// `client_ip` layer ran, else from the connection.
+/// The client address the edge resolved, which every request the stack
+/// serves carries; `None` only for one a layer rebuilt without its
+/// extensions.
 pub(super) fn peer_of(req: &Request<Body>) -> Option<IpAddr> {
-    req.extensions()
-        .get::<crate::client_ip::ClientIp>()
-        .and_then(|ip| ip.get())
-        .or_else(|| {
-            req.extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|info| info.0.ip())
-        })
+    crate::client_address::Resolved::of(req.extensions()).map(|address| address.ip)
 }

@@ -85,7 +85,7 @@ impl World {
             .await
             .unwrap();
         registry
-            .register(&user(), &SessionKey::of(&id))
+            .register(&user(), &SessionKey::of(&id), crate::Admission::immediate())
             .await
             .unwrap();
         if let AuthState::Authenticated {
@@ -94,7 +94,11 @@ impl World {
         } = &data.auth_state
         {
             registry
-                .register(&imp.admin, &imp.registry_anchor(&user()))
+                .register(
+                    &imp.admin,
+                    &imp.registry_anchor(&user()),
+                    crate::Admission::immediate(),
+                )
                 .await
                 .unwrap();
         }
@@ -111,6 +115,17 @@ impl World {
 
     /// One request carrying the session's cookie, judged by `registry`.
     async fn load(&self, registry: &dyn SessionRegistryHandle, unknown: UnknownLiveness) -> Seen {
+        let audit: Arc<dyn SessionEndAudit> = self.sink.clone();
+        self.load_telling(registry, unknown, &audit).await
+    }
+
+    /// [`load`](Self::load), telling `audit` of the session it ends.
+    async fn load_telling(
+        &self,
+        registry: &dyn SessionRegistryHandle,
+        unknown: UnknownLiveness,
+        audit: &Arc<dyn SessionEndAudit>,
+    ) -> Seen {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             axum::http::header::COOKIE,
@@ -121,7 +136,6 @@ impl World {
             ))
             .unwrap(),
         );
-        let audit: Arc<dyn SessionEndAudit> = self.sink.clone();
         let outcome = load_session(
             &self.store,
             &self.keys,
@@ -134,7 +148,7 @@ impl World {
                 unknown,
                 clock: &self.clock,
                 metrics: None,
-                audit: &audit,
+                audit,
             },
         )
         .await;
@@ -171,7 +185,8 @@ impl World {
         ended
     }
 
-    /// The record of this world's session ending for `reason`.
+    /// The record of this world's session ending for `reason`, claimed by
+    /// a request at the clock's instant.
     fn record(
         &self,
         reason: SessionEndReason,
@@ -180,9 +195,10 @@ impl World {
         LayerSessionEnded {
             user_id: user(),
             tenant_id: ids::tenant("t"),
-            session_id: SessionKey::of(&self.id),
+            session_key: SessionKey::of(&self.id),
             impersonator,
             reason,
+            claimed_at: Some(self.clock.now()),
         }
     }
 }
@@ -439,10 +455,7 @@ async fn a_dropped_request_loses_neither_the_row_nor_the_ending() {
 /// `reason`, as a request that began the ending and stopped leaves it.
 async fn claim_now(w: &World, reason: SessionEndReason) -> SessionData {
     let mut claimed = w.store.load(&SessionKey::of(&w.id)).await.unwrap().unwrap();
-    claimed.ending = Some(EndingClaim {
-        since: w.clock.now(),
-        reason,
-    });
+    claimed.ending = Some(EndingClaim::new(w.clock.now(), reason));
     w.store
         .save(&SessionKey::of(&w.id), &claimed, w.cfg.ttl)
         .await
@@ -459,6 +472,7 @@ async fn a_claim_holds_for_its_lease_and_is_then_taken_over() {
     let w = World::holding(&authenticated()).await;
     w.clock.advance_secs(3601);
     let claimed = claim_now(&w, SessionEndReason::AgeCap).await;
+    let first = claimed.ending.map(|claim| claim.since);
 
     w.clock.advance_secs(lease - 1);
     let held = w.request().await;
@@ -473,7 +487,14 @@ async fn a_claim_holds_for_its_lease_and_is_then_taken_over() {
     w.clock.advance_secs(1);
     let taken = w.request().await;
     assert!(!taken.kept && taken.ended && taken.row.is_none());
-    assert_eq!(w.the_call(), w.record(SessionEndReason::AgeCap, None));
+    assert_eq!(
+        w.the_call(),
+        LayerSessionEnded {
+            claimed_at: first,
+            ..w.record(SessionEndReason::AgeCap, None)
+        },
+        "stamped by the claim it took over"
+    );
 }
 
 /// A claim is the decision to end the session, and it outlives the request
@@ -488,7 +509,7 @@ async fn a_session_with_a_lapsed_claim_is_ended_for_the_claims_reason_not_kept()
     let lease = i64::try_from(ENDING_CLAIM_LEASE.as_secs()).unwrap();
     let w = World::holding(&authenticated()).await;
     assert!(w.request().await.kept, "the checks keep this session");
-    claim_now(&w, SessionEndReason::NotRegistered).await;
+    let claimed = claim_now(&w, SessionEndReason::NotRegistered).await;
 
     let held = w.request().await;
     assert!(!held.kept && !held.ended, "refused while the claim holds");
@@ -506,7 +527,10 @@ async fn a_session_with_a_lapsed_claim_is_ended_for_the_claims_reason_not_kept()
     assert!(!finished.kept && finished.ended && finished.row.is_none());
     assert_eq!(
         w.the_call(),
-        w.record(SessionEndReason::NotRegistered, None)
+        LayerSessionEnded {
+            claimed_at: claimed.ending.map(|claim| claim.since),
+            ..w.record(SessionEndReason::NotRegistered, None)
+        }
     );
 }
 
@@ -517,7 +541,11 @@ async fn a_session_with_a_lapsed_claim_is_ended_for_the_claims_reason_not_kept()
 async fn an_ending_finished_for_an_earlier_request_is_not_taken_back() {
     let lease = i64::try_from(ENDING_CLAIM_LEASE.as_secs()).unwrap();
     let w = World::holding_with(&authenticated(), |store| Sink::on(store).failing()).await;
-    claim_now(&w, SessionEndReason::NotRegistered).await;
+    let first = claim_now(&w, SessionEndReason::NotRegistered)
+        .await
+        .ending
+        .expect("claimed")
+        .since;
     w.clock.advance_secs(lease);
 
     let refused = w.request().await;
@@ -527,10 +555,10 @@ async fn an_ending_finished_for_an_earlier_request_is_not_taken_back() {
     assert_eq!(
         claim,
         Some(EndingClaim {
-            since: w.clock.now(),
-            reason: SessionEndReason::NotRegistered,
+            first_claimed: Some(first),
+            ..EndingClaim::new(w.clock.now(), SessionEndReason::NotRegistered)
         }),
-        "the claim stands, stamped by the request that tried"
+        "the claim stands, stamped by the request that tried, and keeps the first stamp"
     );
 
     w.sink.failing.store(false, Ordering::SeqCst);
@@ -547,7 +575,11 @@ async fn an_ending_finished_for_an_earlier_request_is_not_taken_back() {
     assert_eq!(told[0].ended, told[1].ended, "the same ending both times");
     assert_eq!(
         told[1].ended,
-        w.record(SessionEndReason::NotRegistered, None)
+        LayerSessionEnded {
+            claimed_at: Some(first),
+            ..w.record(SessionEndReason::NotRegistered, None)
+        },
+        "both calls carry the stamp of the first claim"
     );
 }
 
@@ -556,7 +588,7 @@ async fn an_ending_finished_for_an_earlier_request_is_not_taken_back() {
 async fn the_sink_that_records_nothing_lets_the_ending_go_ahead() {
     let w = World::holding(&authenticated()).await;
     w.clock.advance_secs(3601);
-    let audit: Arc<dyn SessionEndAudit> = Arc::new(UnrecordedSessionEnds);
+    let audit: Arc<dyn SessionEndAudit> = std::sync::Arc::new(UnrecordedSessionEnds::quiet());
     let registry = SessionRegistryAdapter(w.registry.clone());
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
@@ -669,4 +701,41 @@ fn every_reason_has_its_own_tag() {
         assert_eq!(reason.as_str(), tag);
         assert_eq!(reason.is_expiry(), expiry, "{tag}");
     }
+}
+
+/// A sink that panics inside every call.
+struct PanickingSink;
+
+impl SessionEndAudit for PanickingSink {
+    fn session_ended<'a>(
+        &'a self,
+        _: &'a LayerSessionEnded,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { panic!("the audit sink panicked at the load") })
+    }
+}
+
+/// A sink that panics while the load ends a session past its age cap does
+/// not take the request down: the request runs as a guest, the panic is
+/// logged at error, and the session is not served.
+#[tokio::test]
+async fn a_panic_in_the_sink_at_the_load_runs_the_request_as_a_guest() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let w = World::holding(&authenticated()).await;
+    w.clock.advance_secs(3601);
+    let registry = SessionRegistryAdapter(w.registry.clone());
+    let panicking: Arc<dyn SessionEndAudit> = Arc::new(PanickingSink);
+
+    let seen = w
+        .load_telling(&registry, UnknownLiveness::Reject, &panicking)
+        .await;
+
+    assert!(!seen.kept && !seen.ended, "a guest, and no cookie replaced");
+    assert!(
+        capture.contains_at_level(tracing::Level::ERROR, "the audit sink panicked at the load"),
+        "the panic is logged at error with its text: {:?}",
+        capture.events()
+    );
+    let row = seen.row.expect("the row is not removed");
+    assert!(row.ending.is_some(), "the claim stays until it lapses");
 }

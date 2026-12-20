@@ -88,7 +88,10 @@ fn watch(registry: &ValkeySessionRegistry, user: UserId, session: SessionKey) ->
 
 async fn registered(registry: &ValkeySessionRegistry, user: &UserId) -> SessionKey {
     let session = SessionKey::of(&SessionId::new(&SystemRng));
-    registry.register(user, &session).await.unwrap();
+    registry
+        .register(user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     session
 }
 

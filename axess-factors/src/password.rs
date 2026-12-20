@@ -18,8 +18,15 @@
 //!
 //! A password a person has just chosen goes through [`hash_new_password`]
 //! (the rules) or [`hash_new_password_checked`] (the rules and a
-//! [`breached::BreachedPasswordCheck`]); see [`breached`] for the check and
-//! the range-protocol helpers.
+//! [`breached::BreachedPasswordCheck`]), each at the [`Argon2Cost`] the
+//! caller names; see [`breached`] for the check and the range-protocol
+//! helpers. Inside an authentication service, `AuthnService::hash_chosen_password`
+//! in `axess-core` is the form to use: it hashes at the service's cost with
+//! the service's check.
+//!
+//! Recovery codes are hashed at the pinned cost whatever a deployment names:
+//! each is a high-entropy random value, so the cost of its hash is not what
+//! stands between an attacker and the code.
 //!
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -233,6 +240,60 @@ pub fn password_needs_rehash_for(hash: &str, cost: Argon2Cost) -> bool {
         || params.p_cost() != cost.p_cost
 }
 
+/// Where a stored password hash stands against the costs a deployment
+/// verifies under; see [`classify_password_hash`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredHashCost {
+    /// An Argon2id hash, version 19, made under the current cost.
+    Current,
+    /// An Argon2id hash, version 19, made under this earlier cost the
+    /// deployment names.
+    Earlier(Argon2Cost),
+    /// Anything else: an Argon2id hash under parameters the deployment does
+    /// not name, another algorithm or version, or a value that does not
+    /// parse. Such a hash is not to be verified: checking a password against
+    /// it would spend work no other answer spends.
+    Unusable,
+}
+
+/// Classify a stored hash before any password is checked against it:
+/// [`Current`](StoredHashCost::Current) when it was made under `current`,
+/// [`Earlier`](StoredHashCost::Earlier) under the first of `earlier` it
+/// matches, [`Unusable`](StoredHashCost::Unusable) otherwise. A match is the
+/// algorithm (Argon2id), the version (19) and every cost parameter; the salt
+/// and the output are not read.
+pub fn classify_password_hash(
+    hash: &str,
+    current: Argon2Cost,
+    earlier: &[Argon2Cost],
+) -> StoredHashCost {
+    let Some(made_under) = argon2id_cost_of(hash) else {
+        return StoredHashCost::Unusable;
+    };
+    if made_under == (current.m_cost_kib, current.t_cost, current.p_cost) {
+        return StoredHashCost::Current;
+    }
+    earlier
+        .iter()
+        .find(|cost| made_under == (cost.m_cost_kib, cost.t_cost, cost.p_cost))
+        .map_or(StoredHashCost::Unusable, |cost| {
+            StoredHashCost::Earlier(*cost)
+        })
+}
+
+/// The memory, passes and lanes of an Argon2id version 19 PHC string, or
+/// `None` for any other value.
+fn argon2id_cost_of(hash: &str) -> Option<(u32, u32, u32)> {
+    let parsed = argon2::PasswordHash::new(hash).ok()?;
+    if parsed.algorithm != argon2::ARGON2ID_IDENT
+        || parsed.version != Some(u32::from(Version::V0x13))
+    {
+        return None;
+    }
+    let params = Params::try_from(&parsed).ok()?;
+    Some((params.m_cost(), params.t_cost(), params.p_cost()))
+}
+
 /// Draw a fresh salt from `rng`.
 pub fn generate_password_salt(rng: &(impl SecureRng + ?Sized)) -> [u8; PASSWORD_SALT_LEN] {
     let mut salt = [0u8; PASSWORD_SALT_LEN];
@@ -267,30 +328,84 @@ pub fn hash_password_with_salt_and_cost(
         .to_string()
 }
 
-/// A record of the Argon2 parameters every password operation on the
-/// current thread ran under, for tests that compare what two paths spend
-/// (`testing` feature). A hash or a verification notes `(m_cost_kib,
+/// A record of the Argon2 parameters password operations on the current
+/// thread ran under, for tests that compare what two paths spend (`testing`
+/// feature). Nothing is recorded until [`start`](recording::start) arms the
+/// record, and the record is cleared and disarmed when the guard it returns
+/// is dropped, so a build with the feature on that never starts a recording
+/// keeps nothing. While armed, a hash or a verification notes `(m_cost_kib,
 /// t_cost, p_cost)`; a verification reads them from the stored hash, so a
 /// hash made under old parameters is recorded under those. The record is
 /// per thread: run the paths under test on an inline executor.
 #[cfg(any(test, feature = "testing"))]
 pub mod recording {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::marker::PhantomData;
+    use std::rc::Rc;
 
     /// The parameters one operation ran under: `(m_cost_kib, t_cost, p_cost)`.
     pub type Parameters = (u32, u32, u32);
 
     thread_local! {
         static RUNS: RefCell<Vec<Parameters>> = const { RefCell::new(Vec::new()) };
+        static ARMED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// An armed record on the current thread, from [`start`] until it is
+    /// dropped. It cannot leave the thread whose operations it records.
+    #[must_use = "the record is armed only while the guard lives"]
+    pub struct Recording {
+        this_thread: PhantomData<Rc<()>>,
+    }
+
+    /// Arm the record on this thread and return its guard. The record is
+    /// empty when no other recording is live, since nothing is noted while
+    /// none is; a recording started while another is live on the thread
+    /// shares its record, which is cleared when the last guard is dropped.
+    pub fn start() -> Recording {
+        ARMED.with(|armed| armed.set(armed.get() + 1));
+        Recording {
+            this_thread: PhantomData,
+        }
+    }
+
+    impl Recording {
+        /// Take the operations recorded on this thread so far, oldest
+        /// first, leaving the record empty and still armed.
+        pub fn take(&self) -> Vec<Parameters> {
+            RUNS.with(|runs| std::mem::take(&mut *runs.borrow_mut()))
+        }
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let left = ARMED.with(|armed| {
+                let left = armed.get().saturating_sub(1);
+                armed.set(left);
+                left
+            });
+            if left == 0 {
+                RUNS.with(|runs| runs.borrow_mut().clear());
+            }
+        }
+    }
+
+    fn armed() -> bool {
+        ARMED.with(Cell::get) > 0
     }
 
     pub(super) fn note(m_cost_kib: u32, t_cost: u32, p_cost: u32) {
-        RUNS.with(|runs| runs.borrow_mut().push((m_cost_kib, t_cost, p_cost)));
+        if armed() {
+            RUNS.with(|runs| runs.borrow_mut().push((m_cost_kib, t_cost, p_cost)));
+        }
     }
 
     /// Note a verification against `hash` under the parameters it carries;
     /// a hash that does not parse is noted as `(0, 0, 0)`.
     pub(super) fn note_hash(hash: &str) {
+        if !armed() {
+            return;
+        }
         let parsed = argon2::PasswordHash::new(hash)
             .ok()
             .and_then(|parsed| argon2::Params::try_from(&parsed).ok());
@@ -298,12 +413,6 @@ pub mod recording {
             Some(params) => note(params.m_cost(), params.t_cost(), params.p_cost()),
             None => note(0, 0, 0),
         }
-    }
-
-    /// Take the operations recorded on this thread so far, oldest first,
-    /// leaving the record empty.
-    pub fn take_runs() -> Vec<Parameters> {
-        RUNS.with(|runs| std::mem::take(&mut *runs.borrow_mut()))
     }
 }
 
@@ -319,8 +428,9 @@ pub fn generate_password_hash_with_rng(
 ///
 /// This checks nothing: not the length, not any [`PasswordRules`]. It is for
 /// hashing a value that is already accepted (a stored password being hashed
-/// again, a generated code, a test fixture). To hash a password a person has
-/// just chosen, at signup or enrolment, use [`hash_new_password`].
+/// again, a generated code, a test fixture), at the pinned cost. To hash a
+/// password a person has just chosen, at signup or enrolment, use
+/// [`hash_new_password`] with the deployment's cost.
 ///
 /// Prefer [`generate_password_hash_with_rng`] where the caller holds an
 /// injected RNG.
@@ -383,24 +493,31 @@ fn admit_by_rules<'p>(
 }
 
 /// Hash a password a person has just chosen, at signup or enrolment,
-/// checking the rules only.
+/// checking the rules only, at `cost`.
 ///
 /// Refuses a password over [`MAX_PASSWORD_BYTES`] and one that fails
 /// [`PasswordRules::accepts`] (length in characters and each complexity
-/// requirement the rules switch on), then hashes with a salt from the
-/// operating system's RNG. History reuse (`history_count`) needs the stored
-/// hashes and is not checked here. It does not consult a breach list: a
-/// password from a public breach corpus passes when it meets the rules. Where
-/// one is configured, use [`hash_new_password_checked`], which is the same
-/// admission with the check in front of the hash. Slow by design: call from
-/// blocking context.
+/// requirement the rules switch on), then hashes at `cost` with a salt from
+/// the operating system's RNG. Pass the cost the deployment verifies under,
+/// the one its service was built with; inside a service,
+/// `AuthnService::hash_chosen_password` does this with the service's own
+/// cost. History reuse (`history_count`) needs the stored hashes and is not
+/// checked here. It does not consult a breach list: a password from a public
+/// breach corpus passes when it meets the rules. Where one is configured,
+/// use [`hash_new_password_checked`], which is the same admission with the
+/// check in front of the hash. Slow by design: call from blocking context.
 pub fn hash_new_password(
     password: impl AsRef<[u8]>,
     rules: &PasswordRules,
+    cost: Argon2Cost,
 ) -> Result<String, NewPasswordError> {
     let password = password.as_ref();
     admit_by_rules(password, rules)?;
-    Ok(generate_password_hash(password))
+    Ok(hash_password_with_salt_and_cost(
+        password,
+        &generate_password_salt(&axess_rng::SystemRng),
+        cost,
+    ))
 }
 
 /// Hash a password a person has just chosen, after the rules and the
@@ -409,8 +526,8 @@ pub fn hash_new_password(
 /// The admission of [`hash_new_password`] first (cheap and local, so a
 /// password that fails the rules is never sent to a check), then
 /// [`check_password_breached`](breached::check_password_breached) with
-/// `check` and `policy` under the tenant's `rules`, then the hash with a
-/// salt from the operating system's RNG. Refuses with
+/// `check` and `policy` under the tenant's `rules`, then the hash at `cost`
+/// with a salt from the operating system's RNG. Refuses with
 /// [`NewPasswordError::Breached`] for a password the check knows, and with
 /// [`NewPasswordError::BreachCheckUnavailable`] when the check errs and
 /// `policy` is [`Refuse`](breached::BreachCheckUnavailable::Refuse). With
@@ -420,12 +537,17 @@ pub fn hash_new_password(
 pub async fn hash_new_password_checked(
     password: &str,
     rules: &PasswordRules,
+    cost: Argon2Cost,
     check: Option<&dyn breached::BreachedPasswordCheck>,
     policy: breached::BreachCheckUnavailable,
 ) -> Result<String, NewPasswordError> {
     admit_by_rules(password.as_bytes(), rules)?;
     breached::check_password_breached(password, rules, check, policy).await?;
-    Ok(generate_password_hash(password))
+    Ok(hash_password_with_salt_and_cost(
+        password,
+        &generate_password_salt(&axess_rng::SystemRng),
+        cost,
+    ))
 }
 
 use crate::secret::ZeroizedString;
@@ -452,7 +574,7 @@ pub struct PasswordConfig {
 }
 
 /// Complexity requirements for passwords.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordRules {
     /// Minimum password length in Unicode scalar values.
     pub min_length: usize,
@@ -618,11 +740,13 @@ mod tests {
         let long = format!("Aa1{}", "x".repeat(MAX_PASSWORD_BYTES - 2));
         assert_eq!(long.len(), MAX_PASSWORD_BYTES + 1);
         assert_eq!(
-            hash_new_password(&long, &PasswordRules::default()),
+            hash_new_password(&long, &PasswordRules::default(), Argon2Cost::default()),
             Err(NewPasswordError::TooLong)
         );
         let at_limit = format!("Aa1{}", "x".repeat(MAX_PASSWORD_BYTES - 3));
-        assert!(hash_new_password(&at_limit, &PasswordRules::default()).is_ok());
+        assert!(
+            hash_new_password(&at_limit, &PasswordRules::default(), Argon2Cost::default()).is_ok()
+        );
     }
 
     #[test]
@@ -635,7 +759,7 @@ mod tests {
             "NoDigitsHereAtAll",
         ] {
             assert_eq!(
-                hash_new_password(weak, &rules),
+                hash_new_password(weak, &rules, Argon2Cost::default()),
                 Err(NewPasswordError::RulesNotMet),
                 "{weak}"
             );
@@ -644,7 +768,12 @@ mod tests {
 
     #[test]
     fn a_good_new_password_hashes_and_verifies() {
-        let hash = hash_new_password("Sample2+andmore", &PasswordRules::default()).unwrap();
+        let hash = hash_new_password(
+            "Sample2+andmore",
+            &PasswordRules::default(),
+            Argon2Cost::default(),
+        )
+        .unwrap();
         assert!(verify_password("Sample2+andmore", &hash).is_ok());
         assert!(!password_needs_rehash(&hash));
     }
@@ -692,5 +821,8 @@ mod legacy_hashes;
 
 #[cfg(test)]
 mod recording_tests;
+
+#[cfg(test)]
+mod classify_tests;
 
 pub mod breached;

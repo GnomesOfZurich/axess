@@ -11,8 +11,15 @@
 #
 # So the lock file is committed and held to the workspace's: this fails when
 # a package that both lock files name is held by the fuzz lock at a version
-# the workspace's lock does not hold. A package only the fuzz crate depends
-# on (`libfuzzer-sys`, `arbitrary`) is the fuzz lock's own business.
+# the workspace's lock does not hold. So every package the two share is
+# checked for advisories and licences where the workspace's lock is, by
+# cargo audit and cargo deny. A package only the fuzz crate depends on
+# (`libfuzzer-sys`, `arbitrary`) is not in the workspace's lock: cargo audit
+# reads fuzz/Cargo.lock for its advisories (scripts/supply-chain.sh and the
+# CI and release audit jobs), and nothing checks its licence, as cargo deny
+# reads only the workspace. libfuzzer-sys is "(MIT OR Apache-2.0) AND
+# NCSA", and NCSA is not on deny.toml's list; the fuzz crate publishes
+# nothing and ships in no build of axess.
 #
 # And the lock file is current: it is what cargo itself writes for the fuzz
 # manifest. `cargo metadata --locked` (the Lockfile Drift job runs it) only
@@ -30,7 +37,7 @@
 # on a lock it could not read again.
 #
 # To bring it back in step after the workspace's lock changes, with the
-# cargo rust-toolchain.toml pins:
+# cargo of the channel rust-toolchain.toml names:
 #
 #   cp Cargo.lock fuzz/Cargo.lock
 #   (cd fuzz && cargo metadata --format-version 1 > /dev/null)
@@ -55,7 +62,7 @@
 set -euo pipefail
 
 AXESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RECIPE='Bring it back in step, with the cargo rust-toolchain.toml pins:
+RECIPE='Bring it back in step, with the cargo of the channel rust-toolchain.toml names:
   cp Cargo.lock fuzz/Cargo.lock
   (cd fuzz && cargo metadata --format-version 1 > /dev/null)
   (cd fuzz && cargo update --workspace --offline)

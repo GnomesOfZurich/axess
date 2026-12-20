@@ -131,13 +131,13 @@ fn the_rate_limit_builder_carries_the_budget() {
         .values()
         .auth_rate_limit_builder()
         .build();
-    assert_eq!(config.max_requests, 15);
-    assert_eq!(config.window, Duration::from_secs(MINUTE));
+    assert_eq!(config.max_requests(), 15);
+    assert_eq!(config.window(), Duration::from_secs(MINUTE));
     let config = SecurityProfile::Standard
         .values()
         .auth_rate_limit_builder()
         .build();
-    assert_eq!(config.max_requests, 100);
+    assert_eq!(config.max_requests(), 100);
 }
 
 #[test]
@@ -163,6 +163,25 @@ fn strict_csrf_refuses_an_entry_that_is_not_an_origin() {
         err,
         Some(ProfileError::CsrfOriginInvalid("app.example".to_owned()))
     );
+}
+
+/// The profile refuses what `CsrfConfig::require_origin` would drop: an
+/// entry whose scheme is not `http` or `https`.
+#[test]
+fn strict_csrf_refuses_an_origin_whose_scheme_is_not_http_or_https() {
+    let p = SecurityProfile::Strict.values();
+    for entry in [
+        "wss://app.example",
+        "ftp://app.example",
+        "blob:https://app.example/7f3c",
+    ] {
+        assert_eq!(
+            p.csrf_config(CsrfConfig::new([7; 32]), &["https://app.example", entry])
+                .err(),
+            Some(ProfileError::CsrfOriginInvalid(entry.to_owned())),
+            "{entry}"
+        );
+    }
 }
 
 #[test]
@@ -395,6 +414,7 @@ fn the_strict_argon2_cost_is_not_the_default() {
 mod service {
     use super::*;
     use axess_core::authn::AuditContext;
+    use axess_core::authn::RequestAudit;
     use axess_core::authn::error::AuthnError;
     use axess_core::authn::service::AuthnService;
     use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
@@ -415,7 +435,7 @@ mod service {
                 AuthnService::builder(identity, MockFactorStore::new()).with_clock(clock.clone()),
             )
             .build()
-            .with_audit_context(AuditContext::default())
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
     }
 
     #[tokio::test]
@@ -455,6 +475,7 @@ mod service {
 mod held_at_build {
     use super::*;
     use axess_core::authn::AuditContext;
+    use axess_core::authn::RequestAudit;
     use axess_core::authn::service::{AuthnBuildError, AuthnService, AuthnServiceBuilder};
     use axess_core::profile::ProfileSetting;
     use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
@@ -476,11 +497,13 @@ mod held_at_build {
             .authn_service_builder(plain(clock))
     }
 
-    /// The settings the service holds in this build: the passkey recency
-    /// only where passkeys are compiled.
+    /// The settings the service holds when it is built, in this build: the
+    /// passkey recency only where passkeys are compiled. The lockout
+    /// settings are held at run time, and `profile_floors` tests them.
     fn held_settings() -> Vec<ProfileSetting> {
         ProfileSetting::ALL
             .into_iter()
+            .filter(|s| !s.held_at_run_time())
             .filter(|s| cfg!(feature = "fido2") || *s != ProfileSetting::Fido2MaxAuthnAge)
             .collect()
     }
@@ -501,6 +524,11 @@ mod held_at_build {
                 builder.with_impersonation_max_authn_age(Duration::from_secs(HOUR))
             }
             ProfileSetting::Fido2MaxAuthnAge => without_passkey_recency(builder),
+            // Held on each tenant's policy at run time, which no setter on
+            // the builder writes.
+            ProfileSetting::LockoutMaxAttempts
+            | ProfileSetting::LockoutThrottleFirstDelay
+            | ProfileSetting::LockoutThrottleMaxDelay => builder,
         }
     }
 
@@ -727,7 +755,7 @@ mod held_at_build {
 
         let service = builder.try_build().expect("a consistent pair");
         let issued = service
-            .with_audit_context(AuditContext::default())
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
             .begin_password_reset_with_default_ttl("alice", "default")
             .await
             .expect("the default lifetime is within the cap");
@@ -808,6 +836,7 @@ fn a_profile_never_turns_the_csrf_origin_check_off() {
 #[cfg(all(feature = "oauth", feature = "memory", feature = "testing"))]
 #[tokio::test]
 async fn a_profile_never_turns_the_logout_typ_requirement_off() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     use axess_factors::egress::EgressPolicy;
     use axess_factors::oauth::OAuthProviderConfig;
     use axess_testing::oauth_wiremock::{oauth_generate_rsa_keypair, oauth_mount_oidc_endpoints};

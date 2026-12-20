@@ -256,7 +256,7 @@ where
         credentials: &[crate::authn::factor::Fido2Credential],
         session: &AuthSession,
     ) -> Result<FactorOutcome, AuthnError<I::Error>> {
-        let fido2 = self.inner.fido2.load_full();
+        let fido2 = self.fido2_provider("finish a passkey login");
         let webauthn = match &fido2 {
             Some(w) => w,
             None => return Err(AuthnError::NoFlow),
@@ -353,7 +353,7 @@ where
             return Err(self.discoverable_failure(user, session).await);
         }
 
-        self.continue_after_passkey(user, &auth_result, session)
+        self.continue_after_passkey(user, webauthn, &auth_result, session)
             .await
     }
 
@@ -401,19 +401,17 @@ where
         Ok(keys)
     }
 
-    /// The passkey verified and its use is recorded: let the user's own
-    /// method decide what it is worth, begin that method and complete its
-    /// first step.
+    /// The passkey verified with `webauthn` and its use is recorded: let
+    /// the user's own method decide what it is worth, begin that method and
+    /// complete its first step. The login finishes on the provider that
+    /// verified the assertion, read once by the caller.
     async fn continue_after_passkey(
         &self,
         user: &crate::authn::types::User,
+        webauthn: &std::sync::Arc<dyn axess_factors::fido2::Fido2Provider>,
         auth_result: &webauthn_rs::prelude::AuthenticationResult,
         session: &AuthSession,
     ) -> Result<FactorOutcome, AuthnError<I::Error>> {
-        let fido2 = self.inner.fido2.load_full();
-        let Some(webauthn) = &fido2 else {
-            return Err(AuthnError::NoFlow);
-        };
         // The user's own method decides what the passkey is worth.
         let methods = self
             .inner

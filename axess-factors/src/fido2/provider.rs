@@ -7,7 +7,7 @@
 use super::SecurityKeyVerification;
 use super::{Fido2Authentication, Fido2Ceremony, Fido2Key, Fido2Registration};
 use axess_identity::DeviceId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use webauthn_rs::prelude::*;
 
 /// Abstraction over WebAuthn ceremony operations.
@@ -102,7 +102,9 @@ pub trait Fido2Provider: Send + Sync + 'static {
     /// The trust anchor `key`'s attestation verifies against now, by name:
     /// for an attested passkey, its registration's trust anchor when the
     /// provider still holds one of that name and the credential's
-    /// attestation still verifies against it; `None` otherwise.
+    /// attestation still verifies against it, as at registration (its
+    /// chain, and the device model the matched root vouches for); `None`
+    /// otherwise.
     ///
     /// The orchestrator records the answer as what an attested-passkey
     /// login proved. The default answers `None`, so a provider that does not
@@ -215,12 +217,18 @@ impl DefaultFido2Provider {
     /// instance built with `webauthn-rs`'s
     /// `danger_set_user_presence_only_security_keys(true)` (its
     /// `danger-user-presence-only-security-keys` feature, which the adopter
-    /// enables in their own build) for the same relying party.
+    /// enables in their own build) for the same relying party and the same
+    /// origins.
+    ///
+    /// Build it with the same subdomain and port settings
+    /// (`allow_subdomains`, `allow_any_port`) as the main instance too:
+    /// `webauthn-rs` does not let them be read, so they are not compared.
     ///
     /// # Errors
     ///
     /// [`WebauthnError::Configuration`] when the instance does not
-    /// discourage user verification, or names another relying party.
+    /// discourage user verification, names another relying party, or
+    /// allows another set of origins than the main instance.
     pub fn with_presence_only_security_keys(
         mut self,
         webauthn: Webauthn,
@@ -246,6 +254,17 @@ impl DefaultFido2Provider {
                 discourages,
                 "presence-only security-key instance refused: it must discourage user \
                  verification and serve the provider's relying party"
+            );
+            return Err(WebauthnError::Configuration);
+        }
+        let main = allowed_origins(&self.inner);
+        let presence_only = allowed_origins(&webauthn);
+        if main != presence_only {
+            tracing::error!(
+                main = ?main,
+                presence_only = ?presence_only,
+                "presence-only security-key instance refused: it must allow the origins \
+                 the main instance allows"
             );
             return Err(WebauthnError::Configuration);
         }
@@ -287,6 +306,15 @@ fn offered<T>(keys: Vec<T>) -> WebauthnResult<Vec<T>> {
         return Err(WebauthnError::CredentialNotFound);
     }
     Ok(keys)
+}
+
+/// The origins a `Webauthn` instance accepts a ceremony from, as a set.
+fn allowed_origins(webauthn: &Webauthn) -> BTreeSet<&str> {
+    webauthn
+        .get_allowed_origins()
+        .iter()
+        .map(Url::as_str)
+        .collect()
 }
 
 /// The relying-party id a `Webauthn` instance's ceremonies name.
@@ -374,9 +402,17 @@ impl Fido2Provider for DefaultFido2Provider {
             } => self
                 .security_key_instance(*verification)?
                 .finish_securitykey_authentication(assertion, state),
-            Fido2Authentication::AttestedPasskey { state, .. } => self
-                .inner
-                .finish_attested_passkey_authentication(assertion, state),
+            // The trust anchor first: a reload since the start may have
+            // dropped it, and a ceremony is finished only against the
+            // anchors the provider holds now.
+            Fido2Authentication::AttestedPasskey {
+                state,
+                trust_anchor,
+            } => {
+                self.trust_anchor(trust_anchor)?;
+                self.inner
+                    .finish_attested_passkey_authentication(assertion, state)
+            }
         }
     }
 
@@ -455,16 +491,30 @@ impl Fido2Provider for DefaultFido2Provider {
                 .security_key_instance(*verification)?
                 .finish_securitykey_registration(response, state)
                 .map(Fido2Key::SecurityKey),
+            // The state carries the anchor's list as it was at the start;
+            // the new key must also verify against the list the provider
+            // holds now, which a reload may have dropped or narrowed: its
+            // chain, and the device model the matched root vouches for.
             Fido2Registration::AttestedPasskey {
                 state,
                 trust_anchor,
-            } => self
-                .inner
-                .finish_attested_passkey_registration(response, state)
-                .map(|key| Fido2Key::AttestedPasskey {
+            } => {
+                let list = self.trust_anchor(trust_anchor)?;
+                let key = self
+                    .inner
+                    .finish_attested_passkey_registration(response, state)?;
+                verify_attested(&key, list).inspect_err(|e| {
+                    tracing::warn!(
+                        trust_anchor = trust_anchor.as_str(),
+                        "attested passkey refused: its attestation does not verify against \
+                         the trust anchor held now: {e:?}"
+                    );
+                })?;
+                Ok(Fido2Key::AttestedPasskey {
                     key,
                     trust_anchor: trust_anchor.clone(),
-                }),
+                })
+            }
         }
     }
 
@@ -502,8 +552,8 @@ impl Fido2Provider for DefaultFido2Provider {
             return None;
         };
         let list = self.trust_anchors.get(trust_anchor)?;
-        match key.verify_attestation(list) {
-            Ok(_) => Some(trust_anchor.clone()),
+        match verify_attested(key, list) {
+            Ok(()) => Some(trust_anchor.clone()),
             Err(e) => {
                 tracing::warn!(
                     trust_anchor = trust_anchor.as_str(),
@@ -512,5 +562,29 @@ impl Fido2Provider for DefaultFido2Provider {
                 None
             }
         }
+    }
+}
+
+/// Verify `key`'s attestation against `list` as a registration does.
+///
+/// Its certificate chain must end at a root the list holds, and a root that
+/// vouches for named device models only must name the key's model, its
+/// AAGUID. The re-verification `webauthn-rs` offers on a stored key checks
+/// the chain alone; the model check is the one it applies inside a
+/// registration.
+fn verify_attested(key: &AttestedPasskey, list: &AttestationCaList) -> WebauthnResult<()> {
+    let root = key.verify_attestation(list)?;
+    if root.blanket_allow() {
+        return Ok(());
+    }
+    match &key.attestation().metadata {
+        AttestationMetadata::Packed { aaguid } | AttestationMetadata::Tpm { aaguid, .. } => {
+            if root.aaguids().contains_key(aaguid) {
+                Ok(())
+            } else {
+                Err(WebauthnError::AttestationUntrustedAaguid)
+            }
+        }
+        _ => Err(WebauthnError::AttestationFormatMissingAaguid),
     }
 }

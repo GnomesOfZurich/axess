@@ -17,7 +17,7 @@ use super::generation::Generations;
 use crate::authz::error::AuthzError;
 use crate::authz::provider::RequestEntityProvider;
 use crate::health::{HealthCheck, HealthStatus};
-use crate::session::AuthSession;
+use crate::session::ReadOnlySession;
 
 pub(crate) mod index_ops;
 
@@ -68,13 +68,15 @@ const DEFAULT_TTL_SECS: u64 = 60;
 ///
 /// # Cache key
 ///
-/// `{prefix}:authz-entities:{principal}|{tenant}|{resource}|{action}|{discriminator}`:
-/// the three `EntityUid` `Display` representations and the tenant joined
+/// `{<prefix>}:authz-entities:<principal>|<tenant>|<resource>|<action>|<discriminator>`:
+/// the prefix in braces, which makes it the hash tag of the key (see *On
+/// a Valkey cluster*), then the three `EntityUid` `Display`
+/// representations and the tenant joined
 /// with `|`, then the SHA-256 (hex) of the inner provider's
 /// [`cache_discriminator`](RequestEntityProvider::cache_discriminator), or
 /// nothing when it has none. Each part has its `%` and `|` percent-escaped
 /// (`%25`, `%7C`), so a part cannot produce the separator and two different
-/// inputs cannot produce one key; the tenant segment is `t:{tenant}` for a
+/// inputs cannot produce one key; the tenant segment is `t:<tenant>` for a
 /// session with a tenant and empty for one without, so no tenant and an
 /// empty tenant are different keys. The tenant has its `:` escaped as well
 /// (`%3A`), so its segment holds one `:`, after the `t`, and an entity UID
@@ -84,7 +86,7 @@ const DEFAULT_TTL_SECS: u64 = 60;
 /// # Entity index
 ///
 /// Beside each entry the cache writes, for every entity UID in the entity
-/// set and for the resource, a Valkey SET `{prefix}:authz-entities-uid:{uid}`
+/// set and for the resource, a Valkey SET `{<prefix>}:authz-entities-uid:<uid>`
 /// holding the entry's key, with the same TTL as the entry.
 /// [`invalidate_resource`](Self::invalidate_resource) takes the members out
 /// of that SET and deletes the entries they name, so it also drops the
@@ -130,15 +132,20 @@ const DEFAULT_TTL_SECS: u64 = 60;
 ///
 /// # On a Valkey cluster
 ///
-/// Give the prefix a hash tag (`with_prefix("{axess}")`): every entry and
-/// index key then hashes to one slot, so the SCAN of an invalidation reaches
-/// every entry and its DEL is one slot's. Without a hash tag the entries
-/// would spread over the nodes, where the SCAN of an invalidation reaches
-/// one node and its DEL is refused across slots, so an entry could outlive
-/// the invalidation meant to drop it. On a clustered client whose prefix has
-/// no hash tag the cache therefore stores nothing: every call reads the
-/// inner provider, the first says why at `warn`, and an invalidation has
-/// nothing to drop.
+/// Every key begins with the prefix in braces (`{axess}` for the default
+/// prefix), so the prefix is the hash tag of every entry and index key:
+/// they all hash to one slot, the SCAN of an invalidation reaches every
+/// entry, and its DEL is one slot's. That holds on a cluster for any
+/// prefix, the default included, and costs nothing on a single node. Give
+/// the prefix without braces; one that holds braces of its own still works,
+/// as the text up to its first `}` becomes the tag.
+///
+/// A prefix that is empty or begins with `}` leaves the tag empty, and the
+/// entries would spread over the nodes, where the SCAN of an invalidation
+/// reaches one node and its DEL is refused across slots, so an entry could
+/// outlive the invalidation meant to drop it. On a clustered client such a
+/// cache therefore stores nothing: every call reads the inner provider, the
+/// first says why at `warn`, and an invalidation has nothing to drop.
 ///
 /// # Cross-pod invalidation
 ///
@@ -176,6 +183,8 @@ where
     inner: P,
     client: Client,
     prefix: Arc<str>,
+    /// `{<prefix>}`, which every key of the cache begins with.
+    stem: Arc<str>,
     ttl: Duration,
     generations: Generations,
     /// Set once the cache has said it stores nothing on this cluster.
@@ -187,29 +196,33 @@ where
     P: RequestEntityProvider,
 {
     /// Wrap `inner` with a Valkey cache using the default prefix
-    /// (`axess`) and 60-second TTL.
+    /// (`axess`, so every key begins `{axess}`) and 60-second TTL.
     pub fn new(inner: P, client: Client) -> Self {
         Self {
             inner,
             client,
             prefix: DEFAULT_PREFIX.into(),
+            stem: stem_of(DEFAULT_PREFIX),
             ttl: Duration::from_secs(DEFAULT_TTL_SECS),
             generations: Generations::new(),
             untagged_warned: AtomicBool::new(false),
         }
     }
 
-    /// Construct with explicit prefix and TTL.
+    /// Construct with explicit prefix and TTL. The prefix is put in braces
+    /// as the hash tag of every key (see *On a Valkey cluster*).
     pub fn with_options(
         inner: P,
         client: Client,
         prefix: impl Into<Arc<str>>,
         ttl: Duration,
     ) -> Self {
+        let prefix = prefix.into();
         Self {
             inner,
             client,
-            prefix: prefix.into(),
+            stem: stem_of(&prefix),
+            prefix,
             ttl,
             generations: Generations::new(),
             untagged_warned: AtomicBool::new(false),
@@ -222,17 +235,19 @@ where
         self
     }
 
-    /// Fluent: set key prefix.
+    /// Fluent: set the key prefix, which is put in braces as the hash tag
+    /// of every key (see *On a Valkey cluster*).
     pub fn with_prefix(mut self, prefix: impl Into<Arc<str>>) -> Self {
         self.prefix = prefix.into();
+        self.stem = stem_of(&self.prefix);
         self
     }
 
     /// Whether entries may be stored: on a single node always, on a cluster
-    /// only under a hash-tag prefix (see the struct docs). Read on each call,
-    /// since [`with_prefix`](Self::with_prefix) may change the prefix.
+    /// only when the keys have a hash tag, which every prefix but an empty
+    /// one or one that begins with `}` gives them (see the struct docs).
     fn stores_entries(&self) -> bool {
-        !self.client.is_clustered() || has_hash_tag(&self.prefix)
+        !self.client.is_clustered() || has_hash_tag(&self.stem)
     }
 
     /// Build the cache key for `(principal, tenant, resource, action)`.
@@ -248,7 +263,7 @@ where
     ) -> String {
         format!(
             "{}:authz-entities:{p}|{t}|{r}|{a}|{d}",
-            self.prefix,
+            self.stem,
             p = key_part(&principal.to_string()),
             t = tenant_part(tenant),
             r = key_part(&resource.to_string()),
@@ -275,14 +290,7 @@ where
         action: &EntityUid,
     ) -> Result<(), fred::error::Error> {
         self.generations.bump_principal(principal);
-        let pattern = format!(
-            "{}:authz-entities:{}|{}|{}|{}|*",
-            self.prefix,
-            glob_escape(&key_part(&principal.to_string())),
-            glob_escape(&tenant_part(tenant)),
-            glob_escape(&key_part(&resource.to_string())),
-            glob_escape(&key_part(&action.to_string())),
-        );
+        let pattern = self.entry_pattern(principal, tenant, resource, action);
         self.scan_and_delete(&pattern).await
     }
 
@@ -291,11 +299,55 @@ where
         &self.inner
     }
 
+    /// The stem as a SCAN pattern reads it literally: a prefix may hold a
+    /// glob character (`app[1]`, `app*`), which unescaped would make the
+    /// pattern miss this cache's own keys or reach another cache's.
+    fn stem_pattern(&self) -> String {
+        glob_escape(&self.stem)
+    }
+
     /// Glob-pattern prefix matching every cache key this decorator
     /// writes. Used by the scope-invalidation helpers to scope SCAN
     /// to this decorator's keys instead of the whole Valkey instance.
     fn key_prefix_pattern(&self) -> String {
-        format!("{}:authz-entities:*", self.prefix)
+        format!("{}:authz-entities:*", self.stem_pattern())
+    }
+
+    /// The SCAN pattern matching the entries of `(principal, tenant,
+    /// resource, action)`, whatever their cache discriminator.
+    fn entry_pattern(
+        &self,
+        principal: &EntityUid,
+        tenant: Option<&str>,
+        resource: &EntityUid,
+        action: &EntityUid,
+    ) -> String {
+        format!(
+            "{}:authz-entities:{}|{}|{}|{}|*",
+            self.stem_pattern(),
+            glob_escape(&key_part(&principal.to_string())),
+            glob_escape(&tenant_part(tenant)),
+            glob_escape(&key_part(&resource.to_string())),
+            glob_escape(&key_part(&action.to_string())),
+        )
+    }
+
+    /// The SCAN pattern matching every entry of `principal`.
+    fn principal_pattern(&self, principal: &EntityUid) -> String {
+        format!(
+            "{}:authz-entities:{}|*",
+            self.stem_pattern(),
+            glob_escape(&key_part(&principal.to_string()))
+        )
+    }
+
+    /// The SCAN pattern matching every entry built for `resource`.
+    fn resource_pattern(&self, resource: &EntityUid) -> String {
+        format!(
+            "{}:authz-entities:*|{}|*",
+            self.stem_pattern(),
+            glob_escape(&key_part(&resource.to_string()))
+        )
     }
 
     /// SCAN + DEL every key matching `pattern`. Iterates with a small
@@ -329,7 +381,7 @@ where
 
     /// Drop every entry under this decorator's prefix.
     ///
-    /// Runs a SCAN over `{prefix}:authz-entities:*` and DELs the
+    /// Runs a SCAN over `{<prefix>}:authz-entities:*` and DELs the
     /// matching keys in batches. Cheap for small caches, O(N) over
     /// the live key set otherwise.
     pub async fn invalidate_all(&self) -> Result<(), fred::error::Error> {
@@ -341,19 +393,15 @@ where
     /// Drop every cache entry whose `principal` segment matches.
     ///
     /// Uses Valkey's `SCAN MATCH` with the per-key encoding
-    /// `{prefix}:authz-entities:{principal}|{tenant}|{resource}|{action}`,
-    /// so the glob pattern `{prefix}:authz-entities:{principal}|*`
+    /// `{<prefix>}:authz-entities:<principal>|<tenant>|<resource>|<action>`,
+    /// so the glob pattern `{<prefix>}:authz-entities:<principal>|*`
     /// touches only matching entries; no whole-keyspace scan.
     pub async fn invalidate_principal(
         &self,
         principal: &EntityUid,
     ) -> Result<(), fred::error::Error> {
         self.generations.bump_principal(principal);
-        let pattern = format!(
-            "{}:authz-entities:{}|*",
-            self.prefix,
-            glob_escape(&key_part(&principal.to_string()))
-        );
+        let pattern = self.principal_pattern(principal);
         self.scan_and_delete(&pattern).await
     }
 
@@ -364,7 +412,7 @@ where
     /// folder, group or role is not the resource of the entries built under
     /// it, but it is in their entity sets, so changing it drops those entries
     /// too. The entries are found through the entity index (see the struct
-    /// docs); the glob `{prefix}:authz-entities:*|{resource}|*` is run as
+    /// docs); the glob `{<prefix>}:authz-entities:*|<resource>|*` is run as
     /// well, for entries written before the index existed. Loads of that
     /// resource that started on this pod before the call do not write their
     /// result; a load for a child that started before the call may still be
@@ -378,17 +426,13 @@ where
             let index = self.index_key(resource);
             drain_index(&self.client, &index).await?;
         }
-        let pattern = format!(
-            "{}:authz-entities:*|{}|*",
-            self.prefix,
-            glob_escape(&key_part(&resource.to_string()))
-        );
+        let pattern = self.resource_pattern(resource);
         self.scan_and_delete(&pattern).await
     }
 
     /// The key of the SET naming the entries whose entity set holds `uid`.
     fn index_key(&self, uid: &EntityUid) -> String {
-        format!("{}:authz-entities-uid:{uid}", self.prefix)
+        format!("{}:authz-entities-uid:{uid}", self.stem)
     }
 
     /// The index SETs an entry built for `resource` from `entities` is named
@@ -423,7 +467,7 @@ where
     fn tenant_pattern(&self, tenant: &str) -> String {
         format!(
             "{}:authz-entities:*|{}|*",
-            self.prefix,
+            self.stem_pattern(),
             glob_escape(&tenant_part(Some(tenant)))
         )
     }
@@ -457,6 +501,19 @@ fn tenant_part(tenant: Option<&str>) -> String {
     }
 }
 
+/// The text every key under `prefix` begins with: the prefix in braces.
+///
+/// A cluster hashes a key by the text between its first `{` and the first
+/// `}` after it, when that text is not empty. The first `{` of every key is
+/// the one written here, and the first `}` after it is the first `}` of the
+/// prefix, or else the one written after the prefix: either way the tag is
+/// the prefix up to its first `}`, which no part of a key that follows can
+/// move, and it is empty only for a prefix that is empty or begins with
+/// `}`.
+fn stem_of(prefix: &str) -> Arc<str> {
+    format!("{{{prefix}}}").into()
+}
+
 /// Whether keys under `prefix` hash by a tag of the prefix: the key's first
 /// `{` is in the prefix, and the first `}` after it is too, with something
 /// between them. Every key under such a prefix is in one cluster slot.
@@ -468,8 +525,9 @@ fn has_hash_tag(prefix: &str) -> bool {
 }
 
 /// Escape the characters SCAN MATCH reads as a glob (`*`, `?`, `[`, `]`,
-/// `\`), so a principal such as `App::User::"a[1]"` matches its own key and
-/// a tenant string of `*` cannot name every tenant's entries.
+/// `\`), so a prefix such as `app[1]` or a principal such as
+/// `App::User::"a[1]"` matches its own key, and a tenant string of `*`
+/// cannot name every tenant's entries.
 fn glob_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -510,14 +568,14 @@ where
 {
     fn cache_discriminator<'a>(
         &'a self,
-        session: &'a AuthSession,
+        session: &'a ReadOnlySession,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
         self.inner.cache_discriminator(session)
     }
 
     fn entities_for<'a>(
         &'a self,
-        session: &'a AuthSession,
+        session: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,
@@ -529,7 +587,7 @@ where
                 if !self.untagged_warned.swap(true, AtomicOrdering::Relaxed) {
                     warn!(
                         prefix = %self.prefix,
-                        "valkey cache: the client is clustered and the prefix has no hash tag, so nothing is cached (give it one, such as {{axess}}); said once"
+                        "valkey cache: the client is clustered and the prefix is empty or begins with a closing brace, so its keys have no hash tag and nothing is cached (use a prefix such as axess); said once"
                     );
                 }
                 return self

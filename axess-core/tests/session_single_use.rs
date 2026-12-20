@@ -11,7 +11,7 @@ use axess_clock::testing::MockClock;
 use axess_core::authn::ids::testing;
 use axess_core::session::{
     extractor::AuthSession,
-    layer::SessionLayer,
+    layer::Sessions,
     store::{ConditionalUpdate, MemorySessionStore, SessionStore},
 };
 use axess_core::testing::AuthSessionTestExt;
@@ -37,86 +37,88 @@ struct World {
 fn world(rendezvous: Option<Arc<Barrier>>) -> World {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(Arc::new(clock.clone()));
-    let layer = SessionLayer::without_registry_insecure(
+    let layer = Sessions::without_registry_insecure(
         store.clone(),
-        axess_core::testing::test_key(9),
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::testing::test_signing_key(9),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_secure(false)
     .with_ttl(TTL)
     .with_clock(clock.clone());
     let clock_login = clock.clone();
-    let app = Router::new()
-        .route(
-            "/login",
-            get(move |s: AuthSession| {
-                let clock = clock_login.clone();
-                async move {
-                    s.set_authenticated(
-                        testing::user("u1"),
-                        testing::tenant("t1"),
-                        axess_clock::Clock::now(&clock),
-                    )
-                    .await;
-                    s.set_custom("ceremony", serde_json::json!("state")).await;
-                    "in"
-                }
-            }),
-        )
-        .route(
-            "/whoami",
-            get(|s: AuthSession| async move {
-                if s.is_authenticated().await {
-                    s.session_key().await.to_string()
-                } else {
-                    "guest".to_owned()
-                }
-            }),
-        )
-        .route(
-            "/take",
-            get(move |s: AuthSession| {
-                let rendezvous = rendezvous.clone();
-                async move {
-                    // Both requests hold the session as loaded before either
-                    // takes the value.
-                    if let Some(b) = &rendezvous {
-                        b.wait().await;
-                    }
-                    match s.take_custom("ceremony").await {
-                        Some(_) => "got",
-                        None => "none",
-                    }
-                }
-            }),
-        )
-        .route(
-            "/end-then-take",
-            get({
-                let store = store.clone();
-                move |s: AuthSession| {
-                    let store = store.clone();
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route(
+                "/login",
+                get(move |s: AuthSession| {
+                    let clock = clock_login.clone();
                     async move {
-                        // A logout on another node removes the row while this
-                        // request runs.
-                        store.delete(&s.session_key().await).await.unwrap();
+                        s.set_authenticated(
+                            testing::user("u1"),
+                            testing::tenant("t1"),
+                            axess_clock::Clock::now(&clock),
+                        )
+                        .await;
+                        s.set_custom("ceremony", serde_json::json!("state")).await;
+                        "in"
+                    }
+                }),
+            )
+            .route(
+                "/whoami",
+                get(|s: AuthSession| async move {
+                    if s.is_authenticated().await {
+                        s.session_key().await.to_string()
+                    } else {
+                        "guest".to_owned()
+                    }
+                }),
+            )
+            .route(
+                "/take",
+                get(move |s: AuthSession| {
+                    let rendezvous = rendezvous.clone();
+                    async move {
+                        // Both requests hold the session as loaded before either
+                        // takes the value.
+                        if let Some(b) = &rendezvous {
+                            b.wait().await;
+                        }
                         match s.take_custom("ceremony").await {
                             Some(_) => "got",
                             None => "none",
                         }
                     }
-                }
-            }),
-        )
-        .route(
-            "/logout-then-hang",
-            get(|s: AuthSession| async move {
-                s.clear().await;
-                std::future::pending::<()>().await;
-                "unreachable"
-            }),
-        )
-        .layer(layer);
+                }),
+            )
+            .route(
+                "/end-then-take",
+                get({
+                    let store = store.clone();
+                    move |s: AuthSession| {
+                        let store = store.clone();
+                        async move {
+                            // A logout on another node removes the row while this
+                            // request runs.
+                            store.delete(&s.session_key().await).await.unwrap();
+                            match s.take_custom("ceremony").await {
+                                Some(_) => "got",
+                                None => "none",
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/logout-then-hang",
+                get(|s: AuthSession| async move {
+                    s.clear().await;
+                    std::future::pending::<()>().await;
+                    "unreachable"
+                }),
+            ),
+        layer,
+    );
     World { store, clock, app }
 }
 
@@ -284,54 +286,6 @@ async fn a_request_dropped_mid_handler_still_has_its_session_finalized() {
     assert!(
         gone,
         "the row of the cleared session must not stay Authenticated"
-    );
-}
-
-/// A handler that changes the session and then fails still has the change
-/// stored by the time its error reaches the caller: the finalize is awaited,
-/// not left to a task that may not have run yet.
-#[tokio::test]
-async fn a_failing_handler_has_its_session_stored_before_the_error_returns() {
-    use axum::extract::FromRequestParts as _;
-    use tower::Layer as _;
-
-    let w = world(None);
-    let cookie = login(&w).await;
-    let sid: SessionKey = send(&w.app, Some(&cookie), "/whoami")
-        .await
-        .0
-        .parse()
-        .unwrap();
-
-    let layer = SessionLayer::without_registry_insecure(
-        w.store.clone(),
-        axess_core::testing::test_key(9),
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
-    )
-    .with_secure(false)
-    .with_ttl(TTL)
-    .with_clock(w.clock.clone());
-    let failing = tower::service_fn(|req: Request<Body>| async move {
-        let (mut parts, _) = req.into_parts();
-        let s = AuthSession::from_request_parts(&mut parts, &())
-            .await
-            .map_err(|_| ())
-            .unwrap();
-        s.set_custom("flag", serde_json::json!(true)).await;
-        Err::<axum::response::Response, std::io::Error>(std::io::Error::other("handler failed"))
-    });
-    let req = Request::get("/")
-        .header(header::COOKIE, &cookie)
-        .body(Body::empty())
-        .unwrap();
-    let err = layer.layer(failing).oneshot(req).await;
-    assert!(err.is_err(), "the handler's error is passed on");
-
-    let row = w.store.load(&sid).await.unwrap().unwrap();
-    assert_eq!(
-        row.custom.get("flag"),
-        Some(&serde_json::json!(true)),
-        "the session change was stored before the error returned"
     );
 }
 

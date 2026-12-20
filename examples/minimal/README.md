@@ -1,23 +1,29 @@
 # axess-example-minimal
 
-The wiring the *Getting started* chapter walks through: a password login
-over an in-memory backend, in one file, with nothing optional switched on.
+The code the *Getting started* chapter walks through: a password login over
+an in-memory backend, in one file, with nothing optional switched on.
 
-It exists so that chapter's code is compiled rather than asserted. The
-book pulls the body in with mdBook's `{{#include}}` and an `ANCHOR`
-comment, so change the API and this crate stops compiling, which fails CI
-before the chapter is wrong. Edit this file, never the chapter's block.
+The chapter includes this file's body through mdBook's `{{#include}}` and
+`ANCHOR` comments, so an API change breaks this crate's build before it
+breaks the chapter. Edit this file, never the chapter's block.
 
-What it wires, in the order the chapter introduces it:
+What it wires, in the chapter's order:
 
 - `InMemoryBackend` as both `IdentityStore` and `FactorStore`, seeded with
   one user under tenant `default`.
-- `MemorySessionStore` plus a signing key, behind `SessionLayer`.
+- `MemorySessionStore` and a `SigningKey`, in `Sessions` built from the
+  service, around routes that opt out of CSRF by name
+  (`session_without_csrf`): the login comes from `curl`.
 - `AuthnService`, kept in application state.
-- `client_ip::layer` with `TrustedProxies::loopback_only()`, outermost,
-  so the address is resolved once before anything reads one.
-- `AuthnService::with_audit_context` in the handler, deriving the
+- The stack's edge, `Edge::new(TrustedProxies::loopback_only())`, outermost,
+  so the client address is resolved once before anything reads it.
+- `AuthnService::with_audit_context` in the handler, which gives the
   `RequestAuthnService` that `begin_login` and `verify_factor` live on.
+- A login limit on `/login`: `RateLimiter::by_login_identifier` through
+  `limit_logins`, ten attempts a minute per account from all addresses
+  together, counted on the username in the handler's `Json<LoginForm>`, with
+  the body held to 16 KiB. The handler takes `LimitedLogin<Json<LoginForm>>`,
+  which extracts only under `limit_logins`.
 
 ## Running
 
@@ -41,41 +47,37 @@ curl -s -c jar.txt -X POST http://localhost:3000/login \
 curl -s -b jar.txt http://localhost:3000/dashboard
 ```
 
-## Two lines that are easy to leave out
+## Serving through the edge
 
-`axum::serve` is called with
-`into_make_service_with_connect_info::<SocketAddr>()`. Without it there is
-no peer address in the request, so `client_ip::layer` has nothing to check
-a forwarded chain against and every request resolves to no address: audit
-rows record `ip_source = 'unknown'`, the rate limiter keys everything into
-one bucket, and a tenant IP policy cannot be satisfied.
+The router is served as `stack.edge(app).serve()`, and `axum::serve` is
+called with `served.into_make_service()`, which hands the edge each
+connection's peer address. Every request then has a client address for the
+audit rows, the rate limiter and a tenant IP policy.
 
-`TrustedProxies::loopback_only()` suits a dev server bound to
-`127.0.0.1`. A deployment behind a proxy names that proxy's ranges with
-`TrustedProxies::from_cidrs`, or asserts the topology with
-`private_transport()` where the ranges cannot be pinned. Getting this
-wrong is not a crash: it is a forged address that looks like a real one,
-which is why *Session security* in the book spends a section on it.
+`TrustedProxies::loopback_only()` suits a dev server bound to `127.0.0.1`.
+Behind a proxy, name its ranges with `TrustedProxies::from_cidrs`, or assert
+the topology with `private_transport()` where the ranges cannot be pinned. A
+wrong setting does not crash: it accepts forged addresses. *Session security*
+in the book covers it.
 
-## Session limits
+## Security profile and session limits
 
-The library's defaults are a session that lives 24 hours idle and 7 days in
-all. This example sets its own, 15 minutes idle (`STRICT_IDLE_TTL`) and 10
-hours in all (`STRICT_MAX_SESSION_AGE`), the values the security review
-recommends for a bank: a session left open on a shared machine, or a stolen
-cookie, is useful for far less time. The two constants are the whole change;
-raise them for a product that wants longer sessions, and copy them if yours
-should be strict. The library defaults are unchanged.
+The example runs under `SecurityProfile::Strict` (`axess::profile`). The
+service is built through `ProfileValues::authn_service_builder`, so its
+Argon2id cost, password-reset lifetimes and recency checks are the profile's,
+and it refuses to build with a looser setting. The store serves
+`ProfileValues::lockout_policy`. Sessions take
+`ProfileValues::session_config_builder`: 15 minutes idle and 8 hours from the
+login, against the library defaults of 24 hours and 7 days.
+`docs/production/strict-profile.md` lists every value. A product that wants
+longer sessions sets them on the builder after the profile.
 
-## What it deliberately leaves out
+## Not included
 
-No database, no TOTP, no OAuth, no CSRF layer, no rate limiting. Each has
-its own example, and mixing them in here would cost the chapter the
-property it is built on: that a reader can hold the whole file in their
-head. `examples/sqlite` is the same flow against a real store, with an
-audit trail and password reset.
+No database, TOTP, OAuth, CSRF step, or rate limit beyond the per-account
+login limit; each has its own example. `examples/sqlite` is the same flow on
+a real store, with an audit trail and password reset.
 
-`MemorySessionStore` is unbounded and per process, so it is for demos: the
-example gives sessions a 30 minute lifetime and purges the expired ones
-every five minutes, and production uses a persistent store (see
-`examples/sqlite`).
+`MemorySessionStore` is unbounded and per process, so it is for demos.
+Expired sessions are purged every five minutes. Production uses a persistent
+store (see `examples/sqlite`).

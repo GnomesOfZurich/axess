@@ -7,19 +7,15 @@ use tower::ServiceExt;
 
 mod seeded;
 
-fn parse(value: &str) -> Option<TraceContext> {
-    TraceContext::from_header(value, &axess_rng::testing::MockRng::new(1))
-}
-
-fn root() -> TraceContext {
-    TraceContext::new_root(&axess_rng::testing::MockRng::new(1))
+fn parse(value: &str) -> Option<Trace> {
+    Trace::from_header(value, &axess_rng::testing::MockRng::new(1))
 }
 
 fn test_app() -> TraceContextMiddleware<axum::Router> {
     let app = axum::Router::new().route(
         "/test",
         axum::routing::get(|req: Request<Body>| async move {
-            let ctx = req.extensions().get::<TraceContext>().cloned();
+            let ctx = req.extensions().get::<Trace>().cloned();
             match ctx {
                 Some(c) => axum::Json(serde_json::json!({
                     "trace_id": c.trace_id,
@@ -30,7 +26,10 @@ fn test_app() -> TraceContextMiddleware<axum::Router> {
             }
         }),
     );
-    TraceContextLayer::new().trust_inbound(true).layer(app)
+    TraceContextConfig::new()
+        .trust_inbound(true)
+        .layer()
+        .layer(app)
 }
 
 #[tokio::test]
@@ -244,32 +243,6 @@ fn from_header_decodes_sampled_bit_correctly() {
     );
 }
 
-/// `TraceContext::from_request` returns the `TraceContext`
-/// inserted into request extensions. Pins `from_request -> None`
-/// (would hide a properly-installed context from handlers, making
-/// the layer effectively a no-op for any code using this accessor).
-#[test]
-fn from_request_returns_extension_value() {
-    let mut req = Request::new(Body::empty());
-    let ctx = root();
-    let trace_id = ctx.trace_id.clone();
-    req.extensions_mut().insert(ctx);
-
-    let got = TraceContext::from_request(&req)
-        .expect("from_request must surface the inserted TraceContext, not None");
-    assert_eq!(
-        got.trace_id, trace_id,
-        "from_request must return the actual inserted context"
-    );
-
-    // No extension → None.
-    let req = Request::new(Body::empty());
-    assert!(
-        TraceContext::from_request(&req).is_none(),
-        "missing extension must yield None"
-    );
-}
-
 /// W3C Trace Context §3.2: version `ff`, an all-zero trace-id or parent-id,
 /// and uppercase or non-hex fields are invalid and are not propagated.
 #[test]
@@ -295,11 +268,14 @@ async fn an_untrusted_inbound_traceparent_starts_a_new_trace() {
     let app = axum::Router::new().route(
         "/test",
         axum::routing::get(|req: Request<Body>| async move {
-            let ctx = req.extensions().get::<TraceContext>().cloned().unwrap();
+            let ctx = req.extensions().get::<Trace>().cloned().unwrap();
             ctx.trace_id
         }),
     );
-    let service = TraceContextLayer::new().trust_inbound(false).layer(app);
+    let service = TraceContextConfig::new()
+        .trust_inbound(false)
+        .layer()
+        .layer(app);
     let response = service
         .oneshot(
             Request::get("/test")
@@ -337,9 +313,10 @@ async fn an_untrusted_inbound_traceparent_starts_a_new_trace() {
 #[tokio::test]
 async fn the_default_ignores_the_inbound_traceparent() {
     let inbound = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
-    let echoed = |layer: TraceContextLayer| async move {
+    let echoed = |config: TraceContextConfig| async move {
         let app = axum::Router::new().route("/test", axum::routing::get(|| async { "ok" }));
-        let response = layer
+        let response = config
+            .layer()
             .layer(app)
             .oneshot(
                 Request::get("/test")
@@ -357,7 +334,7 @@ async fn the_default_ignores_the_inbound_traceparent() {
             .unwrap()
             .to_owned()
     };
-    let default = echoed(TraceContextLayer::new()).await;
+    let default = echoed(TraceContextConfig::new()).await;
     assert!(
         !default.contains("4bf92f3577b34da6a3ce929d0e0e4736"),
         "the caller's trace id is not adopted: {default}"
@@ -366,6 +343,29 @@ async fn the_default_ignores_the_inbound_traceparent() {
         default.ends_with("-01"),
         "the caller's sampled flag is not adopted: {default}"
     );
-    let trusted = echoed(TraceContextLayer::new().trust_inbound(true)).await;
+    let trusted = echoed(TraceContextConfig::new().trust_inbound(true)).await;
     assert!(trusted.contains("4bf92f3577b34da6a3ce929d0e0e4736") && trusted.ends_with("-00"));
+}
+
+/// The trace-context service passes its inner service's readiness on:
+/// pending while the inner service is pending, and the inner service's
+/// error when its readiness fails.
+#[test]
+fn the_trace_context_service_passes_readiness_through() {
+    use axess_testing::readiness::{NotReady, Unready, poll_ready_once};
+    let config = TraceContextConfig::new().with_rng(axess_rng::testing::MockRng::new(7));
+
+    let inner = Unready::<Response<Body>>::pending();
+    let mut service = config.layer().layer(inner.clone());
+    assert!(poll_ready_once::<_, Request<Body>>(&mut service).is_pending());
+    assert_eq!(inner.polls(), 1, "the inner service was asked");
+
+    let inner = Unready::<Response<Body>>::failing();
+    let mut service = config.layer().layer(inner.clone());
+    assert_eq!(
+        poll_ready_once::<_, Request<Body>>(&mut service),
+        Poll::Ready(Err(NotReady::Failed)),
+        "the inner service's readiness error is the service's"
+    );
+    assert_eq!(inner.polls(), 1, "the inner service was asked");
 }

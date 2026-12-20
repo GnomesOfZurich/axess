@@ -1,0 +1,31 @@
+error[E0308]: mismatched types
+  --> tests/ui/certificate_steps_need_a_source.rs:28:44
+   |
+28 |             SessionPrincipals::session_and(WorkloadSteps::with_certificates(from_chain)),
+   |             ------------------------------ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `WorkloadSteps`, found `WorkloadSteps<NeedsCertificates>`
+   |             |
+   |             arguments to this function are incorrect
+   |
+   = note: expected struct `WorkloadSteps<HeadersOnly>`
+              found struct `WorkloadSteps<NeedsCertificates>`
+note: associated function defined here
+  --> $WORKSPACE/axess-core/src/principal/steps.rs
+   |
+   |     pub fn session_and<K>(steps: WorkloadSteps<K>) -> SessionPrincipals<K> {
+   |            ^^^^^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/certificate_steps_need_a_source.rs:32:9
+   |
+31 |     let _ = AuthStack::new((), Edge::new(TrustedProxies::default())).workloads(
+   |                                                                      --------- arguments to this method are incorrect
+32 |         WorkloadSteps::new(from_headers).and_certificates(from_chain),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `WorkloadSteps`, found `WorkloadSteps<NeedsCertificates>`
+   |
+   = note: expected struct `WorkloadSteps<HeadersOnly>`
+              found struct `WorkloadSteps<NeedsCertificates>`
+note: method defined here
+  --> $WORKSPACE/axess-core/src/stack/checks.rs
+   |
+   |     pub fn workloads<K>(
+   |            ^^^^^^^^^

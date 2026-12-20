@@ -49,7 +49,9 @@ async fn client() -> Client {
 /// A store under a fresh prefix, held with the sweep of its keys.
 async fn store(tag: &str) -> Swept<ValkeySidStore> {
     let sweep = sweep(tag);
-    let store = ValkeySidStore::new(client().await).with_prefix(sweep.prefix());
+    let store = ValkeySidStore::new(client().await)
+        .with_prefix(sweep.prefix())
+        .expect("a prefix with a tag");
     sweep.hold(store)
 }
 
@@ -175,17 +177,19 @@ async fn valkey_logout_a_displaced_mapping_comes_back_only_while_its_key_is_vaca
         .unwrap()
         .expect("displaced");
 
-    assert!(
-        !s.restore_if_vacant(key("x"), displaced.clone())
+    assert_eq!(
+        s.restore_if_vacant(key("x"), displaced.clone())
             .await
             .unwrap(),
+        RestoreOutcome::Taken,
         "the key is taken"
     );
     s.remove_session(&sb).await.unwrap();
-    assert!(
+    assert_eq!(
         s.restore_if_vacant(key("x"), displaced.clone())
             .await
-            .unwrap()
+            .unwrap(),
+        RestoreOutcome::Restored
     );
     assert_eq!(
         s.get(&key("x"), Some(&acme)).await.unwrap().map(|e| e.1),
@@ -193,8 +197,9 @@ async fn valkey_logout_a_displaced_mapping_comes_back_only_while_its_key_is_vaca
     );
 
     s.remove_session(&sa).await.unwrap();
-    assert!(
-        !s.restore_if_vacant(key("x"), displaced).await.unwrap(),
+    assert_eq!(
+        s.restore_if_vacant(key("x"), displaced).await.unwrap(),
+        RestoreOutcome::Gone,
         "an ended session is not resurrected"
     );
 }
@@ -262,7 +267,10 @@ async fn valkey_logout_a_mapping_keeps_the_instant_it_was_inserted_at() {
     );
 
     s.remove_session(&sb).await.unwrap();
-    assert!(s.restore_if_vacant(key("x"), displaced).await.unwrap());
+    assert_eq!(
+        s.restore_if_vacant(key("x"), displaced).await.unwrap(),
+        RestoreOutcome::Restored
+    );
     assert_eq!(s.get(&key("x"), None).await.unwrap().map(|e| e.2), Some(at));
 }
 
@@ -300,11 +308,7 @@ async fn valkey_logout_subject_sessions_are_per_issuer_and_subject() {
 
 /// The mapping keys in a session's index, sorted.
 async fn indexed(s: &ValkeySidStore, session: &SessionKey) -> Vec<String> {
-    let mut members: Vec<String> = s
-        .client
-        .smembers(s.sids_key(session).unwrap())
-        .await
-        .unwrap();
+    let mut members: Vec<String> = s.client.smembers(s.sids_key(session)).await.unwrap();
     members.sort();
     members
 }
@@ -318,7 +322,7 @@ async fn valkey_logout_a_mapping_that_leaves_a_session_leaves_its_index() {
     let s = store("index").await;
     let (alice, bob, sa, sb, acme, _) = ids();
     let at = axess_clock::testing::MockClock::reference_time();
-    let (x, y) = (s.sid_key(&key("x")).unwrap(), s.sid_key(&key("y")).unwrap());
+    let (x, y) = (s.sid_key(&key("x")), s.sid_key(&key("y")));
     for sid in ["x", "y"] {
         s.insert_displacing(key(sid), "sub-a", Some(acme), alice, sa, at)
             .await
@@ -334,4 +338,78 @@ async fn valkey_logout_a_mapping_that_leaves_a_session_leaves_its_index() {
 
     s.remove_if_session(&key("y"), &sa).await.unwrap();
     assert!(indexed(&s, &sa).await.is_empty(), "the removed key left");
+}
+
+/// A displaced session is owed an end from the instant of the mapping that
+/// displaced it, until the end is settled or its mapping is put back; the
+/// same session mapped again owes nothing.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_logout_a_displaced_session_is_owed_an_end_until_settled_or_put_back() {
+    let s = store("owed").await;
+    let (alice, bob, sa, sb, acme, _) = ids();
+    let at = axess_clock::testing::MockClock::reference_time();
+    let later = at.plus(axess_clock::SignedDuration::seconds(9));
+    let after = |t: Timestamp| t.plus(axess_clock::SignedDuration::microseconds(1));
+    s.register_subject_session(ISS, "sub-a", Some(acme), alice, sa)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        s.insert_displacing(key("x"), "sub-a", Some(acme), alice, sa, at)
+            .await
+            .unwrap();
+    }
+    assert!(
+        s.owed_ends_before(Timestamp::MAX, 8)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let displaced = s
+        .insert_displacing(key("x"), "sub-b", Some(acme), bob, sb, later)
+        .await
+        .unwrap()
+        .expect("displaced");
+    assert!(
+        s.owed_ends_before(later, 8).await.unwrap().is_empty(),
+        "only ends owed since before the cutoff"
+    );
+    assert_eq!(
+        s.owed_ends_before(after(later), 8).await.unwrap(),
+        vec![(ISS.to_string(), alice, sa)]
+    );
+    assert!(s.settle_owed_end(&sa).await.unwrap());
+    assert!(!s.settle_owed_end(&sa).await.unwrap(), "settled once");
+    assert!(
+        s.owed_ends_before(Timestamp::MAX, 8)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Displaced again by B's mapping, then put back once B's goes.
+    s.remove_session(&sb).await.unwrap();
+    s.insert_displacing(key("x"), "sub-a", Some(acme), alice, sa, at)
+        .await
+        .unwrap();
+    s.insert_displacing(key("x"), "sub-b", Some(acme), bob, sb, later)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.owed_ends_before(Timestamp::MAX, 8).await.unwrap().len(),
+        1
+    );
+    s.remove_session(&sb).await.unwrap();
+    assert_eq!(
+        s.restore_if_vacant(key("x"), displaced).await.unwrap(),
+        RestoreOutcome::Restored
+    );
+    assert!(
+        s.owed_ends_before(Timestamp::MAX, 8)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a mapping put back owes nothing"
+    );
 }

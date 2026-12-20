@@ -7,7 +7,8 @@
 //! so on a cluster every key of the store must hash to one slot. The store
 //! puts its whole prefix in a hash tag, so its keys share one slot on any
 //! cluster with no setting of the operator's; a prefix that is empty or
-//! begins with `}` would split them and is refused. The replay log's keys
+//! begins with `}` would split them and is refused when the store is built
+//! ([`ValkeySidStore::with_prefix`]). The replay log's keys
 //! are single: each of its scripts takes one key.
 //!
 //! # Keys
@@ -22,6 +23,10 @@
 //!   `{user, tenant}`, the subject registry.
 //! - `{<prefix>}:v2:ses:<key>`: the session's subject record, and
 //!   `{<prefix>}:v2:ses:<key>:sids`: the set of mapping keys that name it.
+//! - `{<prefix>}:v2:owed`: the sessions owed an end, a sorted set of keys
+//!   scored by the microsecond each became owed, and `{<prefix>}:v2:owed:who`:
+//!   a hash from session key to the issuer and user to end it under. Both
+//!   expire after the subject time to live, renewed by every write.
 //! - `<prefix>:jti:<issuer>:<jti>`: one replay-log pair, under the replay
 //!   log's own prefix.
 //!
@@ -38,7 +43,7 @@ use fred::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::replay_log::{LogoutReplayLog, Recorded, ReplayFuture, ReplayLogError};
-use super::sid_map::{DisplacedSid, SidEntry, SidKey};
+use super::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey};
 use super::sid_store::{SidFuture, SidStore, SidStoreError};
 use crate::authn::ids::{TenantId, UserId};
 use crate::session::id::SessionKey;
@@ -57,95 +62,25 @@ const IN_FLIGHT_SECS: u64 = 120;
 
 const DEFAULT_PREFIX: &str = "axess:logout";
 
-/// What every method of a [`ValkeySidStore`] answers when its prefix cannot
-/// be put in a hash tag.
-const REFUSED_PREFIX: &str = "the sid store's key prefix is empty or begins with a closing brace: \
-     its keys would lie in different cluster slots";
+/// A key prefix [`ValkeySidStore::with_prefix`] refuses: one that is empty or
+/// begins with a closing brace. The store puts its prefix in a hash tag, and
+/// such a prefix would leave the tag empty, so the store's keys would lie in
+/// different cluster slots and its scripts would fail on a cluster.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the sid store's key prefix {prefix:?} is empty or begins with a closing brace: \
+     its keys would lie in different cluster slots"
+)]
+pub struct SidPrefixError {
+    /// The prefix refused.
+    pub prefix: String,
+}
 
-const INSERT: &str = r#"
-local old = redis.call('GET', KEYS[1])
-redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
-redis.call('SADD', KEYS[2], KEYS[1])
-redis.call('EXPIRE', KEYS[2], ARGV[2])
-if old then
-  local o = cjson.decode(old)
-  if o.s ~= ARGV[3] then
-    redis.call('SREM', ARGV[4] .. o.s .. ':sids', KEYS[1])
-  end
-  return old
-end
-return false
-"#;
-
-const RESTORE: &str = r#"
-if redis.call('EXISTS', KEYS[2]) == 0 then return 0 end
-if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
-redis.call('SADD', KEYS[3], KEYS[1])
-redis.call('EXPIRE', KEYS[3], ARGV[2])
-return 1
-"#;
-
-const REMOVE_IF: &str = r#"
-local cur = redis.call('GET', KEYS[1])
-if not cur then return false end
-local rec = cjson.decode(cur)
-if rec.s ~= ARGV[1] then return false end
-redis.call('DEL', KEYS[1])
-redis.call('SREM', ARGV[2] .. rec.s .. ':sids', KEYS[1])
-return cur
-"#;
-
-const REGISTER: &str = r#"
-local old = redis.call('GET', KEYS[1])
-if old then
-  local o = cjson.decode(old)
-  if o.k ~= KEYS[2] then redis.call('HDEL', o.k, ARGV[3]) end
-end
-redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[4])
-redis.call('HSET', KEYS[2], ARGV[3], ARGV[2])
-redis.call('EXPIRE', KEYS[2], ARGV[4])
-return 1
-"#;
-
-const FORGET: &str = r#"
-local cur = redis.call('GET', KEYS[1])
-if not cur then return 0 end
-local r = cjson.decode(cur)
-if r.i ~= ARGV[1] or r.u ~= ARGV[2] then return 0 end
-redis.call('HDEL', r.k, ARGV[3])
-redis.call('DEL', KEYS[1])
-return 1
-"#;
-
-const REMOVE_SESSION: &str = r#"
-local n = 0
-for _, ek in ipairs(redis.call('SMEMBERS', KEYS[2])) do
-  local cur = redis.call('GET', ek)
-  if cur and cjson.decode(cur).s == ARGV[1] then
-    redis.call('DEL', ek)
-    n = n + 1
-  end
-end
-redis.call('DEL', KEYS[2])
-local cur = redis.call('GET', KEYS[1])
-if cur then
-  local r = cjson.decode(cur)
-  redis.call('HDEL', r.k, ARGV[1])
-  redis.call('DEL', KEYS[1])
-end
-return n
-"#;
-
-const RECORD_JTI: &str = r#"
-local cur = redis.call('GET', KEYS[1])
-if not cur then
-  redis.call('SET', KEYS[1], 'f', 'EX', ARGV[1])
-  return 'new'
-end
-if cur == 'f' then return 'inflight' end
-return 'replay'
-"#;
+mod scripts;
+use scripts::{
+    FORGET, INSERT, OWED_BEFORE, RECORD_JTI, REGISTER, REMOVE_IF, REMOVE_SESSION, RESTORE,
+    SETTLE_OWED,
+};
 
 /// One `sid` mapping as stored.
 #[derive(Serialize, Deserialize)]
@@ -171,6 +106,15 @@ struct SessionRecord<'a> {
     u: String,
     /// The subject hash this session is listed in.
     k: &'a str,
+}
+
+/// Whom a session owed an end is ended for, as stored.
+#[derive(Deserialize)]
+struct OwedRecord {
+    /// Issuer of the mapping that was displaced.
+    i: String,
+    /// Local user.
+    u: String,
 }
 
 /// One subject-registry value as stored.
@@ -199,15 +143,17 @@ fn part(s: &str) -> String {
 /// with `}`. What follows the stem (an issuer, a subject, a `sid` a provider
 /// chose, braces included) cannot move either brace, so for every other
 /// prefix all keys of the store share one slot, whatever the token held.
-/// The two forms that would leave the tag empty are refused here, and every
-/// method fails before it sends anything.
+/// The two forms that would leave the tag empty are refused here, when the
+/// store is built.
 ///
 /// The `v2` part keeps the names of this release apart from those an
 /// earlier release wrote, whose records named a session by its id: none of
 /// those is ever read.
-fn key_stem(prefix: &str) -> Result<String, SidStoreError> {
+fn key_stem(prefix: &str) -> Result<String, SidPrefixError> {
     if prefix.is_empty() || prefix.starts_with('}') {
-        return Err(SidStoreError(REFUSED_PREFIX.to_string()));
+        return Err(SidPrefixError {
+            prefix: prefix.to_string(),
+        });
     }
     Ok(format!("{{{prefix}}}:v2"))
 }
@@ -232,7 +178,8 @@ fn from_micros(at: i64) -> Timestamp {
 #[derive(Clone)]
 pub struct ValkeySidStore {
     client: Client,
-    prefix: String,
+    /// `{<prefix>}:v2`, which every key of the store begins with.
+    stem: String,
     sid_ttl: Duration,
     subject_ttl: Duration,
 }
@@ -242,25 +189,23 @@ impl ValkeySidStore {
     pub fn new(client: Client) -> Self {
         Self {
             client,
-            prefix: DEFAULT_PREFIX.to_string(),
+            stem: format!("{{{DEFAULT_PREFIX}}}:v2"),
             sid_ttl: DEFAULT_SID_TTL,
             subject_ttl: DEFAULT_SUBJECT_TTL,
         }
     }
 
     /// Key prefix (default `axess:logout`). The store puts it in a hash tag
-    /// (`{<prefix>}`), so every key it writes lies in one cluster slot. A
-    /// prefix that is empty or begins with `}` cannot be: every method of a
-    /// store given one answers a [`SidStoreError`] and sends nothing.
-    #[must_use]
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = prefix.into();
-        if key_stem(&self.prefix).is_err() {
-            tracing::error!(
-                "ValkeySidStore::with_prefix: {REFUSED_PREFIX}; every call of this store fails"
-            );
-        }
-        self
+    /// (`{<prefix>}`), so every key it writes lies in one cluster slot.
+    ///
+    /// # Errors
+    ///
+    /// [`SidPrefixError`] when `prefix` is empty or begins with `}`: the hash
+    /// tag would then be empty, and the store's keys would lie in different
+    /// cluster slots.
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Result<Self, SidPrefixError> {
+        self.stem = key_stem(&prefix.into())?;
+        Ok(self)
     }
 
     /// Time to live of a `sid` mapping (default [`DEFAULT_SID_TTL`]).
@@ -277,27 +222,34 @@ impl ValkeySidStore {
         self
     }
 
-    fn sid_key(&self, key: &SidKey) -> Result<String, SidStoreError> {
-        let stem = key_stem(&self.prefix)?;
-        Ok(format!("{stem}:sid:{}:{}", part(&key.0), part(&key.1)))
+    fn sid_key(&self, key: &SidKey) -> String {
+        format!("{}:sid:{}:{}", self.stem, part(&key.0), part(&key.1))
     }
 
-    fn subject_key(&self, issuer: &str, subject: &str) -> Result<String, SidStoreError> {
-        let stem = key_stem(&self.prefix)?;
-        Ok(format!("{stem}:sub:{}:{}", part(issuer), part(subject)))
+    fn subject_key(&self, issuer: &str, subject: &str) -> String {
+        format!("{}:sub:{}:{}", self.stem, part(issuer), part(subject))
     }
 
-    fn session_record_key(&self, session: &SessionKey) -> Result<String, SidStoreError> {
-        Ok(format!("{}{session}", self.sessions_stem()?))
+    fn session_record_key(&self, session: &SessionKey) -> String {
+        format!("{}{session}", self.sessions_stem())
     }
 
-    fn sids_key(&self, session: &SessionKey) -> Result<String, SidStoreError> {
-        Ok(format!("{}:sids", self.session_record_key(session)?))
+    fn sids_key(&self, session: &SessionKey) -> String {
+        format!("{}:sids", self.session_record_key(session))
+    }
+
+    /// The sorted set of the sessions owed an end, and the hash of whom to
+    /// end each for.
+    fn owed_keys(&self) -> [String; 2] {
+        [
+            format!("{}:owed", self.stem),
+            format!("{}:owed:who", self.stem),
+        ]
     }
 
     /// The stem the scripts append `<key>:sids` to.
-    fn sessions_stem(&self) -> Result<String, SidStoreError> {
-        Ok(format!("{}:ses:", key_stem(&self.prefix)?))
+    fn sessions_stem(&self) -> String {
+        format!("{}:ses:", self.stem)
     }
 
     async fn run<T: FromValue>(
@@ -341,7 +293,6 @@ impl ValkeySidStore {
         session: SessionKey,
         at: Timestamp,
     ) -> Result<Option<SidRecord>, SidStoreError> {
-        key_stem(&self.prefix)?;
         let record = SidRecord {
             sub: subject.to_string(),
             t: tenant.map(|t| t.to_string()),
@@ -350,15 +301,19 @@ impl ValkeySidStore {
             at: micros(at),
         };
         let json = serde_json::to_string(&record).map_err(fail)?;
+        let [owed, owed_who] = self.owed_keys();
         let old: Option<String> = self
             .run(
                 INSERT,
-                vec![self.sid_key(key)?, self.sids_key(&session)?],
+                vec![self.sid_key(key), self.sids_key(&session), owed, owed_who],
                 vec![
                     json,
                     secs(self.sid_ttl),
                     session.to_string(),
-                    self.sessions_stem()?,
+                    self.sessions_stem(),
+                    micros(at).to_string(),
+                    key.0.clone(),
+                    secs(self.subject_ttl),
                 ],
             )
             .await?;
@@ -395,9 +350,12 @@ impl SidStore for ValkeySidStore {
         })
     }
 
-    fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> SidFuture<'_, bool> {
+    fn restore_if_vacant(
+        &self,
+        key: SidKey,
+        displaced: DisplacedSid,
+    ) -> SidFuture<'_, RestoreOutcome> {
         Box::pin(async move {
-            key_stem(&self.prefix)?;
             let record = SidRecord {
                 sub: displaced.subject,
                 t: displaced.tenant.map(|t| t.to_string()),
@@ -406,18 +364,66 @@ impl SidStore for ValkeySidStore {
                 at: micros(displaced.inserted_at),
             };
             let json = serde_json::to_string(&record).map_err(fail)?;
-            let restored: i64 = self
+            let [owed, owed_who] = self.owed_keys();
+            let outcome: String = self
                 .run(
                     RESTORE,
                     vec![
-                        self.sid_key(&key)?,
-                        self.session_record_key(&displaced.session)?,
-                        self.sids_key(&displaced.session)?,
+                        self.sid_key(&key),
+                        self.session_record_key(&displaced.session),
+                        self.sids_key(&displaced.session),
+                        owed,
+                        owed_who,
                     ],
-                    vec![json, secs(self.sid_ttl)],
+                    vec![json, secs(self.sid_ttl), displaced.session.to_string()],
                 )
                 .await?;
-            Ok(restored == 1)
+            match outcome.as_str() {
+                "restored" => Ok(RestoreOutcome::Restored),
+                "taken" => Ok(RestoreOutcome::Taken),
+                "gone" => Ok(RestoreOutcome::Gone),
+                other => Err(SidStoreError(format!("unexpected reply {other:?}"))),
+            }
+        })
+    }
+
+    fn owed_ends_before(
+        &self,
+        cutoff: Timestamp,
+        max: usize,
+    ) -> SidFuture<'_, Vec<(String, UserId, SessionKey)>> {
+        Box::pin(async move {
+            let flat: Vec<String> = self
+                .run(
+                    OWED_BEFORE,
+                    self.owed_keys().to_vec(),
+                    vec![micros(cutoff).to_string(), max.to_string()],
+                )
+                .await?;
+            let mut out = Vec::with_capacity(flat.len() / 2);
+            for pair in flat.chunks(2) {
+                let [session, who] = pair else { continue };
+                let who: OwedRecord = serde_json::from_str(who).map_err(fail)?;
+                out.push((
+                    who.i,
+                    who.u.parse::<UserId>().map_err(fail)?,
+                    session.parse::<SessionKey>().map_err(fail)?,
+                ));
+            }
+            Ok(out)
+        })
+    }
+
+    fn settle_owed_end<'a>(&'a self, session: &'a SessionKey) -> SidFuture<'a, bool> {
+        Box::pin(async move {
+            let settled: i64 = self
+                .run(
+                    SETTLE_OWED,
+                    self.owed_keys().to_vec(),
+                    vec![session.to_string()],
+                )
+                .await?;
+            Ok(settled == 1)
         })
     }
 
@@ -427,7 +433,7 @@ impl SidStore for ValkeySidStore {
         scope: Option<&'a TenantId>,
     ) -> SidFuture<'a, Option<SidEntry>> {
         Box::pin(async move {
-            let raw: Option<String> = self.client.get(self.sid_key(key)?).await.map_err(fail)?;
+            let raw: Option<String> = self.client.get(self.sid_key(key)).await.map_err(fail)?;
             let Some(raw) = raw else { return Ok(None) };
             let record: SidRecord = serde_json::from_str(&raw).map_err(fail)?;
             if !Self::visible(record.t.as_deref(), scope) {
@@ -446,8 +452,8 @@ impl SidStore for ValkeySidStore {
             let removed: Option<String> = self
                 .run(
                     REMOVE_IF,
-                    vec![self.sid_key(key)?],
-                    vec![session.to_string(), self.sessions_stem()?],
+                    vec![self.sid_key(key)],
+                    vec![session.to_string(), self.sessions_stem()],
                 )
                 .await?;
             let Some(raw) = removed else { return Ok(None) };
@@ -468,8 +474,8 @@ impl SidStore for ValkeySidStore {
         session: SessionKey,
     ) -> SidFuture<'a, ()> {
         Box::pin(async move {
-            let subject_key = self.subject_key(issuer, subject)?;
-            let record_key = self.session_record_key(&session)?;
+            let subject_key = self.subject_key(issuer, subject);
+            let record_key = self.session_record_key(&session);
             let record = serde_json::to_string(&SessionRecord {
                 i: issuer,
                 u: user.to_string(),
@@ -502,7 +508,7 @@ impl SidStore for ValkeySidStore {
             let forgot: i64 = self
                 .run(
                     FORGET,
-                    vec![self.session_record_key(session)?],
+                    vec![self.session_record_key(session)],
                     vec![issuer.to_string(), user.to_string(), session.to_string()],
                 )
                 .await?;
@@ -519,7 +525,7 @@ impl SidStore for ValkeySidStore {
         Box::pin(async move {
             let flat: Vec<String> = self
                 .client
-                .hgetall(self.subject_key(issuer, subject)?)
+                .hgetall(self.subject_key(issuer, subject))
                 .await
                 .map_err(fail)?;
             let mut out = Vec::new();
@@ -544,10 +550,7 @@ impl SidStore for ValkeySidStore {
         _: usize,
     ) -> SidFuture<'_, Vec<(String, UserId, SessionKey)>> {
         // Subject records expire with their time to live.
-        Box::pin(async move {
-            key_stem(&self.prefix)?;
-            Ok(Vec::new())
-        })
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn remove_session<'a>(&'a self, session: &'a SessionKey) -> SidFuture<'a, usize> {
@@ -555,7 +558,7 @@ impl SidStore for ValkeySidStore {
             let removed: i64 = self
                 .run(
                     REMOVE_SESSION,
-                    vec![self.session_record_key(session)?, self.sids_key(session)?],
+                    vec![self.session_record_key(session), self.sids_key(session)],
                     vec![session.to_string()],
                 )
                 .await?;
@@ -568,24 +571,15 @@ impl SidStore for ValkeySidStore {
         _: Timestamp,
         _: usize,
     ) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
-        Box::pin(async move {
-            key_stem(&self.prefix)?;
-            Ok(Vec::new())
-        })
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn evict_oldest(&self, _: usize) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
-        Box::pin(async move {
-            key_stem(&self.prefix)?;
-            Ok(Vec::new())
-        })
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn mapping_count(&self) -> SidFuture<'_, usize> {
-        Box::pin(async move {
-            key_stem(&self.prefix)?;
-            Ok(0)
-        })
+        Box::pin(async { Ok(0) })
     }
 }
 
@@ -683,3 +677,6 @@ mod tests;
 
 #[cfg(test)]
 mod name_tests;
+
+#[cfg(test)]
+mod prefix_tests;

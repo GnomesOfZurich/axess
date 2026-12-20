@@ -12,14 +12,13 @@ use axess_core::authn::{
 };
 use axess_core::blocking::KdfExecutor;
 use axess_core::metrics::{AxessMetrics, FactorMetrics, MetricSinks, NoopMetrics};
-use axess_core::middleware::csrf::{CsrfConfig, CsrfLayer};
-use axess_core::session::{
-    binding::UserAgentBinding, layer::SessionLayer, store::MemorySessionStore,
-};
+use axess_core::middleware::csrf::CsrfConfig;
+use axess_core::session::{binding::UserAgentBinding, layer::Sessions, store::MemorySessionStore};
+use axess_core::stack::prelude::*;
 use axess_core::testing::AuthSessionTestExt;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_core::testing::{RecordingMetrics, test_session};
-use axess_core::{KeyExtractor, RateLimitConfig, RateLimitLayer};
+use axess_core::{RateLimitConfig, RateLimiter};
 use axum::{
     Router,
     body::Body,
@@ -55,7 +54,8 @@ fn service(sinks: MetricSinks) -> AuthnService<MockIdentityStore, MockFactorStor
 }
 
 async fn login(service: &AuthnService<MockIdentityStore, MockFactorStore>, password: &str) {
-    let request = service.with_audit_context(Default::default());
+    let request =
+        service.with_audit_context(axess_core::authn::RequestAudit::for_test(Default::default()));
     let session = test_session();
     let begun = request
         .begin_login("alice", "default", &session)
@@ -140,11 +140,13 @@ fn cookie_of(response: &axum::http::Response<Body>) -> String {
         .to_string()
 }
 
-fn bound_app(layer: SessionLayer<MemorySessionStore>) -> Router {
-    Router::new()
-        .route("/login", post(log_in_handler))
-        .route("/check", get(check_handler))
-        .layer(layer.with_secure(false).with_binding(UserAgentBinding))
+fn bound_app(layer: Sessions<MemorySessionStore>) -> Router {
+    axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/login", post(log_in_handler))
+            .route("/check", get(check_handler)),
+        layer.with_secure(false).with_binding(UserAgentBinding),
+    )
 }
 
 async fn send(app: &Router, req: Request<Body>) -> axum::http::Response<Body> {
@@ -166,10 +168,10 @@ async fn a_replay_from_another_client_is_a_binding_mismatch() {
     let clock = common::test_clock();
     let sessions = recorder();
     let key = axess_core::testing::test_key(42);
-    let layer = SessionLayer::without_registry_insecure(
+    let layer = Sessions::without_registry_insecure(
         MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-        key,
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::SigningKey::try_from(key).unwrap(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_metrics(MetricSinks::noop().with_session(sessions.clone()));
@@ -205,20 +207,21 @@ async fn binding_a_session_that_stored_no_fingerprint_is_counted() {
     let sessions = recorder();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let key = axess_core::testing::test_key(42);
-    let unbound = Router::new().route("/login", post(log_in_handler)).layer(
-        SessionLayer::without_registry_insecure(
+    let unbound = axess_core::testing::fixtures::serve_session_only(
+        Router::new().route("/login", post(log_in_handler)),
+        Sessions::without_registry_insecure(
             store.clone(),
-            key,
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::session::SigningKey::try_from(key).unwrap(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_secure(false),
     );
     let bound = bound_app(
-        SessionLayer::without_registry_insecure(
+        Sessions::without_registry_insecure(
             store,
-            key,
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::session::SigningKey::try_from(key).unwrap(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
         .with_metrics(MetricSinks::noop().with_session(sessions.clone())),
@@ -249,21 +252,22 @@ async fn a_fingerprint_under_the_previous_signing_key_is_counted_as_a_fallback()
     let old = axess_core::testing::test_key(42);
     let new = axess_core::testing::test_key(43);
     let before = bound_app(
-        SessionLayer::without_registry_insecure(
+        Sessions::without_registry_insecure(
             store.clone(),
-            old,
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::session::SigningKey::try_from(old).unwrap(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone()),
     );
     let after = bound_app(
-        SessionLayer::without_registry_insecure(
+        Sessions::without_registry_insecure(
             store,
-            new,
-            std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+            axess_core::session::SigningKey::try_from(new).unwrap(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
         .with_clock(clock.clone())
-        .with_previous_signing_key(old)
+        .with_previous_signing_key(axess_core::session::SigningKey::try_from(old).unwrap())
+        .expect("a previous key other than the current")
         .with_metrics(MetricSinks::noop().with_rotation(rotation.clone())),
     );
     let login = send(
@@ -291,19 +295,24 @@ async fn a_fingerprint_under_the_previous_signing_key_is_counted_as_a_fallback()
 async fn a_rate_limit_rejection_reaches_the_request_guard_sink() {
     let clock = common::test_clock();
     let guard = recorder();
-    let layer = RateLimitLayer::new(
+    let limiter = RateLimiter::by_client_address(
         RateLimitConfig::builder()
             .clock(clock.clone())
             .max_requests(1)
             .window(Duration::from_secs(60))
-            .key(KeyExtractor::Header("x-client".to_string()))
-            .allow_shared_bucket()
-            .build(),
-    )
-    .with_metrics(MetricSinks::noop().with_request_guard(guard.clone()));
-    let app = Router::new()
+            .build()
+            .with_metrics(MetricSinks::noop().with_request_guard(guard.clone())),
+    );
+    let routes: Router<axess_core::stack::Stacked<axess_core::stack::Sessionless>> = Router::new()
         .route("/", get(|| async { "ok" }))
-        .layer(layer);
+        .gate(limiter);
+    let app = axess_core::stack::AuthStack::new(
+        (),
+        axess_core::stack::Edge::new(axess_core::client_address::TrustedProxies::loopback_only()),
+    )
+    .edge(routes)
+    .serve()
+    .into_test_router(std::net::SocketAddr::from(([192, 0, 2, 7], 4000)));
     let get_root = || {
         Request::get("/")
             .header("x-client", "one")
@@ -327,21 +336,20 @@ async fn a_csrf_refusal_reaches_the_request_guard_sink_with_its_reason() {
     let clock = common::test_clock();
     let guard = recorder();
     let sinks = MetricSinks::noop().with_request_guard(guard.clone());
-    let app = Router::new()
-        .route(
+    let app = axess_core::testing::fixtures::serve_guarded(
+        Router::new().route(
             "/form",
             get(|| async { "form" }).post(|| async { "posted" }),
+        ),
+        CsrfConfig::new([42u8; 32]).with_metrics(sinks),
+        Sessions::without_registry_insecure(
+            MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
-        .layer(CsrfLayer::new(CsrfConfig::new([42u8; 32])).with_metrics(sinks))
-        .layer(
-            SessionLayer::without_registry_insecure(
-                MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-                axess_core::testing::test_key(42),
-                std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
-            )
-            .with_clock(clock.clone())
-            .with_secure(false),
-        );
+        .with_clock(clock.clone())
+        .with_secure(false),
+    );
 
     assert_eq!(
         send(&app, Request::get("/form").body(Body::empty()).unwrap())

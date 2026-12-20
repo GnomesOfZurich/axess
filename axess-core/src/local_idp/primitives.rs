@@ -1,15 +1,21 @@
-//! Primitives shared between the production `LocalIdp`
-//! and the test [`LocalIdpFixture`](crate::testing::local_idp::LocalIdpFixture).
-//! Token-bearing types (signing key, claim builder), the issuance-listener
-//! trait, and small helpers live here so production code does not have to
-//! import from `crate::testing`.
+//! Primitives shared between the production
+//! [`LocalIdp`](crate::local_idp::LocalIdp) and the test
+#![cfg_attr(
+    feature = "testing",
+    doc = "[`LocalIdpFixture`](crate::testing::local_idp::LocalIdpFixture):"
+)]
+#![cfg_attr(not(feature = "testing"), doc = "`LocalIdpFixture`:")]
+//! the
+//! signing key ([`LocalIdpSigningKey`]), the claim builder ([`MintClaims`]),
+//! the issuance listener ([`IssuanceListener`], with its [`IssuanceEvent`])
+//! and small helpers live here so production code does not have to import
+//! from `crate::testing`.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::jwk::Jwk;
 #[cfg(any(test, feature = "testing"))]
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, EncodingKey};
-use p256::SecretKey as EcSecretKey;
 use p256::elliptic_curve::Generate as _;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::{DecodePrivateKey as EcDecodePrivateKey, EncodePrivateKey as EcEncodePrivateKey};
@@ -24,28 +30,30 @@ fn thumbprint_kid(canonical_jwk: &str) -> String {
 
 // ── LocalIdpSigningKey ───────────────────────────────────────────────────────
 
-/// A keypair + JWK + kid + algorithm bundle that drives the signing
-/// side of a [`LocalIdpFixture`](crate::testing::local_idp::LocalIdpFixture).
-/// A type of its own so adopters can:
+/// A signing key with its public JWK, `kid` and algorithm: the key a
+/// [`LocalIdp`](crate::local_idp::LocalIdp) or a
+#[cfg_attr(
+    feature = "testing",
+    doc = "[`LocalIdpFixture`](crate::testing::local_idp::LocalIdpFixture)"
+)]
+#[cfg_attr(not(feature = "testing"), doc = "`LocalIdpFixture`")]
+/// signs with.
 ///
-/// - Provide a **stable** keypair across test runs (load from a
-///   checked-in PEM, environment variable, or HSM-issued file) instead
-///   of regenerating on every fixture construction.
-/// - Build a fixture exposing a JWKS with multiple active keys
-///   (current + historical), exercising key-rotation scenarios.
-/// - Prototype production wiring where keys come from a `KeyProvider`
-///   layer rather than in-memory generation.
+/// Build one from stored key material for a key that stays the same across
+/// runs, or several for a JWKS with current and historical keys.
 ///
-/// The key is an EC P-256 key (`ES256`) unless the `local-idp-rsa` feature
-/// is on, which adds the RSA constructors (`RS256`, `RS384`, `RS512`). A
-/// build without that feature does not compile the `rsa` crate.
+/// The key is an EC key, P-256 (`ES256`) or P-384 (`ES384`), unless the
+/// `local-idp-rsa` feature is on, which adds the RSA constructors (`RS256`,
+/// `RS384`, `RS512`). A build without that feature does not compile the
+/// `rsa` crate.
 ///
 /// The keypair is held as DER bytes internally (PKCS#8 for EC matching
 /// [`EncodingKey::from_ec_der`], PKCS#1 for RSA matching
 /// [`EncodingKey::from_rsa_der`]), plus the precomputed public [`Jwk`]
-/// used to populate the fixture's JWKS. The DER bytes held here are in a
-/// [`zeroize`] buffer that is zeroed on drop. The parsed `p256::SecretKey`
-/// or `RsaPrivateKey` a constructor started from zeroizes itself when the
+/// the JWKS lists. The DER bytes held here are in a
+/// [`zeroize`] buffer that is zeroed on drop. The parsed `p256::SecretKey`,
+/// `p384::SecretKey` or `RsaPrivateKey` a constructor started from zeroizes
+/// itself when the
 /// constructor returns (both types wipe their secret parts on drop). What
 /// is not zeroized is the [`EncodingKey`] built from the DER bytes once at
 /// construction (one copy of the key, shared by every mint and every clone
@@ -92,11 +100,10 @@ impl std::fmt::Debug for LocalIdpSigningKey {
 
 impl LocalIdpSigningKey {
     /// Generate a fresh P-256 keypair under `ES256` with the default
-    /// key id. EC key generation is much faster than RSA (~1 ms vs
-    /// ~50-200 ms), and the resulting tokens are smaller; adopters
-    /// targeting cloud-STS endpoints (which expect ES256-shaped
-    /// tokens) or FAPI 2.0 (which mandates ES256/PS256) reach for
-    /// this in preference to `generate_rsa` (feature `local-idp-rsa`).
+    /// key id. EC key generation takes about a millisecond, far less than
+    /// RSA, and its tokens are smaller. Use it over `generate_rsa` (feature
+    /// `local-idp-rsa`) for cloud-STS endpoints, which expect ES256-shaped
+    /// tokens, and for FAPI 2.0, which mandates ES256/PS256.
     pub fn generate_es256() -> Self {
         Self::generate_es256_with_rng(&axess_rng::SystemRng)
     }
@@ -106,18 +113,25 @@ impl LocalIdpSigningKey {
     /// deterministic-simulation tests to reproduce key material.
     pub fn generate_es256_with_rng(rng: &dyn axess_rng::SecureRng) -> Self {
         let mut adapter = SecureRngAdapter(rng);
-        let secret = EcSecretKey::generate_from_rng(&mut adapter);
-        let point = secret.public_key().to_sec1_point(false);
-        let (x, y) = (
-            point.x().expect("uncompressed P-256 point has x"),
-            point.y().expect("uncompressed P-256 point has y"),
-        );
-        let kid = thumbprint_kid(&format!(
-            r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
-            URL_SAFE_NO_PAD.encode(x.as_slice()),
-            URL_SAFE_NO_PAD.encode(y.as_slice()),
-        ));
-        Self::from_ec_secret_key(&secret, kid, Algorithm::ES256)
+        let secret = p256::SecretKey::generate_from_rng(&mut adapter);
+        Self::from_p256(&secret, None, Algorithm::ES256)
+    }
+
+    /// Generate a fresh P-384 keypair under `ES384` with the default key
+    /// id: the curve CNSA 2.0 names, for a verifier held to it. Its key
+    /// is as quick to make as a P-256 one, and its tokens are a little
+    /// larger.
+    pub fn generate_es384() -> Self {
+        Self::generate_es384_with_rng(&axess_rng::SystemRng)
+    }
+
+    /// Like [`Self::generate_es384`] but drives keygen with the supplied
+    /// [`SecureRng`](axess_rng::SecureRng), enabling
+    /// deterministic-simulation tests to reproduce key material.
+    pub fn generate_es384_with_rng(rng: &dyn axess_rng::SecureRng) -> Self {
+        let mut adapter = SecureRngAdapter(rng);
+        let secret = p384::SecretKey::generate_from_rng(&mut adapter);
+        Self::from_p384(&secret, None, Algorithm::ES384)
     }
 
     /// Load an EC private key from PEM. Accepts PKCS#8
@@ -125,52 +139,91 @@ impl LocalIdpSigningKey {
     /// (`-----BEGIN EC PRIVATE KEY-----`); the choice is auto-detected
     /// from the PEM header.
     ///
-    /// Currently only `ES256` (P-256) is supported.
+    /// `algorithm` names the curve: `ES256` reads a P-256 key and `ES384`
+    /// a P-384 key. A key on the other curve fails to parse.
     pub fn from_ec_pem(
         pem: &str,
         key_id: impl Into<String>,
         algorithm: Algorithm,
     ) -> Result<Self, LocalIdpKeyError> {
-        check_ec_alg(algorithm)?;
-        let pem_trimmed = pem.trim_start();
-        let secret = if pem_trimmed.starts_with("-----BEGIN EC PRIVATE KEY-----") {
-            // SEC1; `p256::SecretKey` reads it via `from_sec1_pem`.
-            use p256::elliptic_curve::pkcs8::DecodePrivateKey as _;
-            EcSecretKey::from_sec1_pem(pem)
-                .or_else(|_| EcSecretKey::from_pkcs8_pem(pem))
-                .map_err(|e| LocalIdpKeyError::PemParse(e.to_string()))?
-        } else {
-            EcSecretKey::from_pkcs8_pem(pem)
-                .map_err(|e| LocalIdpKeyError::PemParse(e.to_string()))?
-        };
-        Ok(Self::from_ec_secret_key(&secret, key_id.into(), algorithm))
+        let curve = check_ec_alg(algorithm)?;
+        let sec1 = pem
+            .trim_start()
+            .starts_with("-----BEGIN EC PRIVATE KEY-----");
+        let parse = |e: &dyn std::fmt::Display| LocalIdpKeyError::PemParse(e.to_string());
+        let key_id = Some(key_id.into());
+        Ok(match curve {
+            EcCurve::P256 => {
+                // SEC1; `p256::SecretKey` reads it via `from_sec1_pem`.
+                let secret = if sec1 {
+                    p256::SecretKey::from_sec1_pem(pem)
+                        .or_else(|_| p256::SecretKey::from_pkcs8_pem(pem))
+                } else {
+                    p256::SecretKey::from_pkcs8_pem(pem)
+                }
+                .map_err(|e| parse(&e))?;
+                Self::from_p256(&secret, key_id, algorithm)
+            }
+            EcCurve::P384 => {
+                let secret = if sec1 {
+                    p384::SecretKey::from_sec1_pem(pem)
+                        .or_else(|_| p384::SecretKey::from_pkcs8_pem(pem))
+                } else {
+                    p384::SecretKey::from_pkcs8_pem(pem)
+                }
+                .map_err(|e| parse(&e))?;
+                Self::from_p384(&secret, key_id, algorithm)
+            }
+        })
     }
 
-    /// Load an EC private key from PKCS#8 DER bytes.
+    /// Load an EC private key from PKCS#8 DER bytes, on the curve
+    /// `algorithm` names (see [`Self::from_ec_pem`]).
     pub fn from_ec_pkcs8_der(
         der: &[u8],
         key_id: impl Into<String>,
         algorithm: Algorithm,
     ) -> Result<Self, LocalIdpKeyError> {
-        check_ec_alg(algorithm)?;
-        let secret = EcSecretKey::from_pkcs8_der(der)
-            .map_err(|e| LocalIdpKeyError::DerParse(e.to_string()))?;
-        Ok(Self::from_ec_secret_key(&secret, key_id.into(), algorithm))
+        let parse = |e: &dyn std::fmt::Display| LocalIdpKeyError::DerParse(e.to_string());
+        let key_id = Some(key_id.into());
+        Ok(match check_ec_alg(algorithm)? {
+            EcCurve::P256 => Self::from_p256(
+                &p256::SecretKey::from_pkcs8_der(der).map_err(|e| parse(&e))?,
+                key_id,
+                algorithm,
+            ),
+            EcCurve::P384 => Self::from_p384(
+                &p384::SecretKey::from_pkcs8_der(der).map_err(|e| parse(&e))?,
+                key_id,
+                algorithm,
+            ),
+        })
     }
 
-    /// Load an EC private key from SEC1 DER bytes.
+    /// Load an EC private key from SEC1 DER bytes, on the curve
+    /// `algorithm` names (see [`Self::from_ec_pem`]).
     pub fn from_ec_sec1_der(
         der: &[u8],
         key_id: impl Into<String>,
         algorithm: Algorithm,
     ) -> Result<Self, LocalIdpKeyError> {
-        check_ec_alg(algorithm)?;
-        let secret = EcSecretKey::from_sec1_der(der)
-            .map_err(|e| LocalIdpKeyError::DerParse(e.to_string()))?;
-        Ok(Self::from_ec_secret_key(&secret, key_id.into(), algorithm))
+        let parse = |e: &dyn std::fmt::Display| LocalIdpKeyError::DerParse(e.to_string());
+        let key_id = Some(key_id.into());
+        Ok(match check_ec_alg(algorithm)? {
+            EcCurve::P256 => Self::from_p256(
+                &p256::SecretKey::from_sec1_der(der).map_err(|e| parse(&e))?,
+                key_id,
+                algorithm,
+            ),
+            EcCurve::P384 => Self::from_p384(
+                &p384::SecretKey::from_sec1_der(der).map_err(|e| parse(&e))?,
+                key_id,
+                algorithm,
+            ),
+        })
     }
 
-    fn from_ec_secret_key(secret: &EcSecretKey, key_id: String, algorithm: Algorithm) -> Self {
+    fn from_p256(secret: &p256::SecretKey, key_id: Option<String>, algorithm: Algorithm) -> Self {
         let pkcs8_der = Zeroizing::new(
             secret
                 .to_pkcs8_der()
@@ -178,12 +231,46 @@ impl LocalIdpSigningKey {
                 .as_bytes()
                 .to_vec(),
         );
-        let public = secret.public_key();
-        let point = public.to_sec1_point(false);
+        let point = secret.public_key().to_sec1_point(false);
         let x = point.x().expect("uncompressed P-256 point has x");
         let y = point.y().expect("uncompressed P-256 point has y");
-        let x_b64 = URL_SAFE_NO_PAD.encode(x.as_slice());
-        let y_b64 = URL_SAFE_NO_PAD.encode(y.as_slice());
+        Self::from_ec_parts(pkcs8_der, x.as_slice(), y.as_slice(), key_id, algorithm)
+    }
+
+    fn from_p384(secret: &p384::SecretKey, key_id: Option<String>, algorithm: Algorithm) -> Self {
+        let pkcs8_der = Zeroizing::new(
+            secret
+                .to_pkcs8_der()
+                .expect("PKCS#8 DER encode never fails on valid P-384 key")
+                .as_bytes()
+                .to_vec(),
+        );
+        let point = secret.public_key().to_sec1_point(false);
+        let x = point.x().expect("uncompressed P-384 point has x");
+        let y = point.y().expect("uncompressed P-384 point has y");
+        Self::from_ec_parts(pkcs8_der, x.as_slice(), y.as_slice(), key_id, algorithm)
+    }
+
+    /// The key from its PKCS#8 DER and its public coordinates. With no
+    /// `key_id`, the key id is the RFC 7638 thumbprint of the public key, so
+    /// two generated keys never share one.
+    fn from_ec_parts(
+        pkcs8_der: Zeroizing<Vec<u8>>,
+        x: &[u8],
+        y: &[u8],
+        key_id: Option<String>,
+        algorithm: Algorithm,
+    ) -> Self {
+        let x_b64 = URL_SAFE_NO_PAD.encode(x);
+        let y_b64 = URL_SAFE_NO_PAD.encode(y);
+        let key_id = key_id.unwrap_or_else(|| {
+            let crv = ec_curve_name(algorithm).unwrap_or_else(|| {
+                panic!("from_ec_parts called with non-EC algorithm {algorithm:?}")
+            });
+            thumbprint_kid(&format!(
+                r#"{{"crv":"{crv}","kty":"EC","x":"{x_b64}","y":"{y_b64}"}}"#
+            ))
+        });
         let jwk = build_ec_jwk(&key_id, algorithm, &x_b64, &y_b64);
         Self {
             encoding: EncodingKey::from_ec_der(&pkcs8_der),
@@ -205,9 +292,7 @@ impl LocalIdpSigningKey {
         self.algorithm
     }
 
-    /// Borrow the public JWK. Use this to feed a multi-key JWKS
-    /// when (in the future) a fixture carries multiple signing
-    /// keys for rotation scenarios.
+    /// Borrow the public JWK, as the JWKS lists it.
     pub fn jwk(&self) -> &Jwk {
         &self.jwk
     }
@@ -230,13 +315,21 @@ impl LocalIdpSigningKey {
     }
 }
 
-fn check_ec_alg(algorithm: Algorithm) -> Result<(), LocalIdpKeyError> {
-    if matches!(algorithm, Algorithm::ES256) {
-        Ok(())
-    } else {
-        Err(LocalIdpKeyError::UnsupportedAlgorithm(format!(
-            "{algorithm:?} (EC constructors support ES256)"
-        )))
+/// A curve the local IdP signs over.
+enum EcCurve {
+    P256,
+    P384,
+}
+
+/// The curve of an EC algorithm the local IdP signs with, or
+/// [`LocalIdpKeyError::UnsupportedAlgorithm`] for any other algorithm.
+fn check_ec_alg(algorithm: Algorithm) -> Result<EcCurve, LocalIdpKeyError> {
+    match algorithm {
+        Algorithm::ES256 => Ok(EcCurve::P256),
+        Algorithm::ES384 => Ok(EcCurve::P384),
+        _ => Err(LocalIdpKeyError::UnsupportedAlgorithm(format!(
+            "{algorithm:?} (EC constructors support ES256 and ES384)"
+        ))),
     }
 }
 
@@ -244,13 +337,13 @@ pub(crate) fn build_ec_jwk(key_id: &str, algorithm: Algorithm, x: &str, y: &str)
     let alg_name = alg_jwk_name(algorithm).unwrap_or_else(|| {
         panic!(
             "build_ec_jwk called with unsupported algorithm {algorithm:?}; \
-             only ES256 is supported (check_ec_alg upstream)"
+             only ES256 and ES384 are supported (check_ec_alg upstream)"
         )
     });
     let crv = ec_curve_name(algorithm).unwrap_or_else(|| {
         panic!(
             "build_ec_jwk called with non-EC algorithm {algorithm:?}; \
-             only ES256 (P-256) is supported (check_ec_alg upstream)"
+             only ES256 (P-256) and ES384 (P-384) are supported (check_ec_alg upstream)"
         )
     });
     let jwk_json = serde_json::json!({
@@ -274,6 +367,7 @@ fn alg_jwk_name(alg: Algorithm) -> Option<&'static str> {
         Algorithm::RS384 => Some("RS384"),
         Algorithm::RS512 => Some("RS512"),
         Algorithm::ES256 => Some("ES256"),
+        Algorithm::ES384 => Some("ES384"),
         _ => None,
     }
 }
@@ -283,6 +377,7 @@ fn alg_jwk_name(alg: Algorithm) -> Option<&'static str> {
 fn ec_curve_name(alg: Algorithm) -> Option<&'static str> {
     match alg {
         Algorithm::ES256 => Some("P-256"),
+        Algorithm::ES384 => Some("P-384"),
         _ => None,
     }
 }
@@ -364,8 +459,6 @@ pub(crate) use issuance::{TtlRefusal, enforce_max_ttl_fallible};
 mod rng_adapter;
 use rng_adapter::SecureRngAdapter;
 
-/// The RSA half of [`LocalIdpSigningKey`], and the one module of this crate
-/// that names the `rsa` crate.
 #[cfg(feature = "local-idp-rsa")]
 mod rsa_key;
 

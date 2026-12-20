@@ -1,9 +1,9 @@
 //! `require_authz!` and the request context: a `forbid` on `context.*` must
-//! decide on the context the installation's `RequestContextProvider`
-//! supplies, and must never turn into an allow because the context is
-//! missing. A policy store that reads `context` cannot be installed without
-//! a provider at all: `AuthzInstallation::new` refuses it where the router
-//! is built, so no gated request is ever served by such a router.
+//! decide on the context the handle's `RequestContextProvider` supplies, and
+//! must never turn into an allow because the context is missing. A policy
+//! store that reads `context` cannot be handed to gates without a provider
+//! at all: `AuthzGates::new` refuses it where the router is built, so no
+//! gated request is ever served by such a router.
 //!
 //! The first group runs the policy and schema shipped in `examples/authz`
 //! through the macro, so the example's MFA rule is covered as written.
@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use axess::authz::{AuthzInstallation, PolicyStore, RequestContextProvider, RequestEntityProvider};
-use axess::{MemorySessionStore, SessionLayer, require_authz};
+use axess::authz::{AuthzGates, PolicyStore, RequestContextProvider, RequestEntityProvider};
+use axess::{MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked};
 use axess_core::authz::AuthzError;
 use axum::{
     Router,
@@ -26,6 +26,27 @@ use axum::{
 };
 use cedar_policy::{Context, Entities, Entity, EntityUid, RestrictedExpression};
 use tower::ServiceExt;
+
+/// `routes` inside `sessions`, with CSRF opted out by name, served for a
+/// test.
+fn serve_session_only<St>(
+    routes: axum::Router<axess::Stacked<axess::SessionOnly>>,
+    sessions: axess::Sessions<St>,
+) -> axum::Router
+where
+    St: axess::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+{
+    let stack = axess::AuthStack::new((), axess::testing::test_edge());
+    let routes = stack
+        .session_without_csrf(routes)
+        .sessions(sessions, axess::SessionPrincipals::session())
+        .expect("the test's session settings stand");
+    stack
+        .edge(routes)
+        .serve()
+        .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)))
+}
 
 /// A validator without a registry: the session record decides, which is all
 /// these tests exercise.
@@ -92,11 +113,11 @@ const OPTIONAL_SCHEMA: &str = r#"{
     }
 }"#;
 
-fn session_layer(clock: &axess::testing::MockClock) -> SessionLayer<MemorySessionStore> {
-    SessionLayer::without_registry_insecure(
+fn session_layer(clock: &axess::testing::MockClock) -> Sessions<MemorySessionStore> {
+    Sessions::without_registry_insecure(
         MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-        axess::testing::test_key(42),
-        std::sync::Arc::new(axess::session::UnrecordedSessionEnds),
+        axess::testing::test_signing_key(42),
+        axess::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_ttl(std::time::Duration::from_secs(3600))
@@ -112,7 +133,7 @@ struct Entities4Test {
 impl RequestEntityProvider for Entities4Test {
     fn entities_for<'a>(
         &'a self,
-        session: &'a axess::AuthSession,
+        session: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,
@@ -162,11 +183,9 @@ struct MfaProvider(Result<bool, &'static str>);
 impl RequestContextProvider for MfaProvider {
     fn context_for<'a>(
         &'a self,
-        session: &'a axess::AuthSession,
-        request: &'a axum::http::request::Parts,
+        _: &'a axess::authz::ContextRequest<'_>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>
     {
-        let _ = (session, request);
         let answer = self.0;
         Box::pin(async move {
             let mfa = answer.map_err(|m| AuthzError::Context(m.to_string()))?;
@@ -186,9 +205,9 @@ struct Setup {
     context: Option<MfaProvider>,
 }
 
-/// The router an application would build: the gates, and outside them the
-/// one installation. `Err` when the installation refuses the setup, which
-/// is before any route exists to be served.
+/// The router an application would build: the gates, each holding the one
+/// handle. `Err` when the handle refuses the setup, which is before any
+/// route exists to be served.
 fn app(
     clock: &axess::testing::MockClock,
     setup: Setup,
@@ -198,58 +217,44 @@ fn app(
     let context = setup
         .context
         .map(|cp| -> Arc<dyn RequestContextProvider> { Arc::new(cp) });
-    let installation = AuthzInstallation::new(store, Arc::new(setup.entities), context)?;
-    Ok(Router::new()
-        .route(
-            "/delete/{id}",
-            get(|| async { "deleted" }).layer(require_authz!(
-                namespace,
-                "DeleteDocument",
-                "Document:{id}",
-                validator = session_validator(clock)
-            )),
-        )
-        .route(
-            "/view/{id}",
-            get(|| async { "viewed" }).layer(require_authz!(
-                namespace,
-                "ViewDocument",
-                "Document:{id}",
-                validator = session_validator(clock)
-            )),
-        )
-        .route(
-            "/app/{id}",
-            get(|| async { "viewed" }).layer(require_authz!(
-                namespace,
-                "View",
-                "Doc:{id}",
-                validator = session_validator(clock)
-            )),
-        )
-        .route(
-            "/login",
-            axum::routing::post(|session: axess::AuthSession| async move {
-                session
-                    .set_authenticated(
-                        axess::testing::user("alice"),
-                        axess::testing::tenant("t1"),
-                        axess::testing::MockClock::reference_time(),
-                    )
-                    .await;
-                StatusCode::NO_CONTENT
-            }),
-        )
-        .layer(installation)
-        .layer(session_layer(clock)))
+    let gates = AuthzGates::new(
+        store,
+        Arc::new(setup.entities),
+        context,
+        session_validator(clock),
+        namespace,
+    )?;
+    let routes: Router<Stacked<SessionOnly>> = Router::new().route(
+        "/login",
+        axum::routing::post(|session: axess::AuthSession| async move {
+            session
+                .set_authenticated(
+                    axess::testing::user("alice"),
+                    axess::testing::tenant("t1"),
+                    axess::testing::MockClock::reference_time(),
+                )
+                .await;
+            StatusCode::NO_CONTENT
+        }),
+    );
+    let routes = axess::route_gate!(routes, "/delete/{id}",
+        get(|| async { "deleted" }) => require_authz!(gates, "DeleteDocument", "Document:{id}"),
+    );
+    let routes = axess::route_gate!(routes, "/view/{id}",
+        get(|| async { "viewed" }) => require_authz!(gates, "ViewDocument", "Document:{id}"),
+    );
+    let routes = axess::route_gate!(routes, "/app/{id}",
+        get(|| async { "viewed" }) => require_authz!(gates, "View", "Doc:{id}"),
+    );
+    Ok(serve_session_only(routes, session_layer(clock)))
 }
 
-/// The router of a setup the installation accepts.
+/// The router of a setup the handle accepts.
 fn built(app: Result<Router, AuthzError>) -> Router {
-    app.expect("the installation accepts this setup")
+    app.expect("the handle accepts this setup")
 }
 
-/// Whether the setup was refused where the installation is built, for the
+/// Whether the setup was refused where the handle is built, for the
 /// missing context provider.
 fn refused_for_the_provider(app: Result<Router, AuthzError>) -> bool {
     matches!(app, Err(AuthzError::ContextProviderRequired))
@@ -338,11 +343,11 @@ async fn example_delete_is_allowed_when_the_provider_reports_mfa() {
 }
 
 /// The example's policies read `context` (the delete rule). Without a
-/// provider the installation is refused where it is built, so neither the
+/// provider the handle is refused where it is built, so neither the
 /// delete route nor the view route, whose own rule reads nothing, is ever
 /// served on an empty context: the check is per store, not per action.
 #[test]
-fn the_example_cannot_be_installed_without_a_provider() {
+fn the_example_s_gates_cannot_be_built_without_a_provider() {
     assert!(refused_for_the_provider(example(None)));
 }
 
@@ -353,15 +358,15 @@ async fn example_delete_is_denied_when_the_provider_errors() {
 }
 
 #[tokio::test]
-async fn example_view_is_allowed_with_a_provider_installed() {
+async fn example_view_is_allowed_with_a_provider_given() {
     // The view rule reads no context; the provider the delete rule needs
     // does not get in its way.
     let app = built(example(Some(MfaProvider(Ok(false)))));
     assert_eq!(get_status(app, "/view/d1").await, StatusCode::OK);
 }
 
-/// The gate evaluates with the context of the provider the installation
-/// was built with: the same policy, the same session, and the answer
+/// The gate evaluates with the context of the provider the handle was
+/// built with: the same policy, the same session, and the answer
 /// follows what the provider reports.
 #[tokio::test]
 async fn guarded_forbid_follows_the_provider_context() {
@@ -385,11 +390,10 @@ async fn guarded_forbid_follows_the_provider_context() {
 }
 
 #[test]
-fn guarded_forbid_cannot_be_installed_without_a_provider() {
+fn guarded_forbid_s_gates_cannot_be_built_without_a_provider() {
     let clock = axess::testing::MockClock::at_reference();
-    // The policies read `context` and nothing would supply it: the
-    // installation refuses by name instead of a gate deciding on an empty
-    // context.
+    // The policies read `context` and nothing would supply it: the handle
+    // refuses by name instead of a gate deciding on an empty context.
     assert!(refused_for_the_provider(guarded(&clock, None)));
 }
 
@@ -422,7 +426,7 @@ fn optional(
 }
 
 #[test]
-fn an_optional_context_guard_cannot_be_installed_without_a_provider() {
+fn an_optional_context_guard_s_gates_cannot_be_built_without_a_provider() {
     let clock = axess::testing::MockClock::at_reference();
     let store = PolicyStore::from_text(OPTIONAL_POLICY, OPTIONAL_SCHEMA).unwrap();
     assert!(store.mentions_context());
@@ -493,7 +497,7 @@ async fn the_word_in_a_comment_and_a_string_needs_no_provider() {
     let clock = axess::testing::MockClock::at_reference();
     let store = PolicyStore::from_text(WORD_ONLY_POLICY, OPTIONAL_SCHEMA).unwrap();
     assert!(!store.mentions_context());
-    // Installed with `None`, and its gate decides on the empty context.
+    // Built with `None`, and its gate decides on the empty context.
     assert_eq!(
         get_status(
             built(optional_schema_app(&clock, WORD_ONLY_POLICY, None)),
@@ -505,7 +509,7 @@ async fn the_word_in_a_comment_and_a_string_needs_no_provider() {
 }
 
 #[tokio::test]
-async fn a_template_that_reads_the_context_cannot_be_installed_without_a_provider() {
+async fn a_template_that_reads_the_context_s_gates_cannot_be_built_without_a_provider() {
     let clock = axess::testing::MockClock::at_reference();
     let store = PolicyStore::from_text(TEMPLATE_POLICY, OPTIONAL_SCHEMA).unwrap();
     assert!(store.mentions_context());

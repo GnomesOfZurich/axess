@@ -12,7 +12,7 @@ use cedar_policy::{Entities, Entity, EntityUid};
 
 use crate::authz::error::AuthzError;
 use crate::authz::provider::RequestEntityProvider;
-use crate::session::AuthSession;
+use crate::session::{AuthSession, ReadOnlySession};
 
 /// The entity UID spelled `s`, such as `App::User::"alice"`.
 pub(super) fn uid(s: &str) -> EntityUid {
@@ -24,10 +24,9 @@ pub(super) fn uid(s: &str) -> EntityUid {
 /// only.
 pub(super) fn guest_session() -> AuthSession {
     use crate::session::layer::{SessionHandle, SessionInner};
-    use tokio::sync::RwLock;
 
     let inner = SessionInner::detached(Arc::new(axess_rng::SystemRng));
-    AuthSession(SessionHandle(Arc::new(RwLock::new(inner))))
+    AuthSession::from_handle(SessionHandle::new(inner))
 }
 
 /// A provider that counts its builds in `calls` and builds the principal
@@ -42,7 +41,7 @@ pub(super) struct CountingProvider {
 impl RequestEntityProvider for CountingProvider {
     fn entities_for<'a>(
         &'a self,
-        _: &'a AuthSession,
+        _: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         _: &'a EntityUid,

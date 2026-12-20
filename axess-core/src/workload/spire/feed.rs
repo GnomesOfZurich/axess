@@ -39,6 +39,21 @@ pub(crate) trait Feed: Send + Sync + 'static {
     /// which is served for the client's maximum bundle age after the agent
     /// last confirmed it.
     fn validity(item: &Self::Item) -> Option<(Timestamp, Timestamp)>;
+    /// The start of an item that is not served before it: the `notBefore`
+    /// of an X.509 SVID. An item whose start lies ahead of the clock by more
+    /// than the allowance is held, and taken once it is valid. `None` for
+    /// an item that is served as soon as it arrives.
+    fn starts_at(item: &Self::Item) -> Option<Timestamp> {
+        let _ = item;
+        None
+    }
+    /// What of `sent`, an answer held because it is not valid yet, is valid
+    /// now and served at once beside `held`, what the slot holds. `None`
+    /// for a feed whose answers are never held.
+    fn valid_now(held: &Self::Item, sent: &Self::Item) -> Option<Self::Item> {
+        let _ = (held, sent);
+        None
+    }
     /// Whether the agent sent again what the slot already holds.
     fn unchanged(held: &Self::Item, sent: &Self::Item) -> bool;
     /// The SPIFFE ID of an SVID, for the event.
@@ -79,12 +94,23 @@ impl Feed for X509Feed {
             proto::decode_x509_svid_response(message)?,
             &inner.trust_domain,
             &inner.selector,
+            &inner.key_check,
             inner.clock.now(),
         )
     }
 
     fn validity(item: &X509Context) -> Option<(Timestamp, Timestamp)> {
         Some((item.svid().not_before(), item.svid().not_after()))
+    }
+
+    fn starts_at(item: &X509Context) -> Option<Timestamp> {
+        Some(item.svid().not_before())
+    }
+
+    fn valid_now(held: &X509Context, sent: &X509Context) -> Option<X509Context> {
+        // The bundles are what the agent serves now; the SVIDs are those
+        // the slot holds until the held one is valid.
+        Some(held.with_bundles(sent.bundles().clone()))
     }
 
     fn unchanged(held: &X509Context, sent: &X509Context) -> bool {

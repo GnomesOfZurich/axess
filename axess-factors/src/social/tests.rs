@@ -33,6 +33,7 @@ fn loopback_new<F>(
 where
     F: Fn(&serde_json::Value) -> Result<SocialClaims, SocialError> + Send + Sync,
 {
+    install_provider();
     SocialProvider::new_screened(
         config,
         mapper,
@@ -44,6 +45,7 @@ where
 /// name, a public one is taken.
 #[test]
 fn new_screens_its_endpoints_by_default() {
+    install_provider();
     for (token, range) in [
         ("https://127.0.0.1:8443/token", "loopback"),
         ("https://10.0.0.5/token", "private"),
@@ -698,3 +700,9 @@ async fn a_missing_token_type_is_read_as_bearer_only_when_asked() {
 }
 
 mod transport;
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+}

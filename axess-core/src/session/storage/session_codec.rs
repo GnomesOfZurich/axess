@@ -4,6 +4,20 @@
 //! Each backend still owns its own `SessionStore` impl because the storage
 //! shape differs (SQL dialect quirks; key-value semantics), but the session-
 //! data serialization and crypto layer is shared here.
+//!
+//! # Why MessagePack
+//!
+//! Sessions are stored as MessagePack (`rmp-serde`, with field names), and
+//! so are the durable device rows, for three reasons:
+//!
+//! - One decoder is tried, by policy: a row in any other encoding is refused
+//!   (see `decode_bytes_checked`), so a second encoding would need a second
+//!   decoder on every read, or a format bump.
+//! - A switch would reset every stored session, whose users sign in again,
+//!   and drop every device row, unless each were read in both encodings
+//!   through a migration window.
+//! - JSON is larger and slower to decode, on the read every authenticated
+//!   request makes.
 
 // Duration only feeds the SQL-side expiry helper; gated behind the SQL
 // backend features so a valkey-only build doesn't surface it as an unused
@@ -26,10 +40,11 @@ use std::time::Duration;
 ///
 /// # Encrypted blob format and binding to the session's key
 ///
-/// An encrypted blob is `AXS 0x82 || salt(16) || ciphertext+tag`, sealed
-/// under a key derived for the record from the configured key, the salt
-/// and the AAD, with a fixed nonce. The four marker bytes are
-/// `0x41 0x58 0x53 0x82`. The AES-256-GCM additional authenticated data is
+/// An encrypted blob is `AXS 0xC2 || salt(16) || ciphertext+tag`, sealed
+/// under a key derived for the record from the salt and the AAD under a
+/// derivation key expanded from the configured key, with a fixed nonce. The
+/// four marker bytes are `0x41 0x58 0x53 0xC2`. The AES-256-GCM additional
+/// authenticated data is
 /// exactly `"axess.session.v2" || 0x00 || session_key_bytes(32)`. The key
 /// is not stored in the blob; it is supplied again on every read, so an
 /// encrypted stored value copied from one row into a row with a different
@@ -40,17 +55,22 @@ use std::time::Duration;
 /// A blob is opened through
 /// [`SessionCrypto::open_current`](crate::session::crypto::SessionCrypto::open_current):
 /// it must carry the marker and authenticate under the AAD of its own row.
-/// Every other blob is refused whatever
+/// The same form as an earlier release sealed it (`AXS 0x82`, its record
+/// key derived under the configured key itself) is bound to its row in the
+/// same way, so it is read too, and re-sealed. Every other blob is refused
+/// whatever
 /// [`LegacyBlobs`](crate::session::crypto::LegacyBlobs) policy the crypto
 /// carries: the first session format (`AXS 0x81`, bound to the session id),
 /// the direct layout under the configured key itself, and a blob with no
-/// marker and no binding, which would open under any row. Sessions stored
-/// by an earlier release are not carried over, so nothing is lost by
-/// refusing them, and a deployment that reads legacy device blobs through
-/// the same `SessionCrypto` does not thereby read a moved session.
+/// marker and no binding, which would open under any row. A session the
+/// previous release stored is in the `AXS 0x82` form and is carried over;
+/// one an older release stored in another form is not, so nothing is lost
+/// by refusing those, and a deployment that reads legacy device blobs
+/// through the same `SessionCrypto` does not thereby read a moved session.
 ///
-/// A blob in the current form that only the previous key opened is re-sealed
-/// under the current key by the store that reads it (a conditional write
+/// A blob in the current form that only the previous key opened, and a blob
+/// in that form as an earlier release sealed it, is re-sealed in the current
+/// form under the current key by the store that reads it (a conditional write
 /// that keeps the row's expiry and never overwrites a newer save). Plaintext
 /// codecs have nothing to bind.
 ///
@@ -100,12 +120,27 @@ impl SessionCodec {
     ///
     /// Every backend writes this form: the SQL stores into their binary
     /// column, Valkey as the value.
+    ///
+    /// The row is written with [`SESSION_DATA_VERSION`], whatever version it
+    /// was read with. What this release writes is in this release's shape:
+    /// a row a newer release wrote has lost the fields this release does not
+    /// know by the time it is saved, so it must not keep that release's
+    /// label. During a rolling upgrade that raises the version, a row an
+    /// older node saved is below the version for the newer nodes, which
+    /// refuse it, and its user signs in again.
     pub fn encode_bytes(
         &self,
         key: &SessionKey,
         data: &SessionData,
     ) -> Result<Vec<u8>, SqlStoreError> {
-        let bytes = rmp_serde::to_vec_named(data)?;
+        let bytes = if data.version == SESSION_DATA_VERSION {
+            rmp_serde::to_vec_named(data)?
+        } else {
+            rmp_serde::to_vec_named(&SessionData {
+                version: SESSION_DATA_VERSION,
+                ..data.clone()
+            })?
+        };
         Ok(match &self.crypto {
             Some(crypto) => crypto.seal_bound(BoundFormat::SESSION, key.as_bytes(), &bytes)?,
             None => bytes,
@@ -162,10 +197,13 @@ impl SessionCodec {
 
     /// [`decode_bytes`](Self::decode_bytes) plus whether the store that read
     /// the blob should re-seal it ([`encode_bytes`](Self::encode_bytes) writes
-    /// it under the current key): true for one case only, a blob in the
-    /// current form that only the previous key opened, holding a row at or
-    /// above the current schema version. A blob in any other form is not
-    /// read at all.
+    /// it under the current key): true for a blob in the current form that
+    /// only the previous key opened and for a blob in that form as an
+    /// earlier release sealed it, each holding a row at the current schema
+    /// version. A row above the version, which a newer release wrote, is
+    /// served but never re-sealed by a read, so a read alone never rewrites
+    /// it in this release's shape. A blob in any other form is not read at
+    /// all.
     pub fn decode_bytes_checked(
         &self,
         key: &SessionKey,
@@ -176,43 +214,59 @@ impl SessionCodec {
     }
 
     /// Decrypt (when the codec encrypts) and deserialize a blob, and say
-    /// whether only the previous key opened it.
+    /// whether it is not at rest in the current form under the current key.
     ///
     /// A sealed blob is opened in the current form only
     /// ([`SessionCrypto::open_current`](crate::session::crypto::SessionCrypto::open_current)),
     /// for every legacy policy: see the type's documentation.
     ///
-    /// The session is MessagePack, the one encoding `encode_bytes` has
-    /// written since 0.2.0; no second decoder is tried, so a payload that is
-    /// not a MessagePack session (a JSON row of the 0.1.x line, plain or
-    /// sealed, or one a hand-written tool made) fails with
+    /// MessagePack is the only encoding read. Any other payload (a JSON row
+    /// of the 0.1.x line, plain or sealed) fails with
     /// [`SqlStoreError::Decode`] and its user signs in again.
     ///
-    /// The schema version is read first. A row below
-    /// [`SESSION_DATA_VERSION`] is not decoded: it is handed up as its
-    /// version alone ([`SessionData::below_version`]), for the session layer
-    /// to count and refuse, and never re-sealed, so no store writes it back.
+    /// The row is decoded once, in full, and its version checked after. A
+    /// row below [`SESSION_DATA_VERSION`] is handed up as its version alone
+    /// ([`SessionData::below_version`]), for the session layer to count and
+    /// refuse, and never re-sealed, so no store writes it back. That holds
+    /// too for a row below the version whose shape does not decode in this
+    /// release's: only when the full decode fails is the version read on its
+    /// own ([`stored_version`]), to tell such a row from a damaged one.
     fn decode_payload(
         &self,
         key: &SessionKey,
         payload: &[u8],
     ) -> Result<(SessionData, bool), SqlStoreError> {
         let opened;
-        let mut under_previous_key = false;
+        let mut stale = false;
         let plaintext: &[u8] = match &self.crypto {
             Some(crypto) => {
                 opened = crypto.open_current(BoundFormat::SESSION, key.as_bytes(), payload)?;
-                under_previous_key = opened.stale;
+                stale = opened.stale;
                 &opened.plaintext
             }
             None => payload,
         };
-        let version = stored_version(plaintext)?;
-        if version < SESSION_DATA_VERSION {
-            return Ok((SessionData::below_version(version), false));
+        let data: SessionData = match rmp_serde::from_slice(plaintext) {
+            Ok(data) => data,
+            Err(error) => {
+                return match stored_version(plaintext) {
+                    Ok(version) if version < SESSION_DATA_VERSION => {
+                        Ok((SessionData::below_version(version), false))
+                    }
+                    _ => Err(error.into()),
+                };
+            }
+        };
+        if data.version < SESSION_DATA_VERSION {
+            return Ok((SessionData::below_version(data.version), false));
         }
-        let data = rmp_serde::from_slice(plaintext)?;
-        Ok((data, under_previous_key))
+        // A row a newer release wrote is served as it is and never re-sealed
+        // by a read: the re-seal writes this release's shape under this
+        // release's version, which the newer nodes refuse as below theirs.
+        // Its next save, or a read on a newer node, moves it to the current
+        // key.
+        let reseal = stale && data.version == SESSION_DATA_VERSION;
+        Ok((data, reseal))
     }
 }
 
@@ -252,22 +306,15 @@ pub(crate) fn expires_at(clock: &dyn axess_clock::Clock, ttl: Duration) -> i64 {
     clock.now().unix_seconds().saturating_add(secs)
 }
 
-/// Shared error type for backend session stores.
+/// The error of the SQL session stores, and of the session codec the Valkey
+/// store shares with them.
 ///
-/// The name is historical (originated when only SQL backends used it);
-/// the codec methods used by Valkey return the same enum. Variants
-/// that depend on a SQL driver (`Db`, backed by `sqlx::Error`) are
-/// gated on the SQL backend features so a `--features valkey` build
-/// without any of `sqlite` / `postgres` / `mysql` does not pull
-/// `sqlx` into the dependency graph. The backend-specific error
-/// aliases (`SqliteStoreError`, `PostgresStoreError`) are retained as
-/// type aliases for backward compatibility.
+/// `SqliteStoreError`, `PostgresStoreError` and `MysqlStoreError` are
+/// aliases of this type. `Db` exists only with a SQL backend
+/// feature (`sqlite`, `postgres`, `mysql`).
 #[derive(Debug, thiserror::Error)]
 pub enum SqlStoreError {
-    /// Underlying database driver returned an error. Only constructed
-    /// by the SQL backends; gated out under valkey-only builds so the
-    /// enum does not reference `sqlx::Error` when `sqlx` is not in
-    /// the dep graph.
+    /// The database driver returned an error.
     #[cfg(any(
         feature = "sqlite",
         feature = "sqlite-unbundled",
@@ -284,13 +331,11 @@ pub enum SqlStoreError {
     /// A stored row is not a session in the stored form: a SQL row with no
     /// value in its binary column, or bytes (opened first, when the codec
     /// encrypts) that are not a MessagePack session in the shape this
-    /// release writes. MessagePack is the only encoding
-    /// read; a row in any other one, such as JSON from the 0.1.x line, is
-    /// refused with this error and loads no session.
+    /// release writes, such as JSON from the 0.1.x line. No session loads.
     #[error("stored session decoding failed: {0}")]
     Decode(#[from] rmp_serde::decode::Error),
 
-    /// AES-256-GCM encryption or decryption of session payload failed.
+    /// AES-256-GCM encryption or decryption of the session payload failed.
     #[error("encryption/decryption error: {0}")]
     Crypto(#[from] crate::session::crypto::CryptoError),
 

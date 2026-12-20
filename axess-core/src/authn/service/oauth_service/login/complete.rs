@@ -28,6 +28,18 @@ mod cancellation;
 #[cfg(test)]
 mod concurrency;
 #[cfg(test)]
+mod count_failure;
+#[cfg(test)]
+mod crash_recovery;
+#[cfg(test)]
+mod displaced_restore;
+#[cfg(test)]
+mod issuer_choice;
+#[cfg(test)]
+mod owed_drain;
+#[cfg(test)]
+mod panicked_calls;
+#[cfg(test)]
 mod sid_map_upkeep;
 #[cfg(test)]
 mod subject_registry;
@@ -145,7 +157,13 @@ where
             return self.refuse_unless_active(user, claims, session, None).await;
         };
 
-        if !reg.register(&user.id, sid).await {
+        // The login's checks ran up to the moment it was authenticated; a
+        // registry that ended the user's sessions since refuses it.
+        let admission = match session.snapshot().await {
+            Some(signed_in) => self.admitted_since(signed_in.authn_time),
+            None => crate::session::store::Admission::immediate(),
+        };
+        if !reg.register(&user.id, sid, admission).await {
             tracing::error!(
                 user_id = %user.id,
                 tenant_id = %user.tenant_id,
@@ -285,8 +303,7 @@ where
         let store = self.inner.sid_store();
         // A tenant provider's login is the tenant's; a global provider's is `None`.
         let tenant = tenant_provider.then_some(user.tenant_id);
-        let mut pending =
-            pending_ends::PendingEnds::new(self.inner.registry.clone(), store.clone());
+        let mut pending = self.pending_ends(&store);
 
         // Without a session registry no session is registered anywhere a
         // logout could end it, so a mapping or a subject entry would only
@@ -312,27 +329,7 @@ where
         const SID_MAP_TTL: axess_clock::SignedDuration = axess_clock::SignedDuration::hours(24);
         const PRUNE_BATCH: usize = 128;
 
-        // A tenant's provider is not in the global registry; the verified ID
-        // token's own `iss` names its issuer.
-        let global = (!tenant_provider)
-            .then(|| {
-                self.inner
-                    .oauth_providers
-                    .load()
-                    .get(claims.provider.as_ref())
-                    .cloned()
-            })
-            .flatten();
-        let issuer = global
-            .and_then(|p| p.issuer().map(|s| s.to_string()))
-            .or_else(|| {
-                claims
-                    .additional_claims
-                    .get("iss")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| claims.provider.to_string());
+        let issuer = self.login_issuer(claims, tenant_provider);
 
         // Every login enters the subject registry, with or without a `sid`,
         // so a logout by `sub` alone can always find the session. A login
@@ -348,6 +345,7 @@ where
             return Err(pending_ends::Unrecorded(Box::new(pending)));
         }
         self.sweep_subject_registry().await;
+        pending.take_over_left_behind(now).await;
 
         let Some(oidc_sid) = claims.oidc_sid.as_ref().filter(|s| {
             if s.len() > MAX_OIDC_SID_BYTES {
@@ -418,41 +416,106 @@ where
         Ok(pending)
     }
 
+    /// The issuer a login's `sid` mapping and subject record are kept under,
+    /// as a logout token for them names it.
+    ///
+    /// A global provider's is the issuer it is configured with. A tenant's
+    /// provider is not in the global registry, nor is a global one that a
+    /// reload took out or renamed after its callback: their login takes the
+    /// `iss` of the ID token, which the provider's verifier held to that
+    /// provider's issuer at the callback. Only claims with no `iss` at all
+    /// fall back to the provider's name.
+    fn login_issuer(
+        &self,
+        claims: &axess_factors::oauth::OAuthClaims,
+        tenant_provider: bool,
+    ) -> String {
+        let configured = (!tenant_provider)
+            .then(|| {
+                self.inner
+                    .oauth_providers
+                    .load()
+                    .get(claims.provider.as_ref())
+                    .and_then(|p| p.issuer().map(|s| s.to_string()))
+            })
+            .flatten();
+        configured
+            .or_else(|| {
+                claims
+                    .additional_claims
+                    .get("iss")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| claims.provider.to_string())
+    }
+
+    /// A holder of what one login owes, on `store`, counted by the service.
+    fn pending_ends(
+        &self,
+        store: &std::sync::Arc<dyn crate::federation::sid_store::SidStore>,
+    ) -> pending_ends::PendingEnds {
+        pending_ends::PendingEnds::new(
+            self.inner.registry.clone(),
+            std::sync::Arc::clone(store),
+            self.inner.owed_ends.clone(),
+        )
+    }
+
     /// Capacity-based batch eviction, when the store is at `max_entries`.
     /// Drops the mapping only; the user's session is still valid. The subject
     /// registry keeps a live session reachable by `sub`; only a session the
     /// registry holds under no key is forgotten there, never one it could
     /// not answer for. The questions of the batch run concurrently.
+    ///
+    /// A store that cannot count its mappings is logged and counted
+    /// ([`sid_map_count_failed`](crate::metrics::SessionMetrics::sid_map_count_failed)),
+    /// and nothing is evicted: an eviction on a transient error would drop
+    /// the `sid` reach of a batch of live sessions, and a store that cannot
+    /// count most likely cannot write the mapping that follows either, which
+    /// refuses the login.
     async fn evict_for_capacity(
         &self,
         store: &std::sync::Arc<dyn crate::federation::sid_store::SidStore>,
         max_entries: usize,
     ) {
         const EVICT_BATCH: usize = 128;
-        if store.mapping_count().await.unwrap_or(0) >= max_entries {
-            let evicted = store.evict_oldest(EVICT_BATCH).await.unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "sid store: the capacity eviction failed");
-                Vec::new()
-            });
-            self.inner
-                .metrics
-                .session
-                .sid_map_evicted(evicted.len() as u64);
-            for (evict_key, (evict_user, _, _)) in &evicted {
+        let count = match store.mapping_count().await {
+            Ok(count) => count,
+            Err(e) => {
                 tracing::warn!(
-                    evicted_iss = %crate::authn::service::log_text::logged_request_text(&evict_key.0),
-                    evicted_oidc_sid = %crate::authn::service::log_text::logged_request_text(&evict_key.1),
-                    user_id = %evict_user,
-                    "sid_map capacity reached; dropped oldest mapping (its session stays valid \
-                 and a logout by `sub` still reaches it)"
+                    error = %e,
+                    "sid store: could not count the mappings; the capacity eviction is skipped"
                 );
+                self.inner.metrics.session.sid_map_count_failed();
+                return;
             }
-            let candidates = evicted
-                .into_iter()
-                .map(|(key, (user, session, _))| (key.0, user, session))
-                .collect();
-            self.forget_gone_subject_sessions(candidates).await;
+        };
+        if count < max_entries {
+            return;
         }
+        let evicted = store.evict_oldest(EVICT_BATCH).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "sid store: the capacity eviction failed");
+            Vec::new()
+        });
+        self.inner
+            .metrics
+            .session
+            .sid_map_evicted(evicted.len() as u64);
+        for (evict_key, (evict_user, _, _)) in &evicted {
+            tracing::warn!(
+                evicted_iss = %crate::authn::service::log_text::logged_request_text(&evict_key.0),
+                evicted_oidc_sid = %crate::authn::service::log_text::logged_request_text(&evict_key.1),
+                user_id = %evict_user,
+                "sid_map capacity reached; dropped oldest mapping (its session stays valid \
+                 and a logout by `sub` still reaches it)"
+            );
+        }
+        let candidates = evicted
+            .into_iter()
+            .map(|(key, (user, session, _))| (key.0, user, session))
+            .collect();
+        self.forget_gone_subject_sessions(candidates).await;
     }
 
     /// Ask the registry, concurrently, which key each `(issuer, user,
@@ -460,7 +523,7 @@ where
     /// holds under no key. The record holds the key the login registered: a
     /// session that rotated since lives under another key, which the
     /// registry answers, and stays. A session the registry could not answer
-    /// for stays too.
+    /// for stays too, and so does one whose question panicked.
     async fn forget_gone_subject_sessions(&self, candidates: Vec<SubjectSession>) {
         let Some(reg) = &self.inner.registry else {
             return;
@@ -471,7 +534,7 @@ where
         })
         .await;
         for ((issuer, user, session), current) in answers {
-            if matches!(current, Ok(None))
+            if matches!(current, Some(Ok(None)))
                 && let Err(e) = self
                     .inner
                     .sid_store()
@@ -540,11 +603,16 @@ where
         // The binding is single-use: gone whether the check passes or not.
         let binding = super::state::take_ceremony_tenant(session).await;
         // The kind of the ceremony's provider, which the session's assurance
-        // and the audit row record.
+        // and the audit row record: the one the callback read with the
+        // provider. Like the binding, it serves this completion only.
         let kind = match &binding {
-            Ok(bound) => self.ceremony_provider_kind(*bound, &claims.provider).await,
+            Ok(bound) => {
+                self.ceremony_provider_kind(session, *bound, &claims.provider)
+                    .await
+            }
             Err(_) => crate::authn::factor::FederatedProvider::Custom(claims.provider.to_string()),
         };
+        super::state::forget_ceremony_kind(session).await;
         let provider_tenant = binding
             .ok()
             .flatten()

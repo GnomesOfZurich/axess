@@ -7,6 +7,7 @@ use axess_clock::testing::Shift;
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{error::AuthnError, service::AuthnService};
 use axess_core::testing::AuthSessionTestExt;
 use axess_core::testing::{
@@ -98,7 +99,7 @@ async fn complete_oauth_login_refuses_cross_tenant_when_expected_tenant_set() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     // Simulate begin_oauth_login_in_tenant having stashed the binding.
@@ -140,7 +141,7 @@ async fn complete_oauth_login_refuses_a_suspended_tenant() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     stash_claim_lock(&session, "test", "external-sub-123").await;
 
@@ -170,7 +171,7 @@ async fn complete_oauth_login_refuses_a_suspended_user_without_a_registry() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_custom(
@@ -234,7 +235,7 @@ async fn complete_oauth_login_answers_each_non_active_status_with_its_own_varian
         let svc = AuthnService::builder(identity, MockFactorStore::new())
             .with_clock(clock.clone())
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let session = test_session();
         session
             .set_custom(
@@ -277,7 +278,7 @@ async fn complete_oauth_login_accepts_when_tenant_matches() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     session
@@ -313,7 +314,7 @@ async fn complete_oauth_login_unbound_session_unaffected() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     stash_claim_lock(&session, "test", "external-sub-123").await;
     svc.complete_oauth_login(&user, &fake_claims(), &session)
@@ -335,7 +336,7 @@ async fn validator_with_identity_check_invalidates_tenant_mismatch() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     stash_claim_lock(&session, "test", "external-sub").await;
@@ -372,7 +373,7 @@ async fn validator_with_identity_check_passes_unmodified_session() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     stash_claim_lock(&session, "test", "external-sub").await;
     svc.complete_oauth_login(&user, &empty_claims("external-sub"), &session)

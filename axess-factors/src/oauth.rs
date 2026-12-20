@@ -1,4 +1,7 @@
-//! OAuth 2.0 / OpenID Connect relying party support.
+//! OAuth 2.0 / OpenID Connect relying party support (`oauth` feature): the
+//! [`OAuthProvider`] trait, [`OAuthProviderConfig`], its implementation on
+//! openidconnect, built by [`OAuthProviderBuilder`], the device flow, DPoP
+//! (RFC 9449) and the FAPI 2.0 profile (`fapi` feature).
 //!
 //! Provides federated authentication via external identity providers (Google,
 //! GitHub, Microsoft, enterprise IdPs). The flow is:
@@ -22,6 +25,7 @@
 //! Under the `testing` feature, `MockOAuthProvider` simulates OIDC discovery and token exchange
 //! without HTTP. Configure it with its `with_user` or `with_failure` builders.
 
+mod chrono_bridge;
 pub mod client_auth_probe;
 #[cfg(any(test, feature = "testing"))]
 pub mod mock;

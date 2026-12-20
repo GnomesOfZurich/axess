@@ -1,19 +1,16 @@
 # Schema migration
 
-The `SessionData` struct can change between axess versions. Fields are added, renamed or removed, and the auth state machine gains variants. Axess does not carry a stored session
-across such a change: a row is read only in the shape the running
-release writes, and a row written under an earlier schema version is
-not served. Its holder signs in again.
-
-This is a short chapter because there is no mechanism to describe
-beyond the version field and what a row below it does.
+`SessionData` changes between axess versions: fields are added, renamed or
+removed, and the auth state gains variants. Axess does not carry a stored
+session across such a change. A row is read only in the shape the running
+release writes; a row written under an earlier schema version is not served,
+and its holder signs in again.
 
 ## The version field
 
-`SessionData::version` is a `u8` set at construction and serialised
-with the rest of the data on every save. The current value is the
-`SESSION_DATA_VERSION` constant; a row with no `version` member reads
-as 1.
+`SessionData::version` is a `u8` set at construction and saved with the rest
+of the data. The current value is the `SESSION_DATA_VERSION` constant; a row
+with no `version` member reads as 1.
 
 ```rust,ignore
 pub const SESSION_DATA_VERSION: u8 = 3;
@@ -26,86 +23,97 @@ pub struct SessionData {
     #[serde(default)]
     pub device_id: Option<DeviceId>,
     pub custom: serde_json::Value,
-    // ... `device_proven` (never stored), `revision`, `touched_at`,
-    // `key_binding` and `ending`.
+    // ... `revision`, `touched_at`, `key_binding` and `ending`; and
+    // `device_proven`, `device_key` and `key_proven`, which are never stored.
 }
 ```
 
-The history of the field: version 1 was the first schema, version 2
-added `device_id`, and version 3 added the pending state's `flow`, the
+Version 2 added `device_id`. Version 3 added the pending state's `flow`, the
 signed-in state's `signed_in_at` and the session's `key_binding`.
 
-## What a row below the version does
+## A row below the current version
 
-The stores that share the session codec (SQLite, PostgreSQL, MySQL and
-Valkey) read the version of a row before the rest of it. A row below
-`SESSION_DATA_VERSION` is not decoded: the store hands up its version
-alone, and never re-seals or writes it back. The memory store holds
-typed rows and hands the version up as it was saved.
+The stores that share the session codec (SQLite, PostgreSQL, MySQL and Valkey)
+decode a row, then check its version. For a row below `SESSION_DATA_VERSION`
+the store hands up its version alone and never re-seals or writes it back. A
+row below the version that does not decode is read again for its version
+alone, so it is refused for its version, not as a damaged row. The memory
+store holds typed rows and hands the version up as saved.
 
-The session layer refuses such a row whatever state it carries. The
-request runs as a fresh guest, as for a row the store does not hold,
-and the row is left untouched: not written, not deleted and not claimed, so no ending is made outside the ending protocol and no audit
-row names it. It expires with its lifetime. The refusal is counted
-(`SessionMetrics::session_row_refused`) and logged at `warn`:
+The session layer refuses such a row whatever state it carries. The request
+runs as a fresh guest, and the row is left untouched: not written, deleted or
+claimed, so no ending is made and no audit row names it. It expires with its
+lifetime. The refusal is counted (`SessionMetrics::session_row_refused`) and
+logged at `warn`:
 
 ```text
 WARN a stored session below the current schema version was not served session=4be3d46f... version=2 current=3
 ```
 
-`session` is the first eight characters of the session's key, never
-the id a cookie carries; the line holds nothing else of the row.
+`session` is the first eight characters of the session's key, never the id a
+cookie carries; the line holds nothing else of the row.
 
-Every later read of the row in the same request refuses it too: the
-merge of a rotation, the merging write of a changed session, the
-release of an ending claim and the ending of a failed rotation. A row
-put under the key while the request ran is therefore never served,
-merged, released or ended; each step treats it as a store error, a case it already handles.
+Every later read of the row in the same request refuses it too: the merge of a
+rotation, the merging write of a changed session, the release of an ending
+claim and the ending of a failed rotation. Each treats it as a store error.
 
-A row of a higher version is served, because during a rolling upgrade to a later release an older node must read rows a newer node wrote.
+A row of a higher version is served, so that during a rolling upgrade an older
+node reads rows a newer node wrote. A save writes the version of the release
+that saves it: an older node saves such a row in its own shape, without the
+fields it does not know. The newer nodes then refuse that row as below the
+version, and its user signs in again. A read that finds a row of a higher
+version never writes it back, even when only the previous key opens it.
 
-A store of your own whose decoder fails on a row below the version
-reports its own error instead; the request is a guest all the same,
-and nothing is counted.
+A store of your own whose decoder fails on a row below the version reports its
+own error instead; the request is a guest all the same, and nothing is counted.
 
 ## One shape is read
 
-The reader of `AuthState` reads the shape this release writes and no
-other. A field the writer always writes is required: a pending state's
-`flow` (`login`, or `{"step_up": {"signed_in_at": ...}}`), its
-`remaining` steps and timed `completed` factors, and a signed-in
-state's `signed_in_at` and timed `factors_completed`. A field the
-writer skips when it is empty (`ldap_groups`, `impersonator`,
-`assurance`) reads as empty when it is absent. A row in any other
-shape, whatever version it carries, fails to decode in the store's
-`load`, and the request is a guest.
+The reader of `AuthState` reads only the shape its own release writes. A
+field the writer always writes is required: a pending state's `flow` (`login`,
+or `{"step_up": {"signed_in_at": ...}}`), its `remaining` steps and timed
+`completed` factors, and a signed-in state's `signed_in_at` and timed
+`factors_completed`. A field the writer skips when empty (`ldap_groups`,
+`impersonator`, `assurance`) reads as empty when absent. A row in any other
+shape fails to decode in the store's `load`, whatever version it carries.
 
-A row that does not decode is logged by the session layer at `warn`
-and the request runs as a fresh `Guest`; the row is not deleted and
-stays until its expiry or the next cleanup. The layer cannot tell a
-row that will never decode from a store that is down for a moment, so
-it does not replace the cookie either: the client keeps presenting it,
-and each request fails the load and logs the warning again, until a
-response stores a session for the guest and sets its cookie. For most applications that is the login; for one whose pages mint a CSRF token it comes earlier.
+The session layer logs such a row at `warn` and runs the request as a fresh
+`Guest`. The row stays until its expiry or the next cleanup. The layer cannot
+tell a row that will never decode from a store that is briefly down, so it
+does not replace the cookie: each request fails the load and logs again, until
+a response stores a session for the guest and sets its cookie (the login, or
+earlier for pages that mint a CSRF token).
 
-A row that decodes and no longer means anything (its user was
-deleted, its tenant is gone) is ended by the account-status check on
-the request path, or by the session registry.
+A row that decodes but no longer means anything (its user was deleted, its
+tenant is gone) is ended by the account-status check on the request path, or
+by the session registry.
 
-## After an upgrade
+## Upgrades and rollbacks
 
-Every session the previous release stored is signed out once at the upgrade. Watch `session_row_refused` through the upgrade window: it
-rises while clients present cookies of the earlier release's
-sessions, and falls to zero as they sign in again. A count above zero after the window means something other than this library writes rows to the session store. The upgrade from 0.19.0 to 0.20.0 is the exception: the count stays at zero, because 0.20.0 names a stored row by the session's key, a digest of its id, and finds no row 0.19.0 stored under the id.
+A release that raises `SESSION_DATA_VERSION` signs out, once, every session
+the previous release stored. Watch `session_row_refused` through the upgrade:
+it rises while clients present the old sessions' cookies and falls to zero as
+they sign in again. A count above zero after that means something other than
+this library writes rows to the session store.
 
-A rollback serves a row the new release stored only if the earlier release decodes it in the shape that release reads (see "One shape is read"). A rollback from 0.20.0 to 0.19.0 finds none of the sessions 0.20.0 stored, because 0.19.0 looks a row up by the session id.
+0.21.0 keeps the `SESSION_DATA_VERSION` of 0.20.0 and reads the sessions
+0.20.0 sealed, so the upgrade from 0.20.0 signs no session out.
 
-## Adding a custom field
+A rollback serves a row the newer release stored only if the older release
+decodes it in the shape it reads. A rollback from 0.21.0 to 0.20.0 finds the
+sessions 0.21.0 stored and opens none of them: 0.21.0 seals in a form 0.20.0
+does not read, and re-seals each 0.20.0 row in that form when it first reads
+it. On 0.20.0 each such session reads as a decryption failure and its user
+signs in again. Device rows and device-bindings blobs are sealed the same way
+and outlive sessions:
+[Operations](../production/operations.md#the-envelope-key-has-no-write-budget)
+says what a rollback does to them. Earlier upgrades are on the
+[migration guide](../production/migrating.md).
 
-Adopters who add their own fields to `SessionData::custom` version
-them in their own code. The `custom` value is JSON; you version each application-owned key independently.
+## Versioning a custom field
 
-The common pattern is to wrap the custom value in a small struct
+`SessionData::custom` is JSON that axess does not version. Version each
+application-owned key in your own code, for example by wrapping it in a struct
 with its own version field:
 
 ```rust,ignore
@@ -127,22 +135,20 @@ fn read_app_data(session: &SessionData) -> MyAppSessionData {
 }
 ```
 
-The application's version field is independent of axess's: the two change on different schedules, and yours records your changes.
+## What the version field does not cover
 
-## When to reach for a different mechanism
-
-The version field covers the shape of the session data. It is not a tool for moving between storage backends, which takes a one-off copy script over the old backend's own rows (neither store trait lists them), or for changes to the encryption envelope, which the key-rotation mechanism handles (see *Operations runbook*).
-
-Nor is it a tool for application-level data migrations that touch the
-database. A change that says "every user gains a new field on their
-user record" runs against the user store (via `sqlx::migrate!` or
-whatever migration tool you use), not against the session store. The
-session machinery does not interact with the user table.
+- Moving between storage backends: a one-off copy script over the old
+  backend's own rows (neither store trait lists them).
+- The encryption envelope: key rotation handles it (see
+  [Operations](../production/operations.md#key-rotation)).
+- Application data in the database, such as a new field on every user record:
+  run it against the user store with your migration tool. The session store
+  does not touch the user table.
 
 ## Further reading
 
-*Session lifecycle and crypto envelope* covers the load this check is
-part of. *Backends* covers the storage backends and their own
-(database-level) schema statements. *Migration guide* in Part VIII
-covers each release's breaking changes, the ones that raise
-`SESSION_DATA_VERSION` among them.
+[Session lifecycle and crypto envelope](lifecycle.md) covers the load this
+check is part of. [Backends](backends.md) covers the stores and their
+database schema statements. The [migration guide](../production/migrating.md)
+covers each release's breaking changes, including those that raise
+`SESSION_DATA_VERSION`.

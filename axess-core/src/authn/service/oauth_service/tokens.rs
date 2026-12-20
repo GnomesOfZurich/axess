@@ -9,6 +9,7 @@
 //! sent when that row cannot be written, and by an outcome row written after
 //! the provider answers.
 
+use super::audit_ids;
 use super::scoped::Scope;
 use crate::authn::event::{AuthEventBuilder, AuthEventType, AuthFailureReason};
 use crate::authn::factor::FactorKind;
@@ -27,7 +28,10 @@ use crate::authn::store::{FactorStore, IdentityStore};
 /// with `oauth token revocation refused` when it refused, and one that
 /// starts with `oauth token revocation unconfirmed` when it did not answer
 /// (a timeout, a connection lost after the request was sent, a server
-/// error), since the provider may then have revoked the token or not.
+/// error), since the provider may then have revoked the token or not. The
+/// provider's error text follows, escaped and cut at 1024 bytes as every
+/// error text from a remote party is: a provider of the deployment's own
+/// may put text it did not write there.
 pub const OAUTH_REVOCATION_REQUESTED_REASON: &str = "oauth_token_revocation_requested";
 
 impl<I, F> AuthnService<I, F>
@@ -35,16 +39,19 @@ where
     I: IdentityStore,
     F: FactorStore<Error = I::Error>,
 {
-    /// A fresh DPoP key for one session, drawn from the service's injected
-    /// [`SecureRng`](axess_rng::SecureRng).
-    ///
-    /// RFC 9449 binds an access token to one key (`cnf.jkt`) and requires
-    /// every proof presented with that token to be signed by it. Make one key
-    /// when the session starts, keep it for the token's life (the key exports its
-    /// scalar for that), and pass it to every
-    /// [`generate_dpop_proof`](super::ScopedOAuth::generate_dpop_proof) call.
-    pub fn new_dpop_key(&self) -> axess_factors::oauth::DpopKey {
-        axess_factors::oauth::DpopKey::generate(&*self.inner.rng)
+    /// The fresh DPoP key of [`ScopedOAuth`](super::ScopedOAuth): on the
+    /// curve of the algorithm the provider signs its proofs with, drawn from
+    /// the service's injected [`SecureRng`](axess_rng::SecureRng).
+    pub(super) async fn dpop_key_scoped(
+        &self,
+        scope: &Scope,
+        provider_name: &str,
+    ) -> Result<axess_factors::oauth::DpopKey, axess_factors::oauth::OAuthError> {
+        let provider = self.scoped_provider(scope, provider_name).await?;
+        Ok(axess_factors::oauth::DpopKey::generate_for(
+            provider.dpop_algorithm(),
+            &*self.inner.rng,
+        ))
     }
 
     /// The DPoP proof of [`ScopedOAuth`](super::ScopedOAuth).
@@ -83,10 +90,10 @@ where
     F: FactorStore<Error = I::Error>,
 {
     /// The revocation [`ScopedOAuth`](super::ScopedOAuth) runs, recorded by
-    /// two `LogoutAttempt` rows that name the provider, carry the scope's
-    /// user and tenant when it has them, and share a `request_id` (the audit
-    /// context's, or one drawn for this revocation when the context has
-    /// none).
+    /// two `LogoutAttempt` rows that name the provider by the kind read with
+    /// it, carry the scope's user and tenant when it has them, and share a
+    /// `request_id` (the audit context's, or one drawn for this revocation
+    /// when the context has none).
     ///
     /// The request row ([`OAUTH_REVOCATION_REQUESTED_REASON`], a `Failure`)
     /// is written first, and a store that refuses it fails the call before
@@ -110,10 +117,9 @@ where
         dpop_key: Option<&axess_factors::oauth::DpopKey>,
     ) -> Result<(), axess_factors::oauth::OAuthError> {
         use axess_factors::oauth::OAuthError;
-        let provider = self.scoped_provider(scope, provider_name).await?;
-        let kind = self.scoped_provider_kind(scope, provider_name).await;
+        let (provider, kind) = self.scoped_provider_with_kind(scope, provider_name).await?;
         let (user, tenant) = scope.attribution();
-        let request_id = self.revocation_request_id();
+        let request_id = audit_ids::drawn_request_id(&*self.inner.rng, audit_ids::REVOCATION);
         let row = |builder: AuthEventBuilder| {
             builder
                 .maybe_attributed_to(user, tenant)
@@ -140,7 +146,13 @@ where
                 } else {
                     "refused"
                 };
-                let text = format!("oauth token revocation {verdict}: {e}");
+                let text = format!(
+                    "oauth token revocation {verdict}: {}",
+                    axess_factors::log_text::log_safe(
+                        &e.to_string(),
+                        axess_factors::http_body::ERROR_BODY_BYTES
+                    )
+                );
                 (
                     AuthEventBuilder::failure(AuthEventType::LogoutAttempt)
                         .with_error(AuthFailureReason::Other(text.clone())),
@@ -154,14 +166,5 @@ where
             ))
         })?;
         revoked
-    }
-
-    /// A `request_id` that pairs a revocation's request row with its outcome
-    /// row when the audit context carries none.
-    fn revocation_request_id(&self) -> String {
-        let mut bytes = [0u8; 16];
-        self.inner.rng.fill_bytes(&mut bytes);
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        format!("oauth-revocation-{hex}")
     }
 }

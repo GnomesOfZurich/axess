@@ -11,6 +11,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::FederatedProvider;
 use axess_core::authn::ids::testing::tenant;
 use axess_core::authn::service::AuthnService;
@@ -53,6 +54,7 @@ async fn candidate(
     uri: &str,
     clock: &MockClock,
 ) -> Result<OAuthProviderConfig, OAuthError> {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     OAuthProviderConfig::discover_screened(
         name,
         uri,
@@ -98,7 +100,7 @@ async fn a_pass_refreshes_the_providers_tenants_hold() {
     let service = service(&clock, &live);
     let server = idp(Duration::ZERO).await;
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_tenant_oauth_provider_as(
             &provider_admin(),
             &tenant("acme"),
@@ -131,7 +133,7 @@ async fn one_slow_key_set_does_not_hold_the_others_back() {
     for n in 0..4 {
         let server = idp(SLOW).await;
         service
-            .with_audit_context(AuditContext::default())
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
             .reload_tenant_oauth_provider_as(
                 &provider_admin(),
                 &tenant(&format!("t{n}")),

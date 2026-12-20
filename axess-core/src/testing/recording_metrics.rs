@@ -23,6 +23,9 @@ use crate::metrics::{
 };
 use std::sync::Mutex;
 
+#[cfg(test)]
+mod tests;
+
 /// Records the name of every metric call, and the count a batched call
 /// carried, in order.
 #[derive(Debug, Default)]
@@ -88,6 +91,9 @@ impl FactorMetrics for RecordingMetrics {
     fn recovery_codes_under_previous_pepper(&self) {
         self.record("recovery_codes_under_previous_pepper", 1);
     }
+    fn password_hash_unusable(&self) {
+        self.record("password_hash_unusable", 1);
+    }
 }
 
 impl SessionMetrics for RecordingMetrics {
@@ -108,6 +114,12 @@ impl SessionMetrics for RecordingMetrics {
     }
     fn sid_map_evicted(&self, count: u64) {
         self.record("sid_map_evicted", count);
+    }
+    fn sid_map_count_failed(&self) {
+        self.record("sid_map_count_failed", 1);
+    }
+    fn device_cascade_shortfall(&self, left_live: u64) {
+        self.record("device_cascade_shortfall", left_live);
     }
     fn back_channel_logout_unmatched(&self) {
         self.record("back_channel_logout_unmatched", 1);

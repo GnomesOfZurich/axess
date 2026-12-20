@@ -55,7 +55,11 @@ async fn with_sid(run: &str, n: usize, live_sid: bool) -> World {
     .expect("a registry")
     .with_clock(Arc::new(clock.clone()));
     let sid: Arc<dyn SidStore> = if live_sid {
-        Arc::new(ValkeySidStore::new(client).with_prefix(format!("{prefix}:logout")))
+        Arc::new(
+            ValkeySidStore::new(client)
+                .with_prefix(format!("{prefix}:logout"))
+                .expect("a prefix with a tag"),
+        )
     } else {
         Arc::new(SidMap::new())
     };

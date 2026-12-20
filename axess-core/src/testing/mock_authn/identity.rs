@@ -81,6 +81,8 @@ pub struct MockIdentityStore {
     fail_account_status: Arc<std::sync::atomic::AtomicBool>,
     /// When set, `activate_user` fails and activates nothing.
     fail_activate_user: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, `create_user` fails and stores nothing.
+    fail_create_user: Arc<std::sync::atomic::AtomicBool>,
     /// When set, `failed_attempts` fails: the counter cannot be read, for
     /// tests of the lockout a policy derives when its counter is unknown.
     fail_failed_attempts: Arc<std::sync::atomic::AtomicBool>,
@@ -134,6 +136,7 @@ impl MockIdentityStore {
             fail_get_user: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_account_status: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_activate_user: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_create_user: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_failed_attempts: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             password_history: Default::default(),
             reset_tokens: Default::default(),
@@ -243,6 +246,22 @@ impl MockIdentityStore {
     /// [`arm_activate_user_failure`](Self::arm_activate_user_failure).
     pub fn disarm_activate_user_failure(&self) {
         self.fail_activate_user
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Arm an outage of the write that creates an account: subsequent
+    /// `create_user` calls fail with [`MockStoreError::Unavailable`] and
+    /// store nothing, until
+    /// [`disarm_create_user_failure`](Self::disarm_create_user_failure).
+    pub fn arm_create_user_failure(&self) {
+        self.fail_create_user
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// End the outage armed by
+    /// [`arm_create_user_failure`](Self::arm_create_user_failure).
+    pub fn disarm_create_user_failure(&self) {
+        self.fail_create_user
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -503,7 +522,11 @@ impl crate::authn::store::IdentityAuthnLog for MockIdentityStore {
         Ok(AuditOutcome::Recorded)
     }
 
-    async fn record_failed_attempt(&self, user_id: &UserId) -> Result<u32, Self::Error> {
+    async fn record_failed_attempt(
+        &self,
+        user_id: &UserId,
+        _: &crate::authn::types::LockoutPolicy,
+    ) -> Result<u32, Self::Error> {
         if self
             .fail_record_failed_attempt
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -579,6 +602,7 @@ impl crate::authn::store::IdentityAuthnLog for MockIdentityStore {
     async fn failed_attempts(
         &self,
         user_id: &UserId,
+        _: &crate::authn::types::LockoutPolicy,
     ) -> Result<(u32, Option<axess_clock::Timestamp>), Self::Error> {
         if self
             .fail_failed_attempts
@@ -661,6 +685,13 @@ impl crate::authn::store::IdentityAdmin for MockIdentityStore {
     }
 
     async fn create_user(&self, user: User) -> Result<(), Self::Error> {
+        note(&self.call_log, "create_user");
+        if self
+            .fail_create_user
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(MockStoreError::Unavailable);
+        }
         let key = (user.tenant_id.to_string(), user.identifier.to_string());
         // Unique on the user id as well as the identifier: a primary-key
         // collision replacing the stored row would let a test "create" a
@@ -676,6 +707,7 @@ impl crate::authn::store::IdentityAdmin for MockIdentityStore {
     }
 
     async fn activate_user(&self, user_id: &UserId) -> Result<(), Self::Error> {
+        note(&self.call_log, "activate_user");
         if self
             .fail_activate_user
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -710,6 +742,7 @@ impl crate::authn::store::IdentityAdmin for MockIdentityStore {
     /// user is [`MockStoreError::NotFound`], and a second delete of the same
     /// user is therefore `NotFound` too.
     async fn delete_user(&self, user_id: &UserId) -> Result<(), Self::Error> {
+        note(&self.call_log, "delete_user");
         let key = user_id.to_string();
         let user = lock(&self.users)
             .remove(&key)
@@ -745,6 +778,21 @@ impl crate::authn::store::IdentityAdmin for MockIdentityStore {
             self.delete_user(&user.id).await?;
         }
         Ok(expired)
+    }
+
+    /// Store `minted` on the user when they have no handle, under the one
+    /// lock that reads it, and answer the handle they hold after the call.
+    async fn assign_webauthn_id(
+        &self,
+        user_id: &UserId,
+        minted: uuid::Uuid,
+    ) -> Result<Option<uuid::Uuid>, Self::Error> {
+        note(&self.call_log, "assign_webauthn_id");
+        let mut users = lock(&self.users);
+        let Some(user) = users.get_mut(user_id.to_string().as_str()) else {
+            return Ok(None);
+        };
+        Ok(Some(*user.webauthn_id.get_or_insert(minted)))
     }
 }
 

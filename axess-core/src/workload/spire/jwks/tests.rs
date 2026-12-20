@@ -291,6 +291,7 @@ mod verified {
 
     use axess_clock::SignedDuration;
     use axess_clock::testing::Shift;
+    use axess_factors::jwt::policy::JwsPolicy;
     use axess_factors::jwt::svid::JwtSvidResolver;
     use axess_factors::jwt::verifier::JwtVerifier;
     use axess_identity::{IdentityError, Principal, PrincipalResolver, TenantId};
@@ -348,7 +349,9 @@ mod verified {
                 JwtVerifier::new(source.key_set(&trust_domain(domain)))
                     .with_issuer(self.idp.issuer())
                     .with_audience(AUDIENCE)
-                    .with_algorithms(self.idp.verifier_algorithms())
+                    .with_policy(
+                        JwsPolicy::new(self.idp.verifier_algorithms()).expect("asymmetric"),
+                    )
                     .with_clock(Arc::new(world.clock.clone())),
             )
         }

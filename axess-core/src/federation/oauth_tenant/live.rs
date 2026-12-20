@@ -1,7 +1,8 @@
 //! A registry of tenant providers an adopter pushes while the service runs.
 
 use super::{
-    IssuerFuture, IssuerProviders, KindFuture, ProviderFuture, TenantOAuthProviders, TenantProvider,
+    IssuerFuture, IssuerProviders, KindFuture, ProviderFuture, ProviderWithKindFuture,
+    TenantOAuthProviders, TenantProvider,
 };
 use crate::authn::factor::FederatedProvider;
 use crate::authn::ids::TenantId;
@@ -189,6 +190,22 @@ impl TenantOAuthProviders for LiveTenantOAuthProviders {
             .map(|(_, kind)| kind.clone())
             .unwrap_or_else(|| FederatedProvider::Custom(name.to_string()));
         Box::pin(std::future::ready(kind))
+    }
+
+    /// The entry's provider and the kind the reload that installed it
+    /// named, from one snapshot of the entries.
+    fn provider_with_kind<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        name: &'a str,
+    ) -> ProviderWithKindFuture<'a> {
+        let found = self
+            .current
+            .load()
+            .get(tenant)
+            .and_then(|byname| byname.get(name))
+            .map(|(provider, kind)| (provider.clone(), kind.clone()));
+        Box::pin(std::future::ready(Ok(found)))
     }
 
     fn built_providers(&self) -> Vec<Arc<dyn OAuthProvider>> {

@@ -268,3 +268,19 @@ fn a_date_is_written_as_year_month_day_and_read_back() {
         Err("the text holds a character the format has no place for".to_owned())
     );
 }
+
+#[test]
+fn the_strict_helpers_write_what_the_serialize_of_a_reading_writes() {
+    for reading in [at(R, 0), at(R, 250_000_000), at(-1, 999_999_999)] {
+        let text = crate::strict_serde::serialize(&reading, Text).expect("written as a string");
+        assert_eq!(text, written(&reading));
+        assert_eq!(text, reading.to_rfc3339());
+        assert_eq!(Timestamp::parse_rfc3339_strict(&text), Ok(reading));
+    }
+    // A set optional reading is handed to the format as a present value,
+    // which this serializer of bare strings refuses.
+    assert_eq!(
+        crate::strict_serde::option::serialize(&Some(at(R, 0)), Text),
+        Err(serde::ser::Error::custom("not a string"))
+    );
+}

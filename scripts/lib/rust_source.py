@@ -6,14 +6,16 @@ library? The clock check also reads integration tests (`integration_test`),
 where every line of code counts (`code_lines`). A comment is not; a
 string literal names nothing; an item under `#[cfg(test)]` is compiled for
 tests only. scripts/check-prose-style.sh asks the opposite question, which
-text is a comment (`comments`), with the same lexer. The attribute covers one item,
-read character by character: the attributes stacked after it, then the item
-up to the `;` or the closing `}` that ends it at its own depth, whether it
-stands on the attribute's line, the next line or over many. Everything after
-that item is production code again, the rest of the line it ends on
-included, so a test module in the middle of a file exempts its own body and
-nothing below it, and a test item that shares a line with a production item
-exempts only itself.
+text is a comment (`comments`), with the same lexer, and
+scripts/check-doc-identifiers.sh asks which comments document the library
+(`production_comments`, in a file `test_file` does not set apart). The
+attribute covers one item, read character by character: the attributes
+stacked after it, then the item up to the `;` or the closing `}` that ends
+it at its own depth, whether it stands on the attribute's line, the next
+line or over many. Everything after that item is production code again,
+the rest of the line it ends on included, so a test module in the middle of
+a file exempts its own body and nothing below it, and a test item that
+shares a line with a production item exempts only itself.
 
 The brace depth is read from the code alone. A brace inside a char literal
 (`'{'`), a string, a raw string (`r#"{"#`) or a comment is text, so the
@@ -90,17 +92,27 @@ def integration_test(path):
     return False
 
 
+def test_file(path):
+    """Whether `path` is a test file by its place: a `tests.rs` or a
+    `*_tests.rs`, a file under a `tests/` or `benches/` directory, or one its
+    parent module declares as `#[cfg(test)] mod name;`."""
+    parts = path.split("/")
+    name = parts[-1]
+    if name == "tests.rs" or name.endswith("_tests.rs"):
+        return True
+    if any(p in ("tests", "benches") for p in parts):
+        return True
+    return declared_for_tests(path)
+
+
 def exempt(path, roots):
     """Whether `path` is compiled for tests only, or lives in a crate in `roots`."""
     parts = path.split("/")
     if parts[0] in roots or "src" not in parts:
         return True
-    name = parts[-1]
-    if name in ("tests.rs", "testing.rs") or name.endswith("_tests.rs"):
+    if parts[-1] == "testing.rs" or "testing" in parts:
         return True
-    if any(p in ("tests", "testing", "benches") for p in parts):
-        return True
-    return declared_for_tests(path)
+    return test_file(path)
 
 
 def _raw_string_end(text, i):
@@ -336,18 +348,24 @@ def _test_only(attribute):
 
 class _Reader:
     """The state of production_lines across lines: inside an attribute, waiting
-    for the item a test attribute covers, or inside that item."""
+    for the item a test attribute covers, or inside that item.
+
+    `first` says what the first code of the last line read, attributes and
+    blanks left aside, belongs to: "test" for a cfg(test) item, "code" for
+    production code, None when the line held none."""
 
     def __init__(self):
         self.state = "code"
         self.depth = 0
         self.held = ""
         self.resume = "code"
+        self.first = None
 
     def line(self, code):
         """The production text of one blanked line."""
         kept = []
         i = 0
+        self.first = None
         while i < len(code):
             if self.state == "attribute":
                 self.held += code[i]
@@ -364,6 +382,8 @@ class _Reader:
                 continue
             if self.state == "item":
                 ch = code[i]
+                if self.first is None and ch not in " \t":
+                    self.first = "test"
                 if ch in OPEN:
                     self.depth += 1
                 elif ch in CLOSE:
@@ -392,6 +412,8 @@ class _Reader:
                     continue
                 self.state, self.depth = "item", 0
                 continue
+            if self.first is None and code[i] not in " \t":
+                self.first = "code"
             kept.append(code[i])
             i += 1
         return "".join(kept)
@@ -412,6 +434,38 @@ def production_lines(text):
         if kept.strip():
             out.append((no, kept))
     return out
+
+
+def production_comments(text):
+    """(line, text) of each comment outside cfg(test) items, as `comments`
+    gives them.
+
+    A comment is left out when its line starts inside an item that
+    `production_lines` leaves out, or between a test attribute and the item
+    it covers, so the doc comments of a test module and of its items are
+    the tests' own. So is an outer doc comment (`///`) above a test item,
+    with nothing but attributes, blank lines and other comments between it
+    and the item's first code: Rust gives it to that item, wherever its
+    test attribute stands among the item's attributes.
+    """
+    found = comments(text)
+    outer_docs = {no for no, c in found if c.startswith("///") and not c.startswith("////")}
+    reader = _Reader()
+    in_tests = set()
+    docs = []
+    for no, code in enumerate(_blanked_lines(text), 1):
+        if reader.state in ("item", "pending") or (
+            reader.state == "attribute" and reader.resume == "pending"
+        ):
+            in_tests.add(no)
+        reader.line(code)
+        if reader.first == "test":
+            in_tests.update(docs)
+        if reader.first is not None:
+            docs = []
+        if no in outer_docs:
+            docs.append(no)
+    return [(no, comment) for no, comment in found if no not in in_tests]
 
 
 def code_lines(text):

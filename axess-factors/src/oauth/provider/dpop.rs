@@ -1,6 +1,6 @@
-//! DPoP (RFC 9449) on the client side: the proofs a request carries, and
-//! whether a discovery document advertises DPoP with the algorithm the
-//! proofs are signed with.
+//! DPoP (RFC 9449) on the client side: the proofs a request carries,
+//! whether a discovery document advertises DPoP with an algorithm the
+//! proofs can be signed with, and which of them the client signs with.
 //!
 //! Whether a provider binds its tokens to a DPoP key is one switch, the
 //! `dpop` field of [`OAuthProviderConfig`](super::OAuthProviderConfig),
@@ -12,20 +12,36 @@
 //! The requests that honour it live in
 //! [`sender_constrained`](super::sender_constrained).
 
-use super::super::types::{DpopKey, OAuthError};
+use super::super::types::{DpopAlgorithm, DpopAlgorithms, DpopKey, OAuthError};
 
-/// The JWS algorithm every proof is signed with: `ES256`, over the P-256
-/// key a [`DpopKey`] holds.
-pub(super) const DPOP_SIGNING_ALG: &str = "ES256";
+/// The algorithm the client signs with under the FAPI profile, whatever the
+/// server lists: `ES256`. FAPI 2.0 permits it, and not `ES384`.
+pub(super) const FAPI_ALGORITHM: DpopAlgorithm = DpopAlgorithm::Es256;
 
-/// Whether a discovery document advertises DPoP in a form these proofs can
-/// meet: its `dpop_signing_alg_values_supported` (RFC 9449 section 5.1)
-/// lists [`DPOP_SIGNING_ALG`]. A document without the member, with an empty
-/// list, or with a list of other algorithms does not.
-pub(super) fn advertised_in(document: &serde_json::Value) -> bool {
+/// The algorithms of a discovery document's
+/// `dpop_signing_alg_values_supported` (RFC 9449 section 5.1) that the
+/// proofs can be signed with, `ES384` and `ES256`: DPoP is advertised in a
+/// form these proofs meet when the set is there. A document without the
+/// member, with an empty list, or with a list of other algorithms gives
+/// `None`.
+pub(super) fn advertised_in(document: &serde_json::Value) -> Option<DpopAlgorithms> {
     crate::oauth::extract_string_array(document, "dpop_signing_alg_values_supported")
         .iter()
-        .any(|alg| alg == DPOP_SIGNING_ALG)
+        .filter_map(|alg| DpopAlgorithm::from_name(alg))
+        .fold(None::<DpopAlgorithms>, |set, algorithm| {
+            Some(set.map_or(DpopAlgorithms::only(algorithm), |set| set.with(algorithm)))
+        })
+}
+
+/// The algorithm the client signs with outside the FAPI profile, from the
+/// ones the server advertises: `ES384`, over P-384, wherever the server
+/// lists it, and `ES256` where it lists only that.
+pub(super) fn client_algorithm(advertised: DpopAlgorithms) -> DpopAlgorithm {
+    if advertised.contains(DpopAlgorithm::Es384) {
+        DpopAlgorithm::Es384
+    } else {
+        DpopAlgorithm::Es256
+    }
 }
 
 /// The `htu` of a proof: the request URL without its query and fragment
@@ -43,8 +59,9 @@ pub(super) fn htu(url: &str) -> &str {
 ///
 /// RFC 9449 requires every proof presented with a bound token to be signed by
 /// the key the token is bound to, so the key is the caller's to create once
-/// per session ([`DpopKey::generate`]) and keep for the token's life. Two
-/// proofs from one key for different URLs report the same thumbprint.
+/// per session, on the curve of the provider's algorithm
+/// ([`DpopKey::generate_for`]), and keep for the token's life. Two proofs
+/// from one key for different URLs report the same thumbprint.
 ///
 /// # Caller-supplied entropy and time
 ///
@@ -85,30 +102,22 @@ pub(super) fn generate_dpop_proof_with_nonce(
     iat: i64,
     jti_bytes: [u8; 16],
 ) -> Result<super::super::types::DpopProof, OAuthError> {
-    use jsonwebtoken::{Algorithm, EncodingKey};
-    use p256::pkcs8::EncodePrivateKey;
+    use jsonwebtoken::EncodingKey;
     use sha2::Digest;
 
-    let ec_key = key.secret_key()?;
+    // The proof is signed with the algorithm of the key's curve and carries
+    // that key's public JWK, so `alg`, `jwk` and the signature always agree.
+    let algorithm = key.algorithm();
     // jsonwebtoken's `EncodingKey::from_ec_der` expects PKCS#8
     // PrivateKeyInfo, not raw SEC1 ECPrivateKey.
-    let ec_key_der = ec_key
-        .to_pkcs8_der()
-        .map_err(|e| OAuthError::Config(format!("DPoP key generation failed: {e}")))?;
-    let encoding_key = EncodingKey::from_ec_der(ec_key_der.as_bytes());
-
-    let (x_b64, y_b64) = key.public_coordinates()?;
-    let thumbprint = key.thumbprint()?;
+    let encoding_key = EncodingKey::from_ec_der(&key.pkcs8_der()?);
+    let public = key.public_key()?;
+    let thumbprint = public.thumbprint_text();
 
     use base64::Engine as _;
     let b64 = &base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-    let jwk_value = serde_json::json!({
-        "kty": "EC",
-        "crv": "P-256",
-        "x": x_b64,
-        "y": y_b64,
-    });
+    let jwk_value = public.to_jwk();
 
     let jti = uuid::Builder::from_random_bytes(jti_bytes)
         .into_uuid()
@@ -133,7 +142,7 @@ pub(super) fn generate_dpop_proof_with_nonce(
 
     // Build JWT manually because jsonwebtoken doesn't support `jwk` in header.
     let header_json = serde_json::json!({
-        "alg": DPOP_SIGNING_ALG,
+        "alg": algorithm.name(),
         "typ": "dpop+jwt",
         "jwk": jwk_value,
     });
@@ -141,7 +150,7 @@ pub(super) fn generate_dpop_proof_with_nonce(
     let payload_b64 = b64.encode(payload.to_string().as_bytes());
     let signing_input = format!("{header_b64}.{payload_b64}");
 
-    let signature = crate::jwt::sign(signing_input.as_bytes(), &encoding_key, Algorithm::ES256)
+    let signature = crate::jwt::sign(signing_input.as_bytes(), &encoding_key, algorithm.jws())
         .map_err(|e| OAuthError::Config(format!("DPoP signing failed: {e}")))?;
 
     let proof_jwt = format!("{signing_input}.{signature}");

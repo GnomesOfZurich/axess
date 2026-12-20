@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{FactorCredential, ZeroizedString},
     service::{AuthnService, FactorOutcome, RequestAuthnService},
@@ -63,7 +64,7 @@ async fn a_cap_of_one_keeps_only_the_newest_session() {
         .with_registry(registry.clone())
         .with_max_sessions_per_user(NonZeroUsize::MIN)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let first = login(&svc).await;
     let second = login(&svc).await;
@@ -82,7 +83,10 @@ fn interleaving_registry(inner: MemorySessionRegistry, intruder: SessionKey) -> 
         let first = call.op() == RegistryOp::ActiveSessions && !fired.swap(true, Ordering::SeqCst);
         async move {
             if first {
-                inner.register(call.user(), &intruder).await.unwrap();
+                inner
+                    .register(call.user(), &intruder, axess_core::Admission::immediate())
+                    .await
+                    .unwrap();
             }
         }
     })
@@ -100,15 +104,21 @@ async fn parallel_logins_that_each_saw_room_still_end_at_the_cap() {
         SessionKey::of(&SessionId::new(&rng)),
         SessionKey::of(&SessionId::new(&rng)),
     );
-    inner.register(&uid("u1"), &old1).await.unwrap();
-    inner.register(&uid("u1"), &old2).await.unwrap();
+    inner
+        .register(&uid("u1"), &old1, axess_core::Admission::immediate())
+        .await
+        .unwrap();
+    inner
+        .register(&uid("u1"), &old2, axess_core::Admission::immediate())
+        .await
+        .unwrap();
     let registry = interleaving_registry(inner.clone(), SessionKey::of(&SessionId::new(&rng)));
     let svc = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .with_registry(registry)
         .with_max_sessions_per_user(NonZeroUsize::new(2).unwrap())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let mine = login(&svc).await;
 
@@ -127,7 +137,10 @@ fn late_rival_registry(inner: MemorySessionRegistry, rival: SessionKey) -> Regis
     RegistryDouble::over(inner).after(move |call, inner| async move {
         if call.op() == RegistryOp::Register {
             // The rival registers after the login under test.
-            inner.register(call.user(), &rival).await.unwrap();
+            inner
+                .register(call.user(), &rival, axess_core::Admission::immediate())
+                .await
+                .unwrap();
         }
     })
 }
@@ -149,7 +162,7 @@ async fn at_a_cap_of_one_the_login_that_loses_the_race_fails_and_the_rival_survi
         .with_registry(registry)
         .with_max_sessions_per_user(NonZeroUsize::MIN)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
@@ -207,7 +220,7 @@ async fn with_a_cap_a_login_is_refused_when_the_registry_cannot_list_sessions() 
         .with_registry(listing_down_registry(inner.clone(), down.clone()))
         .with_max_sessions_per_user(NonZeroUsize::MIN)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let (outcome, authenticated) = login_attempt(&svc).await;
     assert!(outcome.is_err(), "the login must be refused: {outcome:?}");
@@ -229,7 +242,7 @@ async fn active_sessions_reports_a_registry_that_cannot_list_sessions() {
             Arc::new(AtomicBool::new(true)),
         ))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let listed = svc.active_sessions(&uid("u1")).await;
     assert!(
         matches!(listed, Err(ActiveSessionsError::Registry(_))),
@@ -250,7 +263,7 @@ async fn without_a_cap_a_login_goes_through_when_the_registry_cannot_list_sessio
             Arc::new(AtomicBool::new(true)),
         ))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let (outcome, authenticated) = login_attempt(&svc).await;
     assert!(

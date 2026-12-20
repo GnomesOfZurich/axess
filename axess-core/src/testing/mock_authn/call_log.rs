@@ -11,7 +11,8 @@ type Hook = Arc<dyn Fn() + Send + Sync>;
 ///
 /// Attach it with `with_call_log` on each store. The names are the trait
 /// method names (`"find_tenant"`, `"find_user"`, `"account_status"`,
-/// `"ip_policy_for_tenant"`, `"available_methods"`, `"record_event"`). Tests
+/// `"ip_policy_for_tenant"`, `"available_methods"`, `"record_event"`, and the
+/// account writes `"create_user"`, `"activate_user"` and `"delete_user"`). Tests
 /// that must show two code paths make the same store calls in the same order
 /// compare these lists.
 ///

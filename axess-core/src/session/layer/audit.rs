@@ -39,12 +39,16 @@
 //!
 //! The claim is the decision to end the session and keeps the reason. A
 //! request that finds a claim older than its lease finishes the ending for
-//! that reason: the session is not judged again and never served. That is
-//! where one ending can have a second call: the first request's sink
-//! answered and its removal failed, or the request stopped in between, and
-//! the request that finishes calls the sink again. Both calls name the same
-//! session, user, tenant and reason, so the session's key identifies the
-//! ending to a sink that must record it once.
+//! that reason: the session is not judged again and never served. Once the
+//! sink has answered `Ok`, the claim is marked recorded in one
+//! compare-and-swap, and a request that finishes a recorded ending only
+//! removes the row: a removal that failed after the record does not lead to
+//! a second call. One window is left: the request stopped after the sink
+//! answered and before the mark was written. The request that finishes
+//! then calls the sink again, and both calls name the same session, user,
+//! tenant, reason and claim stamp
+//! ([`LayerSessionEnded::claimed_at`]), so a sink that must record each
+//! ending once can tell the second call by them.
 
 use crate::authn::ids::{TenantId, UserId};
 use crate::session::id::SessionKey;
@@ -61,12 +65,12 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SessionEndReason {
     /// The session outlived the absolute age cap
-    /// ([`SessionLayer::with_max_session_age`](crate::session::SessionLayer::with_max_session_age)).
+    /// ([`Sessions::with_max_session_age`](crate::session::Sessions::with_max_session_age)).
     #[serde(rename = "session_age_cap")]
     AgeCap,
     /// The impersonation the session carries outlived the impersonation age
     /// cap
-    /// ([`SessionLayer::with_max_impersonation_age`](crate::session::SessionLayer::with_max_impersonation_age)).
+    /// ([`Sessions::with_max_impersonation_age`](crate::session::Sessions::with_max_impersonation_age)).
     #[serde(rename = "impersonation_age_cap")]
     ImpersonationAgeCap,
     /// The registry no longer holds the session: it was kicked, or every
@@ -151,12 +155,23 @@ pub struct LayerSessionEnded {
     /// and by its old key when the store could not move it. A session no
     /// row ever held (a login whose rotation failed) is named by the key it
     /// was to get, the one its login registered.
-    pub session_id: SessionKey,
+    pub session_key: SessionKey,
     /// The administrator acting as `user_id`, when the session carries an
     /// impersonation, whatever the reason it ended for.
     pub impersonator: Option<UserId>,
     /// Why the layer ends it.
     pub reason: SessionEndReason,
+    /// When the layer first claimed the session to end it
+    /// ([`EndingClaim::stamp`](crate::session::EndingClaim::stamp)): the
+    /// same on every call the sink gets for one ending, so with
+    /// `session_key` it tells a second call for an ending from a new one.
+    /// `None` for an ending no claim stands behind, which the sink is told
+    /// of once: a session no row held (a login whose rotation failed), a
+    /// stored session whose row a store that rotates in two steps removed
+    /// before its rotation failed, and a record the layer hands back to the
+    /// caller's own sink. `None` therefore does not say that no row held
+    /// the session.
+    pub claimed_at: Option<axess_clock::Timestamp>,
 }
 
 /// Where the session layer records the sessions it ends.
@@ -164,7 +179,7 @@ pub struct LayerSessionEnded {
 /// [`AuthnService::session_end_audit`](crate::authn::service::AuthnService::session_end_audit)
 /// is the implementation that writes one audit row per ending; an
 /// application with its own sink implements the trait instead. Every
-/// [`SessionLayer`](crate::session::SessionLayer) constructor takes one, and
+/// [`Sessions`](crate::session::Sessions) constructor takes one, and
 /// [`UnrecordedSessionEnds`] is the named way to record nothing.
 ///
 /// The sink is called before the session is ended: its row is still stored,
@@ -185,26 +200,36 @@ pub trait SessionEndAudit: Send + Sync + 'static {
 }
 
 /// The sink that records nothing: the named opt-out of the audit rows the
-/// layer writes for the sessions it ends.
+/// session stack writes for the sessions it ends.
 ///
 /// With it those endings leave a log line and no audit row, which is the
 /// right choice for a test, and for a deployment that records them some
-/// other way. [`insecure`](Self::insecure) builds it and says so in the log.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UnrecordedSessionEnds;
+/// other way. [`insecure`](Self::insecure) is its one constructor, and says
+/// so in the log; a test that wants no log line builds its sessions with
+/// `axess::testing::test_sessions`.
+#[derive(Debug, Clone, Copy)]
+pub struct UnrecordedSessionEnds(());
 
 impl UnrecordedSessionEnds {
-    /// The sink to hand a [`SessionLayer`](crate::session::SessionLayer)
-    /// that records no audit row for the sessions it ends. Logs an error,
-    /// as a layer built without a registry does: a production layer passes
-    /// [`AuthnService::session_end_audit`](crate::authn::service::AuthnService::session_end_audit).
+    /// The sink to hand a [`Sessions`](crate::session::Sessions) that
+    /// records no audit row for the sessions it ends. Logs an error, as
+    /// sessions built without a registry do: production sessions pass
+    /// [`AuthnService::session_end_audit`](crate::authn::service::AuthnService::session_end_audit),
+    /// or are built with
+    /// [`AuthnService::sessions`](crate::authn::service::AuthnService::sessions).
     pub fn insecure() -> Arc<dyn SessionEndAudit> {
         tracing::error!(
-            "a session layer was built with UnrecordedSessionEnds: the sessions it ends \
+            "sessions were built with UnrecordedSessionEnds: the sessions they end \
              (an age cap, a registry entry gone, a failed rotation, a device key required \
              and missing) leave no audit row"
         );
-        Arc::new(Self)
+        Arc::new(Self::quiet())
+    }
+
+    /// The sink without the log line, for this crate's own tests and the
+    /// testing constructors.
+    pub(crate) const fn quiet() -> Self {
+        Self(())
     }
 }
 

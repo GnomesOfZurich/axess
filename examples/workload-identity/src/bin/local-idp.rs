@@ -1,16 +1,15 @@
 //! # axess-example-workload-identity, `--bin local-idp`
 //!
-//! Production-pattern example for `axess::local_idp::LocalIdp`. Boots
-//! an in-process IdP that signs workload-identity JWTs against an
-//! RSA-2048 key stored on disk, serves the discovery document + JWKS,
-//! and exposes a `POST /admin/rotate` endpoint that swaps the current
-//! signing key without dropping in-flight verifications.
+//! An in-process IdP on `axess::local_idp::LocalIdp` that signs
+//! workload-identity JWTs with an RSA-2048 key stored on disk, serves the
+//! discovery document and JWKS, and swaps the signing key on
+//! `POST /admin/rotate` while tokens signed under the old key still verify.
 //!
-//! ## What this example demonstrates
+//! ## What it shows
 //!
-//! - A custom [`axess::local_idp::LocalIdpKeyStore`] implementation
-//!   (`FileLocalIdpKeyStore`); RSA PEM, directory layout, atomic
-//!   rotation via `current.kid` pointer file with rename().
+//! - A [`axess::local_idp::LocalIdpKeyStore`] implementation,
+//!   `FileLocalIdpKeyStore`: RSA PEM files and atomic rotation through a
+//!   `current.kid` pointer file and `rename()`.
 //! - Mounting [`axess::local_idp::LocalIdp::router`] for the two
 //!   standard discovery endpoints.
 //! - Mounting a separate `/issue` endpoint that mints tokens via
@@ -25,9 +24,8 @@
 //! cargo run -p axess-example-workload-identity --bin local-idp
 //! ```
 //!
-//! On first launch the example mints an RSA-2048 key, writes it to
-//! `./keys/historical/v1.pem`, and marks it current. The store layout
-//! looks like:
+//! On first launch the example mints an RSA-2048 key in
+//! `./keys/historical/v1.pem` and marks it current. The layout:
 //!
 //! ```text
 //! keys/
@@ -49,7 +47,7 @@
 //! historical key from a store that kept no rotation record is stamped the
 //! first time the store loads it, and can be retired that long after.
 //!
-//! Two kinds of bearer token, never interchangeable:
+//! Two kinds of bearer token; neither opens the other's routes:
 //!
 //! - `/admin/*` (rotate, retire) takes the admin token: set
 //!   `LOCAL_IDP_ADMIN_TOKEN` (16+ characters), or read the one generated at
@@ -63,7 +61,7 @@
 //!   refused with 403, and every mint logs the caller with the subject and
 //!   audience.
 //!
-//! See `README.md` for the full curl walkthrough.
+//! `README.md` has a curl walkthrough.
 
 use axess::local_idp::{
     IssuanceError, LoadedKeys, LocalIdp, LocalIdpKeyStore, LocalIdpSigningKey, MintClaims,
@@ -76,7 +74,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -488,7 +486,7 @@ fn bootstrap_initial_key(root: &Path) -> std::io::Result<()> {
     if pointer.exists() {
         return Ok(());
     }
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let key = RsaPrivateKey::new(&mut rng, RSA_KEY_BITS).expect("RSA key generation");
     let pem = key
         .to_pkcs8_pem(LineEnding::LF)
@@ -517,7 +515,7 @@ fn mint_and_persist_new_key(
     if store.kid_taken(kid) {
         return Err("that kid is already in use or archived".into());
     }
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let key = RsaPrivateKey::new(&mut rng, RSA_KEY_BITS)?;
     let pem = key.to_pkcs8_pem(LineEnding::LF)?;
     // Staged, not published: the key takes its `.pem` name inside `rotate`.
@@ -577,9 +575,8 @@ fn token_matches(presented: &str, expected: &str) -> bool {
     same_length && diff == 0
 }
 
-fn bearer(request: &axum::extract::Request) -> &str {
-    request
-        .headers()
+fn bearer(headers: &axum::http::HeaderMap) -> &str {
+    headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
@@ -596,46 +593,40 @@ async fn require_admin(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if token_matches(bearer(&request), &state.admin_token) {
+    if token_matches(bearer(request.headers()), &state.admin_token) {
         next.run(request).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
 }
 
-/// Admit only a request carrying a known caller's issue token, and hand the
-/// caller to the handler. Every caller is compared, so the time taken does not
-/// say which token was close.
-async fn require_issue_caller(
-    State(state): State<AppState>,
-    mut request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let presented = bearer(&request).to_string();
-    let mut found: Option<&IssueCaller> = None;
-    for caller in state.callers.iter() {
-        if token_matches(&presented, &caller.token) {
-            found = Some(caller);
+/// The caller of `/issue`, by the issue token its request carries: an
+/// extractor that checks, so a handler that takes it runs only for a known
+/// caller, and a request with no known token is answered `401` before the
+/// handler reads its body. Every caller is compared, so the time taken does
+/// not say which token was close.
+impl axum::extract::FromRequestParts<AppState> for IssueCaller {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let presented = bearer(&parts.headers);
+        let mut found: Option<&IssueCaller> = None;
+        for caller in state.callers.iter() {
+            if token_matches(presented, &caller.token) {
+                found = Some(caller);
+            }
         }
-    }
-    match found {
-        Some(caller) => {
-            request.extensions_mut().insert(caller.clone());
-            next.run(request).await
-        }
-        None => StatusCode::UNAUTHORIZED.into_response(),
+        found.cloned().ok_or(StatusCode::UNAUTHORIZED)
     }
 }
 
 /// The routes behind a bearer token: `/issue` for the issue callers, `/admin/*`
 /// for the admin token.
 fn guarded_routes(state: AppState) -> Router {
-    let issue = Router::new()
-        .route("/issue", post(issue_handler))
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            require_issue_caller,
-        ));
+    let issue = Router::new().route("/issue", post(issue_handler));
     let admin = Router::new()
         .route("/admin/rotate", post(rotate_handler))
         .route("/admin/retire", post(retire_handler))
@@ -697,7 +688,7 @@ struct IssueResponse {
 
 async fn issue_handler(
     State(state): State<AppState>,
-    axum::Extension(caller): axum::Extension<IssueCaller>,
+    caller: IssueCaller,
     Json(req): Json<IssueRequest>,
 ) -> Result<Json<IssueResponse>, (StatusCode, String)> {
     let now = state.clock.now();
@@ -949,6 +940,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admin_router: Router = Router::new().route("/", get(root_handler)).merge(guarded);
     let app = admin_router.merge(idp.router());
 
+    // Served through the stack's edge, which resolves the client address
+    // of every request; the IdP listens on loopback, so the peer is the
+    // client.
+    let stack = axess::AuthStack::new(
+        (),
+        axess::Edge::new(axess::client_address::TrustedProxies::default()),
+    );
+    let served = stack.edge(app.with_state(())).serve();
+
     let listener = tokio::net::TcpListener::bind(BIND).await?;
     tracing::info!(
         bind = BIND,
@@ -956,7 +956,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         discovery_url = %idp.discovery_url(),
         "local IdP listening"
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, served.into_make_service()).await?;
     Ok(())
 }
 

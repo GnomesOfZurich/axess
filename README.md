@@ -10,11 +10,9 @@
 
 **Authentication and authorization for [Axum](https://github.com/tokio-rs/axum).**
 
-Axess is a session-based multi-factor authentication and Cedar Policy authorization library, built around a trait-based design that supports deterministic simulation testing (DST) from the ground up. It exists because the existing landscape (primarily [axum-login](https://github.com/maxcountryman/axum-login)) did not expose enough of its internals to extend with arbitrary factor chains or compose with Cedar / ReBAC without significant custom work.
+Axess is a session-based multi-factor authentication and Cedar Policy authorization library. Time and randomness are injected traits, so every flow runs under deterministic simulation testing (DST).
 
-> **Status:** pre-1.0 (the Version badge above carries the current release).
-> The public API may evolve between minor versions based on adopter feedback
-> before stabilising.
+> **Status:** pre-1.0. The public API may change between minor versions.
 
 ---
 
@@ -22,17 +20,22 @@ Axess is a session-based multi-factor authentication and Cedar Policy authorizat
 
 ```toml
 [dependencies]
-axess = { version = "0.20.0", features = ["sqlite", "authz", "testing"] }
+axess = { version = "0.21.0", features = ["sqlite", "authz", "testing"] }
 axum = "0.8"
-sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
+sqlx = { version = "0.9", features = ["sqlite", "runtime-tokio"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
 ```rust,no_run
 use axess::authn::AuthnService;
 use axess::backends::sqlite::SessionStore as SqliteSessionStore;
+use axess::client_address::TrustedProxies;
+use axess::csrf::CsrfConfig;
 use axess::session::SessionCrypto;
-use axess::{InMemoryBackend, MemorySessionRegistry, SessionLayer};
+use axess::{
+    AuthStack, Edge, Guarded, InMemoryBackend, MemorySessionRegistry, SessionPrincipals, SigningKey,
+    Stacked,
+};
 use axum::{Router, routing::get};
 use sqlx::SqlitePool;
 use std::{sync::Arc, time::Duration};
@@ -53,86 +56,86 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = InMemoryBackend::new()
         .with_default_tenant("default", "Default tenant")
         .with_user_password("alice", "default", "Sample2+");
-    // One registry for the service (it records every login) and the session
-    // layer (it ends a revoked session on every route). Use the Valkey
+    // The service records every login in its registry. Use the Valkey
     // registry for more than one instance.
-    let registry = MemorySessionRegistry::new();
     let service = Arc::new(
         AuthnService::builder_from_backend(backend)
-            .with_registry(registry.clone())
+            .with_registry(MemorySessionRegistry::new())
             .build(),
     );
 
-    // 32 random bytes from your secret store; a constant key is refused.
-    let signing_key: [u8; 32] = std::fs::read("/run/secrets/axess-signing-key")?
+    // 32 random bytes from your secret store; a wrong length or a constant
+    // key is refused.
+    let signing_key = SigningKey::try_from(std::fs::read("/run/secrets/axess-signing-key")?.as_slice())?;
+    let csrf_key: [u8; 32] = std::fs::read("/run/secrets/axess-csrf-key")?
         .try_into()
-        .map_err(|_| "signing key must be exactly 32 bytes")?;
-    // The service's sink records each session the layer ends by itself
-    // (an age cap, a registry entry gone) as an audit row.
-    let session_layer = SessionLayer::new(
-        session_store,
-        signing_key,
-        registry.handle(),
-        service.session_end_audit(),
-    )
-    .with_ttl(Duration::from_secs(86400));
+        .map_err(|_| "CSRF key must be exactly 32 bytes")?;
+    // Built from the service: the sessions end a session its registry
+    // revoked, on every route, and record each session they end by
+    // themselves (an age cap, a registry entry gone) as an audit row.
+    let sessions = service
+        .sessions(session_store, signing_key)?
+        .with_ttl(Duration::from_secs(86400));
 
-    let app = Router::new()
-        .route("/", get(|| async { "hello" }))
-        .layer(session_layer);
+    // The stack: the edge resolves each request's client address, and the
+    // guarded routes stand inside CSRF and the sessions.
+    let stack = AuthStack::new((), Edge::new(TrustedProxies::loopback_only()));
+    let routes: Router<Stacked<Guarded>> = Router::new().route("/", get(|| async { "hello" }));
+    let app = stack
+        .guarded(routes)
+        .csrf(CsrfConfig::new(csrf_key))
+        .sessions(sessions, SessionPrincipals::session())?;
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, stack.edge(app).serve().into_make_service()).await?;
     Ok(())
 }
 ```
 
-A complete application (login pages, factor enrollment, route guards, rate limiting, health probes) lives in [`examples/sqlite/`](examples/sqlite/), with device identity as a second binary beside it. For OAuth/OIDC and plain-OAuth social login, FAPI, Cedar authorization, and machine callers (workload-identity recipes, shared secrets, an in-process IdP), see [`examples/`](examples/README.md). Axess supports generic OIDC-based external login and SSO, including standard providers such as Google and Microsoft Entra ID when configured with the appropriate issuer metadata and client credentials; SAML / Shibboleth federation is not currently supported out of the box.
+[`examples/sqlite/`](examples/sqlite/) is a complete application: login pages, factor enrollment, route guards, rate limiting, health probes, and device identity as a second binary. [`examples/`](examples/README.md) covers OAuth/OIDC, social login, FAPI, Cedar authorization and machine callers.
+
+External login and SSO work with any OIDC provider, Google and Microsoft Entra ID among them. SAML is not supported.
 
 ---
 
 ## Design concepts
 
-Three ideas shape the library. Understanding them makes the rest easier to read.
+Three ideas shape the library.
 
 ### Explicit session state machine
 
-Authentication is an enum, `AuthState`, not a boolean. States: `Guest`, `Identifying`, `Authenticating`, `Authenticated`, `PendingWorkflow`. Each transition is validated before mutation; invalid transitions return a typed error. A partially-authenticated session cannot be mistaken for a fully-authenticated one.
+Authentication is an enum, `AuthState`, not a boolean: `Guest`, `Identifying`, `Authenticating`, `Authenticated`, `PendingWorkflow`. Each transition is checked before it applies; an invalid one returns a typed error. A partly authenticated session cannot pass for an authenticated one.
 
-`Authenticating` carries the remaining factors, attempt counts, and timestamps as first-class data. Transition logic lives on `AuthState` itself and is unit-testable without `AuthSession`, `SessionData`, async, or `RwLock` scaffolding. `AuthSession` is the lock-holding orchestrator that delegates to the pure mutation and dispatches side effects (id rotation, fingerprint binding) on the outcome.
+`Authenticating` holds the remaining factors, attempt counts and timestamps. The transitions are pure functions on `AuthState`, testable without a session or a runtime. `AuthSession` holds the lock, applies the transition and runs its side effects (id rotation, fingerprint binding).
 
 ### Deterministic simulation testing (DST)
 
-Any code that calls `rand::rng()` or `SystemTime::now()` is non-deterministic. For authentication code that matters; session hash generation, OTP windows, lockout timing, and nonce creation all depend on time and randomness.
-
-Axess uses injectable `SecureRng` and `Clock` traits throughout. `SystemRng` and `SystemClock` delegate to the OS in production; `MockRng::new(seed)` produces the same byte sequence for the same seed in tests, and `MockClock` can be advanced to any timestamp. `MockBackend` and `MockRegistry` extend this to the full flow; a complete login including session-registry interactions can be exercised without a database.
+Session ids, OTP windows, lockout timing and nonces depend on time and randomness. Axess reads both through injected traits, `Clock` and `SecureRng`. `SystemClock` and `SystemRng` read the operating system in production. In tests, `MockRng::new(seed)` gives the same bytes for the same seed, and `MockClock` moves only when the test moves it. With `InMemoryBackend` (identity and factor stores in memory) and `MemorySessionRegistry`, a complete login runs without a database.
 
 ### Cedar Policy for authorization
 
-Most authorization in web services is `if user.roles.contains("admin")`, scattered across handlers, with RBAC and ownership checks using different patterns and no schema validation.
+[Cedar Policy](https://cedarpolicy.com/) is declarative, has formal semantics and denies by default. One policy file expresses RBAC (`principal in Role::"finance-viewer"`), ABAC (`context.ip like "192.168.*"`) and ReBAC (`resource.owner == principal`). Axess denies any request a policy could not evaluate (a malformed UID, a missing attribute, a type mismatch), even where another policy permits it.
 
-[Cedar Policy](https://cedarpolicy.com/) is declarative, has formal semantics, and is deny-by-default. The same policy file expresses RBAC (`principal in Role::"finance-viewer"`), ABAC (`context.ip like "192.168.*"`), and ReBAC (`resource.owner == principal`) in one language. Any evaluation error (malformed UID, attribute missing, type mismatch) produces `Deny`, never `Allow`.
-
-In Axess, `PolicyStore` is loaded once at startup and is `Send + Sync`. Entity sets are built per-request from the backend; the policies live outside the Rust code so they can be reviewed and audited independently.
+The policies live outside the Rust code, where they can be reviewed on their own. `PolicyStore` is built at startup and `AuthzStore::reload_policies` replaces it at run time. Entities are built per request from the backend.
 
 ---
 
 ## Workspace layout
 
-10 library crates plus 7 example crates (see [`examples/README.md`](examples/README.md) for which to read first). See [`docs/intro/architecture.md`](docs/intro/architecture.md) for the dependency diagram and "what belongs where" rationale.
+10 library crates, 7 example crates and the `dev-env` crate the examples share. [`examples/README.md`](examples/README.md) says which example to read first; [`docs/intro/architecture.md`](docs/intro/architecture.md) has the dependency diagram.
 
 | Crate | Role |
 |---|---|
 | `axess` | Facade: re-exports the public API. Depend on this. |
-| `axess-core` | Orchestrator: session/authn/authz flow, device identity, workload hub, delegated/OBO, storage, middleware |
+| `axess-core` | Orchestrator: session/authn/authz flow, the gates (`AuthGate`, `require_authz!`, `route_gate!`), device identity, workload hub, delegated/OBO, storage, middleware |
 | `axess-factors` | Verifier and protocol primitives: password/TOTP/HOTP plus FIDO2, LDAP, OAuth/OIDC/JWT, mTLS, bearer, outbound OAuth |
-| `axess-macros` | `require_authn!`, `require_partial_authn!` |
 | `axess-identity` | Typed IDs, `Principal { Human, Workload }` |
 | `axess-cache` | TTL+LRU cache with single-flight, DST-friendly |
 | `axess-clock` | `Clock` / `MockClock` for DST, and the time types every crate holds: `Timestamp`, `SignedDuration`, `Until`, `UtcDate` |
 | `axess-rng` | `SecureRng` / `MockRng` for DST |
-| `axess-events` | rkyv-serialisable audit-event payloads |
+| `axess-events` | A typed event envelope (`Event<P>`) and sink, serde and rkyv, for an application's own events |
 | `axess-strings` | `ShortString`, an immutable identifier: inline, `&'static str`, or shared |
+| `axess-testing` | Test fixtures for a dev-dependency: tracing capture, an OIDC provider over wiremock, edge-case durations and IPv6 forms; on no production edge |
 
 ## Naming conventions
 
@@ -146,23 +149,23 @@ Suffixes: `*Store` (persistence), `*Config` (settings), `*Provider` (external in
 
 ## Public API shape
 
-For new code, prefer the namespaced facade surface over the flat root:
+Import from the facade's namespaces:
 
 - `axess::session::*` for session and refresh primitives
 - `axess::authn::*` for authentication types, services, and verifier helpers
 - `axess::authz::*` for authorization types (long form: `axess::authorization::*`)
-- `axess::federation::{oauth, ldap, fido2, mtls, jwt, pkce}::*` for external IdP integrations
+- `axess::federation::{oauth, ldap, fido2, mtls, pkce}::*` for external IdP integrations, and `axess::jwt::*` for JWT signing and verification
 - `axess::device::*`, `axess::workload::*`, `axess::delegated::*`, `axess::local_idp::*` for specialized integrations
 - `axess::backends::*` for storage backends
 - `axess::testing::*` for mocks, fixtures, and DST helpers (behind the `testing` feature)
 
-The root namespace stays small: `SessionLayer`, `AuthSession`, `AuthState`, `SessionStore`, the macros (`require_authn!`, `require_partial_authn!`, `require_authz!`), and the DST primitives `Clock` / `SecureRng`. Everything else lives under one of the namespaces above.
+The root re-exports the most used types: the stack (`AuthStack`, `Edge`, the levels), the session types (`Sessions`, `AuthSession`, `AuthState`, `SessionStore`), the gates (`AuthGate`, `gate_fn`, `require_authz!`, `route_gate!`), rate limiting, metrics and health checks, and the DST primitives `Clock` / `SecureRng`.
 
 ---
 
 ## What's in the box
 
-axess covers a long list of concerns; the table below points at the cookbook docs that go into detail. The README only summarises.
+Where each concern is documented:
 
 | Concern | Where to read |
 |---|---|
@@ -196,7 +199,7 @@ For the complete docs index, see [`docs/README.md`](docs/README.md).
 
 ```toml
 [dependencies]
-axess = { version = "0.20.0", features = ["sqlite", "authz"] }
+axess = { version = "0.21.0", features = ["sqlite", "authz"] }
 ```
 
 To track the development branch instead of a release:
@@ -206,9 +209,27 @@ To track the development branch instead of a release:
 axess = { git = "https://github.com/GnomesOfZurich/axess", features = ["sqlite", "authz"] }
 ```
 
+### TLS provider and trust anchors
+
+The features that build an HTTP or LDAP client (`oauth` and `fapi`, `social`, `ldap`, `outbound-oauth`, `aws-sts`, `gcp-wif`, `azure-fic`, the `delegated-*` features and their umbrellas) use the rustls crypto provider the process installed. Install one at start, before building any client:
+
+```rust,ignore
+axess::tls::install_default_provider()?;
+```
+
+This installs aws-lc-rs with the post-quantum hybrid key exchange first. It fails with `OtherProviderInstalled` when another provider is already installed; the clients then use that one. With no provider installed, no client is built:
+
+- the egress builder returns `ClientBuildError::NoCryptoProvider`;
+- the constructors that use it (OIDC discovery, social login, the outbound OAuth client, delegation, the cloud STS adapters) return an error naming the missing provider;
+- a TLS connection to the directory is refused with `LdapError::Config` before anything is sent.
+
+The HTTP clients trust the operating system's store by default. `EgressPolicy::with_trust_anchors` names others: the bundled web roots (`TrustAnchors::bundled()`, `bundled-roots` feature) for a host with no usable store, or the deployment's own set (`TrustAnchors::from_pem`).
+
+The security posture has the detail: [TLS crypto provider](docs/production/security-posture.md#tls-crypto-provider), [trust anchors](docs/production/security-posture.md#trust-anchors).
+
 ### Feature flags
 
-Names are kebab-case throughout. The `axess` facade's default features are `["authz", "device"]`; everything else is opt-in. (Note: `axess-core` itself carries a wider default set including `"default-error-response"` and `"serde"`; adopters who depend on the facade get the facade's narrower defaults.)
+Names are kebab-case. The `axess` facade's default features are `["authz", "device"]`; everything else is opt-in. `axess-core` alone also defaults to `default-error-response` and `serde`; a crate that depends on the facade gets the facade's defaults.
 
 #### Core + storage
 
@@ -230,11 +251,11 @@ Names are kebab-case throughout. The `axess` facade's default features are `["au
 
 | Feature | What it enables | Default |
 |---|---|---|
-| `fido2` | FIDO2/WebAuthn passkey authentication | no |
+| `fido2` | FIDO2/WebAuthn passkey authentication. Pulls one pre-release crate, kbkdf 0.1.0-rc.1, through webauthn-rs; the `axess_factors::fido2` docs say how to hold a lockfile to it | no |
 | `ldap` | LDAP bind authentication (Active Directory, OpenLDAP) | no |
 | `oauth` | OAuth 2.0 / OIDC (AuthCode+PKCE, Client Credentials, Device Code) | no |
-| `fapi` | An alias for `oauth`, which carries both halves of DPoP (`verify_dpop_proof` for a resource server, the client's proofs) and the FAPI 2.0 client profile (PAR, mTLS, JARM through `with_fapi`). | no |
-| `social` | Plain OAuth 2.0 user login (GitHub user / Twitter / Discord / Reddit / Spotify / …). **Weaker security model than OIDC**: claims come from a TLS-trusted userinfo endpoint, not from a signed assertion. See `axess::social` module docs for the delta. | no |
+| `fapi` | An alias for `oauth`, which carries DPoP (`verify_dpop_proof` for a resource server, and the client's proofs) and the FAPI 2.0 client profile (PAR, mTLS, JARM through `with_fapi`) | no |
+| `social` | Plain OAuth 2.0 user login (GitHub, Twitter, Discord, Reddit, Spotify). **Weaker than OIDC**: claims come from a userinfo endpoint over TLS, not from a signed assertion; see the `axess::social` docs | no |
 
 #### Workload identity
 
@@ -243,19 +264,20 @@ Names are kebab-case throughout. The `axess` facade's default features are `["au
 | `mtls` | Inbound mTLS / X.509-SVID workload identity resolver | no |
 | `jwt` | JWT verification primitives: `JwtVerifier`, `WorkloadResolver` | no |
 | `jwt-aws-lc` | `jwt`, verifying with aws-lc-rs: FIPS-capable, needs a C toolchain | no |
-| `jwt-rust-crypto` | `jwt`, verifying with RustCrypto: pure Rust, builds anywhere | no |
+| `jwt-rust-crypto` | `jwt`, verifying with RustCrypto: pure Rust, for a target with no C toolchain when no feature that builds a TLS client is on | no |
 | `jwt-svid` | Inbound SPIFFE JWT-SVID workload identity resolver (spec-bound: mandatory `spiffe://` URI in `sub`) | no |
+| `bearer` | Routes that workloads call with a bearer JWT from issuers you configure: `stack.bearer_tokens(..)` with `axess::bearer::BearerTokenCheck`, read with `BearerWorkload` | no |
 | `workload-id` | Umbrella over the SPIFFE / mTLS / outbound surfaces below | no |
 | `outbound-mtls` | axess presenting an mTLS identity to downstream services | no |
 | `outbound-oauth` | axess as an OAuth client to downstream services | no |
+| `bundled-roots` | The bundled web roots (`TrustAnchors::bundled()`) as a choice of trust anchors for the HTTP clients, beside the platform's store, the default | no |
 | `spire` | SPIFFE Workload API client: X.509 and JWT SVIDs and trust bundles from a local SPIRE agent, rotated by a watcher on the injected clock; plugs into `outbound-mtls` and `jwt`. In no umbrella | no |
-| `client-assertion-rsa` | RSA client keys for `private_key_jwt` where they would sign in `rsa` 0.9 (RUSTSEC-2023-0071): on `jwt-rust-crypto`, or where a crypto provider was installed before axess's aws-lc one | no |
 | `aws-sts` | AWS STS exchange (federated workload identity → AWS creds) | no |
 | `gcp-wif` | GCP Workload Identity Federation exchange | no |
 | `azure-fic` | Azure Federated Identity Credentials exchange | no |
 | `cloud-sts` | Umbrella: `aws-sts` + `gcp-wif` + `azure-fic` | no |
 
-For JWT-bearer workload identity from any non-SPIFFE issuer (GitHub Actions OIDC, Kubernetes service-account projected tokens, GitLab CI OIDC, Okta, Azure AD, Auth0, axess `LocalIdP`, …), use the generic `WorkloadResolver`, which is gated on `jwt` (not `jwt-svid`). It takes an adopter-supplied claim parser plus mapping closure; there are deliberately no per-company features. See [`examples/workload-identity/`](examples/workload-identity/) for ready-made claim parsers (GitHub Actions, Kubernetes SA) you can copy or depend on.
+For JWT-bearer workload identity from a non-SPIFFE issuer (GitHub Actions OIDC, Kubernetes service-account tokens, GitLab CI, Okta, Azure AD, Auth0, the axess `LocalIdP`), use `WorkloadResolver`, under `jwt` (not `jwt-svid`). It takes a claim parser and a mapping closure of the application's; there is no feature per provider. [`examples/workload-identity/`](examples/workload-identity/) has claim parsers for GitHub Actions and Kubernetes service accounts.
 
 #### Adjacent flows + audit
 
@@ -265,15 +287,15 @@ For JWT-bearer workload identity from any non-SPIFFE issuer (GitHub Actions OIDC
 | `delegated-stored-encrypted` | `delegated-stored`, with a decorator that encrypts any delegated-credential store at rest (AES-256-GCM) | no |
 | `delegated-exchange` | On-behalf-of access by RFC 8693 token exchange, per request | no |
 | `delegated` | Umbrella: the three `delegated-*` features | no |
-| `local-idp` | `LocalIdpFixture` in-process IdP for tests / on-host issuance, with ES256 keys | no |
-| `local-idp-rsa` | RSA keys for the local IdP; compiles `rsa` 0.9 (RUSTSEC-2023-0071) | no |
+| `local-idp` | `LocalIdpFixture` in-process IdP for tests / on-host issuance, with ES256 and ES384 keys | no |
+| `local-idp-rsa` | RSA keys for the local IdP; compiles `rsa` | no |
 | `audit-archive-fs` | `FilesystemAuditArchiver`, the filesystem-backed reference `AuditArchiver`, under `axess::authn` | no |
 
-The audit archive types (`AuditArchiver`, `AuditRetentionLoop`, `AuditRetentionPolicy` and the rest) are re-exported under `axess::authn` with every feature set, and `audit-archive-fs` adds the filesystem-backed archiver beside them.
+The audit archive types (`AuditArchiver`, `AuditRetentionLoop`, `AuditRetentionPolicy` and the rest) are under `axess::authn` with every feature set; `audit-archive-fs` adds the filesystem archiver.
 
 #### Authz cache decorator
 
-This is an opt-in alternative to the in-process `EntityCache` for the Cedar entity graph. Most adopters do not need it.
+An alternative to the in-process `EntityCache` for the Cedar entity graph. Most deployments do not need it.
 
 | Feature | What it enables | Default |
 |---|---|---|
@@ -289,23 +311,34 @@ This is an opt-in alternative to the in-process `EntityCache` for the Cedar enti
 | `accept-client-id` | With `request-id`: a well-formed request id the client sent is kept, where otherwise every request gets one the server generated | no |
 | `ws` | WebSocket session middleware | no |
 
-There is no umbrella over every feature: the session backends are alternatives, so a deployment picks one and adds the capabilities it uses. `workload-id`, `cloud-sts` and `delegated` are the umbrellas there are. The tables above list every feature of the `axess` facade, and `scripts/check-docsrs-features.sh` holds them to its manifest.
+There is no umbrella over every feature: the session backends are alternatives, so a deployment picks one and adds the capabilities it uses. The umbrellas are `workload-id`, `cloud-sts` and `delegated`. The tables above list every feature of the `axess` facade; `scripts/check-docsrs-features.sh` holds them to its manifest.
 
-`axess-factors` has its own default feature flags: `password` (Argon2id), `totp` (RFC 6238), `hotp` (RFC 4226), `email_otp`, `recovery_code`. The rest of its surface (`fido2`, `ldap`, `mtls`, `jwt`, `oidc`, `oauth`, `fapi`, `bearer`, `outbound-oauth`, federation adapters) is opt-in. Most are wired through the matching flags on the `axess` facade; **`bearer` is not**: there is no `axess/bearer` feature, so an adopter who wants `validate_bearer_token` or `BearerTokenLayer` depends on `axess-factors` directly.
+`axess-factors` defaults to `password` (Argon2id), `totp` (RFC 6238), `hotp` (RFC 4226), `email_otp` and `recovery_code`. Its other features (`fido2`, `ldap`, `mtls`, `jwt`, `oidc`, `oauth`, `fapi`, `bearer`, `outbound-oauth`, the federation adapters) are opt-in, and most are switched on by the facade feature of the same name. `bearer` gives `axess::bearer`, whose `BearerTokenCheck` the stack applies to the routes of `stack.bearer_tokens(..)`.
 
-**The JWT crypto backend is chosen, not inherited.** `jsonwebtoken` takes its provider from a cargo feature, so anything enabling `jwt` must also enable exactly one of `jwt-aws-lc` (aws-lc-rs: FIPS-capable, needs a C toolchain and NASM on Windows) or `jwt-rust-crypto` (pure Rust, builds anywhere). Enabling neither is a compile error that says so. Enabling both is not: axess installs whichever backend is compiled in, preferring aws-lc-rs, because feature unification across crates is not something an adopter can always avoid and `jsonwebtoken` would otherwise panic on the first verification. The first `jsonwebtoken` operation in a process fixes the provider for good, and with both backends one that comes before any install fixes `jsonwebtoken`'s fallback, which panics on that operation and every later one, axess's own included. So an application's own code that signs or verifies with `jsonwebtoken` goes through `axess::jwt::encode`, `decode`, `sign` and `verify` (also in `axess_factors::jwt`), which settle the provider first, or calls `axess::jwt::ensure_crypto_provider` before its first operation. On `jwt-rust-crypto` an RSA signature runs in `rsa` 0.9 (RUSTSEC-2023-0071), so axess signs with an RSA key only where a feature named for it chose that: `local-idp-rsa` for the local IdP, `client-assertion-rsa` for a `private_key_jwt` client. Without `client-assertion-rsa`, a `private_key_jwt` client signs with an RSA key only where the provider `jsonwebtoken` signs with is the aws-lc one axess installed: with both backends compiled, a provider the application or another crate installed first may be RustCrypto's, and axess cannot read which one it is, so it refuses.
+#### JWT crypto backend
+
+A build with `jwt` names exactly one backend for `jsonwebtoken`:
+
+- `jwt-aws-lc`: aws-lc-rs. FIPS-capable; needs a C toolchain, and NASM on Windows.
+- `jwt-rust-crypto`: RustCrypto, pure Rust. RSA signatures run in `rsa` 0.10.0.
+
+Enabling neither is a compile error. Enabling both, which feature unification can force, is allowed: axess installs aws-lc-rs.
+
+`jsonwebtoken` holds one provider per process, and with both backends compiled in, an operation before any install panics. Application code that signs or verifies with `jsonwebtoken` calls `axess::jwt::encode`, `decode`, `sign` or `verify` (also in `axess_factors::jwt`), which install the provider first, or calls `axess::jwt::ensure_crypto_provider` before its first operation.
+
+The backend covers `jsonwebtoken` only. `openidconnect` verifies the ID token of an OAuth or OIDC login on RustCrypto (rsa 0.9, p256, p384, ed25519-dalek) on either backend. The features that build an HTTP or LDAP client (`oauth`, `social`, `ldap`, `outbound-oauth`, the cloud STS and `delegated-*` features) and `outbound-mtls` compile aws-lc-rs for TLS on either backend. The local IdP signs with RSA only under `local-idp-rsa`; a `private_key_jwt` client signs with RSA on either backend.
 
 ---
 
 ## Security
 
-Axess is a library; its security depends on correct integration. See [`SECURITY.md`](SECURITY.md) for the production integration checklist (TLS, cookies, CSRF, session binding, rate limiting, key management) and the private vulnerability-reporting channel.
+[`SECURITY.md`](SECURITY.md) has the production integration checklist (TLS, cookies, CSRF, session binding, rate limiting, key management) and the private channel for reporting a vulnerability.
 
 ---
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the contributor workflow, local-check script, and repository conventions (module layout, DST non-negotiable, no `#[non_exhaustive]`, etc.).
+[`CONTRIBUTING.md`](CONTRIBUTING.md) has the contributor workflow, the local checks and the repository conventions.
 
 ## Licence
 

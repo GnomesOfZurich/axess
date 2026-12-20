@@ -7,13 +7,16 @@
 //! previous cost, in two executor jobs, and so does an account closed
 //! between the lookup and the password. A right password against a previous
 //! hash spends the same, its check and its rehash at the current cost. A
-//! hash under a third cost spends its own check on top, and says so once.
+//! stored hash under a cost the service does not name, or one that is not
+//! Argon2id, is never checked: it is answered as an unknown identifier is,
+//! in the same work, and audited and counted as unusable.
 
 use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
-use axess_core::authn::event::{AuthEventType, AuthFailureReason};
+use axess_core::authn::RequestAudit;
+use axess_core::authn::event::{AuthEventStatus, AuthEventType, AuthFailureReason};
 use axess_core::authn::factor::{
     FactorConfig, FactorKind, PasswordConfig, PasswordRules, ZeroizedString,
 };
@@ -22,12 +25,15 @@ use axess_core::authn::store::FactorStore as _;
 use axess_core::authn::types::{EntityState, StatusDetail};
 use axess_core::authn::types::{LockoutPolicy, Throttle};
 use axess_core::blocking::KdfExecutor;
+use axess_core::metrics::MetricSinks;
 use axess_core::testing::{
+    RecordingMetrics,
     mock_authn::{CallLog, MockFactorStore, MockIdentityStore},
     test_session,
 };
 use axess_factors::Argon2Cost;
-use axess_factors::password::recording::{Parameters, take_runs};
+use axess_factors::password::recording::{self, Parameters};
+use axess_testing::mock_tracing::TracingCapture;
 use common::{password_method, start, test_tenant, test_user, uid, user_scope};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +59,7 @@ struct Rig {
     factors: MockFactorStore,
     kdf: Arc<KdfExecutor>,
     clock: MockClock,
+    metrics: Arc<RecordingMetrics>,
 }
 
 /// A service at the raised cost with the library default as the previous
@@ -93,19 +100,22 @@ fn rig_with_hash(
         )
         .with_method(&uid("u1"), password_method());
     let kdf = Arc::new(KdfExecutor::inline());
+    let metrics = Arc::new(RecordingMetrics::default());
     let svc = AuthnService::builder(identity.clone(), factors.clone())
         .with_clock(clock.clone())
         .with_kdf_executor(kdf.clone())
         .with_argon2_cost(raised())
+        .with_metrics(MetricSinks::noop().with_factors(metrics.clone()))
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Rig {
         svc,
         identity,
         factors,
         kdf,
         clock: clock.clone(),
+        metrics,
     }
 }
 
@@ -125,14 +135,14 @@ async fn measured(
     password: &str,
 ) -> (FactorOutcome, Vec<Parameters>, u64) {
     r.svc.burn_password_check("warm").await.unwrap();
-    take_runs();
+    let recording = recording::start();
     let jobs = r.kdf.jobs_started();
     let outcome = r
         .svc
         .login_with_password(identifier, "default", password, &test_session())
         .await
         .unwrap();
-    let mut runs = take_runs();
+    let mut runs = recording.take();
     runs.sort_unstable();
     (outcome, runs, r.kdf.jobs_started() - jobs)
 }
@@ -268,94 +278,181 @@ async fn without_a_previous_cost_a_refusal_spends_one_run() {
         .with_clock(clock.clone())
         .with_kdf_executor(kdf.clone())
         .with_argon2_cost(raised())
-        .without_previous_argon2_cost()
+        .without_previous_argon2_costs()
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     svc.burn_password_check("warm").await.unwrap();
-    take_runs();
+    let recording = recording::start();
     let jobs = kdf.jobs_started();
     let _ = svc
         .login_with_password("nobody", "default", "wrong", &test_session())
         .await
         .unwrap();
-    assert_eq!(take_runs(), vec![params(raised())]);
+    assert_eq!(recording.take(), vec![params(raised())]);
     assert_eq!(kdf.jobs_started() - jobs, 1);
 }
 
-/// A hash under a cost that is neither the current nor the previous one, as
-/// a deployment that changed its cost twice holds.
-const THIRD_COST_HASH: &str =
-    "$argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHRzb21lc2FsdA$oybFowQtTE9kuoK7zFTnTK3zH1OGJ92nz/nj6AoKJj8";
+/// A cost that is neither the current nor the previous one, as a
+/// deployment that changed its cost twice and named only the last change
+/// holds.
+fn third() -> Argon2Cost {
+    Argon2Cost::new(21 * 1024, 2, 1).expect("a cost above the floor")
+}
 
-/// A wrong password against a hash under a third cost spends its own check
-/// and a run at each of the current and the previous cost, in three jobs:
-/// more than every other refusal, which is why the service says so, once,
-/// naming the builder call that brings the cost back to the shared work.
+/// A bcrypt hash, as an account imported from another system carries.
+const BCRYPT_HASH: &str = "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
+
+/// Whether `r`'s audit holds a failed password check that names the stored
+/// hash as unusable, and how often the metric fired.
+fn unusable_seen(r: &Rig) -> (bool, u64) {
+    let row = r.identity.events().iter().any(|e| {
+        e.event_type == AuthEventType::FactorVerified
+            && e.error == Some(AuthFailureReason::PasswordHashUnusable)
+    });
+    (row, r.metrics.count("password_hash_unusable"))
+}
+
+/// A stored hash under a cost the service does not name is never verified:
+/// the right password and a wrong one are both answered as an unknown
+/// identifier is, in the same work, with a failed row that names the hash
+/// as unusable and the metric, so the operator resets the account.
 #[tokio::test]
-async fn a_hash_under_a_third_cost_spends_its_check_and_both_runs_and_is_reported_once() {
-    use axess_testing::mock_tracing::TracingCapture;
+async fn a_hash_under_a_cost_the_service_does_not_name_answers_as_an_unknown_identifier() {
     let clock = common::test_clock();
-    let capture = TracingCapture::install();
-    let r = rig_with_hash(&clock, THIRD_COST_HASH, wide_policy(), None);
-    let mut want = vec![(8, 1, 1), params(raised()), params(Argon2Cost::default())];
-    want.sort_unstable();
-    let reported = || {
-        capture
-            .events()
-            .iter()
-            .filter(|e| {
-                e.level == tracing::Level::WARN && e.message.contains("with_previous_argon2_cost")
-            })
-            .count()
-    };
-    for _ in 0..2 {
+    for password in ["wrong", PASSWORD] {
+        let r = rig(&clock, third(), wide_policy());
+        let (outcome, runs, jobs) = measured(&r, "alice", password).await;
+        assert!(
+            matches!(outcome, FactorOutcome::InvalidCredential),
+            "{password}: {outcome:?}"
+        );
+        assert_eq!(
+            (runs, jobs),
+            refusal_work(),
+            "{password}: the work of an unknown identifier, no run at the stored cost"
+        );
+        assert_eq!(unusable_seen(&r), (true, 1), "{password}");
+    }
+}
+
+/// A stored value that is not an Argon2id hash (a bcrypt import, a row that
+/// does not parse) is answered as an unknown identifier is: the same work,
+/// a failed row that names it unusable, and the metric.
+#[tokio::test]
+async fn a_stored_hash_that_is_not_argon2id_answers_as_an_unknown_identifier() {
+    let clock = common::test_clock();
+    for stored in ["not a phc string", BCRYPT_HASH] {
+        let r = rig_with_hash(&clock, stored, wide_policy(), None);
         let (outcome, runs, jobs) = measured(&r, "alice", "wrong").await;
+        assert!(
+            matches!(outcome, FactorOutcome::InvalidCredential),
+            "{stored}: {outcome:?}"
+        );
+        assert_eq!((runs, jobs), refusal_work(), "{stored}");
+        assert_eq!(unusable_seen(&r), (true, 1), "{stored}");
+    }
+}
+
+/// A refusal against an unusable hash is signalled by its audit row and the
+/// metric, and writes no warning: the guess is given back, so neither the
+/// lockout nor the throttle bounds how often an unauthenticated caller who
+/// names the account repeats it, and a log line per attempt would be theirs
+/// to write.
+#[tokio::test]
+async fn a_refusal_against_an_unusable_hash_writes_no_warning() {
+    let clock = common::test_clock();
+    let r = rig_with_hash(&clock, BCRYPT_HASH, wide_policy(), None);
+    r.svc.burn_password_check("warm").await.unwrap();
+    let capture = TracingCapture::install();
+    for _ in 0..3 {
+        let outcome = r
+            .svc
+            .login_with_password("alice", "default", "wrong", &test_session())
+            .await
+            .unwrap();
         assert!(
             matches!(outcome, FactorOutcome::InvalidCredential),
             "{outcome:?}"
         );
-        assert_eq!(
-            (runs, jobs),
-            (want.clone(), 3),
-            "the own check, the current cost and the previous cost"
+    }
+    let loud: Vec<String> = capture
+        .events()
+        .iter()
+        .filter(|e| e.level == tracing::Level::WARN || e.level == tracing::Level::ERROR)
+        .map(ToString::to_string)
+        .collect();
+    assert!(loud.is_empty(), "{loud:?}");
+    assert_eq!(r.metrics.count("password_hash_unusable"), 3);
+}
+
+/// The failed row of a password refusal carries the request's context, as
+/// every other row does, whether the password was checked against a current
+/// hash or refused against an unusable one: an operator groups either by the
+/// address, the user agent and the request it came from.
+#[tokio::test]
+async fn a_refused_password_row_carries_the_request_context() {
+    let clock = common::test_clock();
+    let ip = std::net::IpAddr::from([192, 0, 2, 7]);
+    for stored in [hash_at(raised()), BCRYPT_HASH.to_owned()] {
+        let r = rig_with_hash(&clock, &stored, wide_policy(), None);
+        let svc = r
+            .svc
+            .with_audit_context(RequestAudit::for_test(AuditContext {
+                ip_address: Some(ip),
+                user_agent: Some("Mozilla/5.0".to_owned()),
+                request_id: Some("req-7f3a".to_owned()),
+                ..AuditContext::default()
+            }));
+        let outcome = svc
+            .login_with_password("alice", "default", "wrong", &test_session())
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, FactorOutcome::InvalidCredential),
+            "{stored}: {outcome:?}"
         );
+        let events = r.identity.events();
+        let row = events
+            .iter()
+            .find(|e| {
+                e.event_type == AuthEventType::FactorVerified
+                    && e.event_status == AuthEventStatus::Failure
+            })
+            .expect("a failed password row");
         assert_eq!(
-            reported(),
-            1,
-            "reported at the first such refusal and not again: {:?}",
-            capture.events()
+            (
+                row.ip_address,
+                row.user_agent.as_deref(),
+                row.request_id.as_deref()
+            ),
+            (Some(ip), Some("Mozilla/5.0"), Some("req-7f3a")),
+            "{stored}"
         );
     }
 }
 
 /// A wrong password against a hash under the current cost, or under the
-/// previous one, is the shared work and nothing to report: the line names
-/// only a hash under a cost the service was not told about.
+/// previous one, is checked: the shared work, a wrong-password row and no
+/// unusable row or metric.
 #[tokio::test]
-async fn a_hash_under_the_current_or_the_previous_cost_is_not_reported() {
-    use axess_testing::mock_tracing::TracingCapture;
+async fn a_hash_under_the_current_or_the_previous_cost_is_checked() {
     let clock = common::test_clock();
-    let capture = TracingCapture::install();
     for stored in [raised(), Argon2Cost::default()] {
         let r = rig(&clock, stored, wide_policy());
-        for _ in 0..2 {
-            let (outcome, runs, jobs) = measured(&r, "alice", "wrong").await;
-            assert!(
-                !matches!(outcome, FactorOutcome::Authenticated),
-                "{outcome:?}"
-            );
-            assert_eq!((runs, jobs), refusal_work(), "a wrong password");
-        }
+        let (outcome, runs, jobs) = measured(&r, "alice", "wrong").await;
+        assert!(
+            matches!(outcome, FactorOutcome::InvalidCredential),
+            "{outcome:?}"
+        );
+        assert_eq!((runs, jobs), refusal_work(), "a wrong password");
+        assert_eq!(unusable_seen(&r), (false, 0), "{stored:?}");
+        let (outcome, _, _) = measured(&r, "alice", PASSWORD).await;
+        assert!(
+            matches!(outcome, FactorOutcome::Authenticated),
+            "{stored:?}: {outcome:?}"
+        );
     }
-    let reported: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| {
-            e.level == tracing::Level::WARN && e.message.contains("with_previous_argon2_cost")
-        })
-        .collect();
-    assert!(reported.is_empty(), "nothing to report: {reported:?}");
 }
 
 /// The account is closed after the lookup and before the password is

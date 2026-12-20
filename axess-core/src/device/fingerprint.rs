@@ -8,7 +8,7 @@
 //! none) is a privacy/proportionality decision that varies by
 //! deployment. A regulated-fintech app will want the minimum useful
 //! set (data minimisation, GDPR Art 5(1)(c); see
-//! [`docs/identity/device.md`], "PII tokenisation and GDPR"); a hobby
+//! [`docs/identity/device.md`], "Retention and personal data"); a hobby
 //! project may not bother with IP truncation.
 //! axess ships a sensible default and lets consumers swap in their
 //! own implementation.
@@ -16,13 +16,13 @@
 //! # The default
 //!
 //! [`DefaultFingerprintExtractor`] hashes
-//! `User-Agent || Accept-Language top || ip_truncation(client_ip)`
-//! with a tenant-scoped HMAC-SHA256 pepper. It does **not** parse the
-//! User-Agent down to family/OS-family because that requires a UA
-//! parser dep (`woothee` / `uap-rust`) we don't otherwise need.
-//! Production deployments that care about strict data minimisation
-//! should implement their own extractor with a UA parser and emit
-//! only the family identifiers.
+//! `User-Agent || Accept-Language top || network(client_ip)`
+//! with a tenant-scoped HMAC-SHA256 pepper, the network being the /24 of an
+//! IPv4 client and an IPv6 client's prefix under the stack's
+//! [`Ipv6Grouping`], which the rate limiter and the login throttle key the
+//! address on as well. It hashes the whole User-Agent and does not parse
+//! it into browser and OS families. A deployment that must minimise data
+//! should implement its own extractor that keeps only the families.
 //!
 //! # Tenant scoping
 //!
@@ -40,13 +40,13 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use axum::http::HeaderMap;
 use axum::http::header;
-use axum::http::request::Parts;
-use axum::http::{HeaderMap, Request};
 use hmac::Mac;
 
 use crate::authn::ids::TenantId;
-use crate::client_ip::network::ClientNetwork;
+use crate::client_address::Ipv6Grouping;
+use crate::client_address::network::{ClientNetwork, prefix_of};
 use crate::device::types::FingerprintHash;
 
 /// Pluggable strategy for deriving a [`FingerprintHash`] from an HTTP
@@ -64,40 +64,23 @@ pub trait DeviceFingerprintExtractor: Send + Sync + 'static {
     /// resolves one that carries a user by its token, its key or its
     /// session's device, as any other, creating no device for it.
     ///
-    /// Takes [`Parts`] rather than the full `Request<B>` so the
-    /// extractor composes cleanly with
-    /// [`DeviceResolver`](super::resolver::DeviceResolver), which the
-    /// session middleware drives across an `await` boundary
-    /// (`axum::body::Body` is `!Sync` and cannot be borrowed there).
-    /// Use [`Self::extract_from_request`] when you only have a
-    /// `Request<B>` in hand.
+    /// Takes the request's headers, the inputs a fingerprint is made of
+    /// beside the client address: a resolver passes
+    /// [`ResolveContext::headers`](super::resolver::ResolveContext::headers),
+    /// and a caller holding a whole request passes `request.headers()`.
+    /// `grouping` is the stack's IPv6 grouping
+    /// ([`ResolveContext::ipv6_grouping`](super::resolver::ResolveContext::ipv6_grouping)):
+    /// an extractor that reads the address keys an IPv6 client on that
+    /// prefix, or on a shorter one, never on a longer one, so the
+    /// fingerprint names no finer a client than the rate limiter and the
+    /// login throttle do.
     fn extract(
         &self,
         tenant_id: &TenantId,
-        parts: &Parts,
+        headers: &HeaderMap,
         client_ip: Option<IpAddr>,
+        grouping: Ipv6Grouping,
     ) -> Option<FingerprintHash>;
-
-    /// Convenience: split a `Request<B>` into parts and delegate to
-    /// [`Self::extract`]. Useful from non-async contexts that hold a
-    /// full request and don't want to manage the
-    /// parts/body split themselves. Clones headers/uri/method/version
-    /// (cheap: all internally `Bytes`/`Arc`-backed); does not touch
-    /// the body.
-    fn extract_from_request<B>(
-        &self,
-        tenant_id: &TenantId,
-        request: &Request<B>,
-        client_ip: Option<IpAddr>,
-    ) -> Option<FingerprintHash> {
-        let placeholder: Request<()> = Request::new(());
-        let (mut synthetic, _) = placeholder.into_parts();
-        synthetic.headers = request.headers().clone();
-        synthetic.uri = request.uri().clone();
-        synthetic.method = request.method().clone();
-        synthetic.version = request.version();
-        self.extract(tenant_id, &synthetic, client_ip)
-    }
 }
 
 /// Resolves a tenant to its 32-byte HMAC pepper.
@@ -114,7 +97,8 @@ pub type TenantPepperResolver = Arc<dyn Fn(&TenantId) -> [u8; 32] + Send + Sync>
 
 /// Default [`DeviceFingerprintExtractor`] over `User-Agent`,
 /// `Accept-Language` (top entry), and the truncated client IP
-/// (IPv4 → /24, IPv6 → /48), keyed with a tenant-scoped pepper.
+/// (IPv4 → /24, IPv6 → its prefix under the stack's [`Ipv6Grouping`], a /64
+/// by default), keyed with a tenant-scoped pepper.
 ///
 /// **Limitations**: see [module docs](self). Does NOT parse UA down
 /// to family/OS, does NOT include screen-class. Adequate for risk-
@@ -125,7 +109,7 @@ pub type TenantPepperResolver = Arc<dyn Fn(&TenantId) -> [u8; 32] + Send + Sync>
 ///
 /// Every input is chosen by the client: the `User-Agent` and
 /// `Accept-Language` headers are copied verbatim, and the address is
-/// truncated to a /24 or /48 range an attacker on the same network, or
+/// truncated to a /24 or an IPv6 prefix an attacker on the same network, or
 /// anywhere when no client address is supplied, can share. Anyone who knows
 /// a user's headers produces the same fingerprint, and a lookup by
 /// fingerprint
@@ -154,12 +138,12 @@ impl DeviceFingerprintExtractor for DefaultFingerprintExtractor {
     fn extract(
         &self,
         tenant_id: &TenantId,
-        parts: &Parts,
+        headers: &HeaderMap,
         client_ip: Option<IpAddr>,
+        grouping: Ipv6Grouping,
     ) -> Option<FingerprintHash> {
         // The inputs begin with the User-Agent: a request without one is
         // not fingerprinted, whatever its address.
-        let headers = &parts.headers;
         let ua = headers.get(header::USER_AGENT)?;
         let pepper = (self.pepper)(tenant_id);
 
@@ -178,16 +162,17 @@ impl DeviceFingerprintExtractor for DefaultFingerprintExtractor {
         // Accept-Language top entry (everything before the first ';' or ',').
         if let Some(top) = accept_language_top(headers) {
             mac.update(b"al\0");
-            mac.update(top.as_bytes());
+            mac.update(&top);
             mac.update(b"\0");
         }
 
-        // Truncated client IP. /24 for an IPv4 client, /48 for IPv6;
-        // the standard "user roams within their ISP / cellular network
-        // without re-fingerprinting" tolerance.
+        // Truncated client IP: the /24 of an IPv4 client, and an IPv6
+        // client's prefix under the stack's grouping, the network the rate
+        // limiter and the login throttle key it on, so a user roaming within
+        // that network keeps one fingerprint.
         if let Some(ip) = client_ip {
             mac.update(b"ip\0");
-            mac.update(&truncate_ip(ip));
+            mac.update(&truncate_ip(ip, grouping));
             mac.update(b"\0");
         }
 
@@ -196,13 +181,18 @@ impl DeviceFingerprintExtractor for DefaultFingerprintExtractor {
     }
 }
 
-/// Top-priority `Accept-Language` entry, in lower case.
-/// `en-CH;q=0.9,en;q=0.5` → `"en-ch"`. Returns `None` when the header is
-/// absent or empty.
-fn accept_language_top(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::ACCEPT_LANGUAGE)?.to_str().ok()?;
-    let head = raw.split(',').next()?.trim();
-    let head = head.split(';').next()?.trim();
+/// Top-priority `Accept-Language` entry, as bytes: cut at the first `,`
+/// and then at the first `;`, trimmed of ASCII white space, its ASCII
+/// letters lowered. `en-CH;q=0.9,en;q=0.5` → `b"en-ch"`. Returns `None`
+/// when the header is absent or the entry empty.
+///
+/// The header is read as bytes, so an entry with bytes outside ASCII counts
+/// as itself rather than as no header; an ASCII entry gives the bytes it
+/// always gave, so no stored fingerprint of one changes.
+fn accept_language_top(headers: &HeaderMap) -> Option<Vec<u8>> {
+    let raw = headers.get(header::ACCEPT_LANGUAGE)?.as_bytes();
+    let head = raw.split(|&b| b == b',').next()?;
+    let head = head.split(|&b| b == b';').next()?.trim_ascii();
     if head.is_empty() {
         return None;
     }
@@ -217,26 +207,28 @@ fn accept_language_top(headers: &HeaderMap) -> Option<String> {
 ///   6to4, Teredo): the /24 of that client, as if it had arrived over IPv4;
 /// - an address under the locally used NAT64 prefix: its /120, where an
 ///   IPv4 /24 sits under the common /96 translator prefix;
-/// - any other IPv6 address: its /48.
+/// - any other IPv6 address: its prefix under `grouping`, the one the rate
+///   limiter and the login throttle key it on.
 ///
-/// Truncated as plain IPv6 addresses, the carrying forms kept only what
-/// every client of one translator, relay or Teredo server shares (six zero
-/// bytes for the mapped form, `64:ff9b::/48` for NAT64), and all of those
-/// clients would share one fingerprint input.
+/// Cut as plain IPv6 addresses, to any grouping prefix of 32 to 64 bits,
+/// the forms that carry the client in their low 64 bits (IPv4-mapped,
+/// IPv4-translated, IPv4-compatible, NAT64, Teredo) would keep only what
+/// every client of one translator or Teredo server shares (nothing but
+/// zeros for the mapped form, nothing past the `64:ff9b::/96` translator
+/// prefix for NAT64), and all of those clients would share one fingerprint
+/// input.
 ///
 /// Returns the raw bytes (4 or 16) with the trailing portion
 /// zeroed, so a cellular user roaming within their ISP keeps one
 /// fingerprint across NAT changes.
-fn truncate_ip(ip: IpAddr) -> Vec<u8> {
-    match ClientNetwork::of(ip) {
+fn truncate_ip(ip: IpAddr, grouping: Ipv6Grouping) -> Vec<u8> {
+    match ClientNetwork::of(ip, grouping) {
         ClientNetwork::V4(v4) => {
             let o = v4.octets();
             vec![o[0], o[1], o[2], 0]
         }
-        ClientNetwork::Whole(v6) => (u128::from(v6) & (u128::MAX << 8)).to_be_bytes().to_vec(),
-        ClientNetwork::Prefix64(net) => {
-            (u128::from(net) & (u128::MAX << 80)).to_be_bytes().to_vec()
-        }
+        ClientNetwork::Whole(v6) => prefix_of(v6, 120).octets().to_vec(),
+        ClientNetwork::Prefix(net, _) => net.octets().to_vec(),
     }
 }
 

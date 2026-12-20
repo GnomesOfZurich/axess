@@ -33,11 +33,18 @@
 //! A token issued by an earlier release stores the raw string. It is still
 //! honoured, compared as before, and the token that replaces it on rotation
 //! carries the keyed digest, so a chain upgrades itself on its first refresh
-//! after the upgrade. With rotation off nothing replaces the token, so its
-//! raw string stays in the store until the token expires (`ttl` after its
-//! last refresh, or `max_lifetime`); re-storing it in place under the same
-//! pepper would give two rows one `token_hash`. To retire raw bindings
-//! sooner, turn rotation on or revoke the user's tokens.
+//! after the upgrade. The exception is a raw string that itself starts with
+//! `hb1:`: the stored value is read as a digest, as every value with that
+//! prefix is, and the presented string never matches it. Such a token is
+//! refused with `DeviceMismatch`, stays as it was, and its user signs in
+//! again. Comparing it raw as well would accept the stored digest itself as
+//! the presented string, and a reader of the store holds that digest.
+//!
+//! With rotation off nothing replaces the token, so its raw string stays in
+//! the store until the token expires (`ttl` after its last refresh, or
+//! `max_lifetime`); re-storing it in place under the same pepper would give
+//! two rows one `token_hash`. To retire raw bindings sooner, turn rotation on
+//! or revoke the user's tokens.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::Mac;

@@ -251,7 +251,7 @@ impl SessionAwareProvider {
 impl RequestEntityProvider for SessionAwareProvider {
     fn entities_for<'a>(
         &'a self,
-        _: &'a AuthSession,
+        _: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         _: &'a EntityUid,
@@ -284,7 +284,7 @@ impl RequestEntityProvider for SessionAwareProvider {
 
     fn cache_discriminator<'a>(
         &'a self,
-        _: &'a AuthSession,
+        _: &'a ReadOnlySession,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
         let named = self.named;
         let mfa = self.mfa.load(Ordering::SeqCst);
@@ -423,7 +423,7 @@ struct FolderedProvider {
 impl RequestEntityProvider for FolderedProvider {
     fn entities_for<'a>(
         &'a self,
-        _: &'a AuthSession,
+        _: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         _: &'a EntityUid,

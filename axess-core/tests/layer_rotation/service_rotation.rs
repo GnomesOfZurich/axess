@@ -62,7 +62,7 @@ async fn a_session_revoked_while_it_rotates_is_ended_with_one_record() {
         row.as_ref().and_then(|row| row.ending).is_some(),
         "the row is claimed before the sink is told"
     );
-    assert!(w.row(&ended.session_id).await.is_none(), "the row is gone");
+    assert!(w.row(&ended.session_key).await.is_none(), "the row is gone");
     assert!(w.held(&alice()).await.is_empty());
     assert!(!w.held(&alice()).await.contains(&before));
     assert_eq!(w.get(&mut b, "/whoami").await, "guest");
@@ -95,7 +95,7 @@ async fn a_registry_that_errs_on_the_move_ends_the_session_under_either_setting(
             row.as_ref().and_then(|row| row.ending).is_some(),
             "{unknown:?}: through the claim"
         );
-        assert!(w.row(&ended.session_id).await.is_none());
+        assert!(w.row(&ended.session_key).await.is_none());
         assert_eq!(w.get(&mut b, "/whoami").await, "guest", "{unknown:?}");
     }
 }

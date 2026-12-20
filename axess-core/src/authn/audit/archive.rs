@@ -137,7 +137,9 @@ pub trait AuditArchiver: Send + Sync + 'static {
     /// the rows archived is a separate step, and when it fails the next
     /// tick re-sends them. A re-sent batch carries the same `batch` id, so
     /// a sink that records the ids it has applied (as
-    /// [`FilesystemAuditArchiver`] does) treats a repeat as already done;
+    #[cfg_attr(feature = "audit-archive-fs", doc = "[`FilesystemAuditArchiver`]")]
+    #[cfg_attr(not(feature = "audit-archive-fs"), doc = "`FilesystemAuditArchiver`")]
+    /// does) treats a repeat as already done;
     /// a sink that does not leaves duplicates for its consumers to tolerate.
     /// Identical events in different batches have different ids and are
     /// both stored.
@@ -371,7 +373,9 @@ where
 /// 1. Implement [`AuditRetentionSource`] against your `authn_hist`
 ///    table (~30 LOC of SQL).
 /// 2. Pick an [`AuditArchiver`] impl
-///    ([`NoopAuditArchiver`] for tests, [`FilesystemAuditArchiver`]
+///    ([`NoopAuditArchiver`] for tests,
+#[cfg_attr(feature = "audit-archive-fs", doc = "[`FilesystemAuditArchiver`]")]
+#[cfg_attr(not(feature = "audit-archive-fs"), doc = "`FilesystemAuditArchiver`")]
 ///    for prototyping, your own S3 / WORM sink for production).
 /// 3. Construct an [`AuditRetentionPolicy`] for your regulatory
 ///    floor.
@@ -712,7 +716,9 @@ where
     /// same unarchived rows, writes the same batches and purges the same
     /// rows. Nothing is lost or corrupted: a batch id is derived from the
     /// ids of its events, so a sink that records applied ids (as
-    /// [`FilesystemAuditArchiver`] does) treats the repeat as done, marking
+    #[cfg_attr(feature = "audit-archive-fs", doc = "[`FilesystemAuditArchiver`]")]
+    #[cfg_attr(not(feature = "audit-archive-fs"), doc = "`FilesystemAuditArchiver`")]
+    /// does) treats the repeat as done, marking
     /// and purging are idempotent, and the cutoffs come from each replica's
     /// own clock. But the work is repeated on every replica, and a sink that
     /// does not deduplicate stores each batch once per replica. Spawn it on

@@ -10,8 +10,8 @@
 # Do NOT invoke `cargo mutants` directly against the primary working
 # tree. Cargo-mutants edits source files in-place during each probe
 # (injecting a `~ changed by cargo-mutants ~` stub body), and any
-# concurrent tooling: `cargo test`, `rust-analyzer`, another agent's
-# `clippy`: observes whichever transient mutation is in flight.
+# concurrent tooling: `cargo test`, `rust-analyzer`, another `cargo` or
+# `clippy` run: observes whichever transient mutation is in flight.
 # Past symptoms: tests failing differently each run, mutation markers
 # landing in commits because a crash left rollback halfway done, and
 # `clippy -D warnings` tripping on stub bodies.
@@ -96,10 +96,12 @@ exclude_globs = [
     "axess-core/src/testing/valkey_cluster.rs",
     "axess-core/src/testing/sql_live.rs",
     "axess-core/src/device/store/sql_contract.rs",
-    # Macros emit code at expansion time; mutating the macro source
-    # produces mutants we can rarely kill without test-only macro
-    # invocations. axess-macros has its own dedicated tests.
-    "axess-macros/src/**",
+    # The `macro_rules!` definitions, alone in their file: a macro emits code
+    # at expansion time, and a mutant of its source changes every expansion
+    # at once. The code they expand to, in `axess-core/src/authz/gate.rs`,
+    # `axess-core/src/stack/auth_gate.rs` and
+    # `axess-core/src/stack/gated_arm.rs`, is ordinary code and is mutated.
+    "axess-core/src/macros.rs",
     # Build / generated boilerplate.
     "**/build.rs",
 ]
@@ -121,7 +123,7 @@ exclude_re = [
     # genuine value is far shorter than the bound, and a value at or past it
     # fails the MAC or a decode whichever way the comparison reads. `<` is
     # not matched: it refuses every genuine value and is caught.
-    "device_key/cookie\\.rs.*replace > with (==|>=) in (read_proof|offer_holds)$",
+    "device_key/cookie\\.rs.*replace > with (==|>=) in (ProofValue<'a>::parse|offer_holds)$",
 ]
 
 # Extra arguments passed to `cargo` (BOTH `cargo test --no-run` and
@@ -155,6 +157,6 @@ additional_cargo_test_args = ["--profile=mutants", "--no-tests=warn"]
 
 # Multiplier on the unmutated baseline test time. Slow CI runners
 # need headroom; without this, healthy mutants get falsely flagged
-# as "Timeout" instead of "Caught" / "Missed". 5× has been the
-# operating point for the first wave of files.
+# as "Timeout" instead of "Caught" / "Missed". 5× is the operating
+# point that has held so far.
 timeout_multiplier = 5.0

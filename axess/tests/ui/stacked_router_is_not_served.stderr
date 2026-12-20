@@ -1,0 +1,77 @@
+error[E0599]: no method named `into_make_service` found for struct `Router<Stacked<Sessionless>>` in the current scope
+ --> tests/ui/stacked_router_is_not_served.rs:9:28
+  |
+9 |     let _ = routes.clone().into_make_service();
+  |             ------         ^^^^^^^^^^^^^^^^^
+  |             |
+  |             method `into_make_service` is available on `&Router<Stacked<Sessionless>>`
+  |
+help: there is a method `into_service` with a similar name
+  |
+9 -     let _ = routes.clone().into_make_service();
+9 +     let _ = routes.clone().into_service();
+  |
+
+error[E0277]: the trait bound `for<'a> Router<Stacked<Sessionless>>: tower_service::Service<IncomingStream<'a, tokio::net::TcpListener>>` is not satisfied
+  --> tests/ui/stacked_router_is_not_served.rs:10:35
+   |
+10 |     let _ = axum::serve(listener, routes).await;
+   |             -----------           ^^^^^^ unsatisfied trait bound
+   |             |
+   |             required by a bound introduced by this call
+   |
+   = help: the trait `for<'a> tower_service::Service<IncomingStream<'a, tokio::net::TcpListener>>` is not implemented for `Router<Stacked<Sessionless>>`
+help: `Router` implements trait `tower_service::Service<Request>`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | /     impl<L> Service<serve::IncomingStream<'_, L>> for Router<()>
+   | |     where
+   | |         L: serve::Listener,
+   | |___________________________^ `tower_service::Service<IncomingStream<'_, L>>`
+...
+   | / impl<B> Service<Request<B>> for Router<()>
+   | | where
+   | |     B: HttpBody<Data = bytes::Bytes> + Send + 'static,
+   | |     B::Error: Into<axum_core::BoxError>,
+   | |________________________________________^ `tower_service::Service<axum::http::Request<B>>`
+note: required by a bound in `serve`
+  --> $CARGO/axum-$VERSION/src/serve/mod.rs
+   |
+   | pub fn serve<L, M, S>(listener: L, make_service: M) -> Serve<L, M, S>
+...
+   |     M: for<'a> Service<IncomingStream<'a, L>, Error = Infallible, Response = S>,
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `serve`
+
+error[E0277]: `Serve<tokio::net::TcpListener, Router<Stacked<Sessionless>>, _>` is not a future
+  --> tests/ui/stacked_router_is_not_served.rs:10:43
+   |
+10 |     let _ = axum::serve(listener, routes).await;
+   |             ----------------------------- ^^^^^ `Serve<tokio::net::TcpListener, Router<Stacked<Sessionless>>, _>` is not a future
+   |             |
+   |             this call returns `Serve<tokio::net::TcpListener, Router<Stacked<Sessionless>>, _>`
+   |
+   = help: the trait `IntoFuture` is not implemented for `Serve<tokio::net::TcpListener, Router<Stacked<Sessionless>>, _>`
+   = note: Serve<tokio::net::TcpListener, Router<Stacked<Sessionless>>, _> must be a future or must implement `IntoFuture` to be awaited
+help: the trait `IntoFuture` is conditionally implemented for `Serve<L, M, S>`
+  --> $CARGO/axum-$VERSION/src/serve/mod.rs
+   |
+   | / impl<L, M, S> IntoFuture for Serve<L, M, S>
+   | | where
+   | |     L: Listener,
+   | |     L::Addr: Debug,
+   | |     M: for<'a> Service<IncomingStream<'a, L>, Error = Infallible, Response = S> + Send + 'static,
+   | |        ------------------------------------------------------------------------
+   | |        |                                      |                   |
+   | |        |                                      |                   unsatisfied requirement introduced here: `for<'a> <Router<Stacked<Sessionless>> as tower_service::Service<IncomingStream<'a, tokio::net::TcpListener>>>::Response == _`
+   | |        |                                      unsatisfied requirement introduced here: `for<'a> <Router<Stacked<Sessionless>> as tower_service::Service<IncomingStream<'a, tokio::net::TcpListener>>>::Error == !`
+   | |        unsatisfied requirement introduced here: `for<'a> Router<Stacked<Sessionless>>: tower_service::Service<IncomingStream<'a, tokio::net::TcpListener>>`
+   | |     for<'a> <M as Service<IncomingStream<'a, L>>>::Future: Send,
+   | |                                                            ---- unsatisfied requirement introduced here: `for<'a> <Router<Stacked<Sessionless>> as tower_service::Service<IncomingStream<'a, tokio::net::TcpListener>>>::Future: Send`
+   | |     S: Service<Request, Response = Response, Error = Infallible> + Clone + Send + 'static,
+   | |     S::Future: Send,
+   | |____________________^
+help: remove the `.await`
+   |
+10 -     let _ = axum::serve(listener, routes).await;
+10 +     let _ = axum::serve(listener, routes);
+   |

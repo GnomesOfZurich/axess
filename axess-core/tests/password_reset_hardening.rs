@@ -9,6 +9,7 @@ use axess_core::testing::fixtures as common;
 use axess_core::testing::AuthSessionTestExt;
 use std::time::Duration;
 
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::PasswordRules;
 use axess_core::authn::store::IdentityPasswordHistory;
 use axess_core::authn::{AuditContext, RequestAuthnService};
@@ -39,7 +40,7 @@ fn world(log: Option<&CallLog>) -> (Svc, MockIdentityStore) {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (svc, handle)
 }
 
@@ -254,7 +255,7 @@ async fn a_tenant_suspended_during_the_hash_is_refused_at_the_commit() {
     let svc = AuthnService::builder(identity.clone(), factors.clone())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let token = svc
         .begin_password_reset("alice", "default", Duration::from_secs(300))
         .await
@@ -351,13 +352,16 @@ mod cancelled_reset {
             .with_clock(clock.clone())
             .with_registry(registry.clone())
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let session = test_session();
         session
             .set_authenticated(user.id, user.tenant_id, common::start())
             .await;
         let sid = session.session_key().await;
-        registry.register(&user.id, &sid).await.unwrap();
+        registry
+            .register(&user.id, &sid, axess_core::Admission::immediate())
+            .await
+            .unwrap();
         assert!(registry.inner().is_valid(&user.id, &sid).await.unwrap());
         let token = svc
             .begin_password_reset("alice", "default", Duration::from_secs(300))
@@ -421,7 +425,7 @@ mod masked_failures {
                 MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone())),
             ))
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let token = svc
             .begin_password_reset("alice", "default", Duration::from_secs(300))
             .await

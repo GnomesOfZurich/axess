@@ -34,7 +34,7 @@ install_case "a pre-release --version passes" 0 "OK: every action" "cargo instal
 install_case "a pre-release crate@version passes" 0 "OK: every action" "cargo install --locked cargo-fuzz@0.13.2-rc.1"
 install_case "a two-part --version is refused" 1 "no exact version for cargo-mutants (--version 26.1 is not a literal X.Y.Z)" "cargo install cargo-mutants --version 26.1 --locked"
 install_case "a nightly install with every pin passes" 0 "OK: every action" "cargo +nightly install --locked cargo-fuzz@0.13.2"
-install_case "a pinned install after a shell operator passes" 0 "OK: every action" "cargo semver-checks --version || cargo install cargo-semver-checks@0.51.0 --locked"
+install_case "a pinned install after a shell operator passes" 0 "OK: every action" "cargo semver-checks --version || cargo install cargo-semver-checks@0.52.0 --locked"
 install_case "an install from a git url is refused" 1 "no exact version for a cargo install from --git or --path" "cargo install --locked --git https://example.invalid/tool"
 install_case "an install from a path is refused whatever else it carries" 1 "no exact version for a cargo install from --git or --path" "cargo install --locked --path tools/audit --version 0.22.2"
 install_case "an install from a git url with a tag is refused for its source alone" 1 "1 workflow pin problem(s)" "cargo install --locked --git https://example.invalid/tool --tag v1.0.0 tool"

@@ -2,7 +2,7 @@
 //! 200-line inline-test rule in AGENTS.md.
 
 use super::*;
-use crate::egress::{EgressPolicy, ScreenedClient};
+use crate::egress::{EgressClient, EgressPolicy};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -264,19 +264,20 @@ async fn document_fetch_compares_the_issuer_exactly() {
 }
 
 /// A client built under `policy`, with a short timeout.
-fn client_under(policy: EgressPolicy) -> ScreenedClient {
+fn client_under(policy: EgressPolicy) -> EgressClient {
+    install_provider();
     policy
         .build_client(|settings| settings.timeout(std::time::Duration::from_secs(2)))
         .expect("client")
 }
 
 /// A client under the default policy.
-fn screened_client() -> ScreenedClient {
+fn screened_client() -> EgressClient {
     client_under(EgressPolicy::screened())
 }
 
 /// A client under the named opt-out, which reaches the mock on loopback.
-fn unscreened_client() -> ScreenedClient {
+fn unscreened_client() -> EgressClient {
     client_under(EgressPolicy::unscreened())
 }
 
@@ -379,6 +380,7 @@ async fn a_redirected_document_is_refused() {
 /// rest on the client's settings alone.
 #[tokio::test]
 async fn the_fetch_refuses_an_answer_from_another_url() {
+    install_provider();
     let hidden_document = MockServer::start().await;
     let issuer = redirecting_issuer(&format!(
         "{}/.well-known/openid-configuration",
@@ -393,7 +395,7 @@ async fn the_fetch_refuses_an_answer_from_another_url() {
         )))
         .mount(&hidden_document)
         .await;
-    let following = openidconnect::reqwest::Client::builder()
+    let following = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(1))
         .build()
         .expect("client");
@@ -401,7 +403,7 @@ async fn the_fetch_refuses_an_answer_from_another_url() {
     let refused = DiscoveryDocument::fetch_inner(
         &issuer.uri(),
         &following,
-        EgressPolicy::screened_allowing_loopback_http(),
+        &EgressPolicy::screened_allowing_loopback_http(),
     )
     .await;
 
@@ -460,6 +462,7 @@ async fn a_screened_client_refuses_a_loopback_issuer_by_name() {
 /// document can neither forge a log line nor fill one.
 #[tokio::test]
 async fn a_refused_document_value_is_quoted_cut_and_escaped() {
+    install_provider();
     let forged = format!(
         "http://keys.attacker.example/\nWARN forged line\u{2028}{}",
         "A".repeat(3000)
@@ -498,4 +501,10 @@ async fn a_refused_document_value_is_quoted_cut_and_escaped() {
         );
         assert!(text.contains("\\nWARN forged line"), "{text}");
     }
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

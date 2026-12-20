@@ -11,6 +11,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::FederatedProvider;
 use axess_core::authn::service::{
     AuthnService, BuiltProvider, ProviderEntry, ProviderKey, ProviderSource, ProviderSourceError,
@@ -144,7 +145,7 @@ async fn a_provider_reload_on_one_service_reaches_a_second_service_through_valke
     let reads_before = source.reads.load(Ordering::SeqCst);
 
     let change = a
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_oauth_provider_as(
             &provider_admin(),
             "other",

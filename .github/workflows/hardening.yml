@@ -1,26 +1,43 @@
 name: Hardening
 
-# Supply-chain, fuzz and Miri checks that run beside ci.yml and release no
-# secret: the workflow reads the repository and nothing else. Three jobs:
+# Supply-chain, workflow, fuzz and Miri checks that run beside ci.yml and
+# release no secret: the workflow reads the repository and nothing else.
+# Five jobs:
 #
 #   supply-chain  scripts/supply-chain.sh (audit, deny with advisories,
-#                 the unsafe report, duplicate crypto crates, the
-#                 release-build feature guard) and the workflow pin check;
+#                 the age of the advisory databases they read, the unsafe
+#                 report, duplicate crypto crates, the release-build
+#                 feature guard) and the workflow pin check;
+#   zizmor        zizmor's offline audits of the workflows and local
+#                 actions (zizmor.yml), at an exact version, beside the pin
+#                 check: dangerous triggers, cache poisoning, template
+#                 injection, credentials left in a checkout, broad
+#                 permissions and more;
+#   actionlint    actionlint at a pinned digest: the syntax, expressions,
+#                 job needs and action inputs of every workflow, and each
+#                 `run:` script through the ShellCheck the repository pins;
+#                 and the check that zizmor.yml's self-repository waiver
+#                 ends when that actionlint reads the `$/` form;
 #   fuzz          every cargo-fuzz target for a bounded time, crash inputs
 #                 uploaded;
-#   miri          the crates that contain `unsafe`, and axess-clock, under
-#                 strict provenance.
+#   miri          axess-strings, axess-identity, axess-cache and
+#                 axess-clock, under strict provenance.
 #
-# It runs on pull requests, on every push to main, release/next and the
-# release lines, on every release tag, nightly (advisories change without
-# commits) and on demand, so the pin check and the supply-chain gate run on
-# the commits that are released, not only on the pull requests that lead to
-# them. Every action is pinned to a commit and every tool to a version;
+# It runs on pull requests, on every push to a release line, on a release
+# tag pushed by hand, nightly on main (advisories change without commits)
+# and on demand, so the pin check and the supply-chain gate run on the
+# commits that are released, not only on the pull requests that lead to
+# them: the release commit on release/next is the head of its pull request
+# into main, and that pull request's run is the one the release workflow
+# reads. A push to release/next or main starts no run of its own on the
+# same commit, and the tag tag.yml creates with the workflow's token starts
+# none either; release.yml runs these gates on the tagged commit itself.
+# Every action is pinned to a commit and every tool to a version;
 # scripts/check-workflow-pins.sh reads both line by line, and its header
 # says what that reading does not see, why, and what covers it.
 on:
   push:
-    branches: [main, release/next, 'release/*.x']
+    branches: ['release/*.x']
     tags: ['v*']
   pull_request:
     branches: [main, release/next, 'release/*.x']
@@ -49,13 +66,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      # No cache is restored in a run for a release tag: a cache written by
+      # another run could hold a tool binary that `cargo install` keeps.
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install the supply-chain tools (exact versions, --locked)
         run: |
-          cargo install --locked cargo-audit@0.22.2 cargo-deny@0.20.2 cargo-geiger@0.14.0
+          cargo install --locked cargo-audit@0.23.0 cargo-deny@0.22.3 cargo-geiger@0.14.0
       - name: Crafted cases for the workflow pin check
         run: scripts/check-workflow-pins-tests.sh
+      # PyYAML is the reference the workflow reader is compared with. The
+      # runner image's Python is not known to carry it, so the pinned
+      # pure-Python source is fetched, checked against its digest and read
+      # from the job's temporary directory; nothing is installed into a
+      # Python.
+      - name: The workflow reader against a reference YAML parser
+        run: |
+          ./scripts/install-pyyaml.sh "$RUNNER_TEMP/pyyaml"
+          python3 -I -B scripts/lib/workflow_yaml_differential_tests.py --pyyaml "$RUNNER_TEMP/pyyaml"
       - name: Actions pinned to commits, images to digests, no tool install beside a secret
         run: scripts/check-workflow-pins.sh
       - name: Run scripts/supply-chain.sh
@@ -66,6 +95,48 @@ jobs:
       # features: `--all-features` would switch the module on.
       - name: axess::testing is unreachable without the feature
         run: cargo test -p axess --test testing_unreachable
+
+  # zizmor reads the workflows and local actions offline: the audits that
+  # ask GitHub (impostor commits, ref confusion, known-vulnerable actions)
+  # need a token, which no job of this workflow holds. What it refuses, and
+  # at what severity, is zizmor's; zizmor.yml holds the policy the pin
+  # check also holds (every action pinned to a commit) and nothing else.
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: Install zizmor (exact version, --locked)
+        run: cargo install --locked zizmor@1.33.1
+      - name: zizmor audits the workflows and local actions, offline
+        run: zizmor --offline --config zizmor.yml .
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned ShellCheck, which actionlint runs on every script
+        run: ./scripts/install-shellcheck.sh
+      - name: Install the pinned actionlint
+        run: ./scripts/install-actionlint.sh
+      - name: actionlint reads every workflow
+        run: actionlint -color
+      # zizmor.yml disables zizmor's self-repository audit because the
+      # pinned actionlint refuses the `$/` form the audit asks for. These
+      # run here, beside the pinned actionlint, and fail once it reads the
+      # form.
+      - name: Crafted cases for the self-repository waiver check
+        run: ./scripts/check-self-repository-waiver-tests.sh
+      - name: zizmor's self-repository waiver ends when the pinned actionlint reads the $/ form
+        run: ./scripts/check-self-repository-waiver.sh
 
   fuzz:
     name: Fuzz (${{ matrix.target }})
@@ -83,18 +154,21 @@ jobs:
           - service_secret_replay_any_scheme
           - throttle_math_props
           - cookie_config_prefix
-          - cedar_uid_injective
+          - cedar_uid_round_trip
           - key_proof_parse
           - device_proof_cookie
           - device_key_offer
           - device_identifier_header
           - timestamp_rfc3339
+          - validation_predicates
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/pinned-nightly
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # As in the supply-chain job: no cache in a run for a release tag.
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
       - name: Install cargo-fuzz
@@ -119,11 +193,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The crates with `unsafe`: axess-strings (repr.rs, lib.rs),
-        # axess-identity (lib.rs) and axess-cache (lib.rs, lru.rs). And
-        # axess-clock, which has none: every stored and sent time passes
-        # through its arithmetic and its RFC 3339 text, so its checked
-        # arithmetic is run under the interpreter too.
+        # No library crate of the workspace holds `unsafe`: each forbids
+        # it. Miri runs these crates' tests to check the unsafe code they
+        # call into, in the standard library and in their dependencies, on
+        # the paths they drive hardest: axess-strings (its inline and shared string
+        # forms), axess-identity (ids derived through uuid and sha2) and
+        # axess-cache (its LRU, its locks and its single-flight cell). And
+        # axess-clock: every stored and sent time passes through its
+        # arithmetic and its RFC 3339 text, so its checked arithmetic is run
+        # under the interpreter too.
         crate: [axess-strings, axess-identity, axess-cache, axess-clock]
         all_features: [false]
         # axess-clock a second time with every feature: its serde

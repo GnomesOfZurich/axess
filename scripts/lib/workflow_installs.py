@@ -39,6 +39,11 @@ PREFIXES = {
 # Words that open a compound command; the command after them is the one run.
 RESERVED = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
 # Programs that run the recipes of a file this check does not read.
+# The programs rustup runs from the toolchain it selects: the toolchain file,
+# unless a RUSTUP_TOOLCHAIN or a `+toolchain` names another. Noted
+# (`toolchain`) so that a job beside a secret names its release when the
+# file names a channel.
+TOOLCHAIN_PROGRAMS = {"cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "cargo-miri"}
 TASK_RUNNERS = {"make", "gmake", "bmake", "just", "task", "rake", "ninja", "mage", "invoke", "inv", "nox", "tox"}
 # Install routes the check does not read: command, the subcommands that install or run a tool.
 ROUTES = {
@@ -361,6 +366,8 @@ class Installs(Cargo, Held, Downloads):
             return self.shell(command, words, start, lexed, path)
         if name == "rustup":
             self.rustup(words[start + 1:], path, line)
+        if name in TOOLCHAIN_PROGRAMS:
+            self.note("toolchain", path, line, name)
         if name == "eval":
             return self.evaluated(words[start + 1:], line, path, "eval")
         if name in INTERPRETERS:

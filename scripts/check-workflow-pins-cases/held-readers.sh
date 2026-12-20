@@ -64,7 +64,7 @@ held_case "a clone by gh is refused" 1 "$HELD, line 7: a gh command the check do
 held_case "a gh command from a variable is refused" 1 "$HELD, line 7: a gh command from a variable" 'gh "$COMMAND"'
 held_case "the gh commands of the tag and watch jobs pass" 0 "OK: every action" \
   'gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" >/dev/null' \
-  'gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"' \
+  'gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "refs/tags/${TAG}"' \
   'existing=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq ".[0].number // empty")' \
   'gh issue create --title "$title" --body "$body"' \
   'gh release upload "$TAG" target/package/axess.crate'

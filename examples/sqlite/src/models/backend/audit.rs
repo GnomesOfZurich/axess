@@ -14,11 +14,11 @@
 
 use axess::SessionKey;
 use axess::Timestamp;
+use axess::authn::IpSource;
 use axess::authn::{
     AuditQuery, AuditTrail, AuthEvent, AuthEventStatus, AuthEventType, AuthFailureReason,
     EventQueryFilter, FactorKind, TenantId, UnreadableReason, UserId,
 };
-use axess::client_ip::Source;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, Row};
 use std::net::IpAddr;
@@ -210,21 +210,21 @@ fn read_row(row: &SqliteRow) -> Result<AuthEvent, UnreadableReason> {
     // and claiming a provenance the row does not have would be worse than
     // admitting none. The text is not logged.
     let ip_source = match ip_source.as_str() {
-        "peer" => Source::Peer,
-        "forwarded" => Source::Forwarded,
-        "supplied" => Source::Supplied,
+        "peer" => IpSource::Peer,
+        "forwarded" => IpSource::Forwarded,
+        "supplied" => IpSource::Supplied,
         other => {
             if other != "unknown" {
                 warn!("audit row: unrecognised ip_source");
             }
-            Source::Unknown
+            IpSource::Unknown
         }
     };
 
     Ok(AuthEvent {
         user_id: user_id.and_then(|u| UserId::try_new(u).ok()),
         tenant_id: tenant_id.and_then(|t| TenantId::try_new(t).ok()),
-        session_id,
+        session_key: session_id,
         event_type,
         event_status,
         event_time,

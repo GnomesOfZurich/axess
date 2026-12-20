@@ -70,8 +70,13 @@ fn is_raw(c: char) -> bool {
 struct AlwaysReplayed;
 
 impl JtiReplayStore for AlwaysReplayed {
-    async fn check_and_record(&self, jti: &str, _: Duration) -> Result<(), JtiReplayError> {
-        Err(JtiReplayError::already_used(jti))
+    async fn check_and_record(
+        &self,
+        sender: &str,
+        jti: &str,
+        _: Duration,
+    ) -> Result<(), JtiReplayError> {
+        Err(JtiReplayError::already_used(&format!("{sender}{jti}")))
     }
 }
 
@@ -79,8 +84,13 @@ impl JtiReplayStore for AlwaysReplayed {
 struct BackendQuotingTheKey;
 
 impl JtiReplayStore for BackendQuotingTheKey {
-    async fn check_and_record(&self, jti: &str, _: Duration) -> Result<(), JtiReplayError> {
-        Err(JtiReplayError::Backend(format!("SET {jti} failed")))
+    async fn check_and_record(
+        &self,
+        sender: &str,
+        jti: &str,
+        _: Duration,
+    ) -> Result<(), JtiReplayError> {
+        Err(JtiReplayError::Backend(format!("SET {sender}{jti} failed")))
     }
 }
 
@@ -157,7 +167,7 @@ fn the_replay_error_holds_and_prints_a_bounded_key() {
 async fn the_no_replay_trace_line_carries_the_jti_cut_and_escaped() {
     let printed = axess_testing::mock_tracing::LineCapture::install();
     NoReplay
-        .check_and_record(&forged_jti(), Duration::from_secs(60))
+        .check_and_record("s:", &forged_jti(), Duration::from_secs(60))
         .await
         .expect("NoReplay accepts every jti");
 

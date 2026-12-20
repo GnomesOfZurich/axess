@@ -4,7 +4,7 @@ pub mod auth;
 pub mod device_keys;
 pub mod protected;
 
-use axess::csrf::CsrfToken;
+use axess::csrf::CsrfFormToken;
 
 /// Minimal HTML escaper for form-value interpolation. Only handles the
 /// characters that break out of attribute or text context: `&`, `<`, `>`,
@@ -27,9 +27,9 @@ pub(crate) fn html_escape(input: &str) -> String {
 
 /// Render the hidden `_csrf` input the CSRF middleware expects on
 /// state-changing form submissions.
-pub(crate) fn csrf_hidden_input(csrf: &CsrfToken) -> String {
+pub(crate) fn csrf_hidden_input(csrf: &CsrfFormToken) -> String {
     format!(
         r#"<input type="hidden" name="_csrf" value="{}">"#,
-        html_escape(csrf.as_str())
+        html_escape(&csrf.to_string())
     )
 }

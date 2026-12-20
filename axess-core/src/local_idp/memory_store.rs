@@ -7,7 +7,10 @@ use super::{LoadedKeys, LocalIdpKeyStore, LocalIdpSigningKey};
 
 /// Default in-memory [`LocalIdpKeyStore`] for prototyping and tests.
 ///
-/// Mirrors [`crate::MemorySessionStore`] in shape: `Arc<RwLock<...>>`
+/// Mirrors
+#[cfg_attr(feature = "memory", doc = "[`crate::MemorySessionStore`]")]
+#[cfg_attr(not(feature = "memory"), doc = "`crate::MemorySessionStore`")]
+/// in shape: `Arc<RwLock<...>>`
 /// interior, `Clone` to share between the `LocalIdp` instance and
 /// any operator-side rotation logic that still needs to inspect
 /// the store. Not for production deployments (the keys live in process

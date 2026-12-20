@@ -45,7 +45,29 @@ impl std::fmt::Display for WorkloadCredentialKind {
 /// to drop the previous key.
 pub trait RotationMetrics: Send + Sync + 'static {
     /// A session or device blob opened only under the previous encryption key
-    /// (see [`SessionCrypto::with_previous_key`](crate::session::SessionCrypto::with_previous_key)).
+    /// (see
+    #[cfg_attr(
+        any(
+            feature = "sqlite",
+            feature = "sqlite-unbundled",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "valkey",
+            feature = "delegated-stored-encrypted"
+        ),
+        doc = "[`SessionCrypto::with_previous_key`](crate::session::SessionCrypto::with_previous_key))."
+    )]
+    #[cfg_attr(
+        not(any(
+            feature = "sqlite",
+            feature = "sqlite-unbundled",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "valkey",
+            feature = "delegated-stored-encrypted"
+        )),
+        doc = "`SessionCrypto::with_previous_key`)."
+    )]
     /// The blob is re-sealed under the current key as it is read.
     fn encryption_key_fallback(&self) {}
 

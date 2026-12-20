@@ -1,0 +1,33 @@
+error[E0308]: mismatched types
+  --> tests/ui/key_routes_without_a_limiter.rs:26:73
+   |
+26 |     let _ = stack.guarded(guarded.clone()).device_keys(keys(), |routes| routes);
+   |                                                                         ^^^^^^ expected `LimitedKeyRoutes<Guarded, (), Edge>`, found `KeyRoutes<Guarded, (), Edge>`
+   |
+   = note: expected struct `LimitedKeyRoutes<Guarded, (), Edge>`
+              found struct `KeyRoutes<Guarded, (), Edge>`
+
+error[E0308]: mismatched types
+  --> tests/ui/key_routes_without_a_limiter.rs:29:39
+   |
+29 |         .device_keys(keys(), |routes| routes);
+   |                                       ^^^^^^ expected `LimitedKeyRoutes<SessionOnly, (), Edge>`, found `KeyRoutes<SessionOnly, (), Edge>`
+   |
+   = note: expected struct `LimitedKeyRoutes<SessionOnly, (), Edge>`
+              found struct `KeyRoutes<SessionOnly, (), Edge>`
+
+error[E0308]: mismatched types
+  --> tests/ui/key_routes_without_a_limiter.rs:32:51
+   |
+32 |         .device_keys(keys(), |routes| routes.gate(gate_fn(pass)));
+   |                                              ---- ^^^^^^^^^^^^^ expected `RateLimiter<_>`, found `GateFn<fn(_, Next) -> _ {pass}, ()>`
+   |                                              |
+   |                                              arguments to this method are incorrect
+   |
+   = note: expected struct `RateLimiter<_>`
+              found struct `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>`
+note: method defined here
+  --> $WORKSPACE/axess-core/src/stack/keys.rs
+   |
+   |     pub fn gate<K>(self, limiter: RateLimiter<K>) -> LimitedKeyRoutes<L, A, E>
+   |            ^^^^

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # axess: crafted cases for the publish job of .github/workflows/release.yml:
-# its first step, which checks the toolchain, and its publish step.
+# the facts of the job and its publish step. Its first step, which checks the
+# toolchain, has its cases in scripts/release-toolchain-tests.sh.
 #
 # The step publishes by crates.io trusted publishing: for every crate it asks
 # GitHub for the job's OIDC token, exchanges it at crates.io for a token that
@@ -54,7 +55,6 @@ items = job.get("steps").items
 guards = [s for s in items if s.get("name") is not None and s.get("name").value.startswith("The toolchain is")]
 if len(guards) != 1:
     sys.exit("expected one step named 'The toolchain is...' in the publish job")
-open(os.path.join(sys.argv[3], "guard.sh"), "w").write(guards[0].get("run").value)
 perms = job.get("permissions")
 uses = [s.get("uses").value for s in items if s.get("uses") is not None]
 job_env = job.get("env")
@@ -72,7 +72,7 @@ facts = {
 open(os.path.join(sys.argv[3], "facts"), "w").write("".join(f"{k}={v}\n" for k, v in facts.items()))
 PY
 
-CRATES="axess-strings axess-clock axess-rng axess-testing axess-identity axess-events axess-cache axess-factors axess-core axess-macros axess"
+CRATES="axess-strings axess-clock axess-rng axess-testing axess-identity axess-events axess-cache axess-factors axess-core axess"
 AGENT='GnomesOfZurich/axess release.yml (https://github.com/GnomesOfZurich/axess)'
 export JWT='eyJhbGciOiJSUzI1NiJ9.oidc-claims.signature'
 export RUNNER_REQUEST='runner-request-token'
@@ -102,14 +102,21 @@ while [ $# -gt 0 ]; do
     --user-agent) agent="$2"; shift ;;
     --output) output="$2"; shift ;;
     --header) case "$2" in @*) headers="$headers|@$(cat "${2#@}")" ;; *) headers="$headers|$2" ;; esac; shift ;;
-    --data-binary) case "$2" in @*) data="@$(cat "${2#@}")" ;; *) data="$2" ;; esac; shift ;;
+    --data-binary)
+      # cargo's publish request starts with a length in four bytes, NULs
+      # among them: recorded as its value, then the JSON after it.
+      case "$2" in
+        @*precheck.body) data="@len=$(head -c 4 "${2#@}" | od -An -tu1 | tr -s ' ' | sed 's/^ //;s/ $//') $(tail -c +5 "${2#@}")" ;;
+        @*) data="@$(cat "${2#@}")" ;;
+        *) data="$2" ;;
+      esac; shift ;;
     --url) url="$2"; shift ;;
     *) echo "recorded curl: $1 is not an argument the step is known to pass" >&2; exit 2 ;;
   esac
   shift
 done
-printf 'curl %s %s retry=[%s] time=[%s] agent=[%s] to=[%s] headers=[%s] data=[%s]\n' "$method" "$url" "$retry" "$time" "$agent" \
-  "${output:+file}" "$headers" "$data" >>"$LOG"
+printf 'curl %s %s retry=[%s] time=[%s] agent=[%s] to=[%s] headers=[%s] data=[%s] age=[%s]\n' "$method" "$url" "$retry" "$time" "$agent" \
+  "${output:+file}" "$headers" "$data" "${CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE:-}" >>"$LOG"
 # answer STATUS BODY [STATUS BODY]...: what the server says to each attempt.
 answer() {
   local left="$retry" status body
@@ -133,6 +140,21 @@ case "$method $url" in
     n=$(( $(cat "$COUNTER") + 1 )); echo "$n" >"$COUNTER"
     if [ "$n" -ge "${EXCHANGE_FAIL_AT:-1000}" ]; then answer "$EXCHANGE_STATUS" "$EXCHANGE_BODY"; fi
     answer 200 "${EXCHANGE_OK_BODY-{\"token\":\"cio_tp_$n\"}}" ;;
+  "PUT https://crates.io/api/v1/crates/new")
+    # The publish request cut short after its metadata: PRECHECK_<crate>
+    # says what crates.io answers (`ok` by default, the answer to a crate
+    # the token covers).
+    crate=$(tail -c +5 "$WORK_DIR/runner/precheck.body" | jq -r .name)
+    var="PRECHECK_$(printf '%s' "$crate" | tr '-' '_')"
+    tick='`'
+    case "${!var:-ok}" in
+      ok) answer 400 '{"errors":[{"detail":"invalid tarball length"}]}' ;;
+      untrusted) answer 403 "{\"errors\":[{\"detail\":\"The provided access token is not valid for crate ${tick}${crate}${tick}\"}]}" ;;
+      adjusted) answer 200 "{\"errors\":[{\"detail\":\"The provided access token is not valid for crate ${tick}${crate}${tick}\"}]}" ;;
+      new) answer 403 '{"errors":[{"detail":"Trusted Publishing tokens do not support creating new crates. Publish the crate manually, first"}]}' ;;
+      other) answer 500 '<html>Internal Server Error</html>' ;;
+      unreachable) answer unreachable '' ;;
+    esac ;;
   "DELETE https://crates.io/api/v1/trusted_publishing/tokens")
     if [ -n "${REVOKE_FIRST_STATUS:-}" ]; then answer "$REVOKE_FIRST_STATUS" "$REVOKE_FIRST_BODY" "$REVOKE_STATUS" "$REVOKE_BODY"; fi
     answer "$REVOKE_STATUS" "$REVOKE_BODY" ;;
@@ -165,19 +187,19 @@ CURL
 # CARGO_<crate> says, `ok` by default, and records the token it was given.
 # The `limited` answers are 429 once, then a publish; `interrupted` ends the
 # step with the signal a cancelled run gets and stays until it is stopped.
+#
+# It holds the minimum publish age as cargo 1.100 does under
+# .cargo/config.toml: a crate packaged alone reads the workspace crates it
+# depends on from crates.io, where the run put them minutes before, so the
+# seven crates with such a dependency are refused as too new unless
+# CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE is `allow`, with the words 0.20.0's
+# release run printed. `cargo package -p CRATE` then answers as PACKAGE_<crate>
+# says: `ok` writes the attested file where cargo writes a package, `other`
+# other bytes, `silent` nothing while it exits 0, `fail` an error, and
+# `too-new` the refusal whatever the variable says (a cargo that no longer
+# honours it).
 cat >"$WORK/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
-# `cargo -vV`: the toolchain's release, as $TOOLCHAIN says (`fail` for a
-# cargo that does not run, `unnamed` for one that names no release).
-if [ "$*" = "-vV" ]; then
-  TOOLCHAIN="${TOOLCHAIN:-1.98.0}"
-  case "$TOOLCHAIN" in
-    fail) echo "error: toolchain '1.98.0' is not installed" >&2; exit 1 ;;
-    unnamed) printf 'cargo 1.98.0 (797e8a9bc 2026-08-05)\nhost: x86_64-unknown-linux-gnu\n' ;;
-    *) printf 'cargo %s (797e8a9bc 2026-08-05)\nrelease: %s\ncommit-hash: 797e8a9bca276c1c9f9f738d2a20f484fa4eea9d\nhost: x86_64-unknown-linux-gnu\n' "$TOOLCHAIN" "$TOOLCHAIN" ;;
-  esac
-  exit 0
-fi
 crate=""; previous=""
 for arg in "$@"; do
   [ "$previous" = "-p" ] && crate="$arg"; previous="$arg"
@@ -186,8 +208,41 @@ for arg in "$@"; do
     echo "recorded cargo: a token was passed as an argument" >&2; exit 2 ;;
   esac
 done
-echo "cargo $* token=[${CARGO_REGISTRY_TOKEN:-}]" >>"$LOG"
+echo "cargo $* token=[${CARGO_REGISTRY_TOKEN:-}] age=[${CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE:-}]" >>"$LOG"
+# The crate each one depends on that is published first, as the run orders them.
+case "$crate" in
+  axess-identity) sibling=axess-rng ;;
+  axess-events|axess-cache|axess-factors) sibling=axess-identity ;;
+  axess-core) sibling=axess-factors ;;
+  axess) sibling=axess-core ;;
+  *) sibling="" ;;
+esac
+too_new() {
+  printf 'error: failed to prepare local package for uploading\n\nCaused by:\n  failed to select a version for the requirement `%s = "=0.20.0"`\n    version 0.20.0 is too new (published 16 minutes ago, minimum age 7 days)\n  location searched: crates.io index\n  required by package `%s v0.20.0 (%s)`\n  help: to preserve the min-publish-age, downgrade the requirement to "0.19.0"\n  help: to use too-new packages anyways, re-resolve with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`\n' "$sibling" "$crate" "$PWD/$crate"
+  exit 101
+}
+pkg="PACKAGE_$(printf '%s' "$crate" | tr '-' '_')"
+if [ "$1" = package ]; then
+  case "${!pkg:-ok}" in
+    too-new) sibling="${sibling:-axess-rng}"; too_new ;;
+    fail) echo "error: failed to prepare local package for uploading"; exit 101 ;;
+  esac
+  if [ -n "$sibling" ] && [ "${CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE:-}" != allow ]; then too_new; fi
+  mkdir -p target/package
+  case "${!pkg:-ok}" in
+    ok) cp "attested/target/package/$crate-0.20.0.crate" "target/package/$crate-0.20.0.crate" ;;
+    other) printf 'other bytes of %s\n' "$crate" >"target/package/$crate-0.20.0.crate" ;;
+    silent) ;;
+  esac
+  echo "Packaged $crate"
+  exit 0
+fi
 var="CARGO_$(printf '%s' "$crate" | tr '-' '_')"
+# cargo asks the index whether the version is there before it packages, so
+# a crate already published is answered so, cooldown or none.
+case "${!var:-ok}" in uploaded|exists) ;; *)
+  if [ -n "$sibling" ] && [ "${CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE:-}" != allow ]; then too_new; fi ;;
+esac
 limited() {
   if [ ! -e "$WORK_DIR/limited-$crate" ]; then
     touch "$WORK_DIR/limited-$crate"
@@ -238,21 +293,31 @@ reset() {
   : >"$LOG"; echo 0 >"$COUNTER"
   rm -rf "$WORK/runner" "$WORK/checkout" "$WORK/never" "$WORK/step.pid" "$WORK/cargo.pid" "$WORK"/limited-* "$WORK"/index-reads-*
   mkdir -p "$WORK/runner" "$WORK/checkout/attested/target/package"
-  # The attested files, where the job's download step puts them.
-  for c in $CRATES; do printf 'the package of %s\n' "$c" >"$WORK/checkout/attested/target/package/$c-0.20.0.crate"; done
+  # The attested files, where the job's download step puts them, and the
+  # same bytes where cargo writes a package: the job's step before packages
+  # the workspace there and compares the files with the attested ones.
+  mkdir -p "$WORK/checkout/target/package"
+  for c in $CRATES; do
+    printf 'the package of %s\n' "$c" >"$WORK/checkout/attested/target/package/$c-0.20.0.crate"
+    cp "$WORK/checkout/attested/target/package/$c-0.20.0.crate" "$WORK/checkout/target/package/$c-0.20.0.crate"
+  done
   # What the runner hands a job with `id-token: write`, given to the step
   # under its own names by the Python program that runs it.
   export OIDC_URL='https://github.example/oidc?x=1' OIDC_REQUEST="$RUNNER_REQUEST"
   export OIDC_STATUS=200 OIDC_BODY="{\"count\":1,\"value\":\"$JWT\"}"
   export EXCHANGE_STATUS=400 EXCHANGE_BODY='' REVOKE_STATUS=204 REVOKE_BODY=''
   unset EXCHANGE_FAIL_AT EXCHANGE_OK_BODY OIDC_FIRST_STATUS OIDC_FIRST_BODY REVOKE_FIRST_STATUS REVOKE_FIRST_BODY
-  for c in $CRATES; do unset "CARGO_$(printf '%s' "$c" | tr '-' '_')" "INDEX_$(printf '%s' "$c" | tr '-' '_')"; done
+  for c in $CRATES; do
+    unset "CARGO_$(printf '%s' "$c" | tr '-' '_')" "INDEX_$(printf '%s' "$c" | tr '-' '_')" \
+      "PACKAGE_$(printf '%s' "$c" | tr '-' '_')" "PRECHECK_$(printf '%s' "$c" | tr '-' '_')"
+  done
 }
 
-# run_ NAME EXPECTED_EXIT FRAGMENT: run the step and judge its output.
+# run_ NAME EXPECTED_EXIT FRAGMENT [STEP]: run the step (or the copy of it
+# in $WORK/STEP) and judge its output.
 run_() {
   local name="$1" want="$2" fragment="$3" status
-  python3 -I -B - "$WORK" >"$WORK/out" 2>&1 <<'PY'
+  python3 -I -B - "$WORK" "${4:-step.sh}" >"$WORK/out" 2>&1 <<'PY'
 import os, subprocess, sys
 work = sys.argv[1]
 env = dict(os.environ, PATH=os.path.join(work, "bin") + os.pathsep + os.environ["PATH"],
@@ -262,7 +327,7 @@ for name, source in (("ACTIONS_ID_TOKEN_REQUEST_URL", "OIDC_URL"), ("ACTIONS_ID_
     if source in env:
         env[name] = env[source]
 # A step that names no shell is run by the runner as `bash -e {0}`.
-step = subprocess.Popen(["bash", "-e", os.path.join(work, "step.sh")], env=env,
+step = subprocess.Popen(["bash", "-e", os.path.join(work, sys.argv[2])], env=env,
                         cwd=os.path.join(work, "checkout"))
 open(os.path.join(work, "step.pid"), "w").write(str(step.pid))
 code = step.wait()
@@ -335,67 +400,20 @@ fact_ "it runs in the environment the crates' settings name" "environment=crates
 fact_ "no step of it is handed a stored secret through env" "env=no"
 fact_ "the step names no shell, so the runner's is bash -e, as here" "shell=unset"
 fact_ "every action of the job is GitHub's own" "actions-not-github's-own=none"
-fact_ "the job overrides a runner whose rustup does not install a pinned toolchain" "auto-install=1"
+fact_ "the job overrides a runner whose rustup does not install the toolchain it is given" "auto-install=1"
 fact_ "the toolchain is checked by the first step after the checkout" "first-step-after-checkout=guard"
 fact_ "the toolchain step names no shell either" "guard-shell=unset"
 if grep -qE 'secrets\.|\$\{\{' "$WORK/step.sh"; then
   failed=$((failed + 1)); echo "FAIL: the publish step names an expression or a secret" >&2
 else passed=$((passed + 1)); fi
 
-# ── The toolchain is the release rust-toolchain.toml pins ─────────
-# guard_ NAME EXIT FRAGMENT FILE: run the first step in a checkout whose
-# rust-toolchain.toml holds FILE (none when FILE is `-`), with the recorded
-# cargo answering `cargo -vV` as $TOOLCHAIN says.
-guard_() {
-  local name="$1" want="$2" fragment="$3" status
-  rm -f "$WORK/checkout/rust-toolchain.toml"
-  if [ "$4" != "-" ]; then printf '%s\n' "$4" >"$WORK/checkout/rust-toolchain.toml"; fi
-  python3 -I -B - "$WORK" >"$WORK/out" 2>&1 <<'PY'
-import os, subprocess, sys
-work = sys.argv[1]
-env = dict(os.environ, PATH=os.path.join(work, "bin") + os.pathsep + os.environ["PATH"],
-           RUNNER_TEMP=os.path.join(work, "runner"))
-sys.exit(subprocess.run(["bash", "-e", os.path.join(work, "guard.sh")], env=env,
-                        cwd=os.path.join(work, "checkout")).returncode)
-PY
-  status=$?
-  if [ "$status" -eq "$want" ] && grep -qF -- "$fragment" "$WORK/out"; then passed=$((passed + 1)); else
-    failed=$((failed + 1))
-    echo "FAIL: $name: wanted exit $want with '$fragment', got exit $status:" >&2
-    sed 's/^/    /' "$WORK/out" >&2
-  fi
-}
-PINNED='[toolchain]
-channel = "1.98.0"
-components = ["clippy", "rustfmt"]'
-reset; unset TOOLCHAIN
-guard_ "the pinned release passes" 0 "OK: the toolchain is 1.98.0, the release rust-toolchain.toml pins." "$PINNED"
-printed_ "and what cargo says is in the log" "release: 1.98.0"
-reset; export TOOLCHAIN=1.97.3
-guard_ "the release is read from the file, not written in the step" 0 "OK: the toolchain is 1.97.3" '[toolchain]
-channel = "1.97.3"'
-reset; export TOOLCHAIN=1.97.0
-guard_ "another release stops the job by name" 1 "::error::refused: the toolchain is 1.97.0 and rust-toolchain.toml pins 1.98.0; nothing was packaged or published." "$PINNED"
-reset; export TOOLCHAIN=fail
-guard_ "a toolchain that is not installed stops the job by name" 1 "::error::refused: cargo did not run, so the toolchain 1.98.0 is not installed" "$PINNED"
-reset; export TOOLCHAIN=unnamed
-guard_ "a cargo that names no release stops the job" 1 "refused: the toolchain is of no release cargo names and rust-toolchain.toml pins 1.98.0" "$PINNED"
-reset; unset TOOLCHAIN
-guard_ "a channel that is no exact release stops the job" 1 "::error::refused: rust-toolchain.toml names no exact release" '[toolchain]
-channel = "stable"'
-guard_ "a checkout with no rust-toolchain.toml stops the job" 1 "names no exact release" -
-guard_ "a release in a comment is not the channel" 1 "names no exact release" '[toolchain]
-# channel = "1.98.0"
-channel = "beta"'
-unset TOOLCHAIN
-
 # ── Every crate, each with a token of its own ─────────────────────
 reset
 run_ "a release publishes every crate" 0 "Uploaded axess"
-logged_ "each crate is published once" "cargo publish --locked --no-verify -p" 11
-logged_ "each publish has a token of its own" "curl POST https://crates.io/api/v1/trusted_publishing/tokens" 11
+logged_ "each crate is published once" "cargo publish --locked --no-verify -p" 10
+logged_ "each publish has a token of its own, beside the check's" "curl POST https://crates.io/api/v1/trusted_publishing/tokens" 11
 logged_ "each token is revoked" "curl DELETE https://crates.io/api/v1/trusted_publishing/tokens" 11
-logged_ "the first crate gets the first token" "cargo publish --locked --no-verify -p axess-strings token=[cio_tp_1]" 1
+logged_ "the first crate gets the token after the check's" "cargo publish --locked --no-verify -p axess-strings token=[cio_tp_2]" 1
 logged_ "the last crate gets the eleventh" "cargo publish --locked --no-verify -p axess token=[cio_tp_11]" 1
 logged_ "GitHub is asked for the crates.io audience with the runner's token, from a file" \
   "curl GET https://github.example/oidc?x=1&audience=crates.io retry=[2] time=[30] agent=[] to=[file] headers=[|@Authorization: bearer $RUNNER_REQUEST]"
@@ -405,16 +423,105 @@ logged_ "a crate is published with what package verified, building nothing" "car
 logged_ "the body is the JSON crates.io reads" "\"jwt\": \"$JWT\""
 logged_ "a token is revoked by presenting it, from a file, and crates.io is told who asks" \
   "curl DELETE https://crates.io/api/v1/trusted_publishing/tokens retry=[2] time=[30] agent=[$AGENT] to=[file] headers=[|@Authorization: Bearer cio_tp_1]" 1
-# The order for one crate: exchange, publish, revoke, compare.
-if [ "$(grep -nE 'tokens retry|cargo publish|index.crates.io' "$LOG" | sed -n '1,4p' | cut -d' ' -f2 | tr '\n' ' ')" = "POST publish DELETE GET " ]; then
+# The order for one crate, after the check before the first upload: package
+# alone, exchange, publish, revoke, compare.
+if [ "$(sed -n '/^cargo package/,$p' "$LOG" | grep -E 'tokens retry|cargo package|cargo publish|index.crates.io' | sed -n '1,5p' | cut -d' ' -f2 | tr '\n' ' ')" = "package POST publish DELETE GET " ]; then
   passed=$((passed + 1))
 else
-  failed=$((failed + 1)); echo "FAIL: a crate's token is not issued, used and revoked, and the crate then compared, in that order:" >&2; sed -n '1,8p' "$LOG" | sed 's/^/    /' >&2
+  failed=$((failed + 1)); echo "FAIL: a crate is not packaged alone, then its token issued, used and revoked, and the crate compared, in that order:" >&2; sed -n '1,8p' "$LOG" | sed 's/^/    /' >&2
 fi
-logged_ "crates are 30 seconds apart" "sleep 30" 11
+logged_ "crates are 30 seconds apart" "sleep 30" 10
 first=$(grep -n 'cargo publish' "$LOG" | cut -d: -f2 | awk '{print $6}' | tr '\n' ' ')
 if [ "$first" = "$(printf '%s ' $CRATES)" ]; then passed=$((passed + 1)); else
   failed=$((failed + 1)); echo "FAIL: crates published out of order: $first" >&2; fi
+
+# ── Every crate takes the job's token before the first upload ─────
+reset
+run_ "every crate is asked before the first publish" 0 "OK: crates.io takes this job's token for every crate."
+logged_ "ten times, cut short after the metadata" "curl PUT https://crates.io/api/v1/crates/new" 10
+logged_ "with the check's own token, from a file, telling who asks" \
+  "curl PUT https://crates.io/api/v1/crates/new retry=[0] time=[30] agent=[$AGENT] to=[file] headers=[|@Authorization: Bearer cio_tp_1]" 10
+logged_ "the body is the length of the metadata in four bytes and the metadata alone" \
+  'data=[@len=37 0 0 0 {"name":"axess-core","vers":"0.20.0"}]' 1
+first_publish=$(grep -n '^cargo publish' "$LOG" | sed -n 1p | cut -d: -f1)
+last_put=$(grep -n 'crates/new' "$LOG" | tail -n 1 | cut -d: -f1)
+check_revoked=$(grep -n 'DELETE.*Bearer cio_tp_1\]' "$LOG" | cut -d: -f1)
+if [ -n "$first_publish" ] && [ -n "$check_revoked" ] && [ "$last_put" -lt "$check_revoked" ] && [ "$check_revoked" -lt "$first_publish" ]; then
+  passed=$((passed + 1))
+else
+  failed=$((failed + 1)); echo "FAIL: the ten questions and the check's revocation do not all come before the first publish" >&2
+fi
+reset; export PRECHECK_axess_testing=untrusted PRECHECK_axess=untrusted
+run_ "crates the token does not cover stop the job, every one named, before anything is published" 1 \
+  "::error::refused: crates.io does not take this job's token for: axess-testing axess. Nothing was published."
+printed_ "each is named with what to set" "::error::crates.io does not take this job's token for axess-testing: its Trusted Publishing settings do not name this repository"
+logged_ "every crate is still asked" "curl PUT https://crates.io/api/v1/crates/new" 10
+logged_ "nothing is packaged or published" "cargo p" 0
+logged_ "and the check's token is revoked" "curl DELETE" 1
+reset; export PRECHECK_axess_core=adjusted
+run_ "the detail decides, not the status" 1 "crates.io does not take this job's token for: axess-core."
+reset; export PRECHECK_axess=new
+run_ "a crate not on crates.io stops the job" 1 "::error::axess is not on crates.io, and a trusted-publishing token cannot create a crate"
+logged_ "and nothing is published" "cargo publish" 0
+for mode in other unreachable; do
+  reset; export PRECHECK_axess_core=$mode
+  run_ "an answer the step does not read ($mode) is a warning, and the release goes on" 0 \
+    "::warning::crates.io's answer about axess-core before the first upload is not one this step reads"
+  logged_ "every crate is published ($mode)" "cargo publish" 10
+done
+reset; export EXCHANGE_FAIL_AT=1 EXCHANGE_BODY='{"errors":[{"detail":"No matching Trusted Publishing config found"}]}'
+run_ "a check whose exchange fails publishes nothing" 1 "::error::nothing was published."
+logged_ "and asks no crate" "curl PUT" 0
+logged_ "and runs no cargo" "cargo p" 0
+
+# ── The minimum publish age and the crates of the release ─────────
+# A crate packaged alone reads the crates published before it from
+# crates.io, minutes old; the recorded cargo refuses them as cargo 1.100
+# does unless the command carries the exemption.
+reset
+run_ "every crate is packaged alone before its upload, with the exemption" 0 \
+  "OK: axess-core 0.20.0 packaged alone against crates.io is the attested file ($(sha256sum -- "$WORK/checkout/attested/target/package/axess-core-0.20.0.crate" | cut -d' ' -f1))."
+logged_ "each crate is packaged alone, locked, building nothing, with the exemption" "cargo package --locked --no-verify -p axess-identity token=[] age=[allow]" 1
+logged_ "every crate is packaged so" "cargo package --locked --no-verify -p" 10
+logged_ "and published with the exemption" "age=[allow]" 20
+logged_ "no other program is handed it" "curl GET https://index.crates.io/ax/es/axess-identity retry=[2] time=[30] agent=[$AGENT] to=[file] headers=[] data=[] age=[]" 1
+if grep -qF 'age=[allow]' <<<"$(grep '^curl ' "$LOG")"; then
+  failed=$((failed + 1)); echo "FAIL: curl was handed the exemption" >&2
+else passed=$((passed + 1)); fi
+# The step as 0.20.0 ran it: the per-crate commands without the exemption.
+sed 's/CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow //g' "$WORK/step.sh" >"$WORK/step-0.20.0.sh"
+if cmp -s "$WORK/step.sh" "$WORK/step-0.20.0.sh"; then
+  failed=$((failed + 1)); echo "FAIL: the step holds no exemption to remove" >&2
+else passed=$((passed + 1)); fi
+reset
+run_ "without the exemption the step stops at axess-identity, as at 0.20.0" 1 \
+  "version 0.20.0 is too new (published 16 minutes ago, minimum age 7 days)" step-0.20.0.sh
+printed_ "and names the crate it stopped at" "axess-identity was not published, and no crate after it"
+logged_ "the four crates before it are published" "cargo publish" 4
+logged_ "it is not" "cargo publish --locked --no-verify -p axess-identity" 0
+logged_ "and no token is asked for it" "curl POST" 5
+reset; export PACKAGE_axess_core=other
+run_ "other bytes from cargo stop the step before the upload" 1 \
+  "::error::refused: cargo would upload axess-core 0.20.0 with SHA-256 $(printf 'other bytes of axess-core\n' | sha256sum | cut -d' ' -f1), and the attested file has $(sha256sum -- "$WORK/checkout/attested/target/package/axess-core-0.20.0.crate" | cut -d' ' -f1). axess-core was not published"
+logged_ "it is not published" "cargo publish --locked --no-verify -p axess-core" 0
+logged_ "and no token is asked for it" "curl POST" 9
+reset; export PACKAGE_axess_core=silent
+run_ "a cargo that exits 0 without writing the package is not judged by the file the step before wrote" 1 \
+  "::error::refused: cargo would upload axess-core 0.20.0 with SHA-256 of no file, and the attested file has $(sha256sum -- "$WORK/checkout/attested/target/package/axess-core-0.20.0.crate" | cut -d' ' -f1). axess-core was not published"
+logged_ "it is not published" "cargo publish --locked --no-verify -p axess-core" 0
+logged_ "and no token is asked for it" "curl POST" 9
+reset; export PACKAGE_axess_events=fail
+run_ "a crate cargo cannot package alone stops the step before its upload" 1 \
+  "::error::refused: cargo could not package axess-events alone against crates.io."
+logged_ "it is not published" "cargo publish --locked --no-verify -p axess-events" 0
+logged_ "and no token is asked for it" "curl POST" 6
+reset; export PACKAGE_axess_identity=too-new
+run_ "a cargo that refuses a sibling as too new despite the exemption is named" 1 \
+  "::error::refused: cargo took a dependency of axess-identity for newer than the minimum publish age although the command carries the exemption."
+logged_ "it is not published" "cargo publish --locked --no-verify -p axess-identity" 0
+reset; rm "$WORK/checkout/attested/target/package/axess-core-0.20.0.crate"
+run_ "a missing attested file is refused before any crate is packaged" 1 "the attested files hold 0 packages of axess-core"
+logged_ "nothing is packaged" "cargo package" 0
 
 # ── An exchange that fails ends the job before that crate ─────────
 reset; unset OIDC_URL
@@ -427,7 +534,7 @@ run_ "an empty request token is refused" 1 "this job cannot ask GitHub for an OI
 reset; export OIDC_STATUS=unreachable
 run_ "GitHub unreachable is named" 1 "::error::refused: GitHub gave this job no OIDC token (curl exit 6)"
 logged_ "and crates.io is not asked" "curl POST" 0
-printed_ "the crate it stopped at is named" "::error::axess-strings was not published, and no crate after it."
+printed_ "nothing was published, which it says" "::error::nothing was published."
 reset; export OIDC_STATUS=403 OIDC_BODY='{"message":"forbidden"}'
 run_ "a refusal by GitHub is named with its answer" 1 'GitHub gave this job no OIDC token (curl exit 22): {"message":"forbidden"}'
 logged_ "and crates.io is not asked" "curl POST" 0
@@ -444,7 +551,7 @@ logged_ "and crates.io is not asked" "curl POST" 0
 # in front of the token: it is neither JSON nor short.
 reset; export OIDC_FIRST_STATUS=503 OIDC_FIRST_BODY='<html>upstream connect error</html>'
 run_ "an answer from GitHub that came at the second attempt is read alone" 0 "Uploaded axess"
-logged_ "and every crate is published" "cargo publish" 11
+logged_ "and every crate is published" "cargo publish" 10
 reset; export OIDC_FIRST_STATUS=503 OIDC_FIRST_BODY='{"value":"not-the-token"}'
 run_ "a failed attempt that looks like an answer is not the answer" 0 "Uploaded axess"
 logged_ "the token sent to crates.io is the second attempt's" "\"jwt\": \"$JWT\"" 11
@@ -472,7 +579,7 @@ run_ "a 200 from crates.io without a token is named" 1 "::error::refused: crates
 reset; export EXCHANGE_OK_BODY='{"token":["a"]}'
 run_ "a token from crates.io that is not a string is named" 1 "answered the token exchange with no token"
 
-reset; export EXCHANGE_FAIL_AT=4 EXCHANGE_BODY='{"errors":[{"detail":"No matching Trusted Publishing config found"}]}'
+reset; export EXCHANGE_FAIL_AT=5 EXCHANGE_BODY='{"errors":[{"detail":"No matching Trusted Publishing config found"}]}'
 run_ "a refusal part-way names the crate it stopped at" 1 "::error::axess-testing was not published, and no crate after it."
 logged_ "the crates before it are published" "cargo publish" 3
 logged_ "and none after it" "cargo publish --locked --no-verify -p axess-identity" 0
@@ -492,16 +599,17 @@ run_ "a second run of a tag skips what is published and publishes the rest" 0 "U
 printed_ "the first crate is skipped, not a failure" "::notice::axess-strings already published; skipping"
 printed_ "cargo's own wording is a skip too" "::notice::axess-factors already published; skipping"
 printed_ "the last crate is published" "Uploaded axess"
-logged_ "every crate is asked of cargo once, in order" "cargo publish --locked --no-verify -p" 11
+logged_ "every crate is asked of cargo once, in order" "cargo publish --locked --no-verify -p" 10
 logged_ "every token of the run is revoked" "curl DELETE" 11
 logged_ "a skipped crate is compared with its attested file too" "curl GET https://index.crates.io/ax/es/axess-strings" 1
+logged_ "and is packaged alone and compared before cargo is asked" "cargo package --locked --no-verify -p" 10
 quiet_ "a second run of a tag prints no error" "::error::"
 
 # crates.io names the time a rate limit ends; the recorded clock stands 300
 # seconds before it, and the step adds ten.
 reset; export CARGO_axess_core=limited
 run_ "a rate limit waits until the time crates.io names" 0 "::notice::axess-core rate-limited; sleeping 310s"
-logged_ "with a token of its own" "cargo publish --locked --no-verify -p axess-core token=[cio_tp_10]" 1
+logged_ "with a token of its own" "cargo publish --locked --no-verify -p axess-core token=[cio_tp_11]" 1
 logged_ "after the wait" "sleep 310" 1
 logged_ "both tokens are revoked" "curl DELETE" 12
 printed_ "and cargo's answer is in the log" "Please try again after $AHEAD or email"
@@ -513,7 +621,7 @@ run_ "a rate limit that names no time waits two minutes" 0 "::notice::axess-core
 logged_ "after the wait" "sleep 120" 1
 reset; export CARGO_axess_events=fail
 run_ "a failed publish stops the job by name" 1 "::error::publishing axess-events failed"
-logged_ "its token is revoked" "curl DELETE" 6
+logged_ "its token is revoked" "curl DELETE" 7
 logged_ "and no crate after it is published" "cargo publish --locked --no-verify -p axess-cache" 0
 # A crate left out of settings step 5: the exchange succeeds (another crate
 # trusts the workflow) and crates.io refuses the upload.
@@ -522,14 +630,15 @@ run_ "a crate that does not trust the workflow stops the job by name" 1 \
   "::error::crates.io refused the token for axess-core: its Trusted Publishing settings may not name this repository"
 printed_ "and cargo's answer is in the log" "(status 403 Forbidden): not allowed"
 logged_ "the crates before it are published" "cargo publish" 9
-logged_ "and none after it" "cargo publish --locked --no-verify -p axess-macros" 0
-logged_ "its token is revoked" "curl DELETE" 9
+logged_ "and none after it" "cargo publish --locked --no-verify -p axess token=" 0
+logged_ "its token is revoked" "curl DELETE" 10
 
 # ── A token that outlives nothing ─────────────────────────────────
 reset; export REVOKE_STATUS=401 REVOKE_BODY='{"errors":[{"detail":"Invalid authorization header"}]}'
 run_ "a token that is not revoked is a warning, not a stop" 0 \
-  "::warning::the token issued to publish axess-strings was not revoked (curl exit 22): Invalid authorization header; it ends by itself when its short lifetime runs out."
-logged_ "and every crate is published" "cargo publish" 11
+  "::warning::the token issued for the check before the first upload was not revoked (curl exit 22): Invalid authorization header; it ends by itself when its short lifetime runs out."
+printed_ "and one issued to publish says which crate" "::warning::the token issued for axess-strings was not revoked"
+logged_ "and every crate is published" "cargo publish" 10
 reset; export REVOKE_FIRST_STATUS=503 REVOKE_FIRST_BODY='<html>busy</html>'
 run_ "a revocation that works at the second attempt is no warning" 0 "Uploaded axess"
 quiet_ "nothing is warned of" "::warning::"
@@ -543,18 +652,18 @@ if kill -0 "$(cat "$WORK/cargo.pid")" 2>/dev/null; then
   kill "$(cat "$WORK/cargo.pid")"
 else passed=$((passed + 1)); fi
 logged_ "the token of the upload under way is revoked, asked once and briefly" \
-  "curl DELETE https://crates.io/api/v1/trusted_publishing/tokens retry=[0] time=[5] agent=[$AGENT] to=[file] headers=[|@Authorization: Bearer cio_tp_3]" 1
-logged_ "every token issued is revoked" "curl DELETE" 3
+  "curl DELETE https://crates.io/api/v1/trusted_publishing/tokens retry=[0] time=[5] agent=[$AGENT] to=[file] headers=[|@Authorization: Bearer cio_tp_4]" 1
+logged_ "every token issued is revoked" "curl DELETE" 4
 logged_ "and the step did not wait for cargo to end by itself" "cargo outlived the step" 0
 logged_ "and nothing after it is published" "cargo publish" 3
 reset; export CARGO_axess_rng=interrupted REVOKE_STATUS=500 REVOKE_BODY='<html>busy</html>'
 run_ "a stopped run whose token is not revoked says so" 143 \
-  "::warning::the token issued to publish axess-rng was not revoked on the way out; it ends by itself when its short lifetime runs out."
+  "::warning::the token issued for axess-rng was not revoked on the way out; it ends by itself when its short lifetime runs out."
 
 # ── What crates.io holds is the attested file ─────────────────────
 reset
 run_ "every crate is compared with its attested file" 0 "OK: crates.io holds the attested axess 0.20.0 ($(sha256sum -- "$WORK/checkout/attested/target/package/axess-0.20.0.crate" | cut -d' ' -f1))."
-logged_ "the index is read once for each crate" "curl GET https://index.crates.io/ax/es/" 11
+logged_ "the index is read once for each crate" "curl GET https://index.crates.io/ax/es/" 10
 logged_ "at the crate's own file, and told who asks" \
   "curl GET https://index.crates.io/ax/es/axess-core retry=[2] time=[30] agent=[$AGENT] to=[file] headers=[] data=[]" 1
 reset; export INDEX_axess_events=other
@@ -572,7 +681,7 @@ run_ "under cargo's own wording too" 1 "::error::refused: crates.io holds axess-
 reset; export INDEX_axess_clock=late
 run_ "a version the index lists a moment later is waited for" 0 "OK: crates.io holds the attested axess-clock 0.20.0"
 logged_ "it is read until it lists the version" "curl GET https://index.crates.io/ax/es/axess-clock" 3
-logged_ "30 seconds apart" "sleep 30" 13
+logged_ "30 seconds apart" "sleep 30" 12
 reset; export INDEX_axess_clock=never
 run_ "a version the index never lists stops the job by name" 1 \
   "::error::refused: crates.io's index did not list axess-clock 0.20.0 in 10 reads (curl exit 0)"

@@ -216,6 +216,15 @@ impl<T> Shared<T> {
         drop(waited);
     }
 
+    /// As [`ready`](Self::ready), for at most `wait`. A slot still empty
+    /// then answers what a read answers: why it holds nothing.
+    pub(super) async fn ready_within(&self, wait: std::time::Duration) -> Result<(), SpireError> {
+        match tokio::time::timeout(wait, self.ready()).await {
+            Ok(()) => Ok(()),
+            Err(_) => self.current().map(|_| ()),
+        }
+    }
+
     pub(super) async fn updated(&self, after: u64) -> u64 {
         let mut changes = self.slot.subscribe();
         match changes.wait_for(|slot| slot.generation > after).await {

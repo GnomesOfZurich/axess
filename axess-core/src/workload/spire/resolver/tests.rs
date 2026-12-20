@@ -91,7 +91,7 @@ async fn a_token_of_another_trust_domain_is_refused_by_name() {
     // bundle for; admitting one is the resolver's decision.
     agent.accept_validations(
         "spiffe://partner.test/billing/acme",
-        &claims(json!({ "sub": "spiffe://partner.test/billing/acme" })),
+        &claims(json!({ "sub": "spiffe://partner.test/billing/acme", "aud": [AUDIENCE] })),
     );
     let outcome = within(resolver(&world, "example.org").resolve()).await;
     let Err(IdentityError::InvalidSpiffeId(text)) = outcome else {
@@ -118,7 +118,7 @@ async fn a_spiffe_path_of_another_shape_is_refused() {
         "spiffe://example.org/billing",
         "spiffe://example.org/region/billing/acme",
     ] {
-        agent.accept_validations(id, &claims(json!({ "sub": id })));
+        agent.accept_validations(id, &claims(json!({ "sub": id, "aud": [AUDIENCE] })));
         assert!(
             matches!(
                 within(resolver(&world, "example.org").resolve()).await,
@@ -135,7 +135,7 @@ async fn a_tenant_the_registry_does_not_know_is_not_authenticated() {
     let agent = world.agent();
     agent.accept_validations(
         "spiffe://example.org/billing/unknown",
-        &claims(json!({ "sub": "spiffe://example.org/billing/unknown" })),
+        &claims(json!({ "sub": "spiffe://example.org/billing/unknown", "aud": [AUDIENCE] })),
     );
     assert!(matches!(
         within(resolver(&world, "example.org").resolve()).await,
@@ -148,7 +148,10 @@ async fn a_tid_claim_has_to_name_the_registrys_tenant() {
     let world = World::new();
     let agent = world.agent();
 
-    agent.accept_validations(ID, &claims(json!({ "tid": tenant().to_string() })));
+    agent.accept_validations(
+        ID,
+        &claims(json!({ "sub": ID, "aud": [AUDIENCE], "tid": tenant().to_string() })),
+    );
     assert!(
         within(resolver(&world, "example.org").resolve())
             .await
@@ -157,7 +160,10 @@ async fn a_tid_claim_has_to_name_the_registrys_tenant() {
 
     let other = TenantId::from_bytes([9u8; 16]);
     for tid in [json!(other.to_string()), json!("not a tenant id"), json!(7)] {
-        agent.accept_validations(ID, &claims(json!({ "tid": tid })));
+        agent.accept_validations(
+            ID,
+            &claims(json!({ "sub": ID, "aud": [AUDIENCE], "tid": tid })),
+        );
         assert!(matches!(
             within(resolver(&world, "example.org").resolve()).await,
             Err(IdentityError::NotAuthenticated)
@@ -177,7 +183,7 @@ async fn a_spiffe_id_that_is_not_of_the_platforms_shape_is_refused() {
     ] {
         let world = World::new();
         let agent = world.agent();
-        agent.accept_validations(other, &claims(json!({ "sub": other })));
+        agent.accept_validations(other, &claims(json!({ "sub": other, "aud": [AUDIENCE] })));
         let outcome = within(resolver(&world, "example.org").resolve()).await;
         let Err(IdentityError::InvalidSpiffeId(text)) = outcome else {
             panic!("{other} must be refused as not of the platform's shape");

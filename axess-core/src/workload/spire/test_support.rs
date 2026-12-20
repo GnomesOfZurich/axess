@@ -46,16 +46,29 @@ impl TestCa {
         Self::valid_until(name, 2026, until.0)
     }
 
+    /// An authority named `name` whose own certificate is valid from the
+    /// start of `from` to 2030: for a bundle that lists an authority before
+    /// it takes over.
+    pub(crate) fn valid_from(name: &str, from: Day) -> Self {
+        Self::valid_between(name, (2026, from.0), (2030, 1))
+    }
+
     /// An authority valid from 2020 to the start of the given day of
     /// January of `year`.
     fn valid_until(name: &str, year: i32, day: u8) -> Self {
-        let key = KeyPair::generate().expect("authority key");
+        Self::valid_between(name, (2020, 1), (year, day))
+    }
+
+    /// An authority valid from the start of the given day of January of one
+    /// year to the start of the given day of January of another.
+    fn valid_between(name: &str, from: (i32, u8), until: (i32, u8)) -> Self {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("authority key");
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("authority params");
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        params.not_before = date_time_ymd(2020, 1, 1);
-        params.not_after = date_time_ymd(year, 1, day);
+        params.not_before = date_time_ymd(from.0, 1, from.1);
+        params.not_after = date_time_ymd(until.0, 1, until.1);
         let cert_der = params
             .self_signed(&key)
             .expect("authority certificate")
@@ -88,7 +101,7 @@ impl TestCa {
         until: Day,
         spiffe_id: &str,
     ) -> Minted {
-        let key = KeyPair::generate().expect("leaf key");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
         params
             .distinguished_name

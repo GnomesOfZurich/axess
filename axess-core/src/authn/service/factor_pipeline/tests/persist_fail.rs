@@ -338,7 +338,8 @@ async fn persist_fail_with_update_keeps_a_factor_enrolled_after_the_row_vanished
     let identity = MockIdentityStore::new()
         .with_tenant(fixture_tenant())
         .with_user(user_with_status(EntityState::Active));
-    let service = service_over(identity, factors).with_audit_context(AuditContext::default());
+    let service = service_over(identity, factors)
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     service
         .persist_fail_with_update(
@@ -378,7 +379,8 @@ async fn a_failure_record_reloads_before_writing_after_the_row_vanished() {
     let identity = MockIdentityStore::new()
         .with_tenant(fixture_tenant())
         .with_user(user_with_status(EntityState::Active));
-    let service = service_over(identity, factors).with_audit_context(AuditContext::default());
+    let service = service_over(identity, factors)
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     service
         .persist_fail_with_update(

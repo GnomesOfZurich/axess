@@ -2,7 +2,7 @@
 //! it.
 
 use super::rejection::{Rejection, peer_of};
-use super::{ServiceCaller, ServiceSecret, ServiceSecrets};
+use super::{CallerName, ServiceSecret, ServiceSecrets};
 use crate::session::hmac::new_signer;
 use axess_clock::Timestamp;
 use axess_clock::{Clock, SystemClock};
@@ -17,7 +17,6 @@ use axum::{
 use hmac::Mac;
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::HashMap,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -26,6 +25,9 @@ use std::{
 };
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroizing;
+
+mod remembered;
+use remembered::Remembered;
 
 /// The header a signed request carries: `x-axess-signature`.
 ///
@@ -221,7 +223,7 @@ impl ServiceSigner {
     }
 }
 
-/// How a [`ServiceSecretLayer::signed`](super::ServiceSecretLayer::signed)
+/// How a [`ServiceSecretCheck::signed`](super::ServiceSecretCheck::signed)
 /// route checks signatures.
 #[derive(Clone)]
 pub struct SignedRequests {
@@ -232,6 +234,10 @@ pub struct SignedRequests {
     unaddressed_until: Option<Timestamp>,
     v2_until: Option<Timestamp>,
     clock: Arc<dyn Clock>,
+    /// The store every replica records accepted requests in, beside its own
+    /// memory; `None` remembers in this process only.
+    #[cfg(feature = "jwt")]
+    shared_replay: Option<super::shared_replay::SharedReplay>,
 }
 
 impl std::fmt::Debug for SignedRequests {
@@ -243,6 +249,7 @@ impl std::fmt::Debug for SignedRequests {
             .field("audience", &self.audience)
             .field("unaddressed_until", &self.unaddressed_until)
             .field("v2_until", &self.v2_until)
+            .field("shared_replay_store", &self.has_shared_replay())
             .finish_non_exhaustive()
     }
 }
@@ -250,7 +257,7 @@ impl std::fmt::Debug for SignedRequests {
 impl Default for SignedRequests {
     /// Five minutes either side of the server's clock, bodies up to 256 KiB,
     /// 100,000 remembered signatures, the system clock, `v3` only. It names no
-    /// audience, so [`ServiceSecretLayer::signed`](super::ServiceSecretLayer::signed)
+    /// audience, so [`ServiceSecretCheck::signed`](super::ServiceSecretCheck::signed)
     /// refuses it until [`audience`](Self::audience) is set.
     fn default() -> Self {
         Self {
@@ -261,6 +268,8 @@ impl Default for SignedRequests {
             unaddressed_until: None,
             v2_until: None,
             clock: Arc::new(SystemClock),
+            #[cfg(feature = "jwt")]
+            shared_replay: None,
         }
     }
 }
@@ -311,7 +320,7 @@ impl SignedRequests {
     /// accepts `v3` signatures made for exactly this name
     /// ([`ServiceSigner::sign_for`]), so a request signed for another service
     /// that shares the secret cannot be replayed here. Required:
-    /// [`ServiceSecretLayer::signed`](super::ServiceSecretLayer::signed)
+    /// [`ServiceSecretCheck::signed`](super::ServiceSecretCheck::signed)
     /// refuses a configuration with neither an audience nor an unaddressed
     /// window.
     #[must_use]
@@ -359,18 +368,88 @@ impl SignedRequests {
         self.clock = clock;
         self
     }
+
+    /// Also record every accepted request in `store`, which the replicas of
+    /// the route share, so a request one replica accepted is refused as a
+    /// replay at every other within the tolerance.
+    ///
+    /// Without a store (the default) the route remembers what it accepted in
+    /// its own process, which serves one replica: behind a load balancer, a
+    /// request replayed to another replica inside the tolerance is accepted
+    /// there. With one, the route still remembers in its own process, and
+    /// the store is asked only for a request that process has not seen. The
+    /// record is keyed by a digest of the request (its caller, stamp,
+    /// method, target and body), under a sender that names the recipient
+    /// and the caller. It is kept until the stamp leaves the
+    /// [`tolerance`](Self::tolerance), through the last second in which the
+    /// clock reads within it, and for the tolerance again, so a replica
+    /// whose clock runs behind by up to the tolerance still finds it: at
+    /// most three times the tolerance and one second. Keep the replicas'
+    /// clocks, and the store's, closer together than the tolerance. A store
+    /// that cannot answer refuses the request with `503 Service
+    /// Unavailable`.
+    ///
+    /// Give the route's records a store, or a key prefix, of their own
+    /// (`ValkeyJtiReplayStore::with_prefix` with the `valkey` feature), so
+    /// they never meet another verifier's. The guard against a clock that
+    /// steps back stays per process: each replica refuses a stamp at or
+    /// below the newest one it forgot for age.
+    ///
+    /// [`ServiceSecretCheck::signed`](super::ServiceSecretCheck::signed)
+    /// refuses a store that records nothing (`NoReplay`), which would let
+    /// every replica accept a replay.
+    #[cfg(feature = "jwt")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "jwt")))]
+    #[must_use]
+    pub fn with_replay_store(
+        mut self,
+        store: impl axess_factors::jwt::verifier::JtiReplayStore + 'static,
+    ) -> Self {
+        self.shared_replay = Some(super::shared_replay::SharedReplay::new(store));
+        self
+    }
+
+    /// Whether a replay store shared by the replicas was configured.
+    fn has_shared_replay(&self) -> bool {
+        #[cfg(feature = "jwt")]
+        {
+            self.shared_replay.is_some()
+        }
+        #[cfg(not(feature = "jwt"))]
+        {
+            false
+        }
+    }
+
+    /// Whether the shared replay store, when there is one, records what it
+    /// is handed, which is what a route needs to be built.
+    pub(super) fn replay_store_records(&self) -> bool {
+        #[cfg(feature = "jwt")]
+        {
+            self.shared_replay
+                .as_ref()
+                .is_none_or(super::shared_replay::SharedReplay::records)
+        }
+        #[cfg(not(feature = "jwt"))]
+        {
+            true
+        }
+    }
 }
 
 /// Checks signatures and remembers the ones it has accepted.
 ///
 /// The memory is per process: behind a load balancer with several
 /// instances, a replay that reaches a different instance within the
-/// tolerance is not caught. Only verified signatures are remembered, so a
-/// caller without the secret cannot grow it. What is remembered is the
-/// request (its caller, stamp, method, target and body), not the tag it
-/// arrived with, so a request accepted under one scheme is a replay when it
-/// comes again under another (`v3` stripped to `v2`, `v1` upgraded to `v2`);
-/// two requests that differ only in a signed header are one request.
+/// tolerance is caught only through a store the instances share
+/// (`SignedRequests::with_replay_store`), which is asked after this memory
+/// and before a request is remembered here. Only verified signatures are
+/// remembered, so a caller without the secret cannot grow it. What is
+/// remembered is the request (its caller, stamp, method, target and body),
+/// not the tag it arrived with, so a request accepted under one scheme is a
+/// replay when it comes again under another (`v3` stripped to `v2`, `v1`
+/// upgraded to `v2`); two requests that differ only in a signed header are
+/// one request.
 ///
 /// Expired entries are swept at most once per `max(tolerance / 8, 1 s)` of
 /// the configured clock, by whichever request wins the claim on the sweep
@@ -448,7 +527,7 @@ impl Verifier {
             .len()
     }
 
-    /// The request with its body restored and its [`ServiceCaller`](super::ServiceCaller)
+    /// The request with its body restored and the name of its caller
     /// attached, or the status to refuse it with. Every refusal is logged on
     /// the `axess::service_secret` target with its reason (see
     /// [`Rejection`]).
@@ -568,91 +647,69 @@ impl Verifier {
             .ok_or(Rejection::BadSignature)?;
 
         let window = tolerance.unsigned_abs();
-        let sweep_due = self.claim_sweep(now, (window / 8).max(1));
-        {
-            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            if sweep_due {
-                seen.sweep(now, window);
-            }
-            if seen.forgotten_through.is_some_and(|mark| stamp <= mark) {
-                return Err(Rejection::StaleStamp);
-            }
-            // The request is remembered, not the tag it arrived with: a
-            // header that carries several schemes, or the same request
-            // re-sent under another scheme, is one request.
-            let tag = replay_key(&caller, stamp, &parts.method, &target, &body);
-            if seen.live.contains_key(&tag) || seen.ahead.contains_key(&tag) {
-                return Err(Rejection::Replay(caller));
-            }
-            if seen.live.len() >= self.config.max_remembered {
-                if self.claim_sweep(now, 1) {
-                    seen.sweep(now, window);
-                }
-                if seen.live.len() >= self.config.max_remembered {
-                    return Err(Rejection::CacheFull);
-                }
-            }
-            seen.live.insert(tag, stamp);
+        // The request is remembered, not the tag it arrived with: a header
+        // that carries several schemes, or the same request re-sent under
+        // another scheme, is one request.
+        let tag = replay_key(&caller, stamp, &parts.method, &target, &body);
+        // With a store the replicas share, the request this process has not
+        // seen is recorded there first, and remembered here once the store
+        // took it: the store is what refuses a replay to another replica.
+        #[cfg(feature = "jwt")]
+        if let Some(shared) = &self.config.shared_replay {
+            self.remember(now, window, stamp, tag, &caller, false)?;
+            shared
+                .record(
+                    self.config.audience.as_deref(),
+                    &caller,
+                    &tag,
+                    stamp,
+                    now,
+                    self.config.tolerance,
+                )
+                .await?;
         }
+        self.remember(now, window, stamp, tag, &caller, true)?;
 
         parts.extensions.insert(caller);
         Ok(Request::from_parts(parts, Body::from(body)))
     }
-}
 
-/// The accepted signatures, by the stamp each was signed with.
-#[derive(Default)]
-struct Remembered {
-    /// Counted against `max_remembered`.
-    live: HashMap<[u8; 32], i64>,
-    /// Stamped further ahead of the clock than the tolerance when a sweep
-    /// ran: the clock stepped back after they were accepted. Not counted
-    /// while the clock is behind them, so the step does not fill the cache;
-    /// still refused as replays, and counted again once a sweep finds the
-    /// clock within the tolerance of them.
-    ahead: HashMap<[u8; 32], i64>,
-    /// The newest stamp ever forgotten for age.
-    forgotten_through: Option<i64>,
-}
-
-impl Remembered {
-    /// Forget what is older than `window` behind `now`, raising the mark, set
-    /// aside what is further than `window` ahead of it, and count again what
-    /// was set aside and is now within the window.
-    fn sweep(&mut self, now: i64, window: u64) {
-        let mut mark = self.forgotten_through;
-        let mut aged = |at: i64| {
-            let old = at < now && now.abs_diff(at) > window;
-            if old {
-                mark = Some(mark.map_or(at, |m| m.max(at)));
+    /// Refuse the request `tag` stamped `stamp` when this process remembers
+    /// it, when its stamp is at or below the newest one forgotten for age,
+    /// or when the memory is full of live entries; with `insert`, remember
+    /// it otherwise.
+    fn remember(
+        &self,
+        now: i64,
+        window: u64,
+        stamp: i64,
+        tag: [u8; 32],
+        caller: &CallerName,
+        insert: bool,
+    ) -> Result<(), Rejection> {
+        let sweep_due = self.claim_sweep(now, (window / 8).max(1));
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if sweep_due {
+            seen.sweep(now, window);
+        }
+        if seen.forgotten_through.is_some_and(|mark| stamp <= mark) {
+            return Err(Rejection::StaleStamp);
+        }
+        if seen.live.contains_key(&tag) || seen.ahead.contains_key(&tag) {
+            return Err(Rejection::Replay(caller.clone()));
+        }
+        if seen.live.len() >= self.config.max_remembered {
+            if self.claim_sweep(now, 1) {
+                seen.sweep(now, window);
             }
-            old
-        };
-        let mut back = Vec::new();
-        self.ahead.retain(|tag, at| {
-            if aged(*at) {
-                false
-            } else if *at > now && at.abs_diff(now) > window {
-                true
-            } else {
-                back.push((*tag, *at));
-                false
+            if seen.live.len() >= self.config.max_remembered {
+                return Err(Rejection::CacheFull);
             }
-        });
-        self.live.extend(back);
-        let mut set_aside = Vec::new();
-        self.live.retain(|tag, at| {
-            if aged(*at) {
-                false
-            } else if *at > now && at.abs_diff(now) > window {
-                set_aside.push((*tag, *at));
-                false
-            } else {
-                true
-            }
-        });
-        self.ahead.extend(set_aside);
-        self.forgotten_through = mark;
+        }
+        if insert {
+            seen.live.insert(tag, stamp);
+        }
+        Ok(())
     }
 }
 
@@ -672,7 +729,7 @@ enum Scheme {
 /// depends on the scheme that carried the signature. Each field is length
 /// prefixed, so no two requests share a digest by shifting a boundary.
 fn replay_key(
-    caller: &ServiceCaller,
+    caller: &CallerName,
     stamp: i64,
     method: &Method,
     target: &str,

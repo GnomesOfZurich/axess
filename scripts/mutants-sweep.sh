@@ -8,10 +8,13 @@
 #
 #   scripts/mutants-sweep.sh shard K N OUT [cargo-mutants filter args...]
 #       Run shard K of N (0-based) into OUT/mutants-shard-K and write the
-#       cargo-mutants exit status to OUT/mutants-shard-K.exit. Exits 0 when
-#       the shard ran to its end (cargo-mutants 0, 2 for missed mutants, 3
-#       for timeouts: those are results, judged by mutants-summary.py), and
-#       with cargo-mutants' own status otherwise.
+#       cargo-mutants exit status to OUT/mutants-shard-K.exit. First it
+#       writes the compiler, `rustc --version` and `cargo --version`, to
+#       OUT/mutants-shard-K.toolchain: rust-toolchain.toml names the stable
+#       channel, which moves, so a result a new release causes reads as one.
+#       Exits 0 when the shard ran to its end (cargo-mutants 0, 2 for missed
+#       mutants, 3 for timeouts: those are results, judged by
+#       mutants-summary.py), and with cargo-mutants' own status otherwise.
 #
 #   scripts/mutants-sweep.sh width EVENT
 #       Print how many shards run at a time for a run the event started:
@@ -27,7 +30,8 @@
 #       Run those mutants as one shard into OUT/mutants-shard-0, each against
 #       the crate's lib tests whose name holds `valkey`, the ignored ones
 #       included, on the Valkey that VALKEY_URL names. Refuses without
-#       VALKEY_URL. Exit status as for `shard`.
+#       VALKEY_URL. The compiler, the exit status and the exit as for
+#       `shard`.
 #
 # Every command that tests a mutant runs its tests with cargo-nextest
 # (`cargo nextest run`) under the `mutants` profile of .config/nextest.toml,
@@ -120,8 +124,19 @@ live_files() {
 }
 
 usage() {
-  sed -n '2,30p' "$0" >&2
+  sed -n '2,34p' "$0" >&2
   exit 64
+}
+
+# compiler OUT K: write the compiler the shard builds with to
+# OUT/mutants-shard-K.toolchain, and print it, before the shard runs.
+compiler() {
+  local file="$1/mutants-shard-$2.toolchain"
+  {
+    rustc --version
+    cargo --version
+  } >"$file"
+  cat "$file"
 }
 
 width() {
@@ -176,6 +191,7 @@ shard() {
   dest="$out/mutants-shard-$k"
   mkdir -p "$out"
   rm -rf "$dest"
+  compiler "$out" "$k"
   set +e
   cargo mutants \
     --shard "$k/$n" \
@@ -231,6 +247,7 @@ live() {
   dest="$out/mutants-shard-0"
   mkdir -p "$out"
   rm -rf "$dest"
+  compiler "$out" 0
   set +e
   cargo mutants \
     --baseline run \

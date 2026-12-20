@@ -12,7 +12,6 @@ use crate::testing::mock_random::MockRng;
 use crate::testing::registry_double::{RegistryDouble, RegistryOp, Step};
 use axess_clock::testing::Shift;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 fn cookie_headers(
     keys: &SigningKeyRing,
@@ -190,7 +189,7 @@ async fn oversized_custom_data_is_cleared_on_a_regenerate_without_modification()
         max_custom_bytes: 64,
         ..SessionInner::detached(Arc::new(axess_rng::SystemRng))
     };
-    let handle = SessionHandle(Arc::new(RwLock::new(inner)));
+    let handle = SessionHandle::new(inner);
     let outcome = finalize_session(
         &store,
         &cfg,
@@ -229,7 +228,7 @@ async fn oversized_custom_data_is_cleared_by_the_idle_refresh_write() {
         max_custom_bytes: 64,
         ..SessionInner::detached(Arc::new(axess_rng::SystemRng))
     };
-    let handle = SessionHandle(Arc::new(RwLock::new(inner)));
+    let handle = SessionHandle::new(inner);
     let outcome = finalize_session(
         &store,
         &cfg,
@@ -288,7 +287,7 @@ async fn load_with_silent_registry(unknown: UnknownLiveness) -> (LoadOutcome, bo
     let clock = axess_clock::testing::MockClock::at_reference();
     let registry = silent_registry();
     let audit: std::sync::Arc<dyn SessionEndAudit> =
-        std::sync::Arc::new(crate::session::UnrecordedSessionEnds);
+        std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet());
     let outcome = load_session(
         &store,
         &keys,

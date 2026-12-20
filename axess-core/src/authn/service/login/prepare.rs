@@ -12,7 +12,7 @@ use crate::authn::types::AuthnScope;
 use crate::session::extractor::AuthSession;
 
 /// The session key holding the factor the person chose at the current step.
-pub(super) const CHOSEN_FACTOR: &str = "axess.factor.chosen";
+pub(super) const CHOSEN_FACTOR: &str = crate::session::data::CHOSEN_FACTOR_KEY;
 
 /// What `prepare_factor_step` resolved for a credential: the factor kind the
 /// step takes it as, the user scope, and the factor configuration with where

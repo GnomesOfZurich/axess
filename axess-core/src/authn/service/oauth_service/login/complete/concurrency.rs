@@ -98,7 +98,9 @@ impl Harness {
     async fn login(&self, sid: Option<&str>) -> SessionKey {
         let req = self
             .svc
-            .with_audit_context(crate::authn::event::AuditContext::default());
+            .with_audit_context(crate::authn::RequestAudit::for_test(
+                crate::authn::event::AuditContext::default(),
+            ));
         let session = test_session();
         let c = claims("external-sub", sid);
         let lock = compute_claim_lock("test", &c.subject, &session).await;

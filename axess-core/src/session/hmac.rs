@@ -3,6 +3,8 @@
 //!
 //! - `crate::session::binding`: fingerprint HMAC over UA / IP material.
 //! - `crate::session::layer`: cookie HMAC + HKDF sub-key derivation.
+//! - `crate::session::crypto`: the keys a configured encryption key is
+//!   separated into (`expand_key`) and the per-record subkeys.
 //! - `crate::session::refresh`: refresh-token pepper hashing.
 //! - `crate::middleware::csrf`: CSRF token signing.
 //! - `crate::device::fingerprint`: device-fingerprint pepper hashing.
@@ -42,6 +44,33 @@ pub(crate) fn finalize_key(mac: HmacSha256) -> Zeroizing<[u8; 32]> {
     key
 }
 
+/// HKDF-Expand (RFC 5869, section 2.3) of one 32-byte key from `prk` under
+/// the label `info`.
+///
+/// With an output of one hash length the expansion is a single HMAC,
+/// `T(1) = HMAC(prk, info || 0x01)`. The extract step is left out, as
+/// section 3.3 allows for a `prk` that is already a uniformly random key of
+/// the hash's length: a configured 32-byte key. Two labels give two keys
+/// that are independent of each other and of `prk`. The key is returned in
+/// a buffer that is zeroed on drop.
+///
+/// Compiled where the session crypto is, whose keys are its only use.
+#[cfg(any(
+    test,
+    feature = "sqlite",
+    feature = "sqlite-unbundled",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "valkey",
+    feature = "delegated-stored-encrypted"
+))]
+pub(crate) fn expand_key(prk: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut mac = new_signer(prk);
+    mac.update(info);
+    mac.update(&[0x01]);
+    finalize_key(mac)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +88,25 @@ mod tests {
         let key: Zeroizing<[u8; 32]> = finalize_key(mac);
 
         assert_eq!(*key, expected);
+    }
+
+    /// RFC 5869, appendix A.1 (test case 1): the expansion of its PRK under
+    /// its info, whose first 32 bytes are the first block of its OKM.
+    #[test]
+    fn an_expanded_key_is_the_first_block_of_rfc_5869_test_case_1() {
+        let prk: [u8; 32] = [
+            0x07, 0x77, 0x09, 0x36, 0x2c, 0x2e, 0x32, 0xdf, 0x0d, 0xdc, 0x3f, 0x0d, 0xc4, 0x7b,
+            0xba, 0x63, 0x90, 0xb6, 0xc7, 0x3b, 0xb5, 0x0f, 0x9c, 0x31, 0x22, 0xec, 0x84, 0x4a,
+            0xd7, 0xc2, 0xb3, 0xe5,
+        ];
+        let info: [u8; 10] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+        let okm: [u8; 32] = [
+            0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a, 0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36,
+            0x2f, 0x2a, 0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c, 0x5d, 0xb0, 0x2d, 0x56,
+            0xec, 0xc4, 0xc5, 0xbf,
+        ];
+        assert_eq!(*expand_key(&prk, &info), okm);
+        assert_ne!(*expand_key(&prk, b"another label"), okm);
     }
 
     /// The hash states an HMAC keeps its key in, and the output it finishes

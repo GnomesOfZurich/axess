@@ -74,14 +74,65 @@ fn each_setter_sets_what_its_accessor_reads() {
 /// A cookie name of 64 characters is accepted and one of 65 refused.
 #[test]
 fn the_cookie_name_bound_is_inclusive() {
+    let named = |length: usize| format!("__Host-{}", "n".repeat(length - "__Host-".len()));
     assert_eq!(
-        config().with_proof_cookie_name("n".repeat(64)).validate(),
+        config().with_proof_cookie_name(named(64)).validate(),
         Ok(())
     );
     assert_eq!(
-        refused(config().with_proof_cookie_name("n".repeat(65))),
+        refused(config().with_proof_cookie_name(named(65))),
         "proof_cookie_name"
     );
+}
+
+/// A secure configuration's proof cookie carries the `__Host-` prefix, so
+/// no other host of the site can set one beside it; only the configuration
+/// for plain HTTP, where a browser drops a `__Host-` cookie, goes without.
+/// The prefix is taken in its own case only: a browser that matches cookie
+/// prefixes case-sensitively gives `__host-` no protection.
+#[test]
+fn a_secure_config_refuses_a_proof_cookie_name_without_the_host_prefix() {
+    for name in [
+        "axess_proof",
+        "Host-axess_proof",
+        "__Secure-axess_proof",
+        "__host-axess_proof",
+        "__HOST-axess_proof",
+    ] {
+        assert_eq!(
+            refused(config().with_proof_cookie_name(name)),
+            "proof_cookie_name",
+            "{name}"
+        );
+    }
+    assert_eq!(
+        config()
+            .with_proof_cookie_name("__Host-axess_proof")
+            .validate(),
+        Ok(())
+    );
+    let local = DeviceKeyConfig::insecure_for_local_development("http://localhost");
+    assert_eq!(local.validate(), Ok(()));
+    assert_eq!(
+        local.with_proof_cookie_name("axess_proof").validate(),
+        Ok(())
+    );
+}
+
+/// Without `Secure`, a name a browser may read as `__Host-` in any case is
+/// refused: such a browser drops the cookie on plain HTTP.
+#[test]
+fn an_insecure_config_refuses_a_host_prefix_in_any_case() {
+    for name in ["__Host-proof", "__host-proof", "__HOST-proof"] {
+        assert_eq!(
+            refused(
+                DeviceKeyConfig::insecure_for_local_development("http://localhost")
+                    .with_proof_cookie_name(name)
+            ),
+            "proof_cookie_name",
+            "{name}"
+        );
+    }
 }
 
 #[test]

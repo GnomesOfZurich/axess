@@ -40,6 +40,7 @@ fn endpoint(server: &MockServer) -> Url {
 }
 
 fn client(server: &MockServer) -> AwsStsClient {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     AwsStsClient::new()
         .expect("client")
         .with_endpoint(endpoint(server))
@@ -580,6 +581,7 @@ async fn non_rfc3339_expiration_rejects() {
 /// is the one the STS call carries.
 #[tokio::test]
 async fn the_adopters_client_settings_are_used() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/"))
@@ -606,6 +608,7 @@ async fn the_adopters_client_settings_are_used() {
 
 #[test]
 fn default_endpoint_is_global_sts() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let client = AwsStsClient::new().expect("client");
     assert_eq!(client.endpoint().as_str(), "https://sts.amazonaws.com/");
 }
@@ -675,6 +678,7 @@ fn parsed_credentials_block_debug_does_not_print_the_secrets() {
 
 #[tokio::test]
 async fn a_plain_http_remote_endpoint_is_refused_before_any_request() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let client = AwsStsClient::new()
         .expect("client")
         .with_endpoint(Url::parse("http://192.0.2.1:9/").unwrap());
@@ -714,6 +718,7 @@ async fn the_default_client_does_not_follow_a_redirect() {
 /// backend the feature set resolves to.
 #[test]
 fn a_client_that_cannot_be_built_is_an_error_not_a_default_client() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let err = AwsStsClient::new()
         .expect("client")
         .with_client_settings(|settings| settings.user_agent("not a\nheader value"))
@@ -797,4 +802,100 @@ async fn a_duration_aws_does_not_take_is_refused_where_it_is_configured() {
         server.received_requests().await.unwrap_or_default().len(),
         2
     );
+}
+
+/// The expiry is the endpoint's text, so it is read to the grammar of
+/// RFC 3339 alone: each spelling the compatible reader also takes is
+/// refused, and a numeric offset in the grammar is read.
+#[test]
+fn an_expiration_outside_the_grammar_of_rfc_3339_is_refused() {
+    for lenient in [
+        "2030-01-01 00:00:00Z",
+        "2030-01-01T00:00:00 UTC",
+        "2030-01-01T00:00:00+0000",
+        "2030-1-1T0:0:0Z",
+        "+2030-01-01T00:00:00Z",
+        "2030-01-01T00:00:00.1234567890Z",
+        "2030-01-01T12:34:60Z",
+        "2030-01-01T00:00:00\u{2212}00:00",
+    ] {
+        let body = VALID_SUCCESS_BODY.replace("2030-01-01T00:00:00Z", lenient);
+        let err = parse_success(&body).expect_err("an expiry outside the grammar must reject");
+        assert!(
+            matches!(&err, AwsStsError::MalformedResponse(reason) if reason.starts_with("Expiration not RFC3339")),
+            "{lenient:?}: {err:?}"
+        );
+    }
+
+    let body = VALID_SUCCESS_BODY.replace("2030-01-01T00:00:00Z", "2030-01-01T01:00:00.5+01:00");
+    let parsed = parse_success(&body).expect("an expiry in the grammar reads");
+    assert_eq!(
+        parsed.credentials.expiration,
+        Timestamp::new(1_893_456_000, 500_000_000).expect("inside the range"),
+    );
+}
+
+/// A field's text is kept only up to one character past the longest
+/// message, however deep the elements inside it nest, and the error reads
+/// as it would with the whole text.
+#[test]
+fn a_deeply_nested_error_body_keeps_no_more_text_than_a_message_shows() {
+    use axess_factors::http_body::log_safe;
+
+    let head = "<ErrorResponse><Error><Code>Throttling</Code><Message>";
+    let depth = 10_000;
+
+    // Cut inside the message, 10,000 elements deep, each holding a
+    // character: about 40 KiB.
+    let cut = format!("{head}{}", "<a>x".repeat(depth));
+    assert!(cut.len() < 64 * 1024);
+    let fields = StsErrorFields::read(&cut);
+    let message = fields.message.expect("a message cut by the stop is kept");
+    assert_eq!(message, "x".repeat(MAX_MESSAGE_BYTES + 1));
+    assert_eq!(
+        log_safe(&message, MAX_MESSAGE_BYTES),
+        log_safe(&"x".repeat(depth), MAX_MESSAGE_BYTES)
+    );
+    assert_eq!(fields.code.as_deref(), Some("Throttling"));
+
+    // Closed, 6,000 deep, with a request id after it.
+    let depth = 6_000;
+    let closed = format!(
+        "{head}{}{}</Message></Error><RequestId>req-1</RequestId></ErrorResponse>",
+        "<a>y".repeat(depth),
+        "</a>".repeat(depth)
+    );
+    assert!(closed.len() < 64 * 1024);
+    let fields = StsErrorFields::read(&closed);
+    let message = fields.message.expect("the message is kept");
+    assert!(
+        message.len() <= MAX_MESSAGE_BYTES + 4,
+        "{} bytes",
+        message.len()
+    );
+    assert_eq!(
+        log_safe(&message, MAX_MESSAGE_BYTES),
+        log_safe(&"y".repeat(depth), MAX_MESSAGE_BYTES)
+    );
+    assert_eq!(fields.request_id.as_deref(), Some("req-1"));
+
+    // Text of several bytes a character is cut after a whole character.
+    let wide = format!("{head}{}", "<a>\u{e9}".repeat(depth));
+    let message = StsErrorFields::read(&wide).message.expect("kept");
+    assert_eq!(message, "\u{e9}".repeat(MAX_MESSAGE_BYTES / 2 + 1));
+}
+
+/// The call carries the workload's identity token, so its bound is held to
+/// two minutes however long a bound the caller asks for.
+#[test]
+fn a_call_bound_over_two_minutes_is_held_to_two_minutes() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
+    let ten_minutes = std::time::Duration::from_secs(600);
+    let client = AwsStsClient::new()
+        .expect("client")
+        .with_timeout(ten_minutes);
+    assert_eq!(client.timeout, std::time::Duration::from_secs(120));
+    let short = std::time::Duration::from_secs(5);
+    let client = AwsStsClient::new().expect("client").with_timeout(short);
+    assert_eq!(client.timeout, short);
 }

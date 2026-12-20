@@ -1,26 +1,16 @@
-//! Ready-made [`SocialProvider`] constructors for popular non-OIDC
-//! IdPs. Adopters copy the function that matches their provider into
-//! their own code, or depend on this module directly.
+//! [`SocialProvider`] constructors for non-OIDC IdPs: GitHub, Discord,
+//! Twitter/X, Spotify and Reddit. Copy the one for a provider, or depend on
+//! this module.
 //!
-//! Each constructor is ~30 lines: provider URLs, scope list, and a
-//! claim mapper that translates the provider's userinfo response into
-//! normalised [`SocialClaims`]. The pattern is uniform across
-//! providers; only the URLs, the scope vocabulary, and the claim
-//! shapes differ.
+//! Each constructor sets the provider's URLs and scopes and a claim mapper
+//! that turns its userinfo response into [`SocialClaims`]. For another
+//! provider, start from [`crate::providers::reddit`], the simplest.
 //!
-//! # Why these and not others
+//! # Security
 //!
-//! GitHub, Discord, Twitter/X, Spotify, and Reddit are the five most
-//! commonly requested social-login providers that do not support
-//! OIDC. Add your own provider by following the same shape: see
-//! [`crate::providers::reddit`] for the simplest case, then adapt.
-//!
-//! # Security reminder
-//!
-//! All providers here use plain OAuth 2.0; claims come from a
-//! TLS-trusted userinfo endpoint, not from a signed assertion. See
-//! [`axess::social`] module docs for the security
-//! delta vs OIDC.
+//! All of them use plain OAuth 2.0: claims come from a userinfo endpoint
+//! trusted through TLS, not from a signed assertion. See the
+//! [`axess::social`] docs.
 
 use axess::authn::ZeroizedString;
 use axess::social::{SocialClaims, SocialError, SocialProvider, SocialProviderConfig};
@@ -295,26 +285,31 @@ mod tests {
 
     #[test]
     fn github_constructor_builds() {
+        axess::tls::install_default_provider().expect("the default provider is in force");
         let _: Provider = github("id", "secret", "https://app.example/cb").expect("builds");
     }
 
     #[test]
     fn discord_constructor_builds() {
+        axess::tls::install_default_provider().expect("the default provider is in force");
         let _: Provider = discord("id", "secret", "https://app.example/cb").expect("builds");
     }
 
     #[test]
     fn twitter_x_constructor_builds() {
+        axess::tls::install_default_provider().expect("the default provider is in force");
         let _: Provider = twitter_x("id", "secret", "https://app.example/cb").expect("builds");
     }
 
     #[test]
     fn spotify_constructor_builds() {
+        axess::tls::install_default_provider().expect("the default provider is in force");
         let _: Provider = spotify("id", "secret", "https://app.example/cb").expect("builds");
     }
 
     #[test]
     fn reddit_constructor_builds() {
+        axess::tls::install_default_provider().expect("the default provider is in force");
         let _: Provider = reddit("id", "secret", "https://app.example/cb").expect("builds");
     }
 

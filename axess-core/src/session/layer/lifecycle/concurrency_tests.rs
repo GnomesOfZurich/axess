@@ -11,7 +11,6 @@ use crate::session::store::{ConditionalUpdate, CycleOutcome, MemorySessionStore,
 use crate::testing::mock_random::MockRng;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::RwLock;
 
 pub(super) const TTL: Duration = Duration::from_secs(600);
 
@@ -58,7 +57,7 @@ where
         store,
         inner,
         existing,
-        &crate::session::UnrecordedSessionEnds,
+        &crate::session::UnrecordedSessionEnds::quiet(),
     )
     .await
 }
@@ -84,7 +83,7 @@ where
             audit,
         },
         &axess_clock::testing::MockClock::at_reference(),
-        &SessionHandle(Arc::new(RwLock::new(inner))),
+        &SessionHandle::new(inner),
         existing.is_some(),
         &MockRng::new(9),
     )

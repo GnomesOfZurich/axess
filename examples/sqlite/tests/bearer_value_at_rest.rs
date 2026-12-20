@@ -43,7 +43,9 @@ async fn app() -> (axum::Router, sqlx::SqlitePool) {
     .expect("seed");
     let router = build_router_on(pool.clone(), std::sync::Arc::new(clock))
         .await
-        .0;
+        .expect("start")
+        .0
+        .into_test_router("127.0.0.1:50000".parse().unwrap());
     (router, pool)
 }
 

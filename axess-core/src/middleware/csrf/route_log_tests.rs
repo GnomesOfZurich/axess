@@ -19,7 +19,7 @@ fn app(config: CsrfConfig) -> axum::Router {
     axum::Router::new()
         .route("/ws/{token}", get(|| async { "upgraded" }))
         .route("/invites/{token}/accept", post(|| async { "accepted" }))
-        .layer(CsrfLayer::new(config))
+        .layer(CsrfConfig::into_layer(config))
 }
 
 /// A browser's upgrade to `/ws/<MARKER>` from a foreign page.
@@ -77,11 +77,10 @@ async fn a_refused_upgrade_logs_its_route_and_not_its_path() {
 #[tokio::test]
 async fn a_refused_upgrade_outside_a_router_logs_no_path() {
     let printed = LineCapture::install();
-    let service = CsrfLayer::new(config().require_origin(["https://app.example.com"])).layer(
-        service_fn(|_: Request<Body>| async {
+    let service = CsrfConfig::into_layer(config().require_origin(["https://app.example.com"]))
+        .layer(service_fn(|_: Request<Body>| async {
             Ok::<_, Infallible>(Response::builder().status(200).body(Body::empty()).unwrap())
-        }),
-    );
+        }));
     let refused = service.oneshot(foreign_upgrade()).await.unwrap();
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert_route_logged(
@@ -100,6 +99,35 @@ async fn a_state_changing_request_with_no_session_logs_its_route_and_not_its_pat
         .unwrap();
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert_route_logged(&printed, "no session id", "/invites/{token}/accept");
+}
+
+/// A safe request that reaches the CSRF step without the session is one a
+/// layer rebuilt without its extensions, as is a state-changing one: it is
+/// served, with an empty token for its handler, and logged at `error` each
+/// time, naming that cause.
+#[tokio::test]
+async fn a_safe_request_with_no_session_is_logged_at_error_naming_its_cause() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let request = || {
+        Request::get(format!("/ws/{MARKER}"))
+            .header(header::HOST, "app.example.com")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let served = app(config()).oneshot(request()).await.unwrap();
+        assert_eq!(served.status(), StatusCode::OK);
+    }
+    let events = capture.events();
+    let lines: Vec<_> = events
+        .iter()
+        .filter(|e| e.message.contains("no session"))
+        .collect();
+    assert_eq!(lines.len(), 2, "one line for each request: {events:?}");
+    for line in lines {
+        assert_eq!(line.level, tracing::Level::ERROR, "{line}");
+        assert!(line.message.contains("without its extensions"), "{line}");
+    }
 }
 
 #[tokio::test]
@@ -136,4 +164,30 @@ async fn a_missing_token_logs_its_route_and_not_its_path() {
         "token validation failed",
         "/invites/{token}/accept",
     );
+}
+
+/// A state-changing request that reaches the CSRF step without the session
+/// is one a layer rebuilt without its extensions, since the step stands
+/// inside the sessions of its assembly: it is refused at `error`, and the
+/// line names that cause, not a layer order, which an application cannot
+/// choose.
+#[tokio::test]
+async fn a_state_changing_request_with_no_session_is_refused_at_error_naming_its_cause() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let refused = app(config())
+        .oneshot(accept("https://app.example.com", None))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let events = capture.events();
+    let refusal = events
+        .iter()
+        .find(|e| e.message.contains("no session id"))
+        .unwrap_or_else(|| panic!("no refusal line: {events:?}"));
+    assert_eq!(refusal.level, tracing::Level::ERROR, "{refusal}");
+    assert!(
+        refusal.message.contains("without its extensions"),
+        "{refusal}"
+    );
+    assert!(!refusal.message.contains("CsrfLayer"), "{refusal}");
 }

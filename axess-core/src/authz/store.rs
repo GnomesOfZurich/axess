@@ -3,18 +3,21 @@
 //! [`PolicyStore`] compiles and holds a Cedar policy set + schema at startup.
 //! It implements [`PolicyEvaluator`], which is the injectable trait used by
 //! [`AuthzSession`][super::session::AuthzSession]: swap it for
-//! [`MockPolicyEvaluator`][crate::testing::mock_policy::MockPolicyEvaluator]
+#![cfg_attr(
+    feature = "testing",
+    doc = "[`MockPolicyEvaluator`][crate::testing::mock_policy::MockPolicyEvaluator]"
+)]
+#![cfg_attr(not(feature = "testing"), doc = "`MockPolicyEvaluator`")]
 //! in tests to evaluate authz flows without any Cedar policy files.
 
 use arc_swap::ArcSwapOption;
 use cedar_policy::{
-    Authorizer, Context, Decision, Entities, Entity, EntityTypeName, EntityUid, PolicySet, Request,
-    Schema, ValidationMode, Validator,
+    Authorizer, Context, Decision, Entities, Entity, EntityTypeName, EntityUid, ParseErrors,
+    PolicySet, Request, Schema, ValidationMode, Validator,
 };
+use miette::Diagnostic;
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::str::FromStr;
-use std::sync::Arc;
 
 use super::error::AuthzError;
 
@@ -48,6 +51,38 @@ pub fn validate_policies(policies: &PolicySet, schema: &Schema) -> Result<(), Au
     Err(AuthzError::PolicyValidation(errors.join("; ")))
 }
 
+/// Cedar's parse errors of `text`, one after the other, each as the line and
+/// column where it starts and Cedar's message.
+///
+/// The errors' `Debug` form would copy the text into the error and so into a
+/// refused reload's warning: the error of a policy nested past the depth
+/// limit spans the whole policy, and a syntax error holds the whole set.
+fn describe_parse_errors(errors: &ParseErrors, text: &str) -> String {
+    errors
+        .iter()
+        .map(|error| {
+            let start = error
+                .labels()
+                .and_then(|mut labels| labels.next())
+                .and_then(|label| line_and_column(text, label.offset()));
+            match start {
+                Some((line, column)) => format!("line {line}, column {column}: {error}"),
+                None => error.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The line and column, both counted from 1 and the column in characters,
+/// of byte `offset` of `text`, or `None` when no character starts there.
+fn line_and_column(text: &str, offset: usize) -> Option<(usize, usize)> {
+    let before = text.get(..offset)?;
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let column = before.get(line_start..)?.chars().count() + 1;
+    Some((before.matches('\n').count() + 1, column))
+}
+
 /// The digest of a policy set: the SHA-256 (lowercase hex) of the policy
 /// text and the schema JSON, each preceded by its byte length so that moving
 /// a byte from one to the other changes the digest.
@@ -76,12 +111,7 @@ pub fn policy_set_digest(policy_text: &str, schema_json: &str) -> String {
 ///
 /// Cedar uses three-valued logic internally: `Allow`, `Deny`, and no applicable
 /// policy. When no policy applies, Axess maps the result to `Deny` (deny by
-/// default). This enum exposes only the two externally meaningful outcomes.
-///
-/// If Cedar adds richer decision metadata in the future, extend this enum
-/// with new variants and update consumers; exhaustive matches will catch
-/// the missing arms at compile time. (Project policy bars the
-/// future-proofing attribute that erases exhaustiveness.)
+/// default), so this enum has two variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthzDecision {
     /// At least one Cedar `permit` policy matched and no `forbid` policy applied.
@@ -97,7 +127,12 @@ pub enum AuthzDecision {
 /// Abstraction over Cedar policy evaluation.
 ///
 /// The production implementation is [`PolicyStore`].
-/// Tests use [`MockPolicyEvaluator`][crate::testing::mock_policy::MockPolicyEvaluator]
+/// Tests use
+#[cfg_attr(
+    feature = "testing",
+    doc = "[`MockPolicyEvaluator`][crate::testing::mock_policy::MockPolicyEvaluator]"
+)]
+#[cfg_attr(not(feature = "testing"), doc = "`MockPolicyEvaluator`")]
 /// to control decisions without loading policy files.
 pub trait PolicyEvaluator: Send + Sync {
     /// Evaluate whether `principal` may perform `action` on `resource`.
@@ -137,9 +172,9 @@ pub trait PolicyEvaluator: Send + Sync {
     /// to validate entity providers via
     /// [`AuthzEntityProvider::validate_schema`][super::provider::AuthzEntityProvider::validate_schema].
     ///
-    /// Returned by value: an evaluator that is reloaded in place (see
-    /// [`adopt`](Self::adopt)) may replace its set while a borrow lives, so
-    /// the schema is the one in force at the moment of the call.
+    /// Returned by value: an evaluator that is reloaded in place, as a
+    /// [`PolicyStore`] is, may replace its set while a borrow lives, so the
+    /// schema is the one in force at the moment of the call.
     fn schema(&self) -> Option<Schema> {
         None
     }
@@ -151,22 +186,25 @@ pub trait PolicyEvaluator: Send + Sync {
         None
     }
 
-    /// Take `next` as the policy set this evaluator decides with from now on,
-    /// so that every holder of this very object sees the reload.
+    /// The [`PolicyStore`] this evaluator is, when it is one.
     ///
     /// [`AuthzStore::reload_policies`](super::session::AuthzStore::reload_policies)
-    /// calls this on the evaluator it was built with. [`PolicyStore`]
-    /// accepts, which is why a gate holding the same `Arc<PolicyStore>`
-    /// decides on a reloaded set without any change to how it was wired. The
-    /// default refuses and hands `next` back, and the caller then replaces
-    /// its own evaluator instead; an evaluator that is not a `PolicyStore`
-    /// has nothing shared to update.
+    /// asks the evaluator it was built with. A `PolicyStore` takes the new
+    /// set in place, so a gate holding the same `Arc<PolicyStore>` decides
+    /// on the reloaded set with no rewiring. The store refuses a set that
+    /// reads `context` while a gates handle without a context provider
+    /// holds it. An evaluator that is not a `PolicyStore` has nothing
+    /// shared to update, and the reload replaces it instead. A
+    /// wrapper of a `PolicyStore` is such an evaluator: the reload puts the
+    /// new store in its place, and the store it wraps keeps its set, the
+    /// gates over it included. An `AuthzStore` that should reload those
+    /// gates is built over the `Arc<PolicyStore>` they hold.
     ///
-    /// # Errors
-    ///
-    /// `next`, returned unchanged, when this evaluator cannot adopt it.
-    fn adopt(&self, next: Arc<PolicyStore>) -> Result<(), Arc<PolicyStore>> {
-        Err(next)
+    /// The argument is a type only axess can name, so code outside axess can
+    /// neither call this method nor override it: a store's set changes by a
+    /// reload alone. The default answers `None`.
+    fn as_policy_store(&self, _: sealed::Token) -> Option<&PolicyStore> {
+        None
     }
 
     /// The step-up that would turn this denied request into an allow, when
@@ -239,6 +277,10 @@ pub struct PolicyStore {
     /// never has a successor of its own: a reload points the original at the
     /// newest, so the chain stays one link long.
     successor: ArcSwapOption<PolicyStore>,
+    /// The live gates handles over this store that have no context
+    /// provider. While it is not zero the store refuses a set that reads
+    /// `context` (`store/interlock.rs`).
+    context_free: std::sync::Mutex<usize>,
 }
 
 /// Why the provider's entities could not be evaluated with the schema's
@@ -253,14 +295,84 @@ enum ActionEntitiesError {
 }
 
 impl PolicyStore {
+    /// The deepest policy [`from_text`](Self::from_text) accepts, by Cedar's
+    /// count of expression depth.
+    ///
+    /// Cedar parses, validates, evaluates and drops a policy by recursion, a
+    /// few stack frames for each level of nesting, so policy text nested deep
+    /// enough exhausts the stack of the thread that loads it. A stack overflow
+    /// aborts the process: nothing returns an error and no panic can be
+    /// caught. So `from_text` parses with this limit and refuses a deeper
+    /// policy or template with [`AuthzError::PolicyParse`] before Cedar
+    /// recurses into it, at startup and at every
+    /// [`reload`](super::session::AuthzStore::reload_policies), where a refusal
+    /// keeps the policies in force.
+    ///
+    /// Cedar counts a level for each operator, attribute access, parenthesis,
+    /// set, record and `if`, and two for each method call such as
+    /// `.contains(..)` and each `!=`, `>`, `>=` and `is T in e`. An `unless`
+    /// clause counts one more than a `when` clause, each clause after the
+    /// first adds a level, as Cedar joins the clauses with `&&`, and the scope
+    /// adds three, as Cedar joins it to the conditions as
+    /// `principal && (action && (resource && conditions))`. A chain such as
+    /// `a || b || c` nests to the left, a level for each operator in it, so a
+    /// long list of alternatives is better written as one set:
+    /// `principal in [Role::"a", Role::"b", Role::"c"]` stays a few levels
+    /// deep however many roles it names.
+    ///
+    /// The value is measured, in a debug build of cedar-policy 4.15.0 on
+    /// aarch64 macOS: a policy at the limit nested in the costliest ways
+    /// measured (attribute access, records, sets, conditionals or
+    /// parentheses, each inside itself, as shapes mixed inside one another
+    /// cost less) loads in at most 1489 KiB of stack, and loads and decides in
+    /// at most 1668 KiB, and each level more costs up to about 64 KiB. The
+    /// tests load and decide such policies on a stack 256 KiB smaller than
+    /// 2 MiB, a Tokio worker's default, so on every platform they run on a
+    /// policy at the limit leaves at least 256 KiB of a worker's stack for its
+    /// caller's frames. The limit is well above the deepest policy in
+    /// axess's examples and documentation, and leaves room for a chain of
+    /// twenty alternatives beside a tenant check.
+    pub const POLICY_DEPTH_LIMIT: usize = 28;
+
+    /// The deepest type a schema may hold for [`from_text`](Self::from_text),
+    /// with each common type it names put in place of the reference,
+    /// counting a level for each record, set and reference to a common type.
+    ///
+    /// Cedar resolves a reference to a common type by putting the type's
+    /// definition in its place, and builds, compares and drops types by
+    /// recursion. A chain of common types, each a record holding a reference
+    /// to the next, is JSON a few levels deep that Cedar turns into a type as
+    /// deep as the chain, and a chain long enough exhausts the stack of the
+    /// thread reading the schema and aborts the process. Cedar has no depth
+    /// limit for a schema, so `from_text` measures the schema's JSON first and
+    /// refuses a deeper type with [`AuthzError::SchemaParse`], at startup and
+    /// at every reload, where a refusal keeps the policies in force.
+    ///
+    /// Cedar reads a schema with a JSON parser that refuses values nested
+    /// more than 128 deep, so a type written out in full, with no reference,
+    /// stays under the limit: only common types take a type past it. In a
+    /// debug build of cedar-policy 4.15.0 on aarch64 macOS, a chain of 128
+    /// records, twice what the limit lets through, loads in 163 KiB of stack,
+    /// where a chain of about 1,540 exhausted a 2 MiB stack, and types
+    /// written out in full as deep as the JSON parser allows load in at most
+    /// about 1 MiB.
+    pub const SCHEMA_DEPTH_LIMIT: usize = 128;
+
     /// Compile a policy store from Cedar policy text and a JSON schema string.
     ///
     /// Both strings are validated at construction time: any parse or schema
     /// error is returned immediately so misconfiguration fails at startup.
+    /// Text with a policy or template nested deeper than
+    /// [`POLICY_DEPTH_LIMIT`](Self::POLICY_DEPTH_LIMIT) is refused with
+    /// [`AuthzError::PolicyParse`], and a schema with a type nested deeper than
+    /// [`SCHEMA_DEPTH_LIMIT`](Self::SCHEMA_DEPTH_LIMIT) with
+    /// [`AuthzError::SchemaParse`].
     pub fn from_text(policy_text: &str, schema_json: &str) -> Result<Self, AuthzError> {
-        let policy_set = PolicySet::from_str(policy_text)
-            .map_err(|e| AuthzError::PolicyParse(format!("{e:?}")))?;
+        let policy_set =
+            PolicySet::from_str_with_depth_limit(policy_text, Self::POLICY_DEPTH_LIMIT)
+                .map_err(|e| AuthzError::PolicyParse(describe_parse_errors(&e, policy_text)))?;
 
+        schema_depth::check(schema_json, Self::SCHEMA_DEPTH_LIMIT)?;
         let schema = Schema::from_json_str(schema_json)
             .map_err(|e| AuthzError::SchemaParse(format!("{e:?}")))?;
 
@@ -287,6 +399,7 @@ impl PolicyStore {
             action_entities,
             action_types,
             successor: ArcSwapOption::empty(),
+            context_free: std::sync::Mutex::new(0),
         })
     }
 
@@ -308,9 +421,10 @@ impl PolicyStore {
     /// Whether any policy or template reads the `context` variable. A request
     /// evaluated on an empty context against such a store is missing its
     /// context provider, which is why
-    /// [`AuthzInstallation::new`](super::installation::AuthzInstallation::new)
-    /// refuses such a store without one. The answer follows a reload, and a
-    /// `require_authz!` gate asks again per request for that reason.
+    /// [`AuthzGates::new`](super::gate::AuthzGates::new) refuses such a store
+    /// without one. The answer follows a reload; a reload to a set that reads
+    /// `context` is refused while a gates handle without a context provider
+    /// holds the store.
     ///
     /// The answer comes from Cedar's syntax tree of each policy and template,
     /// not from their text: the word in a comment, a string, an attribute
@@ -456,15 +570,8 @@ impl PolicyEvaluator for PolicyStore {
         }
     }
 
-    fn adopt(&self, next: Arc<PolicyStore>) -> Result<(), Arc<PolicyStore>> {
-        // A store handed in is flattened to its own newest set, so the chain
-        // from the original stays one link.
-        let next = match next.successor.load_full() {
-            Some(newest) => newest,
-            None => next,
-        };
-        self.successor.store(Some(next));
-        Ok(())
+    fn as_policy_store(&self, _: sealed::Token) -> Option<&PolicyStore> {
+        Some(self)
     }
 }
 
@@ -623,8 +730,23 @@ pub(super) fn make_uid(
     super::provider::make_entity_uid(namespace, type_name, id)
 }
 
+/// The argument of [`PolicyEvaluator::as_policy_store`]. The module is
+/// private and the field is the store module's, so no code outside axess can
+/// name the type or make one: the method can be neither called nor
+/// overridden there.
+mod sealed {
+    /// Proof that the caller is the store module.
+    pub struct Token(pub(super) ());
+}
+
 mod context_use;
+mod interlock;
+mod schema_depth;
+mod snapshot;
 mod step_up;
+
+pub(crate) use interlock::policy_store_of;
+pub(crate) use snapshot::Snapshot;
 
 #[cfg(test)]
 mod decision_log;
@@ -634,3 +756,9 @@ mod authz_store_tests;
 
 #[cfg(test)]
 mod context_use_tests;
+
+#[cfg(test)]
+mod interlock_tests;
+
+#[cfg(test)]
+mod snapshot_tests;

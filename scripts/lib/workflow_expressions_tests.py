@@ -40,17 +40,6 @@ TOKENS = [
     ("== != <= >= && || ! < > ( ) [ ] . , *",
      [("op", o) for o in "== != <= >= && || ! < > ( ) [ ] . , *".split()]),
 ]
-# (expression, names a secret in a workflow, names one in a called workflow)
-INPUTS = [
-    ("inputs.tok", False, True),
-    ("Inputs['tok']", False, True),
-    ("toJSON(inputs)", False, True),
-    ("format('{0}', inputs.a)", False, True),
-    ("matrix.inputs", False, False),
-    ("inputs(1)", False, False),
-    ("'inputs.tok'", False, False),
-    ("secrets.T", True, True),
-]
 UNREADABLE_TOKENS = ["{a}", "$a", '"a"', "a:b", "+a", "@a", "~a", "a;b"]
 SECRET = [
     "secrets", "secrets.X", "SECRETS.x", "secrets['x']", "secrets.*", "toJSON(secrets)",
@@ -62,6 +51,7 @@ NOT_SECRET = [
     "", "github.ref", "github.event.name", "matrix.github", "x.github.token", "steps.secrets.outputs.x",
     "secrets(1)", "github(1)", "'secrets'", "format('{0}', 'github.token')", "github.token_x",
     "a.secrets", "github-x", "githubx", "github_x.token", ".github", "github(", "x(github(1))",
+    "inputs.tok", "Inputs['tok']", "toJSON(inputs)", "format('{0}', inputs.a)", "matrix.inputs", "inputs(1)", "'inputs.tok'",
 ]
 
 
@@ -95,13 +85,9 @@ def main():
     for text in NOT_SECRET:
         if X.names_secret(text) is not False:
             failures.append("names_secret(%r) is not False" % text)
-    for text, plain, called in INPUTS:
-        got = (X.names_secret(text), X.names_secret(text, inputs=True))
-        if got != (plain, called):
-            failures.append("names_secret(%r) outside and inside a called workflow: %r, wanted %r" % (text, got, (plain, called)))
     for failure in failures:
         print("FAIL: workflow_expressions: " + failure, file=sys.stderr)
-    total = len(SPANS) + len(UNREADABLE_SPANS) + len(TOKENS) + len(UNREADABLE_TOKENS) + len(SECRET) + len(NOT_SECRET) + len(INPUTS)
+    total = len(SPANS) + len(UNREADABLE_SPANS) + len(TOKENS) + len(UNREADABLE_TOKENS) + len(SECRET) + len(NOT_SECRET)
     print("workflow_expressions tests: %d passed, %d failed" % (total - len(failures), len(failures)))
     return 1 if failures else 0
 

@@ -5,29 +5,20 @@ certificate that carries its SPIFFE identity in a Subject
 Alternative Name URI. The TLS handshake validates the certificate
 against the trust-domain CA bundle, the application reads the
 SPIFFE URI from the SAN, and the resulting identity becomes a
-`Principal::Workload`. The mechanism is the right choice for
-service-to-service traffic where mTLS is already in place (a
-service mesh, a load balancer that preserves client certs, a
-direct VPC peering).
+`Principal::Workload`. It suits service-to-service traffic where mTLS
+is already in place: a service mesh, a load balancer that preserves
+client certificates, a direct VPC peering.
 
 The feature flag is `mtls` (off by default).
 
 ## The credential
 
-An ordinary X.509 certificate, with the identity in one SAN entry.
-
 ### The credential shape
 
-An X.509-SVID is an ordinary X.509 leaf certificate with one
-specific requirement: the Subject Alternative Name extension
-contains a URI of the form `spiffe://<trust_domain>/<path>`. The
-certificate is otherwise standard; deployments may put additional
-information in the subject DN, the other SAN entries, or X.509
-extensions, but the SPIFFE URI is the identity the resolver reads.
-
-The certificate chain is signed by the trust domain's CA. The
-chain validates the certificate's authenticity; the SAN URI
-identifies the workload within the trust domain.
+An X.509-SVID is an X.509 leaf certificate whose Subject Alternative
+Name extension holds a URI of the form `spiffe://<trust_domain>/<path>`.
+The trust domain's CA signs the chain; the SAN URI is the identity the
+resolver reads.
 
 The resolver reads exactly one SPIFFE URI. A leaf with more than one URI
 SAN, of whatever scheme, is refused (taking "the first" would let whoever orders the SAN pick
@@ -48,8 +39,10 @@ only the bundle of the trust domain the resolver pins (one resolver and one
 root store per trust domain), or have the terminator verify against a
 per-domain bundle. For a rustls terminator on a node with a SPIRE agent, the `spire`
 feature's `SpiffeClientCertVerifier` is that per-domain verifier, on the
-agent's bundles as they are at each handshake; *SPIRE Workload API client*
-covers it.
+agent's bundles as they are at each handshake. With
+`SpiffeClientCertVerifier::with_peer_ids` it also refuses, in the handshake,
+a client of the pinned trust domain whose SPIFFE ID it does not name;
+*SPIRE Workload API client* covers it.
 
 ### Where the certificate comes from
 
@@ -79,35 +72,41 @@ client-cert auth, nginx with `ssl_verify_client`), the load
 balancer forwards the certificate in a header whose name and
 format depend on the product.
 
-The application's job is to extract the certificate chain from
-wherever the terminator put it, wrap it in `PeerCertChain`, and
-insert it into the request extensions before the resolver runs.
+The edge of the stack takes the chain from one of two sources. Behind a
+terminator, `supplied_certificates(f)` names a function that parses the
+terminator's header and receives the request's peer; with TLS in
+process, the connect-info type your acceptor fills implements
+`CertifiedPeer`, and `peer_certificates()` reads it. *Behind an mTLS
+terminator* says which ways of serving can fill one.
 
 ```rust,ignore
-use axess::federation::mtls::PeerCertChain;
-use axum::{extract::Request, middleware::Next, response::Response};
+use axess::client_address::TrustedProxies;
+use axess::federation::mtls::CertificateDer;
+use axess::Edge;
+use axum::http::HeaderMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-async fn mtls_middleware(mut req: Request, next: Next) -> Response {
-    // `chain` is a `Vec<CertificateDer<'static>>`, leaf first.
-    if let Some(chain) = extract_cert_from_terminator(&req) {
-        req.extensions_mut().insert(PeerCertChain::new(chain));
+const TERMINATOR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+
+fn from_terminator(headers: &HeaderMap, peer: &SocketAddr) -> Option<Vec<CertificateDer<'static>>> {
+    // The chain is leaf first; read only from the terminator's own address.
+    if peer.ip() != TERMINATOR {
+        return None;
     }
-    next.run(req).await
+    extract_cert_from_terminator(headers.get("x-forwarded-client-cert")?)
 }
+
+let edge = Edge::new(TrustedProxies::new([TERMINATOR])).supplied_certificates(from_terminator);
 ```
 
 The extraction must accept a certificate only from a source the
 deployment trusts. A request that arrives directly at the
 application with a forged `X-Forwarded-Client-Cert` header must
-not be accepted. Either run the application on a socket the
-terminator owns and reject direct connections at the network
-layer, or gate the header on a token the terminator injects
-alongside the certificate.
+not be accepted: `f` receives the peer for that check. Run the
+application on a socket the terminator owns and reject direct
+connections at the network layer as well.
 
 ## Wiring it up
-
-The resolver reads the tenant out of the leaf itself. It checks the trust
-domain before it looks the tenant up, and it does not validate the chain.
 
 ### The resolver
 
@@ -116,15 +115,16 @@ checks it against the configured trust domain, looks the tenant up from
 the certificate's own slug, and produces a `Principal::Workload`.
 
 ```rust,ignore
-use axess::federation::mtls::{MtlsResolver, PeerCertChain, peek_spiffe};
+use axess::federation::mtls::{MtlsResolver, PeerCertificates, peek_spiffe};
 use axess_identity::{PrincipalResolver, TrustDomain};
 
 // The slug in the certificate's SPIFFE ID is looked up by the resolver,
 // in your registry (a cached map, say), after it has parsed the leaf.
 let tenants = my_directory.tenants_by_slug(); // HashMap<String, TenantId>
 
+// `certificates` is the handler's `PeerCertificates` argument.
 let resolver = MtlsResolver::from_chain(
-    &chain, // the request's `PeerCertChain`
+    &certificates.chain(),
     TrustDomain::new("prod.example.com")?,
     move |slug: &str| tenants.get(slug).copied(),
 )?;
@@ -137,14 +137,10 @@ hands you one certificate rather than a chain, `MtlsResolver::new` takes it
 directly and is infallible.
 
 Either way the resolver holds the leaf, the trust domain it accepts,
-and the slug-to-tenant lookup. There is no configuration struct and no
-tenant-resolver trait: the registry behind the lookup is the adopter's,
-because the convention is the deployment's. The tenant always follows
-from the certificate being resolved; there is no way to hand the
-resolver a tenant chosen before the certificate was read.
-
-The work is small because most of the validation already happened: the
-terminator validated the chain, and the resolver parses the SAN URI and
+and the slug-to-tenant lookup; the registry behind the lookup is yours.
+The tenant always follows from the certificate being resolved: no
+tenant chosen before the certificate was read can be handed in. The
+terminator has validated the chain; the resolver parses the SAN URI and
 checks the trust domain.
 
 ### The validation flow
@@ -169,9 +165,9 @@ than from parsing, and means the chain held no leaf at all.
 
 `resolve` is the `PrincipalResolver` step, and it reports
 `IdentityError`, because that is what the trait returns for every
-resolver. It re-runs `peek_spiffe` on the leaf, cheaply and
-deliberately, so the cryptographic claim flows through one path rather
-than through whatever the middleware peeked at earlier, then compares
+resolver. It runs `peek_spiffe` on the leaf again, so the identity comes
+through one path rather than from whatever code peeked at it earlier,
+then compares
 the presented trust domain against the configured one. A mismatch is
 `IdentityError::InvalidSpiffeId`, naming both domains, and is logged at
 `warn`. A tenant slug the lookup does not know is
@@ -184,11 +180,9 @@ shape, a second URI SAN or a signing leaf is
 `IdentityError::NotAuthenticated`, with the specific `MtlsError`
 logged at `debug`.
 
-That collapse is deliberate: a caller presenting a bad certificate
-learns only that it was rejected, while the operator reading the logs
-learns which of `CertParse`, `NoSan` or `NoSpiffeUri` it was. When you
-want the distinction in your own code, call `peek_spiffe` yourself,
-for instance to log the slug of a refused certificate.
+A caller presenting a bad certificate learns only that it was rejected;
+the log says which of `CertParse`, `NoSan` or `NoSpiffeUri` it was. For
+the distinction in your own code, call `peek_spiffe` yourself.
 
 The resolver keeps no tenant registry of its own: `resolve` calls the
 lookup you gave it on the slug of the certificate it parsed, and puts
@@ -211,34 +205,31 @@ Principal::Workload(WorkloadPrincipal {
 ```
 
 `attributes` is always empty here. `MtlsResolver` puts nothing in it,
-and the certificate is not carried on the principal, so X.509 detail
+and the certificate is not carried on the principal. Read X.509 detail
 you want downstream (the serial number for audit, the expiry for
-short-lived-cert tracking, a custom extension) has to be read from
-the leaf in your own middleware and carried in your own request
-extension. The field exists on `WorkloadPrincipal` for resolvers that
-do populate it from claims.
+short-lived-cert tracking, a custom extension) from the chain itself,
+leaf first, where you need it: a handler or gate takes
+`PeerCertificates` under an edge with a certificate source
+(`Edge::peer_certificates` or `Edge::supplied_certificates`), and a
+certificate step (`WorkloadSteps::with_certificates` or
+`and_certificates`) is handed the chain beside the request. The field
+exists on `WorkloadPrincipal` for resolvers that do populate it from
+claims.
 
 ## Combining with other resolvers
 
-A common shape is mTLS as the transport-level proof of identity
-plus a session cookie or a JWT as the application-level proof of
-who the user behind the workload is. The two layers compose: the
-mTLS resolver runs first and establishes the workload's identity;
-the session or JWT layer runs second and establishes the human's
-identity inside the workload. Each layer resolves to its own
+A common shape is mTLS as the proof of the calling workload plus a
+session cookie or a JWT as the proof of the user behind it: the mTLS
+resolver establishes the workload, the session or JWT the human. Each
+layer resolves to its own
 `Principal`, and a Cedar request has one principal, so a policy sees
 both only when the application passes the second identity in itself:
 for instance the human as the principal and the workload's identity in
 the request context, through `for_user_id_with_context`.
 
-The composition authenticates both the calling service and the user
-inside the call, which is the shape delegated workflows need. *Delegated and OBO
-access* covers the pattern from the OBO side.
+*Delegated and OBO access* covers the pattern from the OBO side.
 
 ## Threat model
-
-mTLS is robust against the standard attacks when the issuing CA
-is secure.
 
 Against token theft: there is no token. The credential is a
 private key the workload holds; an attacker without the key cannot
@@ -264,15 +255,14 @@ The other remaining surface is the workload's private-key
 storage. A workload that stores its key in a file on disk is
 vulnerable to file-system compromise; a workload that stores its
 key in a hardware enclave (TPM, HSM, KMS) is much harder to
-compromise. SPIRE supports both shapes through its workload-API
-attestation; the choice is the deployment's.
+compromise. SPIRE supports both.
 
 ## Troubleshooting
 
-If the chain is empty (`EmptyChain`, or `PeerCertChain::leaf`
-returning `None`) for connections that should work, the terminator
-is not requesting a client certificate, or your middleware is not
-recording the one it received. Inspect what the terminator reports
+If the chain is empty (`EmptyChain`, or a `PeerCertificates` reader
+answering 401) for connections that should work, the terminator
+is not requesting a client certificate, or your certificate source is
+not reading the one it passed. Inspect what the terminator reports
 before the resolver runs.
 
 If `resolve` returns `IdentityError::NotAuthenticated`, the debug log
@@ -287,9 +277,9 @@ PEM where DER was expected.
 If `resolve` returns `IdentityError::InvalidSpiffeId`, read the
 message. "trust domain mismatch" means a workload from another trust
 domain connected; if that is intentional, see *Inbound: federation*.
-"SPIFFE path is not <service>/<tenant_slug>" means the path does not
-have the shape axess decomposes. Axess does not make the
-shape configurable, so the issuer's path convention must change.
+`SPIFFE path is not <service>/<tenant_slug>` means the path does not
+have the shape axess decomposes. The shape is fixed, so the issuer's
+path convention must change.
 "more than one URI SAN" and "must not be a signing certificate" mean
 the issuer minted a leaf that is not an X.509-SVID; any other message
 says what in the URI is malformed (its length, a query, a port, the
@@ -304,7 +294,5 @@ mapping to fix, not axess's.
 *Workload identity overview* covers the SPIFFE model and the
 unified `Principal` type. *Inbound: JWT-SVID* covers the bearer
 token variant for deployments where mTLS is impractical. *Inbound:
-federation* covers cross-trust-domain patterns. *mTLS-based
-authentication* in Part III covers mTLS for human authentication;
-the validation mechanics are the same, but the interpretation of
-the certificate differs.
+federation* covers cross-trust-domain patterns. *Behind an mTLS
+terminator* covers the certificate sources of the stack's edge.

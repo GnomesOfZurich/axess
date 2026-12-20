@@ -1,31 +1,34 @@
-# Axess; Operations Guide
+# Axess operations guide
 
-Deployment, key management, and operational procedures for production environments.
+Deployment, key management and operational procedures for production.
 
 ## Key rotation (zero-downtime)
 
-Session signing keys and encryption keys can be rotated without invalidating active sessions.
+Signing keys and encryption keys rotate without ending active sessions.
 
 ### Signing key rotation
 
-The signing key is the 32-byte master fed to `SessionLayer::new(store, signing_key, registry, audit)`. HKDF-Expand derives two sub-keys from it: one for session-cookie HMAC and one for session-binding fingerprint HMAC. `SessionLayer` supports zero-downtime rotation via `with_previous_signing_key(old_master)`; sessions signed under the previous master transparently re-authenticate and their cookies + stored fingerprints are re-issued under the new master.
+The signing key is the 32-byte master given to `Sessions::new(store, signing_key, registry, audit)` or `AuthnService::sessions(store, signing_key)` as a `SigningKey`, which refuses a wrong length and a constant key. HKDF-Expand derives two sub-keys from it: one for the session-cookie HMAC and one for the binding-fingerprint HMAC.
+
+`Sessions::with_previous_signing_key(old_master)` adds the previous master. It refuses one equal to the current master (compared in constant time). A session signed under the previous master is accepted, and its cookie and stored fingerprint are reissued under the new one.
 
 **Procedure:**
 1. Generate a new 32-byte signing master in your secrets manager.
 2. Deploy with both masters wired: new as current, old as previous.
    ```rust,ignore
-   let layer = SessionLayer::new(store, new_master, registry, audit)
-       .with_previous_signing_key(old_master);
+   let sessions = authn
+       .sessions(store, SigningKey::try_from(new_master.as_slice())?)?
+       .with_previous_signing_key(SigningKey::try_from(old_master.as_slice())?)?;
    ```
-3. On every request, the layer tries current-master verification first; on mismatch it falls back to the previous master. Fallback matches trigger:
-   - A fresh `Set-Cookie` header signed under the current master.
-   - An update to the stored session fingerprint (computed under the current master) so the next request hits the fast path without falling back.
-4. Watch the `fingerprint_key_fallback` counter (`RotationMetrics`), or the `"session cookie verified with previous (rotated) signing key"` and `"session fingerprint verified with previous (rotated) signing key"` `tracing::debug!` events, to gauge migration progress.
-5. After one full session-TTL window (the longest a legit cookie signed under the old master can still be in flight), retire the previous slot: either drop the `with_previous_signing_key(...)` call from the deployment, or call `SessionLayer::remove_previous_signing_key()` on the freshly-built layer (same "mutate before cloning" contract). `SessionLayer::has_previous_signing_key()` returns `false` after that.
+3. Each request is verified under the current master first, then under the previous one. A match under the previous master:
+   - sets a fresh cookie signed under the current master;
+   - rewrites the stored fingerprint under the current master, so the next request needs no fallback.
+4. Track progress with the `fingerprint_key_fallback` counter (`RotationMetrics`), or the `debug` events `"session cookie verified with previous (rotated) signing key"` and `"session fingerprint verified with previous (rotated) signing key"`.
+5. After one session TTL, the longest an old cookie can stay valid, retire the previous master: drop the `with_previous_signing_key(...)` call, or call `Sessions::remove_previous_signing_key()` before the sessions are cloned. `Sessions::has_previous_signing_key()` then returns `false`.
 
-**Operational rule: only one previous slot.** Plan rotations so at most one is in flight per session-TTL window. Rotating again while the previous slot is still populated overwrites it: the pre-first-rotation master falls out of the ring and its cookies fail both current and previous verification. This is the correct security behavior for emergency chained rotations (a compromised previous master must not remain valid) but it forces re-authentication for any session still holding a pre-first-rotation cookie. In the non-emergency case, wait one full session-TTL between rotations.
+**One previous slot.** A second rotation while the previous slot is filled overwrites it. Cookies signed under the oldest master then fail, and their sessions must sign in again. That is right for an emergency rotation, since a compromised master must stop working. Otherwise, wait one session TTL between rotations.
 
-**CSRF / adopter-derived sub-keys.** Sub-keys derived from the session master via `SessionLayer::derive_subkey(info)` (e.g. an adopter's own CSRF signing key) do NOT get rotation-aware verify-with-fallback for free. The returned bytes come from the CURRENT master only. Adopters that rotate through `derive_subkey` must maintain their own previous-key state and implement their own try-current-then-previous verification. axess's own CSRF layer takes whatever key you give it: a key derived this way follows the session master at once (tokens in open forms fail once and the page reloads), and a separately stored key is unaffected by a session rotation. Do not pass the session master itself as the CSRF key; derive a subkey (`derive_subkey(b"axess.v1.csrf")`) or load an independent one.
+**Sub-keys from `derive_subkey`.** `Sessions::derive_subkey(info)` derives from the current master only, with no fallback to the previous one. A sub-key used for your own signing needs its own previous-key handling. axess's CSRF step uses the key it is given: a key derived this way changes with the session master (a token in an open form fails once and the page reloads); a separately stored key is unaffected. Never pass the session master itself as the CSRF key; derive one (`derive_subkey(b"axess.v1.csrf")`) or load an independent key.
 
 ### Encryption key rotation
 
@@ -38,10 +41,10 @@ let crypto = SessionCrypto::new(new_key)
 
 **Procedure:**
 1. Generate a new 32-byte encryption key in your secrets manager.
-2. Deploy with both keys: new as `current`, old as `previous`.
-3. Sessions encrypted with the old key are transparently re-encrypted with the new key on next access.
-4. After all sessions have been accessed (or after the session TTL expires), remove the previous key from the deployment.
-5. Monitor the `encryption_key_fallback` counter (`RotationMetrics`, attach with `SessionCrypto::with_metrics`), or the `"session decrypted with previous (rotated) key"` log message, to track migration progress.
+2. Deploy with both keys: new as current, old as previous.
+3. A session encrypted with the old key is re-encrypted with the new key on its next access.
+4. After one session TTL, remove the previous key.
+5. Track progress with the `encryption_key_fallback` counter (`RotationMetrics`, attached with `SessionCrypto::with_metrics`). The `debug` message `"session decrypted with previous (rotated) key"` says the same; the default `info` filter drops it.
 
 ## Multi-instance deployment
 
@@ -52,19 +55,20 @@ let crypto = SessionCrypto::new(new_key)
 | Signing key | **Must be identical** across all instances |
 | Encryption key | **Must be identical** across all instances |
 | Session store | Valkey, PostgreSQL, or MySQL (shared). SQLite is single-instance only. |
-| Session registry | Valkey-backed (`ValkeySessionRegistry`). In-memory is single-instance only. Its prefix must not open a hash tag it does not close, and its server must run scripts (an ACL user with `+@scripting`) for every rotation of a signed-in session and for the cut-off of a user's other sessions; the registry refuses to start otherwise. |
-| OIDC sid_map | In-memory per instance by default. Back-channel logout then works when the IdP sends to the instance that handled the login. With several instances, keep it in Valkey: `AuthnServiceBuilder::with_sid_store(ValkeySidStore)` and the handlers pointed at `authn.sid_store()` with `with_sid_store`, plus `with_replay_log(ValkeyReplayLog)`. The Valkey sid store puts its whole prefix in a hash tag, so it needs no hash tag of yours on a cluster. A login whose sid-store records cannot be written is refused, so an outage of the sid store is an outage of federated sign-in. Count the misses with `back_channel_logout_unmatched`. |
-| Rate limit buckets | In-memory per instance. For distributed rate limiting, use an external solution (e.g. Valkey-based sliding window at the reverse proxy). |
+| Session registry | `ValkeySessionRegistry`. In-memory is single-instance only. The prefix must not open a hash tag it does not close. The server must run scripts (an ACL user with `+@scripting`); the registry refuses to start otherwise. |
+| OIDC sid_map | In-memory per instance by default: a back-channel logout works only when it reaches the instance that handled the login. With several instances, keep it in Valkey: `AuthnServiceBuilder::with_sid_store(ValkeySidStore)`, the logout handlers given `authn.sid_store()` with `with_sid_store`, and `with_replay_log(ValkeyReplayLog)`. The Valkey sid store wraps its whole prefix in a hash tag, so a cluster needs none of yours; `with_prefix` refuses a prefix that is empty or starts with `}`. A login whose sid-store records cannot be written is refused: a sid-store outage stops federated sign-in. `back_channel_logout_unmatched` counts the misses. |
+| Rate limit buckets | In-memory per instance. For a limit across instances, use an external one (for example a Valkey sliding window at the reverse proxy). |
 
 ### Health checks
 
-Implement a `/healthz` endpoint using the `CompositeHealthCheck` trait:
+Build a `/healthz` endpoint on `CompositeHealthCheck`, which runs every check added to it:
 
 ```rust,ignore
-use axess::{CompositeHealthCheck, HealthCheck, HealthStatus};
+use axess::{CompositeHealthCheck, HealthStatus};
 
+// let health = CompositeHealthCheck::new().add("sessions", session_store.clone());
 async fn healthz(State(health): State<CompositeHealthCheck>) -> impl IntoResponse {
-    match health.check().await {
+    match health.check_all().await.worst() {
         HealthStatus::Healthy => StatusCode::OK,
         HealthStatus::Degraded(_) => StatusCode::OK, // still serving
         HealthStatus::Unhealthy(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -76,21 +80,14 @@ All session store implementations (`SqliteSessionStore`, `PostgresSessionStore`,
 
 ## Session store migration
 
-To migrate from one session store to another (e.g. SQLite to Valkey):
+There is no built-in migration tool. Two ways to move between stores (for example SQLite to Valkey):
 
-1. **Dual-write phase**: deploy a wrapper that writes to both stores, reads from the new store first with fallback to the old store.
-2. **Cutover**: once the old store's TTL has expired (default 24h), switch reads to the new store only.
-3. **Cleanup**: remove the old store configuration.
-
-There is no built-in migration tool. Sessions are short-lived (default 24h TTL), so a simpler approach is:
-1. Deploy the new store.
-2. Accept that active sessions on the old store will expire naturally.
-3. New sessions are created on the new store.
+- **Switch and let sessions lapse.** Deploy the new store. Sessions on the old store end; their users sign in again. New sessions go to the new store.
+- **Dual write.** Deploy a wrapper store that writes to both and reads the new store first, then the old one. After one session TTL (24 hours by default), read the new store only and remove the old one.
 
 ## Session cleanup
 
-SQLite, PostgreSQL, and MySQL stores accumulate expired sessions. Use
-the built-in helper:
+The SQLite, PostgreSQL and MySQL stores keep expired sessions until they are cleaned up:
 
 ```rust,ignore
 let store = SqliteSessionStore::new(pool, crypto);
@@ -98,15 +95,17 @@ store.init_schema().await?;
 let cleanup = store.spawn_cleanup_task(Duration::from_secs(3600));
 ```
 
-`PostgresSessionStore::spawn_cleanup_task` and `MysqlSessionStore::spawn_cleanup_task` work the same way. Dropping the returned `JoinHandle` leaves the loop running; keep it so the shutdown path can call `abort` (see below).
+`PostgresSessionStore::spawn_cleanup_task` and `MysqlSessionStore::spawn_cleanup_task` work the same way. Dropping the returned `JoinHandle` leaves the loop running; keep it for the shutdown path (below).
 
-Valkey manages expiration natively via TTL; no cleanup needed.
+Valkey expires sessions by TTL and needs no cleanup.
 
 ## Graceful shutdown
 
-Axess spawns long-lived background tasks for everything that needs to run on a wall-clock cadence: session cleanup, JWKS refresh, back-channel-logout `sid_map` aging. None of these survive `SIGTERM` unless the application drains them; `tokio::spawn` tasks are unconditionally aborted when the runtime stops.
+Two axess calls spawn background tasks that run on a timer: `spawn_cleanup_task` (session cleanup) and `spawn_jwks_refresh` (JWKS refresh). Each returns a `JoinHandle`; the runtime drops the tasks when it stops.
 
-The standard pattern is Axum's `with_graceful_shutdown` plus explicit abort/await of every `JoinHandle` axess returns:
+An OAuth login that displaces another session's `sid` mapping (the same IdP session signing in again) ends the displaced session on a task of its own, so a client hanging up does not stop it. `AuthnService::drain_owed_ends(timeout)` waits for those tasks. Call it after `serve` returns; it returns how many were still running at the timeout (`0` when none). With a `ValkeySidStore`, an end cut off by the timeout or a crash is not lost: the store records it in the same script that displaces the mapping, and once the record is five minutes old the next login on any instance ends the session. With the in-process `sid_map`, the record is lost with the process.
+
+The pattern is Axum's `with_graceful_shutdown`, then `drain_owed_ends`, then abort and await every `JoinHandle` axess returned:
 
 ```rust,ignore
 use axum::serve;
@@ -123,7 +122,9 @@ async fn main() -> anyhow::Result<()> {
         std::time::Duration::from_secs(3600),
     );
 
-    let jwks_handle = oauth_provider.spawn_jwks_refresh(
+    // `authn` is the AuthnService the routes are built with; it refreshes
+    // the JWKS of every OAuth provider it holds.
+    let jwks_handle = authn.spawn_jwks_refresh(
         std::time::Duration::from_secs(3600),
     );
 
@@ -143,16 +144,22 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // ── Serve until SIGTERM/SIGINT ────────────────────────────────
+    // `served` is what the stack's edge returns:
+    // `AuthStack::new(app_state, Edge::new(trusted)).edge(routes).serve()`.
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
-    serve(listener, app)
+    serve(listener, served.into_make_service())
         .with_graceful_shutdown(shutdown)
         .await?;
 
-    // ── Drain background tasks ────────────────────────────────────
-    // Aborting is safe; both loops persist via the database, so a
-    // killed cleanup tick at most leaves expired rows for the next
-    // scheduled run, and a killed JWKS tick leaves the cached JWKS
-    // intact until the next process serves a request.
+    // ── Finish the session ends OAuth logins owe ──────────────────
+    let still_running = authn.drain_owed_ends(std::time::Duration::from_secs(10)).await;
+    if still_running > 0 {
+        tracing::warn!(still_running, "session ends left to the next login");
+    }
+
+    // ── Stop background tasks ─────────────────────────────────────
+    // Aborting is safe: a cut-off cleanup leaves expired rows for the
+    // next run, and a cut-off JWKS refresh leaves the cached keys.
     cleanup_handle.abort();
     jwks_handle.abort();
     let _ = cleanup_handle.await;
@@ -175,16 +182,17 @@ async fn main() -> anyhow::Result<()> {
 | In-flight HTTP request being served | Yes (via `with_graceful_shutdown`) | Axum waits for active connections to close before returning from `serve`. |
 | In-flight `cleanup_expired` query | Aborted | The next scheduled cleanup picks up the slack. |
 | In-flight `refresh_jwks` HTTP call | Aborted | The next request triggers a fresh fetch on demand. |
+| Session ends an OAuth login owes | Yes with `drain_owed_ends`; through a crash only with `with_sid_store(ValkeySidStore)` | A displaced session's end runs on its own task. `drain_owed_ends` waits for it. One cut off is done by a login after the restart, once the store's record of it is five minutes old; the in-process `sid_map` loses the record with the process. |
 
-### Why drain the handles after `serve` returns
+### Background tasks after `serve` returns
 
-`with_graceful_shutdown` only drains in-flight HTTP requests. The `tokio::spawn`'d cleanup / JWKS refresh tasks are **independent** of the HTTP server and continue running until the runtime is dropped. Without an explicit `abort().await` they hold a reference to the store clone and the runtime keeps them alive; at minimum delaying shutdown to the next tick, at worst (with `tokio::main(flavor = "current_thread")`) deadlocking because the abort signal can't be processed while the runtime is also waiting for the task to yield.
+`with_graceful_shutdown` drains in-flight HTTP requests only. The cleanup and JWKS tasks are independent of the server and run until they are aborted or the runtime is dropped. Abort and await them so shutdown runs in a known order.
 
 ## Monitoring and alerting
 
 ### Recommended SLOs and alert rules
 
-The thresholds below are starting points for a single-region deployment serving thousands to low-millions of users. Tune to your traffic shape; a free-tier app with no MFA will see very different baselines than a banking dashboard with mandatory FIDO2. The general rule: alert on *ratios and rates*, not absolute counts, so an alert that fires at 1k DAU still fires at 100k DAU without re-tuning.
+Starting points for a single-region deployment of thousands to a few million users; tune them to your traffic. Alert on ratios and rates, not absolute counts, so a threshold holds as traffic grows.
 
 #### Critical (page on-call)
 
@@ -202,19 +210,18 @@ The thresholds below are starting points for a single-region deployment serving 
 |--------|-----------|----------------|
 | `factor_failure / factor_attempt` (per factor kind) | `> 30%` for 15 min | Targeted factor probe (e.g. TOTP guessing) or a regression in the factor verification code. |
 | `rate_limit_rejected / (rate_limit_allowed + rate_limit_rejected)` | `> 5%` for 10 min | Either the rate limit is mis-tuned for legitimate traffic or an attacker is sustained-firing requests. |
-| `sid_map_evicted` counter (`SessionMetrics`) | `> 1 / minute` | OAuth login throughput exceeds the configured `sid_map` cap (default 10 000, `DEFAULT_SID_MAP_CAPACITY`); back-channel logout precision degrades (some `sid` lookups will miss). Raise via `AuthnService::with_sid_map_capacity(N)` on startup, or shorten the TTL if the churn is real. |
+| `sid_map_evicted` counter (`SessionMetrics`) | `> 1 / minute` | OAuth login throughput exceeds the configured `sid_map` cap (default 10 000, `DEFAULT_SID_MAP_CAPACITY`); back-channel logout precision degrades (some `sid` lookups will miss). Raise via `AuthnServiceBuilder::with_sid_map_capacity(N)` when the service is built, or shorten the TTL if the churn is real. |
 | `encryption_key_fallback` and `fingerprint_key_fallback` counters (`RotationMetrics`) | persists `> 7 days` after rotation | Long-lived sessions are still on the old key. The next rotation will invalidate them; communicate the cutover. |
 | `account_locked` rate | `> 1 / minute` for 5 min | Background brute force or aggressive credential stuffing. Below paging threshold but worth watching. |
 | `session custom data exceeds size limit` log | any occurrence | Application is writing too much to the session; investigate before users hit it in production. |
 
 #### Info (dashboard only, no alert)
 
-`auth_attempt`, `auth_success`, `factor_attempt`, `factor_success`, `session_created`, `session_invalidated`, `rate_limit_allowed`;
-useful for trend dashboards, capacity planning, and as denominators for the ratio-based alerts above. Avoid alerting on absolute counts; they swing wildly with traffic.
+`auth_attempt`, `auth_success`, `factor_attempt`, `factor_success`, `session_created`, `session_invalidated`, `rate_limit_allowed`: for trend dashboards, capacity planning, and as denominators of the ratios above.
 
 ### Computing rates from counters
 
-The metric traits expose counters; alerts live in your monitoring system (Prometheus / Datadog / Grafana / CloudWatch). The standard pattern in Prometheus terms:
+The metric traits expose counters; alerts live in your monitoring system. In Prometheus terms:
 
 ```promql
 # Auth failure rate over 5 minutes
@@ -223,13 +230,13 @@ rate(axess_auth_failure_total[5m])
 > 0.5
 ```
 
-Implement the metric traits of [`axess::metrics`](https://docs.rs/axess) against your metrics client, wire them with `MetricSinks`, and emit `axess_`-prefixed, `_total`-suffixed counters (see the observability page) for the rate queries above to compose cleanly.
+Implement the metric traits of [`axess::metrics`](https://docs.rs/axess) against your metrics client, wire them with `MetricSinks`, and name the counters `axess_<name>_total` so the queries above apply.
 
 ### Key log messages
 
 | Message | Severity | Action |
 |---------|----------|--------|
-| `"session decrypted with previous (rotated) key"` | Info | Key rotation in progress; the `encryption_key_fallback` counter carries the rate; monitor until gone |
+| `"session decrypted with previous (rotated) key"` | Debug | Key rotation in progress; off at the default `info` level, so watch the `encryption_key_fallback` counter, which carries the rate, until it stops |
 | `"JWKS RwLock was poisoned"` | Warn | Investigate what panicked while holding the lock |
 | `"sid_map capacity reached"` | Warn | Many OAuth logins; the `sid_map_evicted` counter carries the rate; consider increasing capacity |
 | `"session custom data exceeds size limit"` | Warn | Application is writing too much to session |
@@ -239,18 +246,17 @@ Implement the metric traits of [`axess::metrics`](https://docs.rs/axess) against
 
 ### Force-logout all users
 
-```rust,ignore
-// Via session registry (if configured):
-registry.invalidate_user(&user_id).await;
+One user, through the session registry:
 
-// Nuclear option; clear the session store:
-store.cleanup_expired().await; // only clears expired
-// For immediate full clear: truncate the sessions table or flush Valkey.
+```rust,ignore
+registry.invalidate_user(&user_id).await?;
 ```
+
+Every user: truncate the sessions table, or delete the session keys in Valkey. `cleanup_expired` removes expired sessions only.
 
 ### Encryption key compromise
 
-1. Generate a new encryption key immediately.
-2. Deploy with new key only (no previous key); this invalidates all active sessions.
-3. Rotate the signing key as well (the attacker may have decrypted session data containing the HMAC tag).
-4. Review audit logs for suspicious session activity during the compromise window.
+1. Generate a new encryption key.
+2. Deploy with the new key only, with no previous key. Every active session ends.
+3. Rotate the signing key too if it was held where the encryption key leaked.
+4. Review the audit log for session activity during the exposure.

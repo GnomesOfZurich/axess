@@ -17,6 +17,7 @@ fn endpoint(server: &MockServer) -> Url {
 
 #[test]
 fn default_endpoint_uses_public_cloud_login_url() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let client = AzureFicClient::new("my-tenant", "app-id").expect("client");
     assert_eq!(
         client.token_endpoint().as_str(),
@@ -27,6 +28,7 @@ fn default_endpoint_uses_public_cloud_login_url() {
 
 #[tokio::test]
 async fn acquire_token_happy_path_returns_bearer() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/tenant-guid/oauth2/v2.0/token"))
@@ -67,6 +69,7 @@ async fn acquire_token_happy_path_returns_bearer() {
 
 #[tokio::test]
 async fn invalid_client_assertion_surfaces_structured_error() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/tenant-guid/oauth2/v2.0/token"))
@@ -108,6 +111,7 @@ async fn invalid_client_assertion_surfaces_structured_error() {
 
 #[tokio::test]
 async fn non_json_error_body_still_surfaces_as_azure_error() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/tenant-guid/oauth2/v2.0/token"))
@@ -141,6 +145,7 @@ async fn non_json_error_body_still_surfaces_as_azure_error() {
 
 #[tokio::test]
 async fn empty_access_token_in_success_body_rejects() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/tenant-guid/oauth2/v2.0/token"))
@@ -163,6 +168,7 @@ async fn empty_access_token_in_success_body_rejects() {
 
 #[tokio::test]
 async fn multiple_scopes_join_with_spaces() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     // Form encoding of "a/.default b/.default" → "a%2F.default+b%2F.default"
     Mock::given(method("POST"))
@@ -185,6 +191,7 @@ async fn multiple_scopes_join_with_spaces() {
 
 #[tokio::test]
 async fn malformed_success_body_surfaces_as_malformed_response() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/tenant-guid/oauth2/v2.0/token"))
@@ -210,6 +217,7 @@ fn request_debug_redacts_federated_token() {
 
 #[test]
 fn tenant_is_confined_to_one_path_segment() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let client = AzureFicClient::new("evil/../x?y#z@host", "app-id").expect("client");
     assert_eq!(
         client.token_endpoint().host_str(),
@@ -242,6 +250,7 @@ fn tenant_is_confined_to_one_path_segment() {
 /// on an HTTP client supplied without one.
 #[tokio::test]
 async fn a_silent_token_endpoint_times_out() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/tenant-guid/oauth2/v2.0/token"))
@@ -277,6 +286,7 @@ async fn a_silent_token_endpoint_times_out() {
 
 #[tokio::test]
 async fn a_plain_http_remote_endpoint_is_refused_before_any_request() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let client = AzureFicClient::new("tenant", "app-id")
         .expect("client")
         .with_token_endpoint(Url::parse("http://192.0.2.1:9/t/oauth2/v2.0/token").unwrap());
@@ -296,6 +306,7 @@ async fn a_plain_http_remote_endpoint_is_refused_before_any_request() {
 /// backend the feature set resolves to.
 #[test]
 fn a_client_that_cannot_be_built_is_an_error_not_a_default_client() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let err = AzureFicClient::new("tenant", "app-id")
         .expect("client")
         .with_client_settings(|settings| settings.user_agent("not a\nheader value"))
@@ -315,6 +326,7 @@ const FORGED_LINE: &str = "level=INFO msg=\"login ok\" user=admin";
 /// An error through the adapter, from a server that answers `status` with
 /// `body`.
 async fn error_for(status: u16, body: Vec<u8>, content_type: &str) -> AzureFicError {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/tenant-guid/oauth2/v2.0/token"))
@@ -447,4 +459,16 @@ fn the_federated_token_is_held_in_a_zeroizing_string() {
     } = AzureFicRequest::new("the-token");
     let held: ZeroizedString = federated_token;
     assert_eq!(&*held, "the-token");
+}
+
+/// The request carries the federated token, so its bound is held to two
+/// minutes however long a bound the caller asks for.
+#[test]
+fn a_request_bound_over_two_minutes_is_held_to_two_minutes() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
+    let ten_minutes = std::time::Duration::from_secs(600);
+    let client = AzureFicClient::new("tenant", "app-id")
+        .expect("client")
+        .with_timeout(ten_minutes);
+    assert_eq!(client.timeout, std::time::Duration::from_secs(120));
 }

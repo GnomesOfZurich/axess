@@ -14,6 +14,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::factor::{FactorKind, FederatedProvider};
 use axess_core::authn::ids::{TenantId, UserId};
@@ -52,6 +53,8 @@ fn record(
         credential: TenantClientCredential::Secret(FactorSecret::Plain(String::new().into())),
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -132,7 +135,7 @@ async fn attest_for(
         .with_clock(clock.clone())
         .build();
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .attest_tenant_oauth_client_as(
             actor,
             &TenantOAuthProviderRecord {
@@ -240,7 +243,7 @@ async fn refused_both_ways(actor: &UserId) -> [ProviderChangeError; 2] {
     .await
     .expect_err("no attestation");
     let handed = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reassign_tenant_oauth_pair_as(
             actor,
             &directory,
@@ -352,7 +355,7 @@ async fn an_attestation_is_good_for_the_write_it_names() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext::default());
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let store = Arc::new(MemoryTenantOAuthProviderStore::new());
     let directory = directory_over(&clock, store.clone());
     store
@@ -413,10 +416,10 @@ async fn a_hand_over_writes_a_row_for_each_record_it_removes() {
     let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build();
-    let request = service.with_audit_context(AuditContext {
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext {
         request_id: Some("hand-over-1".into()),
         ..AuditContext::default()
-    });
+    }));
     let store = Arc::new(MemoryTenantOAuthProviderStore::new());
     let directory = directory_over(&clock, store.clone());
     store
@@ -504,7 +507,7 @@ async fn the_receiving_tenants_administrator_cannot_hand_a_pair_over() {
         .unwrap();
 
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reassign_tenant_oauth_pair_as(
             &uid("acme-admin"),
             &directory,
@@ -563,4 +566,154 @@ async fn reprove_checks_a_stored_record_and_writes_nothing() {
         assumed.reprove(&tid("squatter"), "sso").await.unwrap(),
         Reproved::Proven(_)
     ));
+}
+
+/// The refusal's text of a write that carries `written` under an operator's
+/// attestation of the record [`attest`] names, and the identity store that
+/// holds the attestation's row.
+async fn refusal_of_a_write_the_attestation_did_not_name(
+    written: TenantOAuthProviderRecord,
+) -> (String, MockIdentityStore) {
+    let clock = common::test_clock();
+    let identity = identity(&clock);
+    let attestation = attest(&clock, &identity, &uid("operator-1"), &tid("acme"))
+        .await
+        .unwrap();
+
+    let text = refusal(
+        directory(&clock)
+            .upsert_attested(written, attestation)
+            .await,
+    );
+
+    (text, identity)
+}
+
+/// An attestation covers the redirect URL of the record the operator
+/// attested: a write that carries another redirect URL is refused as not
+/// attested. The attestation's row names the redirect URL.
+#[tokio::test]
+async fn an_attestation_covers_the_redirect_url() {
+    let mut written = record("acme", "sso", ISSUER, "public-app");
+    written.redirect_url = "https://attacker.example/callback".into();
+
+    let (text, identity) = refusal_of_a_write_the_attestation_did_not_name(written).await;
+
+    assert!(text.contains("no operator attestation"), "{text}");
+    assert!(
+        identity
+            .events()
+            .iter()
+            .any(|row| reason(row).contains("redirect_url=\"https://rp.example/callback\"")),
+        "the attestation's row names the redirect URL: {:?}",
+        identity.events()
+    );
+}
+
+/// An attestation covers the credential of the record the operator
+/// attested: a write that carries another credential is refused as not
+/// attested.
+#[tokio::test]
+async fn an_attestation_covers_the_credential() {
+    let mut written = record("acme", "sso", ISSUER, "public-app");
+    written.credential =
+        TenantClientCredential::Secret(FactorSecret::Plain("s3cret".to_string().into()));
+
+    let (text, _) = refusal_of_a_write_the_attestation_did_not_name(written).await;
+
+    assert!(text.contains("no operator attestation"), "{text}");
+}
+
+/// An attestation holds for fifteen minutes by the directory's clock: a
+/// write within them is stored, and one after them is refused by name.
+#[tokio::test]
+async fn an_attestation_holds_for_fifteen_minutes() {
+    let clock = common::test_clock();
+    let identity = identity(&clock);
+    let directory = directory(&clock);
+
+    let attestation = attest(&clock, &identity, &uid("operator-1"), &tid("acme"))
+        .await
+        .unwrap();
+    clock.advance(axess_clock::SignedDuration::minutes(15));
+    directory
+        .upsert_attested(record("acme", "sso", ISSUER, "public-app"), attestation)
+        .await
+        .expect("an attestation fifteen minutes old still holds");
+
+    let attestation = attest(&clock, &identity, &uid("operator-1"), &tid("acme"))
+        .await
+        .unwrap();
+    clock.advance(axess_clock::SignedDuration::seconds(15 * 60 + 1));
+    let text = refusal(
+        directory
+            .upsert_attested(record("acme", "sso", ISSUER, "public-app"), attestation)
+            .await,
+    );
+    assert!(text.contains("attestation has expired"), "{text}");
+}
+
+/// A hand-over with no request context draws one request id and writes it
+/// on every row it makes, the request and each outcome, so the rows pair
+/// up; a second hand-over draws another.
+#[tokio::test]
+async fn every_row_of_a_hand_over_carries_one_request_id() {
+    let clock = common::test_clock();
+    let identity = identity(&clock);
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock.clone())
+        .build();
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let store = Arc::new(MemoryTenantOAuthProviderStore::new());
+    let directory = directory_over(&clock, store.clone());
+    store
+        .put(record("squatter", "borrowed", ISSUER, "public-app"))
+        .await
+        .unwrap();
+    let attestation = attest_for(
+        &clock,
+        &identity,
+        &uid("operator-1"),
+        &tid("acme"),
+        OwnershipPurpose::HandOver,
+    )
+    .await
+    .unwrap();
+
+    let before = identity.events().len();
+    request
+        .reassign_tenant_oauth_pair_as(
+            &uid("operator-1"),
+            &directory,
+            record("acme", "sso", ISSUER, "public-app"),
+            Some(attestation),
+        )
+        .await
+        .expect("the attested hand-over");
+    let handed = identity.events().split_off(before);
+    let before = identity.events().len();
+    request
+        .reassign_tenant_oauth_pair_as(
+            &uid("operator-1"),
+            &directory,
+            record("beta", "sso", ISSUER, "public-app"),
+            None,
+        )
+        .await
+        .expect_err("no attestation, so no proof");
+    let refused = identity.events().split_off(before);
+
+    let mut ids = Vec::new();
+    for (named, rows, count) in [("handed", handed, 3), ("refused", refused, 2)] {
+        assert_eq!(rows.len(), count, "{named}: {rows:?}");
+        let id = rows[0].request_id.clone().expect("a request id is drawn");
+        assert!(id.starts_with("client-pair-hand-over-"), "{named}: {id}");
+        assert!(
+            rows.iter()
+                .all(|row| row.request_id.as_deref() == Some(id.as_str())),
+            "{named}: every row carries the request's id: {rows:?}"
+        );
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1], "each hand-over draws its own id");
 }

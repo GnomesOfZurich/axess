@@ -25,7 +25,7 @@ async fn the_failed_factor_row_names_its_session() {
                 && matches!(e.event_status, AuthEventStatus::Failure)
         })
         .expect("failure audit row must be emitted");
-    assert_eq!(event.session_id, Some(session.session_key().await));
+    assert_eq!(event.session_key, Some(session.session_key().await));
 }
 
 #[tokio::test]
@@ -155,8 +155,8 @@ async fn counter_store_outage_fails_open_when_configured() {
             ..LockoutPolicy::default()
         });
     let inspector = identity.clone();
-    let service =
-        service_over(identity, MockFactorStore::new()).with_audit_context(AuditContext::default());
+    let service = service_over(identity, MockFactorStore::new())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = authenticating_session(vec![FactorKind::Password]).await;
 
     inspector.arm_record_failed_attempt_failure();
@@ -191,7 +191,7 @@ async fn an_extreme_lockout_duration_never_panics_a_verdict() {
             });
         let inspector = identity.clone();
         let service = service_over(identity, MockFactorStore::new())
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let session = authenticating_session(vec![FactorKind::Password]).await;
         let locked_with_end =
             |outcome: &FactorOutcome| matches!(outcome, FactorOutcome::Locked { until: Some(_) });

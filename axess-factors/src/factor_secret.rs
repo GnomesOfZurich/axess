@@ -7,9 +7,8 @@
 //! (`FactorSecretCipher`), because only the service knows the tenant, user
 //! and factor a secret is bound to.
 //!
-//! The plain form serialises as the bare string, exactly as before, so a row
-//! written by an earlier release still loads. A sealed secret serialises as an
-//! object, which is how the two are told apart on the way back in.
+//! The plain form serialises as the bare string and the sealed form as an
+//! object, which is how a reader tells them apart.
 
 use crate::secret::ZeroizedString;
 use serde::{Deserialize, Serialize};

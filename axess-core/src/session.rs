@@ -1,13 +1,25 @@
-//! Session layer: custom tower middleware providing signed cookies and typed session data.
+//! Sessions: a tower layer with HMAC-signed cookies and typed session data,
+//! applied around a session assembly of the stack.
 //!
 //! # Overview
 //!
-//! - `SessionLayer`: the tower `Layer` to add to your Axum router.
-//! - `AuthSession`: the Axum extractor handlers use to read/mutate session state.
+//! - `Sessions`: what a session assembly's `sessions(..)` applies, signed
+//!   with a [`SigningKey`].
+//! - `AuthSession`: the extractor handlers use to read and write the
+//!   session; `ReadOnlySession`, the one that reads it, in the guarded
+//!   assembly's slot too.
 //! - [`SessionData`] / [`AuthState`]: the typed payload stored in the session store.
 //! - `SessionId`: a 16-byte stack-only session identifier.
 //! - [`SessionStore`] / [`SessionRegistry`]: the traits storage backends implement.
-//! - [`MemorySessionStore`] / [`MemorySessionRegistry`]: in-memory implementations for tests.
+#![cfg_attr(
+    feature = "memory",
+    doc = "- [`MemorySessionStore`] / [`MemorySessionRegistry`]:"
+)]
+#![cfg_attr(
+    not(feature = "memory"),
+    doc = "- `MemorySessionStore` / `MemorySessionRegistry`:"
+)]
+//! in-memory implementations for tests.
 
 pub mod binding;
 pub mod config;
@@ -23,6 +35,8 @@ pub mod cookies;
 pub mod crypto;
 pub mod data;
 pub mod extractor;
+// The login redirect a gate built with `redirect_to` answers with.
+pub(crate) mod gate;
 pub mod hmac;
 pub mod id;
 pub mod layer;
@@ -33,7 +47,7 @@ pub mod weak_key;
 
 pub mod storage;
 
-pub use binding::{SessionBinding, UserAgentBinding};
+pub use binding::{BindingRequest, SessionBinding, UserAgentBinding};
 pub use config::{SameSite, SessionConfig, SessionConfigBuilder};
 #[cfg(any(
     feature = "sqlite",
@@ -47,11 +61,13 @@ pub use crypto::{CryptoError, SessionCrypto};
 pub use data::{
     AuthFlow, AuthState, EndingClaim, Impersonation, SessionData, WorkflowKind, WorkflowState,
 };
-pub use extractor::{AuthSession, SessionMissing};
+pub use extractor::{AuthSession, ReadOnlySession, SessionMissing};
 pub use id::{SESSION_KEY_DOMAIN, SessionId, SessionKey, SessionKeyError, SessionKeyPrefix};
+#[cfg(feature = "device")]
+pub use layer::Devices;
 pub use layer::{
-    LayerSessionEnded, SessionEndAudit, SessionEndReason, SessionLayer, UnknownLiveness,
-    UnrecordedSessionEnds,
+    LayerSessionEnded, NoDevices, PreviousSigningKeyError, SessionEndAudit, SessionEndReason,
+    Sessions, SigningKey, SigningKeyError, UnknownLiveness, UnrecordedSessionEnds,
 };
 pub use legacy_blobs::LegacyBlobs;
 pub use refresh::{
@@ -59,9 +75,9 @@ pub use refresh::{
     RefreshTokenConfig, RefreshTokenStore, RotationOutcome,
 };
 pub use store::{
-    ConditionalUpdate, CutOff, CycleOutcome, MAX_MOVE_RECORDS_PER_USER, MoveOutcome,
-    RevocationError, SessionLiveness, SessionRegistry, SessionRegistryAdapter,
-    SessionRegistryHandle, SessionRevoker, SessionStore,
+    Admission, ConditionalUpdate, CutOff, CycleOutcome, MAX_MOVE_RECORDS_PER_USER, MissedNotice,
+    MoveOutcome, RegisterOutcome, RevocationError, SessionLiveness, SessionRegistry,
+    SessionRegistryAdapter, SessionRegistryHandle, SessionRevoker, SessionStore,
 };
 #[cfg(any(test, feature = "memory"))]
 pub use store::{MemoryRegistryError, MemorySessionRegistry, MemorySessionStore, MemoryStoreError};

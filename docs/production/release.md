@@ -1,183 +1,235 @@
 # Release runbook
 
-Step-by-step procedure for cutting a new axess release. The 10 library
-crates are versioned in lockstep (`[workspace.package].version` is the
-single source of truth) and published to crates.io bottom-up.
+How to cut an axess release. The 10 library crates share one version,
+`[workspace.package].version`, and are published to crates.io bottom-up.
 
 ## Prerequisites
 
-- The process in [the publishing runbook](../project/publishing.md):
-  the release is prepared on `release/next` (or a patch line
-  `release/X.Y.x`), reaches `main` by a squashed pull request, and is
-  published by the release workflow through crates.io trusted
-  publishing; no crates.io token is stored.
+- The flow in [the publishing runbook](../project/publishing.md): the
+  release is prepared on `release/next` (or a patch line `release/X.Y.x`),
+  reaches `main` by a squashed pull request, and the release workflow
+  publishes it through crates.io trusted publishing. No crates.io token
+  is stored.
 - A clean working tree on the release branch.
+- The current stable toolchain (`rustup update`). `rust-toolchain.toml`
+  names the stable channel and pins no release. The preflight prints the
+  release it ran with on its first line. The release workflow resolves one
+  stable release per run and builds, packages and publishes with it (the
+  publishing runbook, The release workflow, step 2).
+- A crates.io account that owns every published crate, for the
+  trusted-publishing check.
 
 ## 1. Pick the version
 
-The workspace is pre-1.0 (`0.x`). Bumping rules:
+The workspace is pre-1.0 (`0.x`):
 
-- **`0.x.y` → `0.x.y+1`**: pure bug fixes, no public-API change.
-  Detected by `./scripts/check-semver.sh`, which also requires every
-  break it finds to be named on the release's migration page.
+- **`0.x.y` → `0.x.y+1`**: bug fixes only, no public-API change.
+  `./scripts/check-semver.sh` detects a change and requires every break it
+  finds to be named on the release's migration page.
 - **`0.x.y` → `0.x+1.0`**: any public-API change (breaking or additive),
   any MSRV bump, any default-feature change.
 
-Edit two lines in [`Cargo.toml`](../../Cargo.toml):
+The bump changes these manifests:
 
-```toml
-[workspace.package]
-version = "0.NEW.0"
+- [`Cargo.toml`](../../Cargo.toml): `[workspace.package].version` and
+  every internal `axess-*` entry of `[workspace.dependencies]`, each an
+  exact `=0.NEW.0`:
 
-[workspace.dependencies]
-axess-cache    = { path = "axess-cache",    version = "0.NEW.0" }
-# ...one literal "0.NEW.0" per internal entry (find-and-replace works)
+  ```toml
+  [workspace.package]
+  version = "0.NEW.0"
+
+  [workspace.dependencies]
+  axess-cache    = { path = "axess-cache",    version = "=0.NEW.0" }
+  # ...one exact "=0.NEW.0" per internal entry (find-and-replace works)
+  ```
+
+- `examples/{authz,fapi,fido2,oauth,sqlite,workload-identity}/Cargo.toml`:
+  their `version` and the `=0.NEW.0` pin on each `axess*` path
+  dependency. `examples/minimal/Cargo.toml` takes the workspace version
+  but pins its path dependencies the same way.
+- [`fuzz/Cargo.toml`](../../fuzz/Cargo.toml): its `version`. The fuzz
+  crate is a workspace of its own and takes the library crates by path.
+
+This search lists every line the bump changes. After the bump it must find
+none:
+
+```sh
+git grep -n -e '"=0\.OLD\.0"' -e '^version = "0\.OLD\.0"' -- '*Cargo.toml'
 ```
 
-`cargo update --workspace` to refresh `Cargo.lock`.
+Then refresh both lock files with the cargo of the channel
+`rust-toolchain.toml` names, as `scripts/check-fuzz-lock.sh` describes:
 
-## 2. Regenerate the repository version badge
+```sh
+cargo update --workspace
+cp Cargo.lock fuzz/Cargo.lock
+(cd fuzz && cargo metadata --format-version 1 > /dev/null)
+(cd fuzz && cargo update --workspace --offline)
+./scripts/check-fuzz-lock.sh
+./scripts/check-lock-age.sh
+```
 
-The top-level repository README uses hand-rolled SVG badges under
-[`.github/badges/`](../../.github/badges/). Crate READMEs link to those same
-SVGs via absolute GitHub raw URLs, because `.github/` is excluded from the
-published crates and relative badge paths break on crates.io. The coverage
-badge is measured and committed during release preparation (the publishing
-runbook's "Release preparation" has the commands); the other repository
-badges are static and only change when the underlying value changes. On a
-release, regenerate the version badge (and the status badge if the project
-life-cycle stage moves):
+`cargo update --workspace` moves only the workspace's own packages. The
+preflight step "Fuzz lock agrees with the workspace's" and CI's Lockfile
+Drift job refuse a fuzz lock left at the old version.
+
+Last, `./scripts/check-doc-versions.sh` lists each dependency snippet in
+the READMEs and the book (`axess = { version = "0.OLD.0", .. }`) that the
+bump left behind.
+
+## 2. Regenerate the version badge
+
+The repository README uses SVG badges under
+[`.github/badges/`](../../.github/badges/). Crate READMEs link to the same
+files by absolute GitHub raw URLs, because `.github/` is not in the
+published crates. The coverage badge is measured during release
+preparation (the publishing runbook, Release preparation). The other
+badges change only when their value does. Regenerate the version badge,
+and the status badge if the life-cycle stage moves:
 
 ```sh
 ./scripts/generate-badge.sh version "0.NEW.0" blue .github/badges/version.svg
-# Optional: bump status if you are leaving pre-release territory.
+# Only when leaving pre-release:
 # ./scripts/generate-badge.sh status "v1.x stable" brightgreen .github/badges/status.svg
 ```
 
-Commit the regenerated SVG alongside the version bump.
+Commit the SVG with the version bump.
 
 ## 3. Update the changelog
 
 [`CHANGELOG.md`](../../CHANGELOG.md) follows [Keep a
-Changelog](https://keepachangelog.com/en/1.1.0/). As soon as the version
-is known, move every entry from `[Unreleased]` under a new
-`## [0.NEW.0] - unreleased` heading and group by `### Upgrade` (first:
-what an operator must do or know before upgrading) / `### Added` /
-`### Changed (breaking)` / `### Fixed` / `### Security` as the entries
-fit. Release day replaces `unreleased` with the date (`YYYY-MM-DD`);
-`./scripts/check-release-version.sh` refuses the release until it does.
+Changelog](https://keepachangelog.com/en/1.1.0/). Once the version is
+known, move every entry from `[Unreleased]` under a new
+`## [0.NEW.0] - unreleased` heading and keep its `###` headings:
+`Upgrade` first (what an operator must do before upgrading), then
+`Security`, `Changed (breaking)`, `Removed`, `Added`, `Fixed`, `Changed`
+and `Dependencies` as needed. On release day replace `unreleased` with
+the date (`YYYY-MM-DD`); `./scripts/check-release-version.sh` refuses the
+release until then.
 
-Recreate an empty `## [Unreleased]` heading at the top for the next
-cycle, before the cut section. Without it the next change has nowhere to
-land but a released section, which is how a finished release note grows
-entries that were never in that release.
+Add an empty `## [Unreleased]` heading above the cut section, so the next
+change does not land in a released section.
 
-An entry is a bold lead plus the consequence, one to three lines, and a
-breaking one says **Migrating:** with the step. The reasoning, the
-measurements and the account of how a defect surfaced go in the commit
-message, which is written anyway. A release section that is the longest
-in the file is a defect, not a reflection of how much work it took.
+An entry is one sentence on one line, at most 300 characters.
+`./scripts/check-changelog.sh` checks the form; its header lists every
+rule. By convention an entry opens with its area (`Sessions:`). A breaking
+change is taught, with its **Migrating:** step, on the release's migration
+page. Reasoning and measurements go in the commit message.
 
-## 4. Local pre-flight
-
-Preferred entrypoint:
+## 4. Local preflight
 
 ```sh
 ./scripts/release-preflight.sh
 ```
 
-That script is the maintainer-facing pass/fail gate for a release cut. It runs
-the same checks below in order and stops on first failure. It needs
-`VALKEY_URL`, `POSTGRES_URL`, `MYSQL_URL` and `KEYCLOAK_URL` set to running
-servers for the live-store step (Keycloak serves the `private_key_jwt` login
-test against the FAPI example's realm), and refuses rather than skips when
-one is missing;
-`scripts/check-live-stores.sh` carries the container recipe. A preflight
-that skips that suite certifies nothing about the live stores.
+The preflight is the pass/fail gate for a release. It runs the checks
+below, among others, and stops at the first failure. Its live-store step
+needs `VALKEY_URL`, `VALKEY_CLUSTER_URL`, `POSTGRES_URL`, `MYSQL_URL` and
+`KEYCLOAK_URL` set to running servers, and refuses when one is missing.
+Keycloak serves the `private_key_jwt` login test against the FAPI
+example's realm. `scripts/check-live-stores.sh` has the container recipe.
 
-The SPIRE Workload API suite is the one live suite the preflight does not
-run, and it says so when it leaves it out. The suite needs a SPIRE agent on
-the host of the tests, and SPIRE publishes Linux binaries, so CI's SPIRE
-Workload API job runs it (`scripts/spire-live.sh`) and Release Gate needs
-that job: a release tag is not published with the suite red.
+The preflight leaves out the SPIRE Workload API suite and says so. The
+suite needs a SPIRE agent on the test host, and SPIRE publishes Linux
+binaries only. CI's SPIRE Workload API job runs it
+(`scripts/spire-live.sh`), and Release Gate needs that job.
 
-Underlying checks:
+The checks:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo test --workspace --all-features
-cargo test --workspace --all-features -- --ignored   # Valkey, PostgreSQL, MySQL
-cargo doc --no-deps --all-features -p axess -p axess-core
+./scripts/check-live-stores.sh          # the ignored tests against Valkey, a Valkey cluster, PostgreSQL, MySQL and Keycloak
+./scripts/check-doc-links.sh            # rustdoc for every member, warnings denied
+./scripts/check-docsrs-build.sh         # each published crate as docs.rs builds it, on the pinned nightly
+./scripts/check-msrv.sh                 # the rust-version build and library tests
+./scripts/check-feature-matrix.sh       # the feature legs of ci.yml
 ./scripts/check-workflow-pins.sh        # actions pinned to commits, images and downloads to digests
 ./scripts/check-shellcheck.sh           # every shell script read by the pinned ShellCheck
-./scripts/check-lock-age.sh             # no lockfile entry younger than seven days without an advisory trailer (reads index.crates.io)
+./scripts/check-lock-age.sh             # no lockfile entry younger than seven days without an advisory or a verified yanked trailer (reads index.crates.io)
+./scripts/check-publish-age.sh          # each crate's publish reads the internal crates published before it past the cooldown, and nothing else (reads index.crates.io)
 ./scripts/check-scheduled-runs.sh --report   # newest Hardening and Mutants runs on main (reports, judges nothing)
-./scripts/supply-chain.sh               # audit, deny with advisories, duplicates, release-build features
+./scripts/supply-chain.sh               # audit, cargo-deny's version floor, deny with each advisory ignore held to the crates it names, advisory databases fetched within a day, duplicates, release-build features
 cargo test -p axess --test testing_unreachable   # axess::testing absent without the feature
 ./scripts/check-semver.sh               # semver against the last tag as a minor release; every break named on the migration page
 # Leaf crates can dry-run end-to-end:
 for c in axess-strings axess-clock axess-rng axess-testing; do
   cargo publish --dry-run -p "$c"
 done
-# For non-leaf crates, `cargo publish --dry-run` fails before first publish
-# because Cargo resolves internal deps against the live registry. Use
-# `cargo package --list` instead to validate the manifest and shipped file set.
-for c in axess-identity axess-events axess-cache axess-factors axess-core axess-macros axess; do
+# Non-leaf crates: see "Why cargo package --list" below.
+for c in axess-identity axess-events axess-cache axess-factors axess-core axess; do
   cargo package --list -p "$c" >/dev/null
 done
 ```
 
-The preflight's steps also run as CI jobs on the release pull request;
-the publishing runbook lists them by their required check names. One
-does not: the step on the Hardening and Mutants runs only reports the
-newest ended run of each on `main`, with its date, the jobs that did not
-pass and its address, and exits 0 (it needs gh signed in with read access
-to the repository's Actions, and the network, and says so when it could
-not read). The check on the release commit runs in the release
-workflow, before publish: a Hardening run on the release commit itself
-must have ended in success, and the Mutants run on it is read and
-reported, its address and its ending, without stopping the publish.
+CI and the Hardening workflow run the same steps on the release pull
+request; the publishing runbook lists the required checks by name. The
+exception is `check-scheduled-runs.sh --report`. It only reports the
+newest ended Hardening and Mutants runs on `main` (date, jobs that did not
+pass, address) and exits 0. It needs gh signed in with read access to the
+repository's Actions, and says so when it cannot read.
 
-Both run when the release commit is pushed to its release branch: the
-Hardening workflow on every push, the mutation sweep on a push to
-`release/next` or `release/X.Y.x` as a full sweep. That sweep, the one
-a push to a release branch starts, runs 16 shards at a time
-(`MUTANTS_WIDTH_RELEASE` at the top of `mutants.yml`). The 0.20.0
-workspace's 11771 mutants at 48 a shard (`MUTANTS_PER_SHARD` in
-`scripts/mutants-sweep.sh`, a provisional value chosen to fit GitHub's
-matrix cap of 256) make 246 shards; at two to five hours a shard (the
-0.19.0 sweep's shards, under `cargo test`, and the step's limit) and 16
-at a time that is 16 rounds, 32 to 80 hours. The release workflow's job
-does not wait for it (`scripts/check-scheduled-runs.sh
---mutants-report-only`): no full sweep has yet passed at this shard size,
-and the requirement returns once one has. Push the release commit early,
-so that the sweep's ending is known, or its progress, when the deployment
-is approved.
+The release workflow checks the release commit itself before publishing.
+Its Hardening run must have ended in success. Its Mutants run is reported
+but does not stop the publish.
+
+Hardening runs on the release pull request into `main` and on a push to
+`release/X.Y.x`. A full mutation sweep runs on a push to `release/X.Y.x`
+or on a dispatch with `full_sweep`. A push to `release/next` starts none,
+so its shards do not hold the runners the release pull request needs. A
+push runs 16 shards at a time (`MUTANTS_WIDTH_RELEASE` in `mutants.yml`),
+a dispatch 10 (`MUTANTS_WIDTH_SWEEP`), with 48 mutants per shard
+(`MUTANTS_PER_SHARD` in `scripts/mutants-sweep.sh`). A shard takes two to
+five hours, so a full sweep takes days. The release workflow does not wait
+for it (`scripts/check-scheduled-runs.sh --mutants-report-only`): no full
+sweep has yet passed at this shard size.
+
+Start the sweep early, so its result or progress is known when the
+deployment is approved. For a patch release, push the release commit
+early. For a release from `release/next`, dispatch it:
+`gh workflow run mutants.yml --ref release/next -f full_sweep=true`.
 
 ## 5. Pull request, tag and publish
 
-The maintainer pushes the release branch, opens its pull request into `main`,
-merges it (squash) once the required checks pass, and pushes the tag
-`v0.NEW.0` on the merge commit. The tag starts
-[`release.yml`](../../.github/workflows/release.yml), which verifies the
-tag, re-runs CI, requires a Hardening run on the release commit that
-ended in success, reports the Mutants run on it, waits for the
-maintainer's approval in the `crates-io` environment and publishes.
-Before approving, the maintainer reads the Mutants line in the log of the
-job "Hardening and Mutants runs on the release commit";
-[the publishing runbook](../project/publishing.md) describes each step,
-the check before approving and how to re-run a tag.
+1. The maintainer runs `./scripts/check-trusted-publishing.sh` before the
+   pull request merges, and again before approving the deployment. The
+   publishing runbook's Release preparation, step 5, names the token it
+   reads.
+2. The maintainer pushes the release branch, opens its pull request into
+   `main` and squash-merges it once the required checks pass.
+3. The push of the merge to `main` runs
+   [`tag.yml`](../../.github/workflows/tag.yml), which creates the tag
+   `v0.NEW.0` on the merge commit. It fails by name when that tag already
+   points at another commit. Once the tag ruleset of the publishing
+   runbook's settings step 8 is in force, it refuses the tag unless the
+   tagging app of the same step is set up; without the app the maintainer
+   tags the merge by hand. [The release
+   workflow](../project/publishing.md#the-release-workflow) section of
+   that runbook gives each case and its commands.
+4. A tag pushed by hand or by the tagging app starts
+   [`release.yml`](../../.github/workflows/release.yml); otherwise
+   `tag.yml` dispatches it. The workflow verifies the tag, resolves the
+   stable release it builds with, re-runs CI, requires a successful
+   Hardening run on the release commit, reports its Mutants run, waits for
+   approval in the `crates-io` environment and publishes.
+5. Before approving, the maintainer reads the Mutants line in the log of
+   the job "Hardening and Mutants runs on the release commit".
+   [The publishing runbook](../project/publishing.md) describes each step
+   and how to re-run a tag.
 
 ## Why `cargo package --list` for non-leaf crates
 
-Before the first publish, `cargo publish --dry-run` works only for leaf crates.
-For downstream crates, Cargo tries to resolve `axess-* = 0.NEW.0` from the live
-crates.io index and fails because those versions do not exist yet.
+Before the first publish of a version, `cargo publish --dry-run` works
+only for leaf crates. For the others, Cargo resolves `axess-* = 0.NEW.0`
+from the live crates.io index and fails, because those versions do not
+exist yet.
 
-`cargo package --list` is the useful preflight in that case: it prepares the
-package, validates the manifest, and shows the exact shipped file set without
-requiring unpublished internal crates to exist on crates.io. The actual
-registry-resolution path is exercised in `release.yml` when the crates are
-published bottom-up.
-
+`cargo package --list` prepares the package, validates the manifest and
+lists the shipped files without that resolution. Resolution against the
+registry is exercised in `release.yml`, which publishes bottom-up, and by
+`scripts/check-publish-age.sh` against the last release. That script
+packages each crate alone under a minimum publish age that makes every
+version too new, checks that it is refused without the exemption the
+release workflow sets, and packages it with the exemption.

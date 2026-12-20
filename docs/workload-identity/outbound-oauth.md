@@ -1,23 +1,14 @@
 # Outbound: OAuth
 
-Your application authenticates as a workload to a
-downstream OAuth-protected service.
-The application is the OAuth client; the downstream is the resource
-server. The credential is an access token you acquire
-through one of the OAuth client flows (client credentials, token
-exchange, or refresh of a stored token).
-
-The chapter pairs with *Inbound: federation*, which covers the
-inbound case where the application accepts workload tokens, and with
-*Cloud STS exchange*, which trades a workload identity for cloud
-provider credentials. This chapter covers the outbound case where the
-application presents a token to an OAuth-protected service.
+Your application authenticates as a workload to a downstream
+OAuth-protected service. The application is the OAuth client and the
+downstream the resource server; the credential is an access token from
+an OAuth client flow (client credentials, token exchange, or refresh of
+a stored token). *Inbound: federation* covers the opposite direction.
 
 The feature flag is `outbound-oauth` (off by default).
 
 ## When to use it
-
-Three patterns lead to outbound OAuth.
 
 **A service-to-service call** between two services your
 deployment owns, where the receiving service authenticates
@@ -40,7 +31,13 @@ on.
 ## Configuration
 
 `OutboundOAuthClient` fetches tokens through the client-credentials
-grant. The configuration:
+grant. Its HTTP client runs on the rustls crypto provider the process
+installed: call `axess::tls::install_default_provider()` at start and stop
+when it returns `OtherProviderInstalled` (see
+[Security posture](../production/security-posture.md#tls-crypto-provider)).
+With none installed, the constructor returns `ClientBuild` naming the
+missing provider.
+The configuration:
 
 ```rust,ignore
 use axess_core::ZeroizedString;
@@ -74,11 +71,12 @@ to a loopback host (`localhost`, or a loopback address such as
 client certificate or timeouts to the client the policy builds, and
 nothing it offers can undo the redirect rule, the proxy rule or the
 connect-time screen. A token
-fetch times out after `with_request_timeout` (30 seconds by default), holds
+fetch times out after `with_request_timeout` (30 seconds by default, two
+minutes at most, a longer one held to two minutes), holds
 no lock on the cache, and is shared between callers that arrive together.
 
-The first argument is the OAuth server's token endpoint. It typically
-comes from the server's discovery document; pass the resolved URL.
+The first argument is the OAuth server's token endpoint, as its
+discovery document names it.
 
 The client authenticates to that endpoint with a `ClientAuthMethod`:
 
@@ -107,7 +105,10 @@ another with `with_audience`. Per RFC 7523 §3 it is a value the IdP recognises
 as naming itself: usually the token endpoint URL, though some IdPs want their
 `issuer` URL instead. It does not name the downstream API. The signer signs
 one assertion when it is built, so a key that does not suit its algorithm
-fails at startup rather than on the first call.
+fails at startup rather than on the first call. `from_pem` also refuses an
+RSA key under 2048 bits there; [Authenticating the
+client](../factors/oauth.md#authenticating-the-client) gives what `new`
+refuses on each backend.
 
 ```rust,ignore
 let signer = ClientAssertionSigner::from_pem(client_id, &private_key_pem, Algorithm::PS256)?
@@ -115,18 +116,9 @@ let signer = ClientAssertionSigner::from_pem(client_id, &private_key_pem, Algori
 let client = OutboundOAuthClient::new(token_url, ClientAuthMethod::PrivateKeyJwt(Box::new(signer)))?;
 ```
 
-An RSA key (`RS*`, `PS*`) signs on the `jwt-aws-lc` backend, where axess
-installs `jsonwebtoken`'s aws-lc crypto provider. Anywhere else its
-signature may run in `rsa` 0.9, whose private-key operations leak timing
-(RUSTSEC-2023-0071): on `jwt-rust-crypto` alone, and in a build that
-compiles both backends when the application or another crate installed a
-provider before axess did. With both compiled, that provider may be
-RustCrypto's, and `jsonwebtoken` cannot report which one is in place. In
-those builds `from_pem`, `from_spec` and `new` refuse an RSA algorithm with
-`ClientAssertionError::RsaNotChosen` before the key is read, unless the build
-opts in with the `client-assertion-rsa` feature. To sign RSA in aws-lc-rs,
-build with `jwt-aws-lc` and leave installing the provider to axess. An
-ES256, ES384 or EdDSA key needs neither feature.
+An RSA key (`RS*`, `PS*`) signs on either backend, in the `jsonwebtoken`
+crypto provider in place: in aws-lc-rs on `jwt-aws-lc`, where axess
+installs that provider, and in rsa 0.10.0 where RustCrypto's is in place.
 
 mTLS is not a variant here. Outbound client-certificate
 authentication is a property of the connection rather than of the token
@@ -223,7 +215,8 @@ let token = client
 The client secret is optional. Pass `None` where the authorization
 server authenticates axess through mTLS at the transport layer
 instead, and name the certificate with
-`with_client_settings(|settings| settings.client_certificate(identity))`.
+`with_client_settings(|settings| settings.client_certificate(chain, key))`,
+the certificate chain (leaf first) and its key as rustls-pki-types values.
 
 The exchange runs through the IdP's token endpoint with the
 RFC 8693 parameters; the IdP validates the subject token,
@@ -256,27 +249,22 @@ it.
 
 ## Threat model
 
-For a service-to-service call, the outbound OAuth flows have a smaller
-threat surface than the inbound flows because your deployment controls
-both ends of the trust relationship. A SaaS downstream and its IdP are
-outside your control; the threats below concern your end in either case.
+The threats below concern your end of the call; a SaaS downstream and
+its IdP are outside your control.
 
 Against client credential theft: the credential lives in the
-application's secrets store. Theft requires compromising the application, at which point the
-OAuth credential is the lesser problem.
+application's secrets store, so stealing it means compromising the
+application. `PrivateKeyJwt` removes the shared secret.
 
-Against access token theft in transit: TLS protects the wire. Stealing
-a token from a TLS-protected call requires breaking TLS, which is
-not the OAuth client's defence to provide.
+Against access token theft in transit: TLS protects the wire.
 
 Against access token theft at rest: tokens are short-lived
 (typically minutes) and held in process memory. A long-lived
 refresh token (in the stored OBO case) is what carries longer
 exposure; the encrypted credential store decorator covers that.
 
-Against scope creep: the scopes parameter restricts what the
-token can do. Request the narrowest scopes
-you need, so a compromised token has a limited blast radius.
+Against scope creep: request the narrowest scopes you need, so a
+compromised token can do little.
 
 ## Troubleshooting
 

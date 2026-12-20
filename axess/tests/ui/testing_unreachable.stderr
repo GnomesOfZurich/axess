@@ -1,7 +1,7 @@
 error[E0433]: cannot find `testing` in `axess`
- --> tests/ui/testing_unreachable.rs:4:22
+ --> tests/ui/testing_unreachable.rs:8:22
   |
-4 |     let key = axess::testing::test_key;
+8 |     let key = axess::testing::test_key;
   |                      ^^^^^^^ could not find `testing` in `axess`
   |
 note: found an item that was configured out
@@ -12,3 +12,113 @@ note: found an item that was configured out
   | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
   | pub mod testing {
   |         ^^^^^^^
+
+error[E0433]: cannot find `testing` in `axess`
+ --> tests/ui/testing_unreachable.rs:9:23
+  |
+9 |     let edge = axess::testing::test_edge;
+  |                       ^^^^^^^ could not find `testing` in `axess`
+  |
+note: found an item that was configured out
+ --> src/lib.rs
+  |
+  | #[cfg(feature = "testing")]
+  |       ------------------- the item is gated behind the `testing` feature
+  | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+  | pub mod testing {
+  |         ^^^^^^^
+
+error[E0433]: cannot find `testing` in `axess`
+  --> tests/ui/testing_unreachable.rs:10:27
+   |
+10 |     let sessions = axess::testing::test_sessions;
+   |                           ^^^^^^^ could not find `testing` in `axess`
+   |
+note: found an item that was configured out
+  --> src/lib.rs
+   |
+   | #[cfg(feature = "testing")]
+   |       ------------------- the item is gated behind the `testing` feature
+   | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+   | pub mod testing {
+   |         ^^^^^^^
+
+error[E0433]: cannot find `testing` in `axess`
+  --> tests/ui/testing_unreachable.rs:11:30
+   |
+11 |     let signing_key = axess::testing::test_signing_key;
+   |                              ^^^^^^^ could not find `testing` in `axess`
+   |
+note: found an item that was configured out
+  --> src/lib.rs
+   |
+   | #[cfg(feature = "testing")]
+   |       ------------------- the item is gated behind the `testing` feature
+   | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+   | pub mod testing {
+   |         ^^^^^^^
+
+error[E0433]: cannot find `testing` in `axess`
+  --> tests/ui/testing_unreachable.rs:12:23
+   |
+12 |     let seed = axess::testing::TEST_SESSION_KEY_SEED;
+   |                       ^^^^^^^ could not find `testing` in `axess`
+   |
+note: found an item that was configured out
+  --> src/lib.rs
+   |
+   | #[cfg(feature = "testing")]
+   |       ------------------- the item is gated behind the `testing` feature
+   | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+   | pub mod testing {
+   |         ^^^^^^^
+
+error[E0433]: cannot find `testing` in `axess`
+  --> tests/ui/testing_unreachable.rs:13:23
+   |
+13 |     let csrf = axess::testing::test_csrf;
+   |                       ^^^^^^^ could not find `testing` in `axess`
+   |
+note: found an item that was configured out
+  --> src/lib.rs
+   |
+   | #[cfg(feature = "testing")]
+   |       ------------------- the item is gated behind the `testing` feature
+   | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
+   | pub mod testing {
+   |         ^^^^^^^
+
+error[E0599]: no associated function or constant named `for_test` found for struct `RequestAudit` in the current scope
+  --> tests/ui/testing_unreachable.rs:14:45
+   |
+14 |     let audit = axess::authn::RequestAudit::for_test;
+   |                                             ^^^^^^^^ associated function or constant not found in `RequestAudit`
+
+error[E0599]: no associated function or constant named `for_test` found for struct `CsrfFormToken` in the current scope
+  --> tests/ui/testing_unreachable.rs:15:45
+   |
+15 |     let token = axess::csrf::CsrfFormToken::for_test;
+   |                                             ^^^^^^^^ associated function or constant not found in `CsrfFormToken`
+
+error[E0599]: no method named `csrf_with_test_presenter` found for struct `GuardedAssembly<A, E, C, K>` in the current scope
+  --> tests/ui/testing_unreachable.rs:22:6
+   |
+17 |     let presented = axess::AuthStack::new(
+18 |         (),
+19 |         axess::Edge::new(axess::client_address::TrustedProxies::default()),
+20 |     )
+21 |     .guarded(routes)
+22 |     .csrf_with_test_presenter(axess::csrf::CsrfConfig::new([7u8; 32]));
+   |      ^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `GuardedAssembly<(), Edge, CsrfDue>`
+
+error[E0599]: no method named `into_test_router` found for struct `Served<P>` in the current scope
+  --> tests/ui/testing_unreachable.rs:29:25
+   |
+29 |     let router = served.into_test_router("127.0.0.1:1".parse().unwrap());
+   |                         ^^^^^^^^^^^^^^^^
+   |
+help: there is a method `into_either` with a similar name
+   |
+29 -     let router = served.into_test_router("127.0.0.1:1".parse().unwrap());
+29 +     let router = served.into_either("127.0.0.1:1".parse().unwrap());
+   |

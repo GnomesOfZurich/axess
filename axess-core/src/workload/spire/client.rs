@@ -17,13 +17,24 @@ use super::feed::{JwtBundleFeed, JwtSvidFeed, X509BundleFeed, X509Feed};
 use super::observe::{NoopWorkloadApiListener, WorkloadApiListener};
 use super::proto;
 use super::source::{JwtBundleSource, JwtSvidSource, X509BundleSource, X509Source};
-use super::svid::{JwtSvid, SvidSelector, X509Context, X509Svid, admit_jwt, admit_x509};
+use super::svid::{
+    JwtSvid, KeyCheck, SvidSelector, X509Context, X509Svid, admit_jwt, admit_x509,
+    check_subject_and_audience, not_started,
+};
 use super::transport::{Message, Responses, TARGET, open};
 use crate::metrics::{MetricSinks, RotationMetrics, WorkloadCredentialKind};
 
 /// The largest message the client reads unless told otherwise: 4 MiB, the
 /// usual gRPC limit.
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The smallest message limit the client is given: 4 KiB. An X.509 SVID
+/// with its key and bundle is a few kilobytes, so a lower limit would
+/// refuse every answer.
+const MIN_MAX_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// The longest withdrawal grace the client is given: one hour.
+const MAX_WITHDRAWAL_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// What every call and every watcher of one client shares.
 pub(crate) struct ClientInner {
@@ -42,6 +53,7 @@ pub(crate) struct ClientInner {
     pub(crate) max_bundle_age: Duration,
     pub(crate) withdrawal_grace: Duration,
     pub(crate) max_message_bytes: usize,
+    pub(crate) key_check: KeyCheck,
 }
 
 impl ClientInner {
@@ -88,16 +100,25 @@ impl ClientInner {
     }
 
     /// Refuse a selector that names an identity of another trust domain
-    /// than the client's: no answer of the agent could satisfy it.
+    /// than the client's, which no answer of the agent could satisfy, and an
+    /// empty hint, which every SVID without a hint would match.
     pub(crate) fn check_selector(&self) -> Result<(), SpireError> {
-        if let SvidSelector::SpiffeId(id) = &self.selector {
-            let presented = id.trust_domain();
-            if presented != self.trust_domain {
-                return Err(SpireError::TrustDomainMismatch {
-                    expected: self.trust_domain.clone(),
-                    presented: presented.as_str().to_owned(),
-                });
+        match &self.selector {
+            SvidSelector::SpiffeId(id) => {
+                let presented = id.trust_domain();
+                if presented != self.trust_domain {
+                    return Err(SpireError::TrustDomainMismatch {
+                        expected: self.trust_domain.clone(),
+                        presented: presented.as_str().to_owned(),
+                    });
+                }
             }
+            SvidSelector::Hint(hint) if hint.is_empty() => {
+                return Err(SpireError::Request(
+                    "an SVID is selected by a hint that is not empty".to_owned(),
+                ));
+            }
+            SvidSelector::First | SvidSelector::Hint(_) => {}
         }
         Ok(())
     }
@@ -126,6 +147,7 @@ pub(crate) fn check_audience(audience: &[String]) -> Result<(), SpireError> {
 /// ```no_run
 /// use axess_core::workload::spire::{Endpoint, SpireClient};
 /// use axess_identity::TrustDomain;
+/// use std::time::Duration;
 ///
 /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// let client = SpireClient::builder(
@@ -138,9 +160,9 @@ pub(crate) fn check_audience(audience: &[String]) -> Result<(), SpireError> {
 /// let svid = client.fetch_x509_svid().await?;
 /// println!("{} until {}", svid.spiffe_id(), svid.not_after());
 ///
-/// // Kept current:
+/// // Kept current, with the first answer awaited for at most 30 seconds:
 /// let source = client.watch_x509()?;
-/// source.ready().await;
+/// source.ready_within(Duration::from_secs(30)).await?;
 /// let current = source.svid()?;
 /// # let _ = current;
 /// # Ok(())
@@ -198,6 +220,11 @@ impl SpireClientBuilder {
     /// fetches, X.509 and JWT alike: a client built for one identity never
     /// hands out another's certificate or token. A workload that acts under
     /// two identities builds two clients.
+    ///
+    /// A [`SvidSelector::Hint`] names a hint that is not empty: an SVID whose
+    /// entry has no hint has an empty one, so an empty hint would select
+    /// whichever such SVID comes first. A call or a watcher of a client
+    /// built with an empty hint is refused with [`SpireError::Request`].
     pub fn with_svid_selector(mut self, selector: SvidSelector) -> Self {
         self.inner.selector = selector;
         self
@@ -285,15 +312,34 @@ impl SpireClientBuilder {
     /// and not the selected one, which is honoured at once. A source serving
     /// under grace reports it: a `WithdrawalDeferred` event and the
     /// `workload_credential_withdrawal_deferred` counter.
+    ///
+    /// A grace longer than one hour is read as one hour. What bounds it in
+    /// effect is the credential's own end: an SVID is withdrawn at its
+    /// expiry, and a bundle set at the maximum bundle age, whatever grace is
+    /// left.
     pub fn with_withdrawal_grace(mut self, grace: Duration) -> Self {
-        self.inner.withdrawal_grace = grace;
+        self.inner.withdrawal_grace = grace.min(MAX_WITHDRAWAL_GRACE);
         self
     }
 
     /// The largest message the client reads. Defaults to
-    /// [`DEFAULT_MAX_MESSAGE_BYTES`].
+    /// [`DEFAULT_MAX_MESSAGE_BYTES`]; a limit below 4 KiB is read as 4 KiB,
+    /// since an SVID with its key and bundle does not fit in less.
     pub fn with_max_message_bytes(mut self, max: usize) -> Self {
-        self.inner.max_message_bytes = max;
+        self.inner.max_message_bytes = max.max(MIN_MAX_MESSAGE_BYTES);
+        self
+    }
+
+    /// The rustls provider that loads each X.509 SVID's private key before
+    /// the SVID is admitted, to show that the key is its certificate's: a
+    /// key the provider cannot load refuses the SVID. Defaults to
+    /// [`crate::tls::default_provider`]; the provider the process installed
+    /// is not read. Pass the provider the process signs with when it is
+    /// another one.
+    #[cfg(feature = "outbound-mtls")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "outbound-mtls")))]
+    pub fn with_crypto_provider(mut self, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+        self.inner.key_check.provider = provider;
         self
     }
 
@@ -353,6 +399,7 @@ impl SpireClient {
                 max_bundle_age: Duration::from_secs(60 * 60),
                 withdrawal_grace: Duration::ZERO,
                 max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+                key_check: KeyCheck::standard(),
             },
         }
     }
@@ -370,17 +417,26 @@ impl SpireClient {
     /// The workload's X.509 SVIDs and the bundles that come with them, as
     /// the agent holds them now. The context is a snapshot: its SVIDs had
     /// not expired when it was fetched, and a source keeps them current.
+    ///
+    /// The selected SVID is refused when its `notBefore` lies more than a
+    /// minute ahead of the client's clock: the clocks disagree, and a peer
+    /// would refuse it. A source holds such an SVID until it is valid.
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn fetch_x509_context(&self) -> Result<X509Context, SpireError> {
         let inner = &self.inner;
         inner.check_selector()?;
         let (message, _) = inner.first_message(proto::FETCH_X509_SVID, &[]).await?;
+        let now = inner.clock.now();
         let context = admit_x509(
             proto::decode_x509_svid_response(&message)?,
             &inner.trust_domain,
             &inner.selector,
-            inner.clock.now(),
+            &inner.key_check,
+            now,
         )?;
+        if let Some(refusal) = not_started(context.svid(), now) {
+            return Err(refusal);
+        }
         log_skipped(
             WorkloadCredentialKind::X509Svid,
             context.bundles().skipped(),
@@ -445,6 +501,10 @@ impl SpireClient {
     /// bundle of the token's trust domain, the audience and the expiry, and
     /// answers [`SpireError::Status`] when it refuses the token or does not
     /// offer the method ([`GrpcCode::Unimplemented`](super::GrpcCode)).
+    ///
+    /// The answer is checked too: its claims must name the SPIFFE ID it
+    /// states in `sub`, and hold `audience` in `aud`. An answer that does
+    /// not is [`SpireError::Refused`].
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn validate_jwt_svid(
         &self,
@@ -470,6 +530,11 @@ impl SpireClient {
         let spiffe_id = WorkloadId::parse(&raw.spiffe_id).map_err(|_| {
             SpireError::refused("the validated SPIFFE ID is not valid", &raw.spiffe_id)
         })?;
+        // The answer is about the token that was asked about: its subject
+        // is the SPIFFE ID the agent states, and its audience holds the one
+        // this workload is.
+        check_subject_and_audience(&raw.claims, &raw.spiffe_id, &[audience.to_owned()])
+            .map_err(|why| SpireError::Refused(format!("the validated token {why}")))?;
         Ok(ValidatedJwtSvid {
             trust_domain: spiffe_id.trust_domain(),
             spiffe_id,

@@ -99,6 +99,7 @@ fn the_refusal_names_the_setting_and_not_the_url() {
 
 #[tokio::test]
 async fn a_name_that_resolves_to_loopback_is_not_connected_to() {
+    install_provider();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -119,6 +120,7 @@ async fn a_name_that_resolves_to_loopback_is_not_connected_to() {
 
 #[tokio::test]
 async fn the_opt_in_connects_to_loopback() {
+    install_provider();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let client = EgressPolicy::screened_allowing_loopback_http()
@@ -133,4 +135,10 @@ async fn the_opt_in_connects_to_loopback() {
         listener.accept().is_ok(),
         "the opted-in client did not connect"
     );
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

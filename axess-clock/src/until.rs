@@ -16,11 +16,11 @@ use std::time::Duration;
 /// # Stored form
 ///
 /// `Forever` has no text or number of its own: it is stored as
-/// [`Until::LEGACY_FOREVER`], the value earlier releases stored for a
-/// lifetime that did not fit, and exactly that value reads as `Forever`
-/// ([`Until::to_timestamp`], [`Until::from_timestamp`], and the two
-/// functions for a column of whole Unix seconds). Rows written by earlier
-/// releases therefore read as themselves, and readers of either age agree.
+/// [`Until::LEGACY_FOREVER`], the last reading of the range, and exactly
+/// that value reads back as `Forever` ([`Until::to_timestamp`],
+/// [`Until::from_timestamp`], and the two functions for a column of whole
+/// Unix seconds). A stored row that holds that reading for a lifetime that
+/// did not fit reads as `Forever` too.
 ///
 /// ```
 /// use axess_clock::{Timestamp, Until};
@@ -36,6 +36,18 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Until {
     /// The end comes at this reading.
+    ///
+    /// An end at [`Until::LEGACY_FOREVER`], the last reading of the range,
+    /// is stored as `Forever` is and reads back as `Forever`. No end
+    /// [`Until::after`] computes is that reading, since a lifetime that
+    /// reaches it is `Forever`; only one written by hand can be.
+    ///
+    /// ```
+    /// use axess_clock::Until;
+    ///
+    /// let stored = Until::At(Until::LEGACY_FOREVER).to_timestamp();
+    /// assert_eq!(Until::from_timestamp(stored), Until::Forever);
+    /// ```
     At(Timestamp),
     /// The end never comes.
     Forever,

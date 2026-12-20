@@ -22,10 +22,11 @@
 //! with `openssl rand -hex 32`.
 
 use axess::service_secret::{
-    SIGNATURE_HEADER, ServiceCaller, ServiceSecret, ServiceSecretError, ServiceSecretLayer,
+    SIGNATURE_HEADER, ServiceSecret, ServiceSecretCaller, ServiceSecretCheck, ServiceSecretError,
     ServiceSecrets, ServiceSigner, SignedRequests,
 };
-use axess::{Clock, SystemClock};
+use axess::stack::EdgeProfile;
+use axess::{AuthStack, Clock, Sessionless, Stacked, SystemClock, level};
 use axum::{
     Json, Router,
     body::Body,
@@ -61,8 +62,8 @@ pub struct BounceReport {
 ///
 /// During a rotation, add the new secret beside the old one under a
 /// different name (`ServiceSecrets::with`), move the caller over, then
-/// drop the old one; the handler's [`ServiceCaller`] shows which one each
-/// request used.
+/// drop the old one; the handler's [`ServiceSecretCaller`] shows which one
+/// each request used.
 pub fn secrets_from_env() -> Result<ServiceSecrets, ServiceSecretError> {
     Ok(ServiceSecret::from_env("intake", SECRET_VAR)?
         .into_iter()
@@ -70,7 +71,9 @@ pub fn secrets_from_env() -> Result<ServiceSecrets, ServiceSecretError> {
 }
 
 /// The bounce route, admitting only requests signed with one of
-/// `secrets`. With no secret configured the route answers `404`.
+/// `secrets`, as a sessionless router of `stack` to merge beside the
+/// application's other routes before the edge. With no secret configured
+/// the route answers `404`.
 ///
 /// # Replay memory is per process
 ///
@@ -80,28 +83,44 @@ pub fn secrets_from_env() -> Result<ServiceSecrets, ServiceSecretError> {
 /// within the signature's validity window (about five minutes). Keep the
 /// handler idempotent (dedupe on the report's contents, so a repeat changes
 /// nothing), or route the webhook to a single instance.
-pub fn bounce_routes(secrets: ServiceSecrets) -> Result<Router, ServiceSecretError> {
-    bounce_routes_on(secrets, Arc::new(SystemClock))
+pub fn bounce_routes<A, E>(
+    stack: &AuthStack<A, E>,
+    secrets: ServiceSecrets,
+) -> Result<Router<Stacked<Sessionless, A, E>>, ServiceSecretError>
+where
+    A: Clone + Send + Sync + 'static,
+    E: EdgeProfile,
+{
+    bounce_routes_on(stack, secrets, Arc::new(SystemClock))
 }
 
 /// [`bounce_routes`], judging each signature's time on `clock`: a test signs
 /// at a fixed instant and passes a mock set to it.
-pub fn bounce_routes_on(
+pub fn bounce_routes_on<A, E>(
+    stack: &AuthStack<A, E>,
     secrets: ServiceSecrets,
     clock: Arc<dyn Clock>,
-) -> Result<Router, ServiceSecretError> {
-    Ok(Router::new()
-        .route(BOUNCE_PATH, post(receive_bounce))
-        .layer(ServiceSecretLayer::signed(
-            secrets,
-            SignedRequests::default()
-                .audience(BOUNCE_AUDIENCE)
-                .clock(clock),
-        )?))
+) -> Result<Router<Stacked<Sessionless, A, E>>, ServiceSecretError>
+where
+    A: Clone + Send + Sync + 'static,
+    E: EdgeProfile,
+{
+    let check = ServiceSecretCheck::signed(
+        secrets,
+        SignedRequests::default()
+            .audience(BOUNCE_AUDIENCE)
+            .clock(clock),
+    )?;
+    let routes: Router<Stacked<level::ServiceSecret, A, E>> =
+        Router::new().route(BOUNCE_PATH, post(receive_bounce));
+    Ok(stack.service_secrets(check, routes))
 }
 
-async fn receive_bounce(caller: ServiceCaller, Json(report): Json<BounceReport>) -> StatusCode {
-    tracing::info!(caller = caller.name(), address = %report.address, "bounce reported");
+async fn receive_bounce(
+    caller: ServiceSecretCaller,
+    Json(report): Json<BounceReport>,
+) -> StatusCode {
+    tracing::info!(caller = %caller.name(), address = %report.address, "bounce reported");
     StatusCode::ACCEPTED
 }
 

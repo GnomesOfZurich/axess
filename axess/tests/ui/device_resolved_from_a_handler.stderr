@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/device_resolved_from_a_handler.rs:11:40
+   |
+11 |     let _ = NoopDeviceResolver.resolve(&parts).await;
+   |                                ------- ^^^^^^ expected `&ResolveContext<'_>`, found `&Parts`
+   |                                |
+   |                                arguments to this method are incorrect
+   |
+   = note: expected reference `&ResolveContext<'_>`
+              found reference `&axum::http::request::Parts`
+note: method defined here
+  --> $WORKSPACE/axess-core/src/device/resolver.rs
+   |
+   |     fn resolve(
+   |        ^^^^^^^

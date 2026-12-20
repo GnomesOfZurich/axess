@@ -64,6 +64,11 @@ if [ $# -gt 1 ] || { [ "$mode" != stores ] && [ "$mode" != spire ]; }; then
   exit 2
 fi
 
+# The compiler the results come from, at their head: rust-toolchain.toml
+# names the stable channel, which moves, so a failure that a new release
+# causes reads as one.
+echo "Toolchain: $(rustc --version 2>&1); $(cargo --version 2>&1)"
+
 if [ "$mode" = spire ]; then
   missing=()
   for v in SPIFFE_ENDPOINT_SOCKET SPIFFE_TRUST_DOMAIN; do

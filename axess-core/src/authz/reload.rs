@@ -37,7 +37,7 @@ use super::{
     error::AuthzError,
     provider::AuthzEntityProvider,
     session::AuthzStore,
-    store::{PolicyEvaluator, PolicyStore},
+    store::{PolicyEvaluator, PolicyStore, policy_store_of},
 };
 use crate::metrics::MetricSinks;
 
@@ -198,7 +198,13 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
     /// [`AuthzEntityProvider::validate_schema`], all before the swap. If any
     /// step fails the previous set stays in force and the error names the
     /// step: [`AuthzError::PolicyParse`], [`AuthzError::SchemaParse`],
-    /// [`AuthzError::PolicyValidation`], or the provider's error.
+    /// [`AuthzError::PolicyValidation`], or the provider's error. A
+    /// [`PolicyStore`] evaluator refuses a set that reads `context` while an
+    /// [`AuthzGates`](super::AuthzGates) handle without a context provider
+    /// holds it, with [`AuthzError::ContextProviderRequired`], and
+    /// the previous set stays in force there too. Any other evaluator, a
+    /// wrapper of a [`PolicyStore`] included, is replaced by the new store,
+    /// and a store it wraps keeps its set.
     ///
     /// On success the next decision uses the new set, the registered caches
     /// are dropped, and the other instances are told. A decision already past
@@ -254,13 +260,20 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
         let digest = store.digest().to_string();
 
         let previous_digest = self.evaluator.load().digest();
-        // The evaluator the store was built with takes the new set in place
-        // when it can, so a `require_authz!` gate holding that same object
-        // sees the reload. One that cannot (a mock, a custom evaluator) is
-        // replaced in the swap slot.
-        if let Err(store) = self.evaluator.load().adopt(Arc::new(store)) {
-            let next: Arc<dyn PolicyEvaluator> = store;
-            self.evaluator.store(Arc::new(next));
+        // A `PolicyStore` takes the new set in place, so a `require_authz!`
+        // gate holding that same object sees the reload. Its refusal is the
+        // reload's, and nothing replaces the slot after one: the gates and
+        // this store never decide with different sets. Only an evaluator that
+        // is not a `PolicyStore` (a mock, a custom evaluator) is replaced in
+        // the swap slot.
+        let next = Arc::new(store);
+        let in_force = self.evaluator.load_full();
+        match policy_store_of(&**in_force) {
+            Some(in_place) => in_place.adopt(next)?,
+            None => {
+                let next: Arc<dyn PolicyEvaluator> = next;
+                self.evaluator.store(Arc::new(next));
+            }
         }
 
         let mut cache_invalidated = true;

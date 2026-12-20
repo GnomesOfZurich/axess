@@ -124,8 +124,7 @@ where
         // The response is the IdP's; whether it is this ceremony's is what
         // `state` says. A signed response for another flow (an attacker's
         // own, with its error or its code) is refused without touching the
-        // ceremony, which `finish_oauth_login_checked` would otherwise clear
-        // on the same comparison.
+        // ceremony, before its error or a missing code could end it.
         let state_is_ours = verified
             .state
             .as_deref()

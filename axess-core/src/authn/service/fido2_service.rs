@@ -21,7 +21,6 @@ mod enrolment_gate;
 mod registration;
 
 pub use discoverable::DiscoverableLogin;
-use enrolment_gate::CredentialChange;
 
 pub(crate) mod fido2_keys {
     pub const AUTH_STATE: &str = "axess.fido2.auth_state";
@@ -54,6 +53,21 @@ where
     I: IdentityStore,
     F: FactorStore<Error = I::Error>,
 {
+    /// The FIDO2 provider attached now. With none attached, an error says
+    /// what it was `needed_for`, as an LDAP factor with no directory does:
+    /// providers are installed and removed at run time, so no build can
+    /// refuse a service that has none.
+    pub(super) fn fido2_provider(
+        &self,
+        needed_for: &'static str,
+    ) -> Option<std::sync::Arc<std::sync::Arc<dyn axess_factors::fido2::Fido2Provider>>> {
+        let provider = self.inner.fido2.load_full();
+        if provider.is_none() {
+            tracing::error!(needed_for, "FIDO2 is used but no Fido2Provider is attached");
+        }
+        provider
+    }
+
     /// Apply `mutate` to the user's stored passkey list and persist the
     /// result with a compare-and-swap, so two concurrent updates (two
     /// registrations, a registration racing a deletion, a counter update
@@ -312,7 +326,7 @@ where
         tenant: Option<TenantId>,
         prompt: Option<crate::authn::factor::DiscoverablePrompt>,
     ) -> Result<serde_json::Value, AuthnError<I::Error>> {
-        let fido2 = self.inner.fido2.load_full();
+        let fido2 = self.fido2_provider("begin a passkey login");
         let webauthn = match &fido2 {
             Some(w) => w,
             None => return Err(AuthnError::NoFlow),
@@ -392,7 +406,7 @@ where
         tenant_id: &TenantId,
         session: &AuthSession,
     ) -> Result<FactorOutcome, AuthnError<I::Error>> {
-        let fido2 = self.inner.fido2.load_full();
+        let fido2 = self.fido2_provider("verify a FIDO2 factor");
         let webauthn = match &fido2 {
             Some(w) => w,
             None => return Ok(FactorOutcome::InvalidCredential),
@@ -523,7 +537,7 @@ where
 }
 
 /// Hand the provider's device-binding hook the device this request proved
-/// (`AuthSession::proven_device`), by its token or its key, and skip the
+/// (`ReadOnlySession::proven_device`), by its token or its key, and skip the
 /// call when it proved none. The session's device alone is a label: a
 /// request with the session cookie and no proof of the device keeps it,
 /// so a ceremony performed on another browser with a copied cookie would

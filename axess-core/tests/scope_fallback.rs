@@ -5,6 +5,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{FactorCredential, ZeroizedString},
     service::{AuthnService, FactorOutcome},
@@ -42,7 +43,7 @@ async fn user_scope_takes_priority() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -78,7 +79,7 @@ async fn tenant_scope_fallback() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service
@@ -110,7 +111,7 @@ async fn user_tenant_system_fallback_chain() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     service

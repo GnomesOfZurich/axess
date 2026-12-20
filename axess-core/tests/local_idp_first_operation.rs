@@ -1,9 +1,10 @@
 //! The local IdP settles the `jsonwebtoken` crypto provider before its first
 //! signature in a process.
 //!
-//! The first `jsonwebtoken` operation in a process fixes the provider for
-//! the rest of it, and with both backends compiled in, one that comes before
-//! any install fixes the fallback that panics. So each case runs in a
+//! `jsonwebtoken` holds one crypto provider for the whole process: the
+//! first one installed, or, with one backend compiled in, that one at the
+//! first operation. With both compiled in, an operation that comes before
+//! any install panics. So each case runs in a
 //! process of its own: the test re-runs this binary with only itself
 //! selected and a variable naming it, and the child mints as the first
 //! thing the process does. Nothing in the child installs a provider but
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use axess_clock::testing::MockClock;
 use axess_clock::{Clock, SignedDuration};
 use axess_core::local_idp::{LocalIdp, LocalIdpSigningKey, MemoryLocalIdpKeyStore, MintClaims};
-use axess_factors::jwt::validation::{ValidationConfig, verify_jwt};
+use axess_factors::jwt::validation::{JwsPolicy, ValidationConfig, verify_jwt};
 use axess_rng::testing::MockRng;
 use jsonwebtoken::Algorithm;
 use jsonwebtoken::jwk::JwkSet;
@@ -71,8 +72,14 @@ fn verifies(token: &str, jwks: &JwkSet, clock: &dyn Clock) {
     let mut config = ValidationConfig::new();
     config.issuer = Some(ISSUER.to_string());
     config.audience = Some(AUDIENCE.to_string());
-    let claims =
-        verify_jwt(token, jwks, &config, &[Algorithm::ES256], clock).expect("the token verifies");
+    let claims = verify_jwt(
+        token,
+        jwks,
+        &config,
+        &JwsPolicy::new([Algorithm::ES256]).expect("asymmetric"),
+        clock,
+    )
+    .expect("the token verifies");
     assert_eq!(claims["sub"], "worker-1");
     #[cfg(feature = "jwt-aws-lc")]
     let later = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();

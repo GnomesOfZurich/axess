@@ -393,6 +393,9 @@ mod valkey_cluster {
             shared::two_swaps_from_one_read_have_one_winner(store().await).await;
             shared::two_trust_changes_from_one_level_have_one_winner(store().await).await;
             shared::two_claims_of_one_unowned_device_have_one_winner(store().await).await;
+            shared::concurrent_first_sightings_at_the_bound_settle_back_to_it(store().await).await;
+            shared::a_missing_device_deletes_quietly_and_refuses_a_trust_change(store().await)
+                .await;
             shared::sweep_decisions_agree_to_the_second(
                 store().await.with_sweep_config(shared::tight_config()),
             )

@@ -11,13 +11,15 @@
 //!
 //! # Enforcing session validity on protected routes
 //!
-//! The `require_authn!` macro checks `is_authenticated()` on the session
-//! state, but does **not** consult the session registry. If you use
-//! [`AuthnServiceBuilder::with_registry`] for forced-logout support, use
-//! [`require_valid_session`] middleware instead:
+//! [`AuthGate::authenticated`](crate::stack::AuthGate::authenticated) checks
+//! `is_authenticated()` on the session state, but does **not** consult the
+//! session registry. If you use [`AuthnServiceBuilder::with_registry`] for
+//! forced-logout support, gate the routes with
+//! [`AuthGate::live`](crate::stack::AuthGate::live) instead:
 //!
 //! ```rust,ignore
-//! use axess::require_valid_session;
+//! use axess::prelude::*;
+//! use axess::AuthGate;
 //!
 //! let authn = AuthnService::builder(identity, factors)
 //!     .with_registry(registry)
@@ -25,9 +27,9 @@
 //!
 //! let validator = authn.session_validator();
 //!
-//! let app = Router::new()
+//! let routes: Router<Stacked<Guarded>> = Router::new()
 //!     .route("/api/protected", get(my_handler))
-//!     .layer(require_valid_session(validator));
+//!     .gate(AuthGate::live(validator));
 //! ```
 //!
 //! [`SessionValidator`] is a lightweight, `Clone` handle that avoids threading
@@ -54,6 +56,7 @@ mod reset_cooldown;
 mod revocation;
 mod rotation;
 mod session_end_audit;
+mod sessions;
 #[cfg(feature = "device")]
 pub mod step_up;
 mod verification;
@@ -103,9 +106,7 @@ pub use provider_reload::{
 pub use revocation::{
     Actor, OTHER_SESSIONS_NOT_ENDED_REASON, OtherSessionsError, REFRESH_TOKENS_NOT_REVOKED_REASON,
 };
-pub use session_validator::{
-    ActiveSessionsError, NoSessionRegistryError, SessionValidator, require_valid_session,
-};
+pub use session_validator::{ActiveSessionsError, NoSessionRegistryError, SessionValidator};
 #[cfg(feature = "device")]
 pub use step_up::{
     StepUpPolicy, StepUpPolicyBuilder, decide_step_up_for_optional, decide_step_up_for_user,
@@ -137,7 +138,10 @@ use std::sync::Arc;
 /// This is the application-lifetime half: keep one in application state.
 /// It cannot write an audit event, because it does not know who the client
 /// is. The methods that can are on [`RequestAuthnService`], which
-/// [`with_audit_context`](Self::with_audit_context) derives per request.
+/// [`with_audit_context`](Self::with_audit_context) derives per request
+/// from the request's [`RequestAudit`](crate::authn::RequestAudit), and
+/// [`without_client`](Self::without_client) for a flow that attributes no
+/// client.
 ///
 /// Cloning is a refcount bump. Construction goes through
 /// [`AuthnService::builder`], because the collaborators must be settled
@@ -172,7 +176,10 @@ where
 /// forgetting a step: there is no `begin_login` to forget it on. Derive one
 /// per request with
 /// [`AuthnService::with_audit_context`](AuthnService::with_audit_context)
-/// and let it die with the request.
+/// and let it die with the request. A flow whose rows attribute no client
+/// derives its own with
+/// [`AuthnService::without_client`](AuthnService::without_client), by
+/// name.
 ///
 /// It derefs to the service, so the application-scoped methods
 /// ([`check_session`](AuthnService::check_session), the capability
@@ -192,6 +199,9 @@ where
     /// Client metadata stamped onto every event this handle emits. Not
     /// optional: holding one is what the type means.
     pub(crate) audit: Arc<crate::authn::event::AuditContext>,
+    /// The IPv6 grouping of the edge that resolved the request's address,
+    /// which the login throttle keys that address under.
+    pub(crate) ipv6_grouping: crate::client_address::Ipv6Grouping,
 }
 
 // Same reason as `AuthnService`'s hand-written impl: a derive would demand
@@ -205,6 +215,7 @@ where
         Self {
             service: self.service.clone(),
             audit: Arc::clone(&self.audit),
+            ipv6_grouping: self.ipv6_grouping,
         }
     }
 }
@@ -259,14 +270,18 @@ where
     }
 
     /// Derive the request-scoped handle that can authenticate, stamping
-    /// every event it emits with `ctx`.
+    /// every event it emits with the request's audit record.
     ///
-    /// Call it once per request, and let the result die with the request:
+    /// The record is the one the [`RequestAudit`](crate::authn::RequestAudit)
+    /// extractor builds from what the stack resolved, so a row a handler
+    /// writes carries the client address the edge resolved and never one
+    /// the handler assembled. Call it once per request, and let the result
+    /// die with the request:
     ///
     /// ```ignore
     /// async fn post_login(
     ///     State(state): State<AppState>,
-    ///     audit: AuditContext,          // the extractor; reads what the layer resolved
+    ///     audit: RequestAudit,          // the extractor; reads what the edge resolved
     ///     Form(form): Form<LoginForm>,
     /// ) -> Response {
     ///     let svc = state.authn.with_audit_context(audit);
@@ -286,11 +301,53 @@ where
     /// small allocation; only the context differs between handles.
     pub fn with_audit_context(
         &self,
-        ctx: crate::authn::event::AuditContext,
+        audit: crate::authn::RequestAudit,
+    ) -> RequestAuthnService<I, F> {
+        let (record, grouping) = audit.into_parts();
+        self.request_handle(record, grouping)
+    }
+
+    /// Derive the handle of a flow whose rows attribute no client: every
+    /// row it writes has no client address and no user agent, and its
+    /// `ip_source` is
+    /// [`IpSource::Unknown`](crate::authn::event::IpSource::Unknown), which
+    /// says so.
+    ///
+    /// axess's own such flows are three: a session the session layer ends
+    /// ([`session_end_audit`](Self::session_end_audit)), whose request is
+    /// not what ended it; an IdP back-channel logout
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "([`backchannel_logout_audit`](Self::backchannel_logout_audit)),"
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "(`backchannel_logout_audit`),")]
+    /// whose
+    /// request comes from the IdP, not from the user; and a provider change
+    /// the follower makes, with no request at all.
+    ///
+    /// It is not for a request a client made. Under
+    /// [`ThrottleKey::AccountAndAddress`](crate::authn::types::ThrottleKey::AccountAndAddress)
+    /// a login through it is throttled on the account alone, for every
+    /// address, and a tenant with an IP policy refuses it, since there is
+    /// no address to test; each is logged at `error`. A handler takes its
+    /// request's [`RequestAudit`](crate::authn::RequestAudit) and calls
+    /// [`with_audit_context`](Self::with_audit_context).
+    pub fn without_client(&self) -> RequestAuthnService<I, F> {
+        self.request_handle(
+            crate::authn::event::AuditContext::default(),
+            crate::client_address::Ipv6Grouping::default(),
+        )
+    }
+
+    fn request_handle(
+        &self,
+        record: crate::authn::event::AuditContext,
+        ipv6_grouping: crate::client_address::Ipv6Grouping,
     ) -> RequestAuthnService<I, F> {
         RequestAuthnService {
             service: self.clone(),
-            audit: Arc::new(ctx),
+            audit: Arc::new(record),
+            ipv6_grouping,
         }
     }
 
@@ -305,11 +362,15 @@ where
         self.inner.security_profile()
     }
 
-    /// The settings the service holds below its security profile: each was
-    /// waived by name on the builder
-    /// ([`waive_profile_floor`](AuthnServiceBuilder::waive_profile_floor))
-    /// and is looser than the profile's value. Empty for a service that
-    /// holds its profile, and for one built under none.
+    /// The settings the service may hold below its security profile: each
+    /// was waived by name on the builder
+    /// ([`waive_profile_floor`](AuthnServiceBuilder::waive_profile_floor)).
+    /// A setting held at build is listed when its value is looser than the
+    /// profile's; a lockout setting held at run time
+    /// ([`ProfileSetting::held_at_run_time`]) is listed whenever it is
+    /// waived, as which tenants' policies are looser is not known at build.
+    /// Empty for a service that holds its profile, and for one built under
+    /// none.
     #[must_use]
     pub fn profile_deviations(&self) -> &[ProfileSetting] {
         self.inner.profile_deviations()
@@ -383,7 +444,9 @@ where
     }
 
     /// `true` when an LDAP provider has been attached via
-    /// [`with_ldap`](AuthnServiceBuilder::with_ldap). See [`has_fido2`](Self::has_fido2)
+    /// [`with_ldap`](AuthnServiceBuilder::with_ldap). See
+    #[cfg_attr(feature = "fido2", doc = "[`has_fido2`](Self::has_fido2)")]
+    #[cfg_attr(not(feature = "fido2"), doc = "`has_fido2`")]
     /// for rationale.
     #[cfg(feature = "ldap")]
     pub fn has_ldap(&self) -> bool {
@@ -399,7 +462,7 @@ where
     }
 
     /// Enumerate the active sessions of a user, by their keys
-    /// ([`AuthSession::session_key`](crate::session::AuthSession::session_key)
+    /// ([`ReadOnlySession::session_key`](crate::session::ReadOnlySession::session_key)
     /// names the caller's own among them). Used by admin session lists,
     /// concurrent-session-limit enforcement, and by "kill every other
     /// session" flows that need to read the active set before filtering
@@ -425,9 +488,10 @@ where
 
     /// Create a [`SessionValidator`] that checks registry validity.
     ///
-    /// Use this with [`require_valid_session`] middleware to enforce
-    /// registry-based session checks on protected routes without threading
-    /// the full `AuthnService` type through your middleware:
+    /// Hand it to [`AuthGate::live`](crate::stack::AuthGate::live) and to
+    /// the authorization gates' handle to enforce registry-based session
+    /// checks on protected routes, without threading the full `AuthnService`
+    /// type through your routes.
     pub fn session_validator(&self) -> SessionValidator {
         SessionValidator {
             registry: self.inner.registry.clone(),
@@ -498,12 +562,12 @@ where
     /// The underlying `record_event_or_log` is private;
     /// callers go through [`emit_audit`](Self::emit_audit) for the
     /// "now" case and [`emit_audit_at`](Self::emit_audit_at) for the
-    /// captured-timestamp case. The single intentional bypass is the
-    /// audit-failure-with-context emit in `factor_pipeline.rs`,
-    /// which calls `self.inner.identity.record_event(...)` directly so its
-    /// `tracing::error!` can include `user_id = %user_id`: context
-    /// `record_event_or_log` doesn't have. That bypass is documented
-    /// at the call site.
+    /// captured-timestamp case. A row whose failed write must not fail
+    /// the flow (the refusal of a password, written once the attempt is
+    /// counted) goes through
+    /// [`record_audit_carrying_on`](Self::record_audit_carrying_on), which
+    /// stamps the same context and gives the store error back for the
+    /// caller to log.
     pub(crate) async fn emit_audit(
         &self,
         builder: crate::authn::event::AuthEventBuilder,
@@ -525,13 +589,16 @@ where
         builder: crate::authn::event::AuthEventBuilder,
         event_time: axess_clock::Timestamp,
     ) -> Result<(), crate::authn::error::AuthnError<I::Error>> {
-        // The single point every emit site funnels through, and so the one
-        // place the per-request context is applied. It is not optional
-        // here: reaching this method at all means a caller held a
-        // `RequestAuthnService`, and the only way to hold one is to have supplied
-        // a context, so no row is written without the request's context and
-        // no runtime policy has a missing context to check for.
-        let event = builder.with_audit_context(&self.audit).build_at(event_time);
+        // With `record_audit_carrying_on`, the point every emit site funnels
+        // through, and so where the per-request context is applied. It is
+        // not optional here: reaching this method at all means a caller held a
+        // `RequestAuthnService`, and the only ways to hold one are a request's
+        // `RequestAudit` and `without_client()`, which says by name that the
+        // flow attributes no client. So no row is written without one or the
+        // other, and no runtime policy has a missing context to check for.
+        let event = builder
+            .with_recorded_context(&self.audit)
+            .build_at(event_time);
 
         // Kept for the failure log only; formatting them is deferred to
         // that branch so a recorded event pays for no strings.
@@ -557,6 +624,28 @@ where
             }
         }
     }
+
+    /// Stamp the builder with the request's context and the current time
+    /// and dispatch it, as [`emit_audit`](Self::emit_audit) does, but give
+    /// a store error back instead of failing the flow. For a row written
+    /// after the attempt it records was counted, where refusing now would
+    /// answer differently from a recorded refusal; the caller logs the
+    /// error with what it knows. A shed row is counted as on every other
+    /// path.
+    pub(crate) async fn record_audit_carrying_on(
+        &self,
+        builder: crate::authn::event::AuthEventBuilder,
+    ) -> Result<(), I::Error> {
+        let event = builder
+            .with_recorded_context(&self.audit)
+            .build_at(self.inner.clock.now());
+        if let crate::authn::store::AuditOutcome::Shed =
+            self.inner.identity.record_event(event).await?
+        {
+            self.inner.metrics.audit.audit_event_shed();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -573,6 +662,7 @@ mod audit_context_wiring_tests {
     //! has to catch it.
 
     use super::AuthnService;
+    use crate::authn::RequestAudit;
     use crate::authn::event::{AuditContext, AuthEventBuilder, AuthEventType};
     use crate::testing::{MockFactorStore, MockIdentityStore};
 
@@ -594,7 +684,7 @@ mod audit_context_wiring_tests {
             .build();
 
         service
-            .with_audit_context(ctx_with_ip("203.0.113.7"))
+            .with_audit_context(RequestAudit::for_test(ctx_with_ip("203.0.113.7")))
             .emit_audit(AuthEventBuilder::success(AuthEventType::Authenticated))
             .await
             .expect("emit must succeed");
@@ -609,13 +699,13 @@ mod audit_context_wiring_tests {
         assert_eq!(event.user_agent.as_deref(), Some("probe/1.0"));
     }
 
-    /// A context with no address is a context, and must write its row.
+    /// A flow that attributes no client still writes its row, with no
+    /// address and a source that says so.
     ///
-    /// Requiring the type is not requiring an address. Where nothing is
-    /// trustworthy the extractor honestly yields `None`, and a first cut of
-    /// the policy this replaced tested whether the *event* carried client
-    /// metadata, which would have failed every login on exactly the
-    /// deployments that got this right.
+    /// Requiring a handle is not requiring an address. A policy that tested
+    /// whether the *event* carried client metadata would fail every row of
+    /// the flows that have none: a session the layer ends, an IdP
+    /// back-channel logout, a provider change the follower makes.
     #[tokio::test]
     async fn an_honestly_empty_context_still_records() {
         let identity = MockIdentityStore::new();
@@ -623,21 +713,18 @@ mod audit_context_wiring_tests {
             .with_clock(axess_clock::testing::MockClock::at_reference())
             .build();
 
-        let empty = AuditContext::default();
-        assert!(empty.ip_address.is_none());
-
         service
-            .with_audit_context(empty)
+            .without_client()
             .emit_audit(AuthEventBuilder::success(AuthEventType::Authenticated))
             .await
-            .expect("an empty context is still a context");
+            .expect("a flow without a client still writes its row");
 
         let events = identity.events();
         assert_eq!(events.len(), 1);
         assert!(events[0].ip_address.is_none());
         assert_eq!(
             events[0].ip_source,
-            crate::client_ip::Source::Unknown,
+            crate::authn::event::IpSource::Unknown,
             "the row says it does not know, rather than claiming a source"
         );
     }
@@ -653,12 +740,12 @@ mod audit_context_wiring_tests {
             .build();
 
         service
-            .with_audit_context(ctx_with_ip("203.0.113.7"))
+            .with_audit_context(RequestAudit::for_test(ctx_with_ip("203.0.113.7")))
             .emit_audit(AuthEventBuilder::success(AuthEventType::Authenticated))
             .await
             .expect("emit");
         service
-            .with_audit_context(ctx_with_ip("198.51.100.4"))
+            .with_audit_context(RequestAudit::for_test(ctx_with_ip("198.51.100.4")))
             .emit_audit(AuthEventBuilder::success(AuthEventType::Authenticated))
             .await
             .expect("emit");
@@ -680,7 +767,7 @@ mod audit_context_wiring_tests {
         let service = AuthnService::builder(MockIdentityStore::new(), MockFactorStore::new())
             .with_clock(axess_clock::testing::MockClock::at_reference())
             .build();
-        let request = service.with_audit_context(AuditContext::default());
+        let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
         assert!(!request.has_session_registry());
     }
@@ -695,6 +782,7 @@ mod audit_shed_tests {
     //! with no way to shed, exhausting it fails every login for everyone.
 
     use super::AuthnService;
+    use crate::authn::RequestAudit;
     use crate::authn::event::{AuditContext, AuthEventBuilder, AuthEventType};
     use crate::authn::store::AuditOutcome;
     use crate::testing::{MockFactorStore, MockIdentityStore};
@@ -707,7 +795,7 @@ mod audit_shed_tests {
         let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
             .with_clock(axess_clock::testing::MockClock::at_reference())
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
         identity.arm_record_event_shedding();
         service

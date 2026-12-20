@@ -1,0 +1,19 @@
+error[E0080]: evaluation panicked: route_gate!: the resource template's path placeholder is not a parameter of the route's path, so its gate would refuse every request: name the placeholder as the route names its parameter
+  --> tests/ui/route_gate_escaped_brace_is_no_parameter.rs:16:13
+   |
+16 |       let _ = axess::route_gate!(routes, "/files/{{id}}",
+   |  _____________^
+17 | |         get(page) => axess::require_authz!(gates, "A", "File:{id}"),
+18 | |     );
+   | |_____^ evaluation of `wire::_` failed inside this call
+   |
+note: inside `axess_core::stack::gated_arm::assert_placeholders_in_path`
+  --> $RUST/core/src/panic.rs
+   |
+   |         $crate::panicking::panic_display(&$arg);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+   |
+  ::: $WORKSPACE/axess-core/src/stack/gated_arm.rs
+   |
+   |         panic!("{}", fault);
+   |         ------------------- in this macro invocation

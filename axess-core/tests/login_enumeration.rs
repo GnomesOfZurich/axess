@@ -5,6 +5,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::{AuthnService, FactorOutcome, RequestAuthnService};
 use axess_core::authn::types::LockoutPolicy;
 use axess_core::blocking::KdfExecutor;
@@ -37,7 +38,7 @@ fn rig_on(
         .with_clock(clock)
         .with_kdf_executor(std::sync::Arc::new(KdfExecutor::inline()))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (svc, identity)
 }
 
@@ -128,9 +129,7 @@ mod on_the_wire {
 
     use super::{Svc, rig_on};
     use axess_core::authn::types::LockoutPolicy;
-    use axess_core::session::{
-        extractor::AuthSession, layer::SessionLayer, store::MemorySessionStore,
-    };
+    use axess_core::session::{extractor::AuthSession, layer::Sessions, store::MemorySessionStore};
     use axess_core::testing::MockClock;
     use axum::{
         Router,
@@ -143,47 +142,47 @@ mod on_the_wire {
     use tower::ServiceExt;
 
     fn app(svc: Svc, clock: MockClock) -> Router {
-        Router::new()
-            // A visit that leaves something in the session, so the visitor
-            // holds a session cookie before any login.
-            .route(
-                "/visit",
-                get(|session: AuthSession| async move {
-                    session
-                        .set_custom("visited", serde_json::Value::Bool(true))
-                        .await;
-                    "visited"
-                }),
-            )
-            .route(
-                "/login/{identifier}",
-                get(
-                    move |session: AuthSession, Path(identifier): Path<String>| {
-                        let svc = svc.clone();
-                        async move {
-                            let outcome = svc
-                                .login_with_password(&identifier, "default", "wrong", &session)
-                                .await;
-                            format!("{outcome:?}")
-                        }
-                    },
-                ),
-            )
-            .route(
-                "/session",
-                get(|session: AuthSession| async move {
-                    serde_json::to_string(&session.data().await).expect("session data")
-                }),
-            )
-            .layer(
-                SessionLayer::without_registry_insecure(
-                    MemorySessionStore::new().with_clock(Arc::new(clock.clone())),
-                    axess_core::testing::test_key(7),
-                    std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::testing::fixtures::serve_session_only(
+            Router::new()
+                // A visit that leaves something in the session, so the visitor
+                // holds a session cookie before any login.
+                .route(
+                    "/visit",
+                    get(|session: AuthSession| async move {
+                        session
+                            .set_custom("visited", serde_json::Value::Bool(true))
+                            .await;
+                        "visited"
+                    }),
                 )
-                .with_clock(clock)
-                .with_secure(false),
+                .route(
+                    "/login/{identifier}",
+                    get(
+                        move |session: AuthSession, Path(identifier): Path<String>| {
+                            let svc = svc.clone();
+                            async move {
+                                let outcome = svc
+                                    .login_with_password(&identifier, "default", "wrong", &session)
+                                    .await;
+                                format!("{outcome:?}")
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/session",
+                    get(|session: AuthSession| async move {
+                        serde_json::to_string(&session.data().await).expect("session data")
+                    }),
+                ),
+            Sessions::without_registry_insecure(
+                MemorySessionStore::new().with_clock(Arc::new(clock.clone())),
+                axess_core::testing::test_signing_key(7),
+                axess_core::session::UnrecordedSessionEnds::insecure(),
             )
+            .with_clock(clock)
+            .with_secure(false),
+        )
     }
 
     /// The answer to `uri` sent with `cookie`: its body, and the cookies it

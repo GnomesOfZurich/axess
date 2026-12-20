@@ -4,7 +4,7 @@ use super::*;
 
 /// An administrator acting in a user's name: who, and since when. Carried by
 /// [`AuthState::Authenticated::impersonator`] and returned by
-/// [`AuthSession::impersonation`](crate::session::extractor::AuthSession::impersonation).
+/// [`ReadOnlySession::impersonation`](crate::session::extractor::ReadOnlySession::impersonation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Impersonation {
     /// The administrator.

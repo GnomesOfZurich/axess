@@ -1,0 +1,59 @@
+error[E0277]: `AuthGate<true>` is not a gate that may wrap a whole router
+  --> tests/ui/placeholder_gate_with_a_limiter.rs:18:15
+   |
+18 |         .gate(axess::require_authz!(gates(), "A", "Doc:{id}").then(limiter.clone()));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `AuthGate<true>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+help: the trait `RouterWide` is implemented for `AuthGate<false, K>`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<K> RouterWide for AuthGate<false, K> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `Then<AuthGate<true>, RateLimiter<axess::limit_key::User>>` to implement `RouterWide`
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |                                ^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+warning: unreachable call
+  --> tests/ui/placeholder_gate_with_a_limiter.rs:21:10
+   |
+21 |         .csrf(unimplemented!())
+   |          ^^^^ ---------------- any code following this expression is unreachable
+   |          |
+   |          unreachable call
+   |
+   = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+error[E0277]: `AuthGate<true>` is not a gate that may wrap a whole router
+  --> tests/ui/placeholder_gate_with_a_limiter.rs:22:15
+   |
+22 |         .gate(axess::require_authz!(gates(), "A", "Doc:{id}").then(limiter));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `AuthGate<true>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+help: the trait `RouterWide` is implemented for `AuthGate<false, K>`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<K> RouterWide for AuthGate<false, K> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `Then<AuthGate<true>, RateLimiter<axess::limit_key::User>>` to implement `RouterWide`
+note: required by a bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   | impl<A, E, K> GuardedAssembly<A, E, CsrfApplied, K>
+...
+   |     pub fn gate<G, M>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<BeforeCsrf, E, M> + RouterWide,
+   |                                         ^^^^^^^^^^ required by this bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`

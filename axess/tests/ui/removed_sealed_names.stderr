@@ -1,0 +1,32 @@
+error[E0432]: unresolved imports `axess::bearer::BearerTokenLayer`, `axess::bearer::WorkloadIdentity`
+ --> tests/ui/removed_sealed_names.rs:4:21
+  |
+4 | use axess::bearer::{BearerTokenLayer, WorkloadIdentity};
+  |                     ^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^ no `WorkloadIdentity` in `bearer`
+  |                     |
+  |                     no `BearerTokenLayer` in `bearer`
+  |
+help: a similar name exists in the module
+  |
+4 - use axess::bearer::{BearerTokenLayer, WorkloadIdentity};
+4 + use axess::bearer::{BearerTokenCheck, WorkloadIdentity};
+  |
+
+error[E0432]: unresolved imports `axess::service_secret::ServiceCaller`, `axess::service_secret::ServiceSecretLayer`
+ --> tests/ui/removed_sealed_names.rs:5:29
+  |
+5 | use axess::service_secret::{ServiceCaller, ServiceSecretLayer};
+  |                             ^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^ no `ServiceSecretLayer` in `service_secret`
+  |                             |
+  |                             no `ServiceCaller` in `service_secret`
+  |
+help: a similar name exists in the module
+  |
+5 - use axess::service_secret::{ServiceCaller, ServiceSecretLayer};
+5 + use axess::service_secret::{ServiceSigner, ServiceSecretLayer};
+  |
+help: a similar name exists in the module
+  |
+5 - use axess::service_secret::{ServiceCaller, ServiceSecretLayer};
+5 + use axess::service_secret::{ServiceCaller, ServiceSecretCaller};
+  |

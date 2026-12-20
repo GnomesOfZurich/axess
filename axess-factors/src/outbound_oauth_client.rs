@@ -1,54 +1,42 @@
-//! Outbound OAuth client.
+//! Outbound OAuth client (`outbound-oauth` feature).
 //!
-//! Authenticates axess to a 3rd-party token endpoint via the
-//! `client_credentials` grant (RFC 6749 §4.4), with optional
-//! `private_key_jwt` client assertion (RFC 7523). Caches the resulting
-//! access token in-process and silently refreshes it before expiry.
-//! Co-located with the JWT primitives and shared secret types it
-//! depends on.
+//! Gets an access token for axess from another party's token endpoint with
+//! the `client_credentials` grant (RFC 6749 section 4.4), caches it in
+//! process and refreshes it before it expires.
 //!
-//! # Auth methods supported
+//! # Client authentication
 //!
-//! - **`ClientSecretBasic`**: `client_id` + `client_secret` in the
-//!   `Authorization: Basic ...` header. Default for most IdPs.
-//! - **`ClientSecretPost`**: `client_id` + `client_secret` as form
-//!   fields in the POST body. Some legacy IdPs require this shape.
-//! - **`PrivateKeyJwt`**: RFC 7523 client assertion. axess signs a
-//!   short-lived JWT with its own private key, presented as
-//!   `client_assertion` in the form body. Asymmetric: the IdP
-//!   validates against axess's published JWKS, no shared secret to
-//!   rotate. Recommended for FAPI 2.0 / PSD2-SCA-shaped APIs.
+//! - **`ClientSecretBasic`**: `client_id` and `client_secret` in the
+//!   `Authorization: Basic` header.
+//! - **`ClientSecretPost`**: `client_id` and `client_secret` as form
+//!   fields, for an IdP that requires them there.
+//! - **`PrivateKeyJwt`**: a short-lived JWT signed with axess's private key
+//!   and sent as `client_assertion` (RFC 7523). The IdP checks it against
+//!   axess's published JWKS, so there is no shared secret.
 //!
-//! # Caching + refresh
+//! # Caching and refresh
 //!
-//! - First `get_access_token()` → token request, cache the response. The
-//!   refresh is due `refresh_threshold` before expiry, or half the token's
-//!   lifetime before it if that is shorter, so a token whose lifetime does
-//!   not exceed the threshold is cached for half its life instead of being
-//!   fetched anew on every call.
-//! - Subsequent calls inside the validity window → return cached
-//!   value (read-locked, no HTTP).
-//! - Inside the refresh window → one caller fetches (single flight); the
-//!   others are served the still-unexpired cached token and do not wait on
-//!   the fetch.
-//! - After expiry → callers wait for the one fetch in flight.
-//! - A fetch that fails does not fail every caller: the callers that waited
-//!   for it share its outcome instead of each fetching in turn, and a token
-//!   that is still unexpired keeps being served until `expires_at`, with
-//!   the next call trying the endpoint again. Only when nothing usable is
-//!   cached does the failure reach the caller.
+//! - The first `get_access_token()` fetches and caches a token. A refresh
+//!   is due `refresh_threshold` before expiry, or at half the token's
+//!   lifetime if that comes first.
+//! - Before that, calls return the cached token without a request.
+//! - Once a refresh is due, one caller fetches; the others get the cached
+//!   token without waiting.
+//! - After expiry, callers wait for the one fetch in flight.
+//! - When a fetch fails, the callers waiting on it share its error, and an
+//!   unexpired token is still served until `expires_at`, with the next call
+//!   trying again. The error reaches a caller only when no usable token is
+//!   cached.
 //!
-//! The fetch holds no lock on the cache, only the single-flight gate, and is
-//! bounded by a request timeout (30 s by default, see
+//! The fetch holds no lock on the cache and is bounded by a request
+//! timeout (30 s by default, see
 //! [`with_request_timeout`](OutboundOAuthClient::with_request_timeout)).
 //!
-//! `force_refresh()` condemns the cached token and fetches a new one (use
-//! after a `401` from the upstream resource): from the moment it is called
-//! the condemned token is served to nobody, during the fetch or after one
-//! that fails. Callers that arrive together share one fetch.
-//! `force_refresh_of(token)` condemns only that token, so a `401` reported
-//! late, after another caller already replaced the token, keeps the
-//! replacement.
+//! `force_refresh()` discards the cached token and fetches a new one, for
+//! use after a `401` from the resource; the discarded token is served to
+//! nobody from then on. Callers that arrive together share one fetch.
+//! `force_refresh_of(token)` discards only that token, so a late `401`
+//! does not discard a token another caller has already replaced it with.
 //!
 //! # Transport
 //!
@@ -64,12 +52,10 @@
 //! ([`with_client_settings`](OutboundOAuthClient::with_client_settings)): no
 //! client of the caller's own is taken.
 //!
-//! # DST
+//! # Testing
 //!
-//! The injectable [`Clock`](axess_clock::Clock) makes expiry deterministic under
-//! `MockClock`. The HTTP path uses
-//! `reqwest`; point it at a `wiremock` test endpoint for full
-//! deterministic replay.
+//! Expiry reads the injected [`Clock`], so a `MockClock` drives it; point
+//! the client at a `wiremock` endpoint for the HTTP side.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -197,10 +183,8 @@ impl std::fmt::Debug for ClientAuthMethod {
 /// The token endpoint's response (RFC 6749 §5.1). Only the fields the
 /// client actually consumes are deserialised: `token_type`, which must be
 /// `Bearer` because the token is used as one, and `expires_in`. `scope`
-/// (server may echo a subset of requested scopes; we don't enforce against
-/// the request) is intentionally dropped. serde's default of
-/// ignoring unknown fields keeps the parse robust against IdPs that
-/// return extra metadata.
+/// and any other field are ignored; the granted scopes are not checked
+/// against the request.
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     /// Wire field. Typed [`ZeroizedString`] so the plaintext the
@@ -287,23 +271,23 @@ pub struct OutboundOAuthClient {
     egress: crate::egress::EgressPolicy,
 }
 
-/// The HTTP client of the token fetch: the default timeouts, then the
-/// caller's settings, then the policy's own, which follow no redirect (a
-/// 307 or 308 would re-POST the credentials wherever it points) and come
-/// last so nothing before them can undo them.
+/// The HTTP client of the token fetch, one that carries credentials: the
+/// default timeouts, then the caller's settings (timeouts held to the
+/// maxima), then the policy's own, which follow no redirect (a 307 or 308
+/// would re-POST the credentials) and come last so nothing undoes them.
 fn build_http_client(
-    policy: crate::egress::EgressPolicy,
+    policy: &crate::egress::EgressPolicy,
     configure: impl FnOnce(crate::egress::ClientSettings) -> crate::egress::ClientSettings,
 ) -> Result<reqwest::Client, OAuthClientError> {
     policy
-        .build_client(|settings| {
+        .build_credential_client(|settings| {
             configure(
                 settings
                     .connect_timeout(Duration::from_secs(10))
                     .timeout(DEFAULT_REQUEST_TIMEOUT),
             )
         })
-        .map(crate::egress::ScreenedClient::into_inner)
+        .map(crate::egress::EgressClient::into_inner)
         .map_err(|e| OAuthClientError::ClientBuild(e.to_string()))
 }
 
@@ -396,7 +380,7 @@ impl OutboundOAuthClient {
     ///   and not a loopback host: the request carries the client secret or
     ///   assertion.
     /// * [`OAuthClientError::ClientBuild`] when the default HTTP client cannot
-    ///   be built (the TLS backend failed to initialise).
+    ///   be built: no crypto provider, or a trust store with no certificate.
     /// * [`OAuthClientError::EgressRefused`] when the egress policy refuses the
     ///   token URL, naming the setting and the reason.
     pub fn new(token_url: Url, auth_method: ClientAuthMethod) -> Result<Self, OAuthClientError> {
@@ -427,7 +411,7 @@ impl OutboundOAuthClient {
             .check_url(token_url.as_str(), "token URL")
             .map_err(OAuthClientError::EgressRefused)?;
         let request_timeout = DEFAULT_REQUEST_TIMEOUT;
-        let http_client = build_http_client(policy, |settings| settings)?;
+        let http_client = build_http_client(&policy, |settings| settings)?;
         Ok(Self {
             token_url,
             auth_method,
@@ -500,15 +484,15 @@ impl OutboundOAuthClient {
         mut self,
         configure: impl FnOnce(crate::egress::ClientSettings) -> crate::egress::ClientSettings,
     ) -> Result<Self, OAuthClientError> {
-        self.http_client = build_http_client(self.egress, configure)?;
+        self.http_client = build_http_client(&self.egress, configure)?;
         Ok(self)
     }
 
-    /// Bound one token fetch (default: 30 s). A fetch that takes longer fails
-    /// with [`OAuthClientError::Transport`] and releases the single-flight
-    /// gate, so one hung token endpoint cannot hold every caller.
+    /// Bound one token fetch (default 30 s, at most two minutes): a slower
+    /// fetch fails with [`OAuthClientError::Transport`] and releases the
+    /// single-flight gate, so one hung token endpoint cannot hold every caller.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.request_timeout = timeout;
+        self.request_timeout = timeout.min(crate::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT);
         self
     }
 

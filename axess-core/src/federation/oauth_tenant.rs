@@ -12,8 +12,9 @@
 //!   anywhere.
 //! - [`TenantOAuthProviderRecord`] is the configuration of one such provider:
 //!   issuer, client id, redirect URL, scopes, the client credential
-//!   (a secret, or a `private_key_jwt` key) and the DPoP choice
-//!   ([`TenantDpop`]), the credential sealed at rest when a
+//!   (a secret, or a `private_key_jwt` key), the DPoP choice
+//!   ([`TenantDpop`]) and what the ID tokens verify under
+//!   ([`TenantIdTokens`]), the credential sealed at rest when a
 //!   [`FactorSecretCipher`] is configured.
 //! - [`TenantOAuthProviderStore`] keeps records ([`MemoryTenantOAuthProviderStore`]
 //!   here, `SqliteTenantOAuthProviderStore` under the `sqlite` feature).
@@ -35,9 +36,13 @@
 
 mod directory;
 #[cfg(all(test, feature = "oauth"))]
+mod directory_dpop_tests;
+#[cfg(all(test, feature = "oauth"))]
 mod directory_fault_tests;
 #[cfg(all(test, feature = "oauth"))]
 mod directory_held_tests;
+#[cfg(all(test, feature = "oauth"))]
+mod directory_id_token_tests;
 #[cfg(all(test, feature = "oauth"))]
 mod directory_pair_tests;
 #[cfg(all(test, feature = "oauth"))]
@@ -74,7 +79,7 @@ pub use ownership::{
     OwnershipAttestation, OwnershipClaim, OwnershipFuture, OwnershipProofs, OwnershipProven,
     OwnershipPurpose, OwnershipRefused, TokenEndpointProbe,
 };
-pub use record::{TenantClientCredential, TenantDpop, TenantOAuthProviderRecord};
+pub use record::{TenantClientCredential, TenantDpop, TenantIdTokens, TenantOAuthProviderRecord};
 #[cfg(any(feature = "sqlite", feature = "sqlite-unbundled"))]
 pub use sqlite::SqliteTenantOAuthProviderStore;
 
@@ -92,6 +97,15 @@ pub type ProviderFuture<'a> =
 
 /// What [`TenantOAuthProviders::provider_kind`] returns.
 pub type KindFuture<'a> = Pin<Box<dyn Future<Output = FederatedProvider> + Send + 'a>>;
+
+/// What [`TenantOAuthProviders::provider_with_kind`] returns.
+pub type ProviderWithKindFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<Option<(Arc<dyn OAuthProvider>, FederatedProvider)>, OAuthError>>
+            + Send
+            + 'a,
+    >,
+>;
 
 /// A provider a tenant has configured, with the tenant that owns it.
 #[derive(Clone)]
@@ -150,30 +164,67 @@ pub trait TenantOAuthProviders: Send + Sync + 'static {
     /// The provider named `name` for `tenant`, or `None` when the tenant has
     /// none by that name.
     ///
+    /// The default answers the provider of
+    /// [`provider_with_kind`](Self::provider_with_kind).
+    ///
+    /// # Errors
+    ///
+    /// As [`provider_with_kind`](Self::provider_with_kind).
+    fn provider<'a>(&'a self, tenant: &'a TenantId, name: &'a str) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            Ok(self
+                .provider_with_kind(tenant, name)
+                .await?
+                .map(|(provider, _)| provider))
+        })
+    }
+
+    /// The kind every login through the provider named `name` for `tenant`
+    /// records: the [`FederatedProvider`] its configuration names, never one
+    /// read from its issuer URL.
+    ///
+    /// The default answers the kind of
+    /// [`provider_with_kind`](Self::provider_with_kind), and
+    /// `FederatedProvider::Custom(name)` where that finds no provider or
+    /// fails. A source that reads the kind without building the provider
+    /// overrides it: [`StoredTenantOAuthProviders`] answers the record's
+    /// [`kind`](TenantOAuthProviderRecord::kind), and a record it cannot
+    /// read answers `Custom(name)`, with a warning;
+    /// [`LiveTenantOAuthProviders`] answers the kind the reload that
+    /// installed the entry named.
+    fn provider_kind<'a>(&'a self, tenant: &'a TenantId, name: &'a str) -> KindFuture<'a> {
+        Box::pin(async move {
+            match self.provider_with_kind(tenant, name).await {
+                Ok(Some((_, kind))) => kind,
+                Ok(None) | Err(_) => FederatedProvider::Custom(name.to_string()),
+            }
+        })
+    }
+
+    /// The provider named `name` for `tenant` and the kind its logins
+    /// record, read together, or `None` when the tenant has none by that
+    /// name. The kind is the one named by the audit rows of a call through
+    /// the provider and by the rows and the session of a login through it.
+    ///
+    /// A source answers both from one read of the tenant's configuration:
+    /// read apart, a change of the configuration between the two reads
+    /// would have a row or a session name a kind the provider reached was
+    /// not configured with. There is no default, as a default could only
+    /// read them apart. [`StoredTenantOAuthProviders`] answers the kind of
+    /// the record the provider was built from, and
+    /// [`LiveTenantOAuthProviders`] both from one snapshot of its entries.
+    ///
     /// # Errors
     ///
     /// Whatever stops the provider from being built: an unreachable store, a
     /// record that does not open, a discovery that fails, a record that
     /// requires DPoP ([`TenantDpop::Required`]) of an IdP that does not
     /// advertise it.
-    fn provider<'a>(&'a self, tenant: &'a TenantId, name: &'a str) -> ProviderFuture<'a>;
-
-    /// The kind every login through the provider named `name` for `tenant`
-    /// records: the [`FederatedProvider`] its configuration names, never one
-    /// read from its issuer URL.
-    ///
-    /// The default is `FederatedProvider::Custom(name)`, the kind of a
-    /// provider whose configuration names none.
-    /// [`StoredTenantOAuthProviders`] answers the record's
-    /// [`kind`](TenantOAuthProviderRecord::kind); a record it cannot read
-    /// answers the default, with a warning. [`LiveTenantOAuthProviders`]
-    /// answers the kind the reload that installed the entry named.
-    fn provider_kind<'a>(&'a self, tenant: &'a TenantId, name: &'a str) -> KindFuture<'a> {
-        let _ = tenant;
-        Box::pin(std::future::ready(FederatedProvider::Custom(
-            name.to_string(),
-        )))
-    }
+    fn provider_with_kind<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        name: &'a str,
+    ) -> ProviderWithKindFuture<'a>;
 
     /// Every provider of every tenant whose issuer is exactly `issuer`.
     ///
@@ -560,6 +611,14 @@ impl<T: TenantOAuthProviders> TenantOAuthProviders for Arc<T> {
 
     fn provider_kind<'a>(&'a self, tenant: &'a TenantId, name: &'a str) -> KindFuture<'a> {
         (**self).provider_kind(tenant, name)
+    }
+
+    fn provider_with_kind<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        name: &'a str,
+    ) -> ProviderWithKindFuture<'a> {
+        (**self).provider_with_kind(tenant, name)
     }
 
     fn providers_for_issuer<'a>(&'a self, issuer: &'a str) -> IssuerFuture<'a> {

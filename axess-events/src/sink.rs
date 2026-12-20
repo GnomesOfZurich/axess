@@ -22,19 +22,12 @@ pub enum SinkError {
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// Application-provided sink for events. Async, batched, and
-/// `Result`-returning so the producer can decide how to handle
-/// transient failures (retry, dead-letter, log+swallow).
+/// Destination for batches of events, supplied by the application. It
+/// returns an error, so the producer decides on retry or dead-lettering;
+/// for best effort, wrap it in [`LogAndSwallow`].
 ///
-/// For best-effort emission paths where the producer cannot block on
-/// the sink and treats failures as recoverable, wrap the sink in
-/// [`LogAndSwallow`].
-///
-/// Uses native AFIT (`impl Future + Send`) for zero-allocation
-/// dispatch; no `Box<Pin<dyn Future>>` per call. The trait is not
-/// `dyn`-compatible as a consequence; consumers take `S: EventSink<P>`
-/// generically rather than `dyn EventSink<P>`. No production callers
-/// use dynamic dispatch on this trait.
+/// Its methods return `impl Future + Send`, so it is not `dyn`-compatible:
+/// take `S: EventSink<P>`.
 pub trait EventSink<P>: Send + Sync + 'static
 where
     P: EventPayload,
@@ -76,26 +69,16 @@ where
     }
 }
 
-/// Wraps any [`EventSink`] and turns its errors into a `warn!`,
-/// returning `Ok(())` regardless. For observability streams whose
-/// producer has already committed its real work and must not block or
-/// roll back on a telemetry write.
+/// Wraps an [`EventSink`] and turns its errors into a `warn!`, returning
+/// `Ok(())`: for a telemetry stream that must not fail work already done.
 ///
-/// # What this is not for
+/// # Audit events
 ///
-/// The regulatory audit trail does not run through [`EventSink`]. It
-/// runs through `IdentityAuthnLog` in `axess-core`, which has no
-/// `EventSink` impl, so this type cannot wrap it and the compiler will
-/// say so. That is deliberate rather than an oversight: swallowing an
-/// `IdentityAuthnLog` error is exactly the fail-open that axess 0.6.0
-/// removed, where a login succeeded while the row recording it was
-/// lost, and the catalogue offered as SOC 2 or PCI-DSS evidence grew
-/// holes that nothing reported.
-///
-/// A store that must shed a regulatory event under load says so by
-/// returning `AuditOutcome::Shed`, which lets the login proceed and
-/// counts the drop on `AuditMetrics::audit_event_shed`. Dropping one
-/// is allowed; dropping one silently is not.
+/// The audit trail does not run through [`EventSink`]: it runs through
+/// axess-core's `IdentityAuthnLog`, which has no `EventSink` impl, so this
+/// type cannot wrap it. A store that must drop an audit event under load
+/// returns `AuditOutcome::Shed`, which lets the login proceed and counts
+/// the drop on `AuditMetrics::audit_event_shed`.
 #[derive(Debug)]
 pub struct LogAndSwallow<S>(pub S);
 

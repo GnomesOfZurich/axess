@@ -13,6 +13,7 @@ use super::super::*;
 use super::support::CustomClaims;
 use crate::testing::MockClock;
 use axess_clock::SignedDuration;
+use axess_factors::jwt::policy::JwsPolicy;
 use axess_factors::jwt::verifier::JwtVerifier;
 
 /// Key store that loads cleanly but always errors on `rotate`. Used
@@ -217,7 +218,7 @@ async fn rotated_idp_verifies_tokens_minted_before_and_after_rotation() {
         .with_clock(Arc::new(clock.clone()))
         .with_issuer("https://idp.local")
         .with_audience("https://api")
-        .with_algorithms(idp.verifier_algorithms().await);
+        .with_policy(JwsPolicy::new(idp.verifier_algorithms().await).expect("asymmetric"));
     verifier
         .verify::<CustomClaims>(&token_old)
         .await

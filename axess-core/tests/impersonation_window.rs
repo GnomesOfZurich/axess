@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::Clock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::AuthnService;
@@ -31,7 +32,7 @@ async fn an_impersonation_needs_a_recent_administrator_authentication_when_asked
         .with_clock(clock.clone())
         .with_impersonation_max_authn_age(std::time::Duration::from_secs(300))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let stale = test_session();
     stale
         .set_authenticated(

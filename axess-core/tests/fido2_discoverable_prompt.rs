@@ -7,6 +7,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::{
     DiscoverablePrompt, FactorConfig, FactorKind, Fido2Config, Fido2Credential,
@@ -197,7 +198,7 @@ fn fixture_on(issues_mediation: bool) -> Fixture {
         })
         .with_clock(clock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Fixture {
         service,
         credentials,

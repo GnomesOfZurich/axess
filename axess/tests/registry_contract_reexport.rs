@@ -6,16 +6,18 @@
 
 use axess::authn::UserId;
 use axess::session::MAX_MOVE_RECORDS_PER_USER;
-use axess::{CutOff, MoveOutcome, SessionKey, SessionRegistry};
+use axess::{Admission, Clock, CutOff, MoveOutcome, RegisterOutcome, SessionKey, SessionRegistry};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-/// One user's sessions in registration order, and the records of their
-/// moves (former key, key now) in the order the moves were made.
+/// One user's sessions in registration order, the records of their moves
+/// (former key, key now) in the order the moves were made, and when all of
+/// the user's sessions were last ended.
 #[derive(Default)]
 struct Book {
     sessions: Vec<SessionKey>,
     moves: Vec<(SessionKey, SessionKey)>,
+    ended_at: Option<axess::Timestamp>,
 }
 
 impl Book {
@@ -33,10 +35,21 @@ impl Book {
 }
 
 /// A registry with no lifetimes: every entry lives until it is ended. Each
-/// method takes the one lock once, so each is one step.
-#[derive(Clone, Default)]
+/// method takes the one lock once, so each is one step. It reads the time
+/// of an ending, and of an admission, from its clock.
+#[derive(Clone)]
 struct OwnRegistry {
     books: Arc<Mutex<HashMap<UserId, Book>>>,
+    clock: axess::testing::MockClock,
+}
+
+impl OwnRegistry {
+    fn on(clock: axess::testing::MockClock) -> Self {
+        Self {
+            books: Arc::default(),
+            clock,
+        }
+    }
 }
 
 /// The registry cannot fail.
@@ -45,14 +58,23 @@ type Never = std::convert::Infallible;
 impl SessionRegistry for OwnRegistry {
     type Error = Never;
 
-    async fn register(&self, user: &UserId, session: &SessionKey) -> Result<(), Never> {
+    async fn register(
+        &self,
+        user: &UserId,
+        session: &SessionKey,
+        admission: Admission,
+    ) -> Result<RegisterOutcome, Never> {
+        let admitted = admission.admitted_at(self.clock.now());
         let mut books = self.books.lock().unwrap();
         let book = books.entry(*user).or_default();
+        if book.ended_at.is_some_and(|ended| admitted <= ended) {
+            return Ok(RegisterOutcome::EndedSince);
+        }
         if !book.sessions.contains(session) {
             book.sessions.push(*session);
         }
         book.moves.retain(|(former, _)| former != session);
-        Ok(())
+        Ok(RegisterOutcome::Registered)
     }
 
     async fn is_valid(&self, user: &UserId, session: &SessionKey) -> Result<bool, Never> {
@@ -63,7 +85,18 @@ impl SessionRegistry for OwnRegistry {
     }
 
     async fn invalidate_user(&self, user: &UserId) -> Result<(), Never> {
-        self.books.lock().unwrap().remove(user);
+        // The time is read under the lock and never moves back.
+        let mut books = self.books.lock().unwrap();
+        let now = self.clock.now();
+        let ended_at = books
+            .get(user)
+            .and_then(|book| book.ended_at)
+            .map_or(now, |earlier| earlier.max(now));
+        let ended = Book {
+            ended_at: Some(ended_at),
+            ..Book::default()
+        };
+        books.insert(*user, ended);
         Ok(())
     }
 
@@ -96,14 +129,21 @@ impl SessionRegistry for OwnRegistry {
                 .collect();
             book.sessions.retain(|s| s == keep);
             book.moves.retain(|(_, now)| now == keep);
-            return Ok(CutOff::KeptOne(ended));
+            return Ok(CutOff::KeptOne {
+                ended,
+                missed: None,
+            });
         }
         if book.current(keep).is_none() {
             return Ok(CutOff::NotHeld);
         }
         let ended = book.sessions.clone();
-        books.remove(user);
-        Ok(CutOff::KeptNone(ended))
+        book.sessions.clear();
+        book.moves.clear();
+        Ok(CutOff::KeptNone {
+            ended,
+            missed: None,
+        })
     }
 
     async fn move_session(
@@ -173,5 +213,6 @@ impl SessionRegistry for OwnRegistry {
 
 #[tokio::test]
 async fn a_registry_of_ones_own_keeps_the_registry_contract_through_the_facade() {
-    axess::testing::registry_contract::assert_registry_contract(&OwnRegistry::default()).await;
+    let registry = OwnRegistry::on(axess::testing::MockClock::at_reference());
+    axess::testing::registry_contract::assert_registry_contract(&registry).await;
 }

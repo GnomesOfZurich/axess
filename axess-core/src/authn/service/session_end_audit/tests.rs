@@ -80,9 +80,10 @@ fn ending(reason: SessionEndReason, impersonator: Option<UserId>) -> LayerSessio
     LayerSessionEnded {
         user_id: user("u1"),
         tenant_id: tenant("t1"),
-        session_id: SessionKey::of(&SessionId::new(&MockRng::new(9))),
+        session_key: SessionKey::of(&SessionId::new(&MockRng::new(9))),
         impersonator,
         reason,
+        claimed_at: None,
     }
 }
 
@@ -109,7 +110,7 @@ async fn each_ending_is_one_row_of_its_kind_naming_the_session_and_the_reason() 
         assert_eq!(row.event_type, event_type, "{tag}");
         assert_eq!(row.event_status, status, "{tag}");
         assert_eq!(row.user_id, Some(ended.user_id), "{tag}");
-        assert_eq!(row.session_id, Some(ended.session_id), "{tag}");
+        assert_eq!(row.session_key, Some(ended.session_key), "{tag}");
         assert_eq!(row.tenant_id, Some(tenant("t1")), "{tag}");
         assert_eq!(row.error, Some(AuthFailureReason::from(tag)), "{tag}");
         assert_eq!(row.error.as_ref().map(|e| e.as_str()), Some(tag));

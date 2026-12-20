@@ -4,4 +4,4 @@ error[E0046]: not all trait items implemented, missing: `claim_owner`
 17 | impl DeviceStore for Wrapped {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `claim_owner` in implementation
    |
-   = help: implement the missing item: `fn claim_owner(&self, _: &axess_core::TenantId, _: &DeviceId, _: &axess_core::UserId, _: Timestamp) -> impl Future<Output = Result<OwnerClaim, <Self as axess_core::DeviceStore>::Error>> + Send { todo!() }`
+   = help: implement the missing item: `fn claim_owner(&self, _: &TenantId, _: &DeviceId, _: &UserId, _: Timestamp) -> impl Future<Output = Result<OwnerClaim, <Self as axess_core::DeviceStore>::Error>> + Send { todo!() }`

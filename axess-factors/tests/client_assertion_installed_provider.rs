@@ -1,14 +1,12 @@
-//! An RSA client assertion signs only where the `jsonwebtoken` crypto
-//! provider in place is the aws-lc one axess installed, or where
-//! `client-assertion-rsa` chose the pure-Rust signature.
+//! An RSA client assertion signs whichever `jsonwebtoken` crypto provider
+//! is in place, and whoever installed it.
 //!
-//! A build with both backends compiled may have RustCrypto's provider in
-//! place, installed by the application before axess installed aws-lc, and
-//! that one signs RSA in `rsa` 0.9 (RUSTSEC-2023-0071). The provider is a
-//! process-wide setting fixed by the first install, so each case here runs
-//! in a process of its own: the test re-runs this binary with only itself
-//! selected and a variable naming it, and the child runs the case as the
-//! first thing the process does.
+//! A build with both backends compiled may have RustCrypto's provider or
+//! aws-lc's in place, installed by axess or by the application before
+//! axess. The provider is a process-wide setting fixed by the first
+//! install, so each case here runs in a process of its own: the test
+//! re-runs this binary with only itself selected and a variable naming it,
+//! and the child runs the case as the first thing the process does.
 
 #![cfg(all(
     feature = "jwt-aws-lc",
@@ -19,8 +17,7 @@
 use axess_clock::Timestamp;
 use axess_clock::testing::MockClock;
 use axess_factors::client_assertion::ClientAssertionSigner;
-#[cfg(not(feature = "client-assertion-rsa"))]
-use axess_factors::client_assertion::{ClientAssertionError::RsaNotChosen, SignerSpec};
+use axess_factors::client_assertion::SignerSpec;
 use axess_rng::testing::MockRng;
 use jsonwebtoken::Algorithm;
 use std::process::Command;
@@ -55,22 +52,12 @@ fn in_own_process(name: &str, case: fn()) {
 /// A PKCS#1 RSA private key PEM, made fresh.
 fn rsa_pem() -> String {
     use rsa::pkcs1::EncodeRsaPrivateKey;
-    rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+    rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
         .expect("rsa key")
         .to_pkcs1_pem(Default::default())
         .expect("pkcs1")
         .to_string()
 }
-
-/// A P-256 key from `openssl ecparam -name prime256v1 -genkey | openssl
-/// pkcs8 -topk8 -nocrypt`, made for this test only.
-#[cfg(not(feature = "client-assertion-rsa"))]
-const EC_PKCS8: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSaIdz1CBm27c+a2Q
-4lwMZOSeBZnbM1KkbBPv4xizy4WhRANCAAQZIaDN9tHlIbqHc9mOKzezhVGVY+CJ
-AOvrqvniGAwR3I6EXZI5vT/mB8JRD6e+Ir1nRbrutHGH5kyENsRjhn9P
------END PRIVATE KEY-----
-";
 
 /// Mint one assertion with `signer`, on a fixed clock and seeded RNG.
 fn mints(signer: &ClientAssertionSigner) -> bool {
@@ -82,49 +69,46 @@ fn mints(signer: &ClientAssertionSigner) -> bool {
 }
 
 /// The application installs RustCrypto's provider before axess installs
-/// its own: without `client-assertion-rsa`, an RSA signer is refused by
-/// name through every constructor, and an EC signer still mints.
-#[cfg(not(feature = "client-assertion-rsa"))]
+/// its own: an RSA signer built through every constructor signs there, in
+/// `rsa` 0.10.0.
 #[test]
-fn rsa_is_refused_where_the_application_installed_rust_crypto_first() {
+fn rsa_signs_where_the_application_installed_rust_crypto_first() {
     in_own_process(
-        "rsa_is_refused_where_the_application_installed_rust_crypto_first",
+        "rsa_signs_where_the_application_installed_rust_crypto_first",
         || {
             jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER
                 .install_default()
                 .expect("the first install in this process");
             let pem = rsa_pem();
+            let key = {
+                use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
+                rsa::PrivateKey::from_pkcs1_pem(&pem)
+                    .expect("the key just made")
+                    .to_pkcs1_der()
+                    .expect("pkcs1")
+                    .as_bytes()
+                    .to_vec()
+            };
             for algorithm in [Algorithm::RS256, Algorithm::PS256] {
-                assert_eq!(
-                    ClientAssertionSigner::from_pem("c", &pem, algorithm).err(),
-                    Some(RsaNotChosen(algorithm))
-                );
-                assert_eq!(
-                    ClientAssertionSigner::from_spec("c", &pem, &SignerSpec::new(algorithm)).err(),
-                    Some(RsaNotChosen(algorithm))
-                );
-                assert_eq!(
+                let signers = [
+                    ClientAssertionSigner::from_pem("c", &pem, algorithm),
+                    ClientAssertionSigner::from_spec("c", &pem, &SignerSpec::new(algorithm)),
                     ClientAssertionSigner::new(
                         "c",
-                        jsonwebtoken::EncodingKey::from_rsa_der(&[]),
-                        algorithm
-                    )
-                    .err(),
-                    Some(RsaNotChosen(algorithm))
-                );
+                        jsonwebtoken::EncodingKey::from_rsa_der(&key),
+                        algorithm,
+                    ),
+                ];
+                for signer in signers {
+                    assert!(mints(&signer.expect("an RSA signer")), "{algorithm:?}");
+                }
             }
-            let message = RsaNotChosen(Algorithm::RS256).to_string();
-            assert!(message.contains("client-assertion-rsa"), "{message}");
-            assert!(message.contains("RUSTSEC-2023-0071"), "{message}");
-            let ec = ClientAssertionSigner::from_pem("c", EC_PKCS8, Algorithm::ES256)
-                .expect("an EC signer");
-            assert!(mints(&ec));
         },
     );
 }
 
 /// Nothing installed a provider before axess: axess installs aws-lc, and an
-/// RSA signer signs there without `client-assertion-rsa`.
+/// RSA signer signs there.
 #[test]
 fn rsa_signs_where_axess_installed_aws_lc() {
     in_own_process("rsa_signs_where_axess_installed_aws_lc", || {
@@ -137,18 +121,22 @@ fn rsa_signs_where_axess_installed_aws_lc() {
     });
 }
 
-/// With `client-assertion-rsa` the pure-Rust signature is chosen: an RSA
-/// signer signs even where the application installed RustCrypto first.
-#[cfg(feature = "client-assertion-rsa")]
+/// The application installs `jsonwebtoken`'s own aws-lc provider before
+/// axess does, and an RSA signer signs there.
 #[test]
-fn rsa_signs_on_rust_crypto_where_the_build_chose_it() {
-    in_own_process("rsa_signs_on_rust_crypto_where_the_build_chose_it", || {
-        jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER
-            .install_default()
-            .expect("the first install in this process");
-        let pem = rsa_pem();
-        let signer =
-            ClientAssertionSigner::from_pem("c", &pem, Algorithm::RS256).expect("an RSA signer");
-        assert!(mints(&signer));
-    });
+fn rsa_signs_where_the_application_installed_aws_lc_first() {
+    in_own_process(
+        "rsa_signs_where_the_application_installed_aws_lc_first",
+        || {
+            jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
+                .install_default()
+                .expect("the first install in this process");
+            let pem = rsa_pem();
+            for algorithm in [Algorithm::RS256, Algorithm::PS256] {
+                let signer =
+                    ClientAssertionSigner::from_pem("c", &pem, algorithm).expect("an RSA signer");
+                assert!(mints(&signer));
+            }
+        },
+    );
 }

@@ -1,5 +1,8 @@
-//! `helper_tests`: the unit tests of `lifecycle.rs`, kept beside it per the
-//! 200-line inline-test rule in AGENTS.md.
+//! `helper_tests`: direct unit tests of the `pub(crate)` lifecycle helpers
+//! that `SessionService::call` composes. The Tower-service integration tests
+//! do not reach the boolean and relational boundaries inside these helpers,
+//! so each test here pins one of them with an input the real call site never
+//! produces.
 
 use super::*;
 use crate::session::data::SessionData;
@@ -10,7 +13,6 @@ use crate::testing::mock_random::MockRng;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::RwLock;
 
 fn fresh_inner(id: SessionId) -> SessionInner {
     SessionInner {
@@ -20,7 +22,7 @@ fn fresh_inner(id: SessionId) -> SessionInner {
 }
 
 fn handle_from(inner: SessionInner) -> SessionHandle {
-    SessionHandle(Arc::new(RwLock::new(inner)))
+    SessionHandle::new(inner)
 }
 
 /// Test store that counts cycle vs save calls so we can discriminate
@@ -588,10 +590,11 @@ async fn finalize_session_emits_session_created_on_regenerate() {
 /// different id. The id `load_session` minted is already fixation-safe
 /// (never the client's cookie id), so keeping it costs nothing in security
 /// and is load-bearing for CSRF: a token minted during this request is
-/// HMAC-bound to this id, so re-minting a different id for the response
-/// cookie here would 403 the client's next state-changing request (the
-/// login POST). Only `regenerate` (privilege change / binding-mismatch)
-/// cycles to a new id: covered by the regenerate-alone test above.
+/// HMAC-bound to the key derived from this id, so re-minting a different
+/// id for the response cookie here would 403 the client's next
+/// state-changing request (the login POST). Only `regenerate` (privilege
+/// change / binding-mismatch) cycles to a new id: covered by the
+/// regenerate-alone test above.
 #[tokio::test]
 async fn finalize_session_fresh_guest_saves_under_load_minted_id() {
     let store = CallCountingStore::new();
@@ -872,7 +875,7 @@ async fn finalize_session_replacement_id_comes_from_the_supplied_rng() {
 async fn rotate_id_draws_from_the_inner_rng() {
     let id = SessionId::new(&MockRng::new(1));
     let mut inner = fresh_inner(id);
-    inner.rng = Arc::new(MockRng::new(79));
+    inner.shared = crate::session::layer::HandleShared::of_rng(Arc::new(MockRng::new(79)));
 
     inner.rotate_id();
 

@@ -86,7 +86,7 @@ fn person(byte: u8) -> Principal {
     Principal::Human(HumanPrincipal {
         user_id: UserId::from_bytes([byte; 16]),
         tenant_id: TenantId::from_bytes([0xac; 16]),
-        session_id: None,
+        session_key: None,
         impersonator: None,
         attributes: BTreeMap::new(),
     })

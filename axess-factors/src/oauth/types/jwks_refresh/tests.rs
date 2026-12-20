@@ -1,5 +1,6 @@
 //! `refresh_providers_jwks` reports every provider whose refresh did not
-//! succeed, one that panicked included.
+//! succeed, one that panicked included; `spawn_jwks_refresh` runs no faster
+//! than the floor.
 
 use super::*;
 use crate::oauth::types::{DpopSigner, OAuthClaims, RefreshOutcome, UserInfoClaims};
@@ -29,6 +30,8 @@ struct Scripted {
     scopes: Vec<String>,
     /// Counts this provider's refresh while it is under way.
     gauge: Option<Arc<Gauge>>,
+    /// Counts this provider's refreshes.
+    runs: Arc<AtomicUsize>,
 }
 
 impl Scripted {
@@ -38,6 +41,18 @@ impl Scripted {
             refresh,
             scopes: Vec::new(),
             gauge: None,
+            runs: Arc::default(),
+        })
+    }
+
+    /// A provider whose refreshes succeed, each counted in `runs`.
+    fn counted(name: &str, runs: &Arc<AtomicUsize>) -> Arc<dyn OAuthProvider> {
+        Arc::new(Self {
+            name: Arc::from(name),
+            refresh: Refresh::Succeeds,
+            scopes: Vec::new(),
+            gauge: None,
+            runs: Arc::clone(runs),
         })
     }
 
@@ -49,6 +64,7 @@ impl Scripted {
             refresh: Refresh::Succeeds,
             scopes: Vec::new(),
             gauge: Some(Arc::clone(gauge)),
+            runs: Arc::default(),
         })
     }
 }
@@ -75,6 +91,7 @@ impl OAuthProvider for Scripted {
     fn refresh_jwks(&self) -> Pending<'_, ()> {
         let refresh = self.refresh;
         let gauge = self.gauge.clone();
+        self.runs.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             if let Some(gauge) = gauge {
                 let under_way = gauge.under_way.fetch_add(1, Ordering::SeqCst) + 1;
@@ -208,4 +225,44 @@ async fn a_provider_name_reaches_the_log_escaped() {
             event.message
         );
     }
+}
+
+/// An interval below the floor does not run at its own rate: a 1 ms interval
+/// runs no refresh in 200 ms, since the floor (a minute) is the first tick,
+/// and the raise is logged. This crate's tests run without tokio's paused
+/// time, so the wait is real and the floor's own rate is not waited for.
+#[tokio::test]
+async fn an_interval_below_the_floor_does_not_run_at_its_own_rate() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let refresh = spawn_jwks_refresh(
+        Scripted::counted("counted", &runs),
+        std::time::Duration::from_millis(1),
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    refresh.abort();
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "no refresh runs before the floor"
+    );
+    assert!(
+        capture.contains_at_level(tracing::Level::WARN, "below the floor"),
+        "{:?}",
+        capture.events()
+    );
+}
+
+/// The interval the loop runs at: one below the floor, zero included, is the
+/// floor, and one at or above it is itself.
+#[test]
+fn an_interval_is_raised_to_the_floor_and_no_further() {
+    use std::time::Duration;
+    let floor = crate::oidc::MIN_JWKS_REFRESH_INTERVAL;
+    assert_eq!(refresh_interval_at_floor(Duration::ZERO), floor);
+    assert_eq!(refresh_interval_at_floor(Duration::from_millis(1)), floor);
+    assert_eq!(refresh_interval_at_floor(floor), floor);
+    let hour = Duration::from_secs(3600);
+    assert_eq!(refresh_interval_at_floor(hour), hour);
 }

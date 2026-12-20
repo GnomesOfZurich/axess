@@ -1,0 +1,67 @@
+error[E0432]: unresolved imports `axess::BodyFormat`, `axess::LoginBody`
+ --> tests/ui/login_constructors_take_a_body_bound.rs:4:13
+  |
+4 | use axess::{BodyFormat, LoginBody, RateLimitConfig, RateLimiter};
+  |             ^^^^^^^^^^  ^^^^^^^^^ no `LoginBody` in the root
+  |             |
+  |             no `BodyFormat` in the root
+
+error[E0061]: this function takes 2 arguments but 1 argument was supplied
+  --> tests/ui/login_constructors_take_a_body_bound.rs:13:13
+   |
+13 |     let _ = RateLimiter::by_login_identifier(cfg(&clock));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^------------- argument #2 of type `usize` is missing
+   |
+note: associated function defined here
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   |     pub fn by_login_identifier(config: RateLimitConfig, body_limit: usize) -> Self {
+   |            ^^^^^^^^^^^^^^^^^^^
+help: provide the argument
+   |
+13 |     let _ = RateLimiter::by_login_identifier(cfg(&clock), /* usize */);
+   |                                                         +++++++++++++
+
+error[E0061]: this function takes 3 arguments but 2 arguments were supplied
+  --> tests/ui/login_constructors_take_a_body_bound.rs:14:13
+   |
+14 |     let _ = RateLimiter::by_login_identifier_in_tenant(cfg(&clock), |_| None);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^              -------- argument #2 of type `usize` is missing
+   |
+note: associated function defined here
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   |     pub fn by_login_identifier_in_tenant<F>(
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: provide the argument
+   |
+14 |     let _ = RateLimiter::by_login_identifier_in_tenant(cfg(&clock), /* usize */, |_| None);
+   |                                                                     ++++++++++++
+
+error[E0593]: closure is expected to take 1 argument, but it takes 2 arguments
+  --> tests/ui/login_constructors_take_a_body_bound.rs:15:13
+   |
+15 |     let _ = RateLimiter::by_login_identifier_in_tenant(cfg(&clock), 16 * 1024, |_, _: &[u8]| None);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-------------^^^^^^
+   |             |                                                                  |
+   |             |                                                                  takes 2 arguments
+   |             expected closure that takes 1 argument
+
+error[E0061]: this function takes 2 arguments but 4 arguments were supplied
+  --> tests/ui/login_constructors_take_a_body_bound.rs:16:13
+   |
+16 |     let _ = RateLimiter::by_login_identifier(cfg(&clock), 16 * 1024, (), ());
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^                         --  -- unexpected argument #4 of type `()`
+   |                                                                      |
+   |                                                                      unexpected argument #3 of type `()`
+   |
+note: associated function defined here
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   |     pub fn by_login_identifier(config: RateLimitConfig, body_limit: usize) -> Self {
+   |            ^^^^^^^^^^^^^^^^^^^
+help: remove the extra arguments
+   |
+16 -     let _ = RateLimiter::by_login_identifier(cfg(&clock), 16 * 1024, (), ());
+16 +     let _ = RateLimiter::by_login_identifier(cfg(&clock), 16 * 1024);
+   |

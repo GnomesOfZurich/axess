@@ -5,11 +5,11 @@
 //! variant that pins the ceremony to a specific tenant for the
 //! `complete_oauth_login` cross-tenant rail.
 
-use super::helpers::normalize_issuer;
-use super::state::CeremonyTenant;
+use super::state::{CeremonyTenant, PAR_MARKER_STATE, clear_for_begin, par_marker_is_live};
 use crate::authn::service::AuthnService;
 use crate::authn::store::{FactorStore, IdentityStore};
 use crate::session::extractor::AuthSession;
+use axess_factors::oauth::{OAuthError, keys as oauth_keys};
 
 /// What a begin stashes in the session; see
 /// [`AuthnService::stash_oauth_ceremony`].
@@ -21,6 +21,17 @@ struct StashedBegin<'a> {
     provider_issuer: Option<&'a str>,
     dpop_key: Option<&'a axess_factors::oauth::DpopKey>,
     tenant: Option<CeremonyTenant>,
+    /// The PAR marker a FAPI begin reserved, written again with the
+    /// ceremony and naming its `state` ([`par_marker_of_ceremony`]).
+    par_marker: Option<serde_json::Value>,
+}
+
+/// A FAPI begin's reservation of the PAR marker: the marker it wrote, and
+/// the one it replaced, whose window had ended, for
+/// [`release_par_marker`] to put back.
+struct Reservation {
+    marker: serde_json::Value,
+    replaced: Option<serde_json::Value>,
 }
 
 impl<I, F> AuthnService<I, F>
@@ -38,6 +49,31 @@ where
     /// data, not sealed field by field: they are as private as the session
     /// store, which seals the whole row only when it was built with a
     /// `SessionCrypto` key. Use an encrypted store.
+    ///
+    /// Under the FAPI profile the authorization request is pushed (PAR,
+    /// RFC 9126), and a single-use marker is reserved in the session before
+    /// the push, in the write that checks it: while an earlier begin's
+    /// marker is live (the provider's `ceremony_timeout`, at most 600 s) a
+    /// FAPI begin is refused with [`OAuthError::ParInFlight`]. A begin that
+    /// goes no further (its push fails, or its ceremony does not fit)
+    /// releases the reservation and leaves the session as it was, the
+    /// ceremony of an earlier begin included. The marker names the
+    /// ceremony's `state`, and only that ceremony's callback removes it
+    /// before its window ends.
+    ///
+    /// The ceremony (and under the profile the marker) is written in one
+    /// write held to the session's custom-data cap: a begin whose ceremony
+    /// does not fit is refused with [`OAuthError::CeremonyTooLarge`],
+    /// instead of sending the user to the IdP with a ceremony the session's
+    /// write would clear. The begin marks the session's write as one that must be made
+    /// ([`AuthSession::must_persist`]): a session layer that cannot store
+    /// the session answers 500 in place of the handler's redirect.
+    ///
+    /// A begin of a provider without the profile keeps a live marker. The
+    /// marker holds within the session one request carries: two requests
+    /// that carry the same cookie at once each hold their own copy of the
+    /// session, and the IdP enforces the single use of each `request_uri`
+    /// across requests.
     #[tracing::instrument(
         skip(self, provider_name, options, session),
         fields(provider_name = %super::super::logged_provider_name(provider_name))
@@ -47,7 +83,7 @@ where
         provider_name: &str,
         options: &axess_factors::oauth::OAuthLoginOptions,
         session: &AuthSession,
-    ) -> Result<(url::Url, String), axess_factors::oauth::OAuthError> {
+    ) -> Result<(url::Url, String), OAuthError> {
         let provider = self.global_provider(provider_name)?;
         self.begin_with_provider(&provider, provider_name, options, None, session)
             .await
@@ -57,10 +93,7 @@ where
     fn global_provider(
         &self,
         provider_name: &str,
-    ) -> Result<
-        std::sync::Arc<dyn axess_factors::oauth::OAuthProvider>,
-        axess_factors::oauth::OAuthError,
-    > {
+    ) -> Result<std::sync::Arc<dyn axess_factors::oauth::OAuthProvider>, OAuthError> {
         self.inner
             .oauth_providers
             .load()
@@ -79,54 +112,28 @@ where
         options: &axess_factors::oauth::OAuthLoginOptions,
         tenant: Option<CeremonyTenant>,
         session: &AuthSession,
-    ) -> Result<(url::Url, String), axess_factors::oauth::OAuthError> {
-        use axess_factors::oauth::{OAuthError, keys as oauth_keys};
-
-        // Refuse to mint a fresh PAR `request_uri` while the
-        // previous one is still inside its single-use window. Without
-        // this, a buggy front-end that fires two parallel begin calls
-        // could push two PAR requests; the second authorization URL
-        // would override the first and the abandoned `request_uri`
-        // becomes dead client state. The IdP is the *authoritative*
-        // single-use enforcer; this is defense-in-depth on our side.
-        if provider.fapi_config().is_some()
-            && let Some(serde_json::Value::Object(map)) =
-                session.get_custom(oauth_keys::PAR_INFLIGHT).await
-            && let Some(expires_at_str) = map.get("expires_at").and_then(|v| v.as_str())
-            && let Ok(expires_at) = axess_clock::Timestamp::parse_rfc3339(expires_at_str)
-            && axess_clock::Until::At(self.inner.clock.now())
-                < axess_clock::Until::from_timestamp(expires_at)
-        {
-            tracing::warn!(
-                provider = %super::super::logged_provider_name(provider_name),
-                "refusing PAR begin while a previous request_uri is still in its \
-                 single-use window; clear the session ceremony state and retry"
-            );
-            return Err(OAuthError::CsrfMismatch);
-        }
-
-        // Clear any stale OAuth state from a previous abandoned flow before
-        // storing new values, so orphaned CSRF/PKCE/nonce values don't
-        // accumulate in the session.
-        self.clear_oauth_state(session).await;
-
+    ) -> Result<(url::Url, String), OAuthError> {
         // The authorization request is pushed (PAR) exactly when the FAPI
         // profile is on; a provider's PAR endpoint is not used outside it.
         let used_par = provider.fapi_config().is_some();
+        let reservation = if used_par {
+            Some(
+                self.reserve_par_marker(session, provider.ceremony_timeout(), provider_name)
+                    .await?,
+            )
+        } else {
+            None
+        };
         // A provider that binds tokens to a DPoP key (by default one whose
         // IdP advertises DPoP, and FAPI with DPoP) gets the login's key
         // here. Under PAR the pushed request names it (`dpop_jkt`) and the
         // code comes back bound to it; either way the key is stashed with
-        // the ceremony for the token request to present.
-        let dpop_key = provider
-            .binds_to_dpop()
-            .then(|| axess_factors::oauth::DpopKey::generate(&*self.inner.rng));
-        let axess_factors::oauth::AuthUrlResult {
-            url: auth_url,
-            csrf_state,
-            nonce,
-            pkce_verifier,
-        } = if used_par {
+        // the ceremony for the token request to present. The key is on the
+        // curve of the algorithm the provider signs its proofs with.
+        let dpop_key = provider.binds_to_dpop().then(|| {
+            axess_factors::oauth::DpopKey::generate_for(provider.dpop_algorithm(), &*self.inner.rng)
+        });
+        let built = if used_par {
             let signer = dpop_key
                 .as_ref()
                 .map(|key| axess_factors::oauth::DpopSigner {
@@ -135,29 +142,57 @@ where
                 });
             provider
                 .build_auth_url_par(options, &*self.inner.rng, signer)
-                .await?
+                .await
         } else {
-            provider.build_auth_url(options, &*self.inner.rng)?
+            provider.build_auth_url(options, &*self.inner.rng)
+        };
+        let axess_factors::oauth::AuthUrlResult {
+            url: auth_url,
+            csrf_state,
+            nonce,
+            pkce_verifier,
+        } = match built {
+            Ok(built) => built,
+            Err(e) => {
+                if let Some(marker) = &reservation {
+                    release_par_marker(session, marker).await;
+                }
+                return Err(e);
+            }
         };
 
-        if used_par {
-            self.stash_par_inflight_marker(session, provider.ceremony_timeout())
-                .await;
+        let stashed = self
+            .stash_oauth_ceremony(
+                session,
+                StashedBegin {
+                    pkce_verifier,
+                    csrf_state: &csrf_state,
+                    nonce,
+                    provider_name,
+                    provider_issuer: provider.issuer(),
+                    dpop_key: dpop_key.as_ref(),
+                    tenant,
+                    par_marker: reservation
+                        .as_ref()
+                        .map(|reserved| par_marker_of_ceremony(&reserved.marker, &csrf_state)),
+                },
+            )
+            .await;
+        if !stashed {
+            if let Some(marker) = &reservation {
+                release_par_marker(session, marker).await;
+            }
+            tracing::warn!(
+                provider = %super::super::logged_provider_name(provider_name),
+                "the OAuth ceremony does not fit in the session's custom data \
+                 (max_custom_bytes); the begin is refused"
+            );
+            return Err(OAuthError::CeremonyTooLarge);
         }
-
-        self.stash_oauth_ceremony(
-            session,
-            StashedBegin {
-                pkce_verifier,
-                csrf_state: &csrf_state,
-                nonce,
-                provider_name,
-                provider_issuer: provider.issuer(),
-                dpop_key: dpop_key.as_ref(),
-                tenant,
-            },
-        )
-        .await;
+        // The redirect is only good with the ceremony stored: a session the
+        // layer cannot store answers 500 in its place, before the user meets
+        // `NoFlow` at the callback.
+        session.must_persist().await;
 
         Ok((auth_url, csrf_state))
     }
@@ -186,7 +221,7 @@ where
         options: &axess_factors::oauth::OAuthLoginOptions,
         expected_tenant: &crate::authn::ids::TenantId,
         session: &AuthSession,
-    ) -> Result<(url::Url, String), axess_factors::oauth::OAuthError> {
+    ) -> Result<(url::Url, String), OAuthError> {
         let provider = self.global_provider(provider_name)?;
         let tenant = CeremonyTenant {
             tenant: *expected_tenant,
@@ -196,32 +231,42 @@ where
             .await
     }
 
-    /// Stash the in-flight OAuth ceremony on the session, in one write.
+    /// Stash the in-flight OAuth ceremony on the session, in one write held
+    /// to the session's custom-data cap; `false`, with the session as it
+    /// was, when the ceremony does not fit.
     ///
     /// Writes every key of an in-flight ceremony (`PKCE_VERIFIER`,
     /// `CSRF_STATE`, `NONCE`, `PROVIDER`, `STARTED`, and, when there is
     /// one, `PROVIDER_ISSUER`, `DPOP_KEY` and `CEREMONY_TENANT`) inside one
-    /// [`AuthSession::mutate_custom`], so a ceremony is in the session
-    /// whole or not at all and "exactly these keys constitute an in-flight
-    /// OAuth ceremony" is a property of this helper. The set must stay in
-    /// lockstep with the key list `clear_oauth_state` removes. The
-    /// PAR-inflight marker is stashed separately by
-    /// [`stash_par_inflight_marker`](Self::stash_par_inflight_marker)
-    /// because its lifetime semantics differ.
+    /// [`AuthSession::mutate_custom_within_cap`], after removing an earlier
+    /// ceremony's keys ([`clear_for_begin`]), so a ceremony is in the
+    /// session whole or not at all and "exactly these keys constitute an
+    /// in-flight OAuth ceremony" is a property of this helper. A ceremony
+    /// that passed the cap would be cleared with the rest of the bag when
+    /// the session is written, and the callback would meet `NoFlow`. The
+    /// set must stay in lockstep with the key list `clear_oauth_state`
+    /// removes. A FAPI begin's PAR marker, reserved before the push
+    /// ([`reserve_par_marker`](Self::reserve_par_marker)), is written again
+    /// in the same write, naming the ceremony's `state`, so the marker and
+    /// the ceremony it stands for are in the session together and the
+    /// callback of another ceremony leaves the marker in place.
     ///
-    /// `provider_issuer` is `None` for non-OIDC OAuth flows that
-    /// don't advertise an issuer URL; in that case
-    /// `finish_oauth_login`'s anti-confused-deputy check
-    /// (`verify_provider_issuer_matches`) will fail closed
-    /// with `MissingIssuer` if the provider DID advertise one at
-    /// finish-time but didn't at begin-time (a consistency
-    /// requirement, not a bug).
-    async fn stash_oauth_ceremony(&self, session: &AuthSession, begun: StashedBegin<'_>) {
-        use axess_factors::oauth::types::keys as oauth_keys;
+    /// `provider_issuer` is the provider's issuer, stored exactly as
+    /// configured: `finish_oauth_login` compares it byte for byte with the
+    /// issuer of the provider the callback resolves
+    /// (`verify_provider_issuer_matches`), and any other spelling is a
+    /// provider mismatch. It is `None` for a provider that names no issuer,
+    /// and such a ceremony never finishes: the same check refuses every
+    /// callback whose ceremony holds no issuer, recorded as a missing issuer
+    /// and answered with `OAuthError::NoFlow`, whatever the provider
+    /// advertises by then.
+    async fn stash_oauth_ceremony(&self, session: &AuthSession, begun: StashedBegin<'_>) -> bool {
         use serde_json::Value;
-        let started = self.inner.clock.now().to_rfc3339_numeric_offset();
+        let now = self.inner.clock.now();
+        let started = now.to_rfc3339_numeric_offset();
         session
-            .mutate_custom(move |obj| {
+            .mutate_custom_within_cap(move |obj| {
+                clear_for_begin(obj, now);
                 obj.insert(
                     oauth_keys::PKCE_VERIFIER.into(),
                     Value::String(begun.pkce_verifier),
@@ -239,7 +284,7 @@ where
                 if let Some(issuer) = begun.provider_issuer {
                     obj.insert(
                         oauth_keys::PROVIDER_ISSUER.into(),
-                        Value::String(normalize_issuer(issuer)),
+                        Value::String(issuer.to_string()),
                     );
                 }
                 if let Some(key) = begun.dpop_key {
@@ -251,33 +296,110 @@ where
                 if let Some(tenant) = begun.tenant {
                     obj.insert(oauth_keys::CEREMONY_TENANT.into(), tenant.to_value());
                 }
+                if let Some(marker) = begun.par_marker {
+                    obj.insert(oauth_keys::PAR_INFLIGHT.into(), marker);
+                }
             })
-            .await;
+            .await
+            .is_some()
     }
 
-    /// Stash the single-use PAR marker on the session.
+    /// Reserve the single-use PAR marker for a FAPI begin about to push its
+    /// request: one write of the session refuses the begin while an earlier
+    /// begin's marker is live, and otherwise sets the marker, before
+    /// anything is sent to the IdP. An earlier ceremony stays in place: the
+    /// stash removes it in the write that adds the new one
+    /// ([`stash_oauth_ceremony`](Self::stash_oauth_ceremony)), so a begin
+    /// whose push fails leaves it for its callback. The reservation is not
+    /// held to the custom-data cap; the stash is, and a ceremony that does
+    /// not fit releases the reservation. Returns the reservation, for
+    /// [`release_par_marker`] to undo when the begin goes no further.
     ///
-    /// Upper-bounds the marker lifetime by the shorter of
-    /// `ceremony_timeout` and 600s. RFC 9126 typical PAR expiry is
-    /// ~90s but the AS is authoritative; the cap exists so a
-    /// configuration mistake (e.g. `ceremony_timeout = 6h`) doesn't
-    /// pin the session into a single-use blocker for hours after a
-    /// stale flow.
-    async fn stash_par_inflight_marker(
+    /// The reservation holds within the session this request carries: two
+    /// begins of one request, or begins of requests that follow one
+    /// another. Two requests that carry the same cookie at once each hold
+    /// their own copy of the session, and the write-back merges the copies,
+    /// so both may push; the IdP enforces the single use of each
+    /// `request_uri` across requests, and this marker is defence in depth.
+    async fn reserve_par_marker(
         &self,
         session: &AuthSession,
         ceremony_timeout: std::time::Duration,
-    ) {
-        use axess_factors::oauth::types::keys as oauth_keys;
-        let lifetime = ceremony_timeout.min(std::time::Duration::from_secs(600));
-        let expires_at = axess_clock::Until::after(self.inner.clock.now(), lifetime);
-        let mut entry = serde_json::Map::new();
-        entry.insert(
-            "expires_at".to_string(),
-            serde_json::Value::String(expires_at.to_timestamp().to_rfc3339_numeric_offset()),
-        );
-        session
-            .set_custom(oauth_keys::PAR_INFLIGHT, serde_json::Value::Object(entry))
+        provider_name: &str,
+    ) -> Result<Reservation, OAuthError> {
+        let now = self.inner.clock.now();
+        let marker = par_marker(now, ceremony_timeout);
+        let reserved = session
+            .mutate_custom(|obj| {
+                if par_marker_is_live(obj.get(oauth_keys::PAR_INFLIGHT), now) {
+                    return None;
+                }
+                Some(obj.insert(oauth_keys::PAR_INFLIGHT.into(), marker.clone()))
+            })
             .await;
+        let Some(replaced) = reserved else {
+            tracing::warn!(
+                provider = %super::super::logged_provider_name(provider_name),
+                "refusing a PAR begin while an earlier pushed request of this session is in \
+                 its single-use window; a begin is admitted again once the window ends"
+            );
+            return Err(OAuthError::ParInFlight);
+        };
+        Ok(Reservation { marker, replaced })
     }
+}
+
+/// The PAR single-use marker of a begin at `now`:
+/// `{"expires_at": "<RFC 3339>"}`.
+///
+/// The marker lives for the shorter of `ceremony_timeout` and 600 s.
+/// A pushed request typically expires in about 90 s (RFC 9126), but the
+/// authorization server decides; the cap keeps a misconfigured
+/// `ceremony_timeout` (`6h`, say) from blocking the session's FAPI
+/// begins for hours after a stale flow.
+fn par_marker(
+    now: axess_clock::Timestamp,
+    ceremony_timeout: std::time::Duration,
+) -> serde_json::Value {
+    let lifetime = ceremony_timeout.min(std::time::Duration::from_secs(600));
+    let expires_at = axess_clock::Until::after(now, lifetime);
+    serde_json::json!({
+        "expires_at": expires_at.to_timestamp().to_rfc3339_numeric_offset(),
+    })
+}
+
+/// The marker a FAPI begin writes with its ceremony: the window `reserved`
+/// holds, and the ceremony's `csrf_state` under [`PAR_MARKER_STATE`], so
+/// that only that ceremony's callback removes the marker before the window
+/// ends.
+fn par_marker_of_ceremony(reserved: &serde_json::Value, csrf_state: &str) -> serde_json::Value {
+    let mut marker = reserved.clone();
+    if let Some(map) = marker.as_object_mut() {
+        map.insert(
+            PAR_MARKER_STATE.into(),
+            serde_json::Value::String(csrf_state.to_owned()),
+        );
+    }
+    marker
+}
+
+/// Undo `reservation`, that of a begin that goes no further, while the
+/// session still holds its marker: the marker it replaced is put back, or
+/// the marker is removed.
+async fn release_par_marker(session: &AuthSession, reservation: &Reservation) {
+    session
+        .mutate_custom(|obj| {
+            if obj.get(oauth_keys::PAR_INFLIGHT) != Some(&reservation.marker) {
+                return;
+            }
+            match &reservation.replaced {
+                Some(earlier) => {
+                    obj.insert(oauth_keys::PAR_INFLIGHT.into(), earlier.clone());
+                }
+                None => {
+                    obj.remove(oauth_keys::PAR_INFLIGHT);
+                }
+            }
+        })
+        .await;
 }

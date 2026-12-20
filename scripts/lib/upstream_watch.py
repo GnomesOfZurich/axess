@@ -6,10 +6,20 @@ fixed release (the dependency) and that release. The question is answered
 from crates.io: the newest stable release of the dependent, and its
 requirement on the dependency. The watch is a hit when that requirement
 admits the fixed release or a later one, or when the dependency is gone;
-it is still waiting while everything the requirement admits is older. A
-watch may also name features the fixed release no longer has: a
-requirement that asks for one cannot be met by that release, whatever its
-range admits, so it is still waiting.
+it is still waiting while everything the requirement admits is older.
+
+A watch with no fixed release (DROPPED) waits for the dependent to drop the
+dependency: the advisory has no fix to move to, as when its crate is
+unmaintained, and what lets the ignore shrink is a dependent whose newest
+stable release no longer depends on it. Such a watch is a hit only when
+that release has no normal dependency on it, optional or not; it is still
+waiting while any requirement is left, whatever the requirement admits.
+
+A watch may also wait on the fixed release itself, when it had not been
+published as the watch was written (UNPUBLISHED): a requirement that
+admits a release not yet made lets nothing move. Such a watch reads the
+dependency's newest stable release from crates.io as well, and is still
+waiting while that is older than the fixed release.
 
 A requirement is read as cargo reads it: comparators joined by commas, each
 a caret (`^0.9.6`, or bare `0.9.6`), a tilde, an exact `=`, a wildcard or
@@ -31,38 +41,54 @@ import urllib.request
 API = "https://crates.io/api/v1"
 AGENT = "axess-upstream-watch (https://github.com/GnomesOfZurich/axess)"
 
-# name: (advisory, dependent, dependency, fixed release, features of the
-# dependency the fixed release no longer has, what the fix lets axess do)
+# name: (advisory, or the exception the watch is for, dependent,
+# dependency, fixed release or None for a watch in DROPPED, what the fix
+# lets axess do)
 WATCHES = {
-    "jsonwebtoken-rsa": (
-        "RUSTSEC-2023-0071", "jsonwebtoken", "rsa", "0.10.0", (),
-        "RS256 under `jwt-rust-crypto` signs through the patched rsa",
-    ),
     "openidconnect-rsa": (
-        "RUSTSEC-2023-0071", "openidconnect", "rsa", "0.10.0", (),
+        "RUSTSEC-2023-0071", "openidconnect", "rsa", "0.10.0",
         "an `oauth` build no longer carries rsa 0.9",
     ),
-    "crypto-glue-rsa": (
-        "RUSTSEC-2023-0071", "crypto-glue", "rsa", "0.10.0", ("sha2",),
-        "a `fido2` build moves from the rsa 0.10 pre-release to the release",
+    # No advisory: kbkdf 0.1.0-rc.1 is the one pre-release the lock holds
+    # (PRE_RELEASES in scripts/lib/lock_age.py), and it goes when kbkdf
+    # publishes 0.1.0, which crypto-glue's `^0.1.0-rc.1` already admits.
+    "crypto-glue-kbkdf": (
+        "the kbkdf pre-release", "crypto-glue", "kbkdf", "0.1.0",
+        "a `fido2` build moves from the kbkdf release candidate to the release",
     ),
-    # jsonwebtoken holds crypto-bigint 0.5 through two curves, so the
-    # advisory's ignore goes when both watches are hits, not at the first.
-    "jsonwebtoken-p256": (
-        "RUSTSEC-2026-0387", "jsonwebtoken", "p256", "0.14.0", (),
-        "p256 0.14 is on crypto-bigint 0.7, patched from 0.7.6; crypto-bigint 0.5 leaves the tree "
-        "when `jsonwebtoken-p384` is a hit too",
+    # RUSTSEC-2026-0543 says chrono is unmaintained: no chrono release fixes
+    # it. Each dependent that drops chrono comes off the advisory's `allow`
+    # list in deny.toml, and the ignore goes once none is left.
+    "cedar-policy-core-chrono": (
+        "RUSTSEC-2026-0543", "cedar-policy-core", "chrono", None,
+        "cedar-policy-core leaves the advisory's `allow` list once the workspace takes that release",
     ),
-    "jsonwebtoken-p384": (
-        "RUSTSEC-2026-0387", "jsonwebtoken", "p384", "0.14.0", (),
-        "p384 0.14 is on crypto-bigint 0.7, patched from 0.7.6; crypto-bigint 0.5 leaves the tree "
-        "when `jsonwebtoken-p256` is a hit too",
+    "oauth2-chrono": (
+        "RUSTSEC-2026-0543", "oauth2", "chrono", None,
+        "oauth2 leaves the advisory's `allow` list once the workspace takes that release",
     ),
-    "sqlx-sqlite-libsqlite3-sys": (
-        "RUSTSEC-2026-0459", "sqlx-sqlite", "libsqlite3-sys", "0.39.0", (),
-        "the `sqlite` feature bundles SQLite 3.54.0 or later",
+    "openidconnect-chrono": (
+        "RUSTSEC-2026-0543", "openidconnect", "chrono", None,
+        "openidconnect leaves the advisory's `allow` list once the workspace takes that release",
     ),
 }
+
+# The watches with no fixed release, which wait for the dependency to be
+# dropped. Under `--all` their hits are of kind `dropped`.
+DROPPED = {name for name, watch in WATCHES.items() if watch[3] is None}
+
+# The watches whose fixed release was not published when they were written.
+UNPUBLISHED = {"crypto-glue-kbkdf"}
+
+# The watches for a pre-release the lockfiles hold with no advisory behind
+# it (PRE_RELEASES in scripts/lib/lock_age.py). Under `--all` each hit is
+# written with its kind, `pre-release` for these, `dropped` for the watches
+# in DROPPED and `advisory` for the others, and the workflow's issue says
+# what each takes: for a pre-release, the lockfiles moved to the release and
+# its PRE_RELEASES entry gone; for a dropped dependency, the dependent bumped
+# and taken off the advisory's `allow` list; for an advisory, the dependent
+# bumped and the ignore dropped.
+PRE_RELEASE_WATCHES = {"crypto-glue-kbkdf"}
 
 
 class Refused(Exception):
@@ -171,7 +197,7 @@ def answer(path, answers):
 
 def judge(name, answers):
     """(hit, summary) for the watch `name`."""
-    advisory, dependent, dependency, fixed, gone, gain = WATCHES[name]
+    advisory, dependent, dependency, fixed, gain = WATCHES[name]
     crate = answer(f"crates/{dependent}", answers).get("crate")
     newest = crate.get("max_stable_version") if isinstance(crate, dict) else None
     if not newest or not isinstance(newest, str):
@@ -186,20 +212,29 @@ def judge(name, answers):
     needs = [d for d in dependencies if d.get("crate_id") == dependency and d.get("kind") == "normal"]
     if not all(isinstance(d.get("req"), str) for d in needs):
         raise Refused(f"a {dependency} dependency of {dependent} {newest} in the answer has no requirement")
-    if not all(isinstance(d.get("features") or [], list) for d in needs):
-        raise Refused(f"a {dependency} dependency of {dependent} {newest} in the answer has features that are no list")
     requirements = sorted({d["req"] for d in needs})
     if not requirements:
+        if fixed is None:
+            return True, f"{advisory}: {dependent} {newest} no longer depends on {dependency}: {gain}."
         return True, f"{advisory}: {dependent} {newest} no longer depends on {dependency}."
-    stuck = [r for r in requirements if not reaches(r, fixed)]
     said = " and ".join(f"`{r}`" for r in requirements)
     summary = f"{advisory}: {dependent} {newest} requires {dependency} {said}"
+    if fixed is None:
+        # Read as any other requirement is, so one that cannot be read is
+        # refused here too; what it admits does not matter.
+        for r in requirements:
+            reaches(r, "0.0.0")
+        return False, f"{summary}, and no release of {dependency} fixes the advisory."
+    stuck = [r for r in requirements if not reaches(r, fixed)]
     if stuck:
         return False, f"{summary}, which stays below {fixed}."
-    asked = sorted({f for d in needs for f in d.get("features") or [] if f in gone})
-    if asked:
-        features = " and ".join(f"`{f}`" for f in asked)
-        return False, f"{summary} with the feature {features}, which {dependency} {fixed} does not have."
+    if name in UNPUBLISHED:
+        published = answer(f"crates/{dependency}", answers).get("crate")
+        released = published.get("max_stable_version") if isinstance(published, dict) else None
+        if not released or not isinstance(released, str):
+            raise Refused(f"no stable {dependency} version in the answer")
+        if version(released) < version(fixed):
+            return False, f"{summary}, which admits {fixed}, and the newest {dependency} release is {released}."
     return True, f"{summary}, which admits {fixed}: {gain}."
 
 
@@ -242,7 +277,8 @@ def main(argv):
                 continue
             print(f"{name}: {'hit' if hit else 'waiting'}: {summary}")
             if hit:
-                hits.append({"watch": name, "summary": summary})
+                kind = "pre-release" if name in PRE_RELEASE_WATCHES else "dropped" if name in DROPPED else "advisory"
+                hits.append({"watch": name, "kind": kind, "summary": summary})
         write(["hits=" + json.dumps(hits, separators=(",", ":"))], output)
         return 1 if refused else 0
     if len(argv) != 1 or argv[0] not in WATCHES:

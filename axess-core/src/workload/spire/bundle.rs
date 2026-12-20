@@ -32,17 +32,18 @@ pub(crate) const MAX_JWT_KEYS: usize = 256;
 
 /// The X.509 authorities of one trust domain.
 ///
-/// An authority is a trust anchor until its `notAfter`. A TLS stack that
-/// is handed a root does not read the root's own validity, so the bundle
-/// does: [`valid_at`](Self::valid_at) leaves out the authorities that have
-/// expired, and that is what the verifiers of this module build their roots
-/// from.
+/// An authority is a trust anchor from its `notBefore` to its `notAfter`. A
+/// TLS stack that is handed a root does not read the root's own validity,
+/// so the bundle does: [`valid_at`](Self::valid_at) leaves out the
+/// authorities that have expired and those that are not valid yet, and that
+/// is what the verifiers of this module build their roots from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct X509Bundle {
     trust_domain: TrustDomain,
     authorities: Vec<CertificateDer<'static>>,
-    /// The `notAfter` of each authority, in the order of `authorities`.
-    not_after: Vec<Timestamp>,
+    /// The validity of each authority, `(notBefore, notAfter)`, in the
+    /// order of `authorities`.
+    validity: Vec<(Timestamp, Timestamp)>,
 }
 
 impl X509Bundle {
@@ -54,14 +55,14 @@ impl X509Bundle {
         trust_domain: TrustDomain,
         authorities: Vec<CertificateDer<'static>>,
     ) -> Result<Self, SpireError> {
-        let not_after = authorities
+        let validity = authorities
             .iter()
-            .map(authority_not_after)
+            .map(authority_validity)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             trust_domain,
             authorities,
-            not_after,
+            validity,
         })
     }
 
@@ -71,22 +72,24 @@ impl X509Bundle {
     }
 
     /// Every authority the agent served, DER, in the agent's order, the
-    /// expired ones included. To verify with, take [`valid_at`](Self::valid_at).
+    /// expired ones and those not valid yet included. To verify with, take
+    /// [`valid_at`](Self::valid_at).
     pub fn authorities(&self) -> &[CertificateDer<'static>] {
         &self.authorities
     }
 
-    /// The authorities that have not expired at `now`: the trust anchors.
+    /// The authorities valid at `now`, their `notBefore` reached and their
+    /// `notAfter` not passed: the trust anchors.
     pub fn valid_at(&self, now: Timestamp) -> impl Iterator<Item = &CertificateDer<'static>> {
         self.authorities
             .iter()
-            .zip(&self.not_after)
-            .filter(move |(_, not_after)| now <= **not_after)
+            .zip(&self.validity)
+            .filter(move |(_, (not_before, not_after))| *not_before <= now && now <= *not_after)
             .map(|(authority, _)| authority)
     }
 
     /// The bundle an agent served for `trust_domain`, read at `now`. A
-    /// bundle with no certificate, or with none that is still valid, is
+    /// bundle with no certificate, or with none that is valid at `now`, is
     /// refused: it holds no trust anchor.
     pub(crate) fn from_der(
         trust_domain: TrustDomain,
@@ -101,18 +104,41 @@ impl X509Bundle {
         }
         let bundle = Self::new(trust_domain, authorities)?;
         if bundle.valid_at(now).next().is_none() {
-            return Err(SpireError::AuthoritiesExpired(bundle.trust_domain));
+            return Err(bundle.no_trust_anchor(now));
         }
         Ok(bundle)
     }
+
+    /// Why the bundle holds no trust anchor at `now`, for a caller that
+    /// found no authority valid then: every one has expired
+    /// ([`SpireError::AuthoritiesExpired`]), or one at least is not valid
+    /// yet ([`SpireError::AuthoritiesNotYetValid`]).
+    pub(crate) fn no_trust_anchor(&self, now: Timestamp) -> SpireError {
+        let trust_domain = self.trust_domain.clone();
+        if self.validity.iter().all(|(_, not_after)| *not_after < now) {
+            SpireError::AuthoritiesExpired(trust_domain)
+        } else {
+            SpireError::AuthoritiesNotYetValid(trust_domain)
+        }
+    }
 }
 
-/// The `notAfter` of an authority.
-fn authority_not_after(authority: &CertificateDer<'static>) -> Result<Timestamp, SpireError> {
+/// The validity of an authority: its `notBefore` and its `notAfter`.
+fn authority_validity(
+    authority: &CertificateDer<'static>,
+) -> Result<(Timestamp, Timestamp), SpireError> {
     let (_, certificate) = X509Certificate::from_der(authority.as_ref())
         .map_err(|error| SpireError::refused("an authority does not parse", &error.to_string()))?;
-    Timestamp::from_unix_seconds(certificate.validity().not_after.timestamp())
-        .ok_or_else(|| SpireError::Refused("an authority's validity is out of range".to_owned()))
+    let validity = certificate.validity();
+    let instant = |seconds: i64| {
+        Timestamp::from_unix_seconds(seconds).ok_or_else(|| {
+            SpireError::Refused("an authority's validity is out of range".to_owned())
+        })
+    };
+    Ok((
+        instant(validity.not_before.timestamp())?,
+        instant(validity.not_after.timestamp())?,
+    ))
 }
 
 /// An entry of a bundle map that was left out because it did not read.

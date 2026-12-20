@@ -186,6 +186,27 @@ async fn the_password_signs_in_and_signing_out_ends_the_session() {
     assert_eq!(session(&mut browser).await["authenticated"], false);
 }
 
+/// The application runs its sessions under the strict profile: a session
+/// left alone for 15 minutes, the profile's idle lifetime, is signed out,
+/// where the library's default idle lifetime is a day.
+#[tokio::test]
+async fn a_session_left_alone_past_the_strict_idle_lifetime_is_signed_out() {
+    let World {
+        mut browser, clock, ..
+    } = world().await;
+    sign_in(&mut browser).await;
+
+    clock.advance_secs(14 * 60);
+    assert_eq!(
+        session(&mut browser).await["authenticated"],
+        true,
+        "signed out within the idle lifetime"
+    );
+    clock.advance_secs(15 * 60 + 1);
+
+    assert_eq!(session(&mut browser).await["authenticated"], false);
+}
+
 /// The cookies a reply sets, each with its value blanked: whether a cookie
 /// is set and with which attributes, and nothing that differs by chance.
 fn cookie_shapes(reply: &support::Reply) -> Vec<String> {
@@ -263,6 +284,121 @@ async fn the_finish_routes_are_rate_limited() {
         let limited = browser.post(path, body).await;
         assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS, "{path}");
     }
+}
+
+/// A password login from the peer `198.51.100.{peer}`, its body sent as
+/// `content_type`; the status it gets.
+async fn password_login_from(
+    browser: &mut Browser,
+    peer: u8,
+    content_type: &str,
+    body: String,
+) -> StatusCode {
+    let mut request = Request::post("/api/login/password")
+        .header(header::ORIGIN, LOCAL_ORIGIN)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [198, 51, 100, peer],
+            4000,
+        ))));
+    browser.send(request).await.status
+}
+
+fn guess(username: &str, n: u8) -> String {
+    json!({ "username": username, "password": format!("guess-{n}") }).to_string()
+}
+
+/// Ten wrong passwords for one username from ten addresses spend that
+/// account's budget: an eleventh address is refused for the name and
+/// admitted for another.
+#[tokio::test]
+async fn password_logins_for_one_name_from_many_addresses_spend_one_budget() {
+    let World { mut browser, .. } = world().await;
+    for peer in 1..=10 {
+        let status = password_login_from(
+            &mut browser,
+            peer,
+            "application/json",
+            guess(DEMO_USER, peer),
+        )
+        .await;
+        assert_ne!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "guess from peer {peer}"
+        );
+    }
+    let refused =
+        password_login_from(&mut browser, 11, "application/json", guess(DEMO_USER, 11)).await;
+    assert_eq!(refused, StatusCode::TOO_MANY_REQUESTS);
+    let other =
+        password_login_from(&mut browser, 11, "application/json", guess("stranger", 11)).await;
+    assert_ne!(
+        other,
+        StatusCode::TOO_MANY_REQUESTS,
+        "another name keeps its budget"
+    );
+}
+
+/// A body both a form and a JSON reader accept counts on the name the
+/// handler reads as JSON, and on no other.
+#[tokio::test]
+async fn a_polyglot_password_login_counts_on_the_name_the_handler_reads() {
+    let World { mut browser, .. } = world().await;
+    let polyglot = "application/x-www-form-urlencoded+json";
+    for peer in 1..=10 {
+        let body = json!({
+            "username": DEMO_USER,
+            "password": format!("guess-{peer}"),
+            "x": format!("&username=r-{peer}"),
+        })
+        .to_string();
+        let status = password_login_from(&mut browser, peer, polyglot, body).await;
+        assert_ne!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "polyglot from peer {peer}"
+        );
+    }
+    let refused =
+        password_login_from(&mut browser, 11, "application/json", guess(DEMO_USER, 11)).await;
+    assert_eq!(
+        refused,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the polyglots spent the account's budget"
+    );
+    let other = password_login_from(&mut browser, 11, "application/json", guess("r-3", 11)).await;
+    assert_ne!(
+        other,
+        StatusCode::TOO_MANY_REQUESTS,
+        "and drew on no other name's"
+    );
+}
+
+/// A repeated username gets the derived form's 422 and is limited per
+/// address, leaving the named account's budget whole.
+#[tokio::test]
+async fn a_repeated_username_is_refused_and_limited_per_address() {
+    let World { mut browser, .. } = world().await;
+    let repeated = |n: u8| {
+        format!(r#"{{"username":"r-{n}","username":"{DEMO_USER}","password":"guess-{n}"}}"#)
+    };
+    for n in 1..=10 {
+        let status = password_login_from(&mut browser, 1, "application/json", repeated(n)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let limited = password_login_from(&mut browser, 1, "application/json", repeated(11)).await;
+    assert_eq!(limited, StatusCode::TOO_MANY_REQUESTS);
+    let fresh = password_login_from(&mut browser, 2, "application/json", guess(DEMO_USER, 2)).await;
+    assert_ne!(
+        fresh,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the account's budget is whole"
+    );
 }
 
 // ── Registration ────────────────────────────────────────────────────────────
@@ -376,7 +512,7 @@ async fn a_registration_needs_a_signed_in_user_and_a_name() {
 /// A root that attests authenticators, as the PEM file
 /// `FIDO2_ATTESTATION_ROOT` names.
 fn attestation_root() -> String {
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut root = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     root.distinguished_name

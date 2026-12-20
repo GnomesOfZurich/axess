@@ -64,7 +64,7 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Backward-compatible type alias. Use [`SqlStoreError`] directly in new code.
+/// [`SqlStoreError`] under the name of this store.
 pub type SqliteStoreError = SqlStoreError;
 
 /// SQLite-backed session store with AES-256-GCM encryption at rest.
@@ -150,7 +150,12 @@ impl SqliteSessionStore {
         self
     }
 
-    /// Create the `sessions` table if it doesn't already exist.
+    /// Create the `sessions` table and index if they don't already exist.
+    /// Idempotent: safe to call on every startup.
+    ///
+    /// The two statements run one by one. Each is `IF NOT EXISTS`, so a
+    /// crash between them leaves the table, and the next call adds the
+    /// index.
     pub async fn init_schema(&self) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
@@ -172,8 +177,10 @@ impl SqliteSessionStore {
         Ok(())
     }
 
-    /// Re-seal under the current key a row whose blob only the previous key
-    /// opened. Best effort: the write is conditional on the row still
+    /// Re-seal in the current form, under the current key, a row the codec
+    /// marked for a re-seal: one whose blob only the previous key opened, or
+    /// one sealed in the form the previous release wrote. Best effort: the
+    /// write is conditional on the row still
     /// holding exactly the bytes that were read, so a save that landed
     /// meanwhile is never overwritten, and the row keeps its expiry. A
     /// failure is logged and the row is re-sealed by its next save.
@@ -572,7 +579,7 @@ impl HealthCheck for SqliteSessionStore {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send + '_>> {
         Box::pin(sql_health_probe(
             "sqlite",
-            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool),
+            sqlx::query("SELECT 1").execute(&self.pool),
         ))
     }
 }

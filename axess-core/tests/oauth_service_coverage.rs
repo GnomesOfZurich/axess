@@ -6,6 +6,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::OAuthCallbackRoute;
 use axess_core::testing::oauth_provider::oauth_setup_provider_on;
 use axess_core::{
@@ -48,7 +49,7 @@ async fn finish_oauth_login_rejects_oversized_code() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let oversized_code = "a".repeat(MAX_OAUTH_PARAM_BYTES + 1);
@@ -88,7 +89,7 @@ async fn finish_oauth_login_accepts_at_boundary() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let exactly_max = "a".repeat(MAX_OAUTH_PARAM_BYTES);
@@ -128,7 +129,7 @@ async fn finish_oauth_login_rejects_oversized_state() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let oversized_state = "s".repeat(MAX_OAUTH_PARAM_BYTES + 1);
@@ -167,7 +168,7 @@ async fn finish_oauth_login_caps_the_callback_provider_name() {
         .with_clock(clock.clone())
         .with_oauth_provider(mock)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
     let oversized = "p".repeat(MAX_OAUTH_PARAM_BYTES + 1);
@@ -207,6 +208,7 @@ async fn finish_oauth_login_caps_the_callback_provider_name() {
 /// boundary.
 #[tokio::test]
 async fn oauth_ceremony_not_expired_at_exact_boundary() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
     let (_, jwk, _) = oauth_generate_rsa_keypair();
@@ -220,7 +222,7 @@ async fn oauth_ceremony_not_expired_at_exact_boundary() {
         .with_clock(clock.clone())
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     authn
@@ -269,7 +271,7 @@ async fn revoke_oauth_token_unknown_provider_errors() {
     let authn = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let result = authn
         .oauth_global()
@@ -287,6 +289,7 @@ async fn revoke_oauth_token_unknown_provider_errors() {
 /// would fan out to N parallel JWKS fetches and trip the IdP rate-limiter.
 #[tokio::test]
 async fn jwks_concurrent_refreshes_coalesce_to_single_fetch() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

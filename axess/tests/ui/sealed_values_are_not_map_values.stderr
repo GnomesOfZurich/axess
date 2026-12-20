@@ -1,0 +1,191 @@
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/sealed_values_are_not_map_values.rs:11:40
+   |
+11 |     let _ = request.extensions().get::<ServiceSecretCaller>();
+   |                                  ---   ^^^^^^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = help: within `axess::service_secret::ServiceSecretCaller`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `axess::service_secret::ServiceSecretCaller`
+  --> $WORKSPACE/axess-core/src/middleware/service_secret.rs
+   |
+   | pub struct ServiceSecretCaller {
+   |            ^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::get`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+   |                          ^^^^ required by this bound in `Extensions::get`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/sealed_values_are_not_map_values.rs:12:40
+   |
+12 |     let _ = request.extensions().get::<BearerWorkload>();
+   |                                  ---   ^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = help: within `axess::bearer::BearerWorkload`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `axess::bearer::BearerWorkload`
+  --> $WORKSPACE/axess-factors/src/bearer.rs
+   |
+   | pub struct BearerWorkload {
+   |            ^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::get`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+   |                          ^^^^ required by this bound in `Extensions::get`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/sealed_values_are_not_map_values.rs:13:37
+   |
+13 |     request.extensions_mut().insert(caller);
+   |                              ------ ^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+   = help: within `axess::service_secret::ServiceSecretCaller`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `axess::service_secret::ServiceSecretCaller`
+  --> $WORKSPACE/axess-core/src/middleware/service_secret.rs
+   |
+   | pub struct ServiceSecretCaller {
+   |            ^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                                     ^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/sealed_values_are_not_map_values.rs:14:37
+   |
+14 |     request.extensions_mut().insert(workload);
+   |                              ------ ^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+   = help: within `axess::bearer::BearerWorkload`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `axess::bearer::BearerWorkload`
+  --> $WORKSPACE/axess-factors/src/bearer.rs
+   |
+   | pub struct BearerWorkload {
+   |            ^^^^^^^^^^^^^^
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                                     ^^^^ required by this bound in `Extensions::insert`
+
+error[E0277]: the trait bound `fn(Extension<axess::service_secret::ServiceSecretCaller>) -> impl Future<Output = ()> {service_caller}: Handler<_, _>` is not satisfied
+  --> tests/ui/sealed_values_are_not_map_values.rs:26:65
+   |
+26 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(service_caller);
+   |                                              ------------------ ^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Extension<axess::service_secret::ServiceSecretCaller>) -> impl Future<Output = ()> {service_caller}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<Extension<axess::service_secret::ServiceSecretCaller>>) -> impl Future<Output = ()> {maybe_service_caller}: Handler<_, _>` is not satisfied
+  --> tests/ui/sealed_values_are_not_map_values.rs:27:65
+   |
+27 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(maybe_service_caller);
+   |                                              ------------------ ^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Option<Extension<axess::service_secret::ServiceSecretCaller>>) -> impl Future<Output = ()> {maybe_service_caller}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Extension<axess::bearer::BearerWorkload>) -> impl Future<Output = ()> {bearer_workload}: Handler<_, _>` is not satisfied
+  --> tests/ui/sealed_values_are_not_map_values.rs:28:65
+   |
+28 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(bearer_workload);
+   |                                              ------------------ ^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Extension<axess::bearer::BearerWorkload>) -> impl Future<Output = ()> {bearer_workload}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<Extension<axess::bearer::BearerWorkload>>) -> impl Future<Output = ()> {maybe_bearer_workload}: Handler<_, _>` is not satisfied
+  --> tests/ui/sealed_values_are_not_map_values.rs:29:65
+   |
+29 |     let _: axum::routing::MethodRouter<()> = axum::routing::get(maybe_bearer_workload);
+   |                                              ------------------ ^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for fn item `fn(Option<Extension<axess::bearer::BearerWorkload>>) -> impl Future<Output = ()> {maybe_bearer_workload}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,0 +1,63 @@
+error[E0308]: mismatched types
+ --> tests/ui/key_origin_is_typed.rs:7:37
+  |
+7 |         .with_origin_fn(|head| Some(format!("https://{}", head.host()?.name())));
+  |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `KeyOrigin`, found `String`
+  |
+note: return type inferred to be `KeyOrigin` here
+ --> tests/ui/key_origin_is_typed.rs:7:59
+  |
+7 |         .with_origin_fn(|head| Some(format!("https://{}", head.host()?.name())));
+  |                                                           ^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+ --> tests/ui/key_origin_is_typed.rs:9:25
+  |
+9 |         Some(_) => Some("https://acme.example".to_string()),
+  |                    ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `KeyOrigin`, found `String`
+  |                    |
+  |                    arguments to this enum variant are incorrect
+  |
+help: the type constructed contains `String` due to the type of the argument passed
+ --> tests/ui/key_origin_is_typed.rs:9:20
+  |
+9 |         Some(_) => Some("https://acme.example".to_string()),
+  |                    ^^^^^----------------------------------^
+  |                         |
+  |                         this argument influences the type of `Some`
+note: tuple variant defined here
+ --> $RUST/core/src/option.rs
+  |
+  |     Some(#[stable(feature = "rust1", since = "1.0.0")] T),
+  |     ^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/key_origin_is_typed.rs:16:29
+   |
+16 |     let _ = KeyOrigin::from("https://acme.example");
+   |             --------------- ^^^^^^^^^^^^^^^^^^^^^^ expected `KeyOrigin`, found `&str`
+   |             |
+   |             arguments to this function are incorrect
+   |
+note: associated function defined here
+  --> $RUST/core/src/convert/mod.rs
+   |
+   |     fn from(value: T) -> Self;
+   |        ^^^^
+
+error[E0277]: the trait bound `KeyOrigin: FromStr` is not satisfied
+  --> tests/ui/key_origin_is_typed.rs:17:36
+   |
+17 |     let _ = "https://acme.example".parse::<KeyOrigin>();
+   |                                    ^^^^^ the trait `FromStr` is not implemented for `KeyOrigin`
+   |
+   = help: the following other types implement trait `FromStr`:
+             AuthEventStatus
+             AuthEventType
+             AuthFailureReason
+             ByteString
+             CString
+             DeviceId
+             Fido2Ceremony
+             IpAddr
+           and $N others

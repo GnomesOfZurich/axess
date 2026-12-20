@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::testing::MockClock;
+use axess_factors::jwt::policy::JwsPolicy;
 use axess_factors::jwt::verifier::JwtVerifier;
 use serde::Deserialize;
 
@@ -45,7 +46,7 @@ async fn es256_mint_roundtrips_through_jwt_verifier() {
         .with_clock(Arc::new(clock.clone()))
         .with_issuer("https://test.idp.local")
         .with_audience("https://api.example.com")
-        .with_algorithms([Algorithm::ES256]);
+        .with_policy(JwsPolicy::new([Algorithm::ES256]).expect("asymmetric"));
     let verified = verifier
         .verify::<CustomClaims>(&token)
         .await
@@ -88,7 +89,7 @@ async fn es256_from_pem_roundtrips() {
         .with_clock(Arc::new(clock.clone()))
         .with_audience("https://api")
         .allow_any_issuer()
-        .with_algorithms([Algorithm::ES256]);
+        .with_policy(JwsPolicy::new([Algorithm::ES256]).expect("asymmetric"));
     verifier
         .verify::<CustomClaims>(&token)
         .await
@@ -141,7 +142,7 @@ async fn es256_from_sec1_pem_roundtrips() {
         .with_clock(Arc::new(clock.clone()))
         .with_audience("https://api")
         .allow_any_issuer()
-        .with_algorithms([Algorithm::ES256]);
+        .with_policy(JwsPolicy::new([Algorithm::ES256]).expect("asymmetric"));
     verifier
         .verify::<CustomClaims>(&token)
         .await
@@ -214,7 +215,7 @@ async fn es256_rotate_to_es256_preserves_grace_window() {
         .with_clock(Arc::new(clock.clone()))
         .with_audience("https://api")
         .allow_any_issuer()
-        .with_algorithms([Algorithm::ES256]);
+        .with_policy(JwsPolicy::new([Algorithm::ES256]).expect("asymmetric"));
     verifier
         .verify::<CustomClaims>(&token_pre)
         .await
@@ -251,7 +252,7 @@ async fn es256_rotate_from_rsa_to_ec() {
         .with_clock(Arc::new(clock.clone()))
         .with_audience("https://api")
         .allow_any_issuer()
-        .with_algorithms([Algorithm::RS256, Algorithm::ES256]);
+        .with_policy(JwsPolicy::new([Algorithm::RS256, Algorithm::ES256]).expect("asymmetric"));
     verifier
         .verify::<CustomClaims>(&token_rsa)
         .await
@@ -289,19 +290,19 @@ fn with_algorithm_dispatches_rsa_family_to_rsa_keygen() {
     }
 }
 
-/// The fixture's default key is ES256: faster, smaller tokens, and no
-/// `rsa` crate in the build (the Marvin timing advisory).
+/// The fixture's default key is ES384: the curve CNSA 2.0 names, fast,
+/// small tokens, and no `rsa` crate in the build.
 #[test]
-fn the_default_signing_key_is_es256() {
+fn the_default_signing_key_is_es384() {
     let idp = LocalIdpFixture::new("https://idp");
-    assert_eq!(idp.signing_key().algorithm(), Algorithm::ES256);
-    assert_eq!(idp.algorithm(), Algorithm::ES256);
+    assert_eq!(idp.signing_key().algorithm(), Algorithm::ES384);
+    assert_eq!(idp.algorithm(), Algorithm::ES384);
 }
 
-/// What the default fixture signs says ES256 under the fixture's key id, and
+/// What the default fixture signs says ES384 under the fixture's key id, and
 /// a verifier built from its JWKS and its algorithms accepts it.
 #[tokio::test]
-async fn the_default_fixture_signs_es256_and_its_tokens_verify() {
+async fn the_default_fixture_signs_es384_and_its_tokens_verify() {
     let clock = MockClock::at_reference();
     let idp = LocalIdpFixture::new("https://idp").with_clock(clock.clone());
     let claims = MintClaims::new("worker-1", one_hour_from_now())
@@ -310,14 +311,14 @@ async fn the_default_fixture_signs_es256_and_its_tokens_verify() {
 
     let token = idp.mint(&claims);
     let header = jsonwebtoken::decode_header(&token).expect("header");
-    assert_eq!(header.alg, Algorithm::ES256);
+    assert_eq!(header.alg, Algorithm::ES384);
     assert_eq!(header.kid.as_deref(), Some(idp.signing_key().key_id()));
 
     let verifier = JwtVerifier::new(idp.jwks_handle())
         .with_clock(Arc::new(clock.clone()))
         .with_issuer("https://idp")
         .with_audience("https://api")
-        .with_algorithms(idp.verifier_algorithms());
+        .with_policy(JwsPolicy::new(idp.verifier_algorithms()).expect("asymmetric"));
     let verified = verifier
         .verify::<CustomClaims>(&token)
         .await

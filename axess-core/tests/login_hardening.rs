@@ -1,5 +1,5 @@
 #![cfg(feature = "testing")]
-//! Login hardening: a password hash made under old Argon2 parameters is
+//! Login hardening: a password hash made under an earlier Argon2 cost is
 //! replaced on a successful login, parallel guesses cannot pass the attempt
 //! limit, and a wrong password costs the same Argon2 work on every path. The
 //! signup and password reset hardening is in `signup_reset_hardening.rs`.
@@ -11,6 +11,7 @@ use totp_code::generate_totp_code;
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::{
     FactorConfig, FactorCredential, FactorKind, PasswordConfig, PasswordRules, ZeroizedString,
@@ -32,10 +33,26 @@ use std::time::Duration;
 
 const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
-/// `Sample2+` under Argon2id version 19 with m=8, t=1, p=1: weaker than the
-/// pinned parameters, so a login with it is the moment to rehash.
-const OLD_PARAMETERS: &str =
-    "$argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHRzb21lc2FsdA$oybFowQtTE9kuoK7zFTnTK3zH1OGJ92nz/nj6AoKJj8";
+/// The cost the services under test hash at: above the library's pinned
+/// cost, which is then the earlier cost a stored hash may carry.
+fn current_cost() -> axess_factors::Argon2Cost {
+    axess_factors::Argon2Cost::new(20 * 1024, 2, 1).expect("a cost above the floor")
+}
+
+/// `Sample2+` under the library's pinned cost: an earlier cost of the
+/// services under test, so a login with it is the moment to rehash.
+fn old_hash() -> String {
+    axess_factors::hash_password_with_salt_and_cost(
+        "Sample2+",
+        &[7u8; 16],
+        axess_factors::Argon2Cost::default(),
+    )
+}
+
+/// `Sample2+` under the cost the services hash at.
+fn current_hash() -> String {
+    axess_factors::hash_password_with_salt_and_cost("Sample2+", &[7u8; 16], current_cost())
+}
 
 fn config_with(hash: &str) -> FactorConfig {
     FactorConfig::Password(PasswordConfig {
@@ -76,9 +93,10 @@ fn rig(hash: &str, totp: bool, kdf: KdfExecutor, policy: LockoutPolicy) -> Rig {
     let svc = AuthnService::builder(identity.clone(), factors.clone())
         .with_clock(clock.clone())
         .with_kdf_executor(kdf.clone())
+        .with_argon2_cost(current_cost())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Rig {
         svc,
         identity,
@@ -115,8 +133,11 @@ async fn stored_hash(r: &Rig) -> String {
 
 #[tokio::test]
 async fn a_hash_under_old_parameters_is_replaced_on_login() {
-    let r = rig(OLD_PARAMETERS, false, KdfExecutor::inline(), policy(5));
-    assert!(axess_factors::password_needs_rehash(OLD_PARAMETERS));
+    let r = rig(&old_hash(), false, KdfExecutor::inline(), policy(5));
+    assert!(axess_factors::password_needs_rehash_for(
+        &old_hash(),
+        current_cost()
+    ));
     let session = test_session();
     let outcome = r
         .svc
@@ -129,8 +150,11 @@ async fn a_hash_under_old_parameters_is_replaced_on_login() {
     );
 
     let now = stored_hash(&r).await;
-    assert_ne!(now, OLD_PARAMETERS, "the hash was replaced");
-    assert!(!axess_factors::password_needs_rehash(&now));
+    assert_ne!(now, old_hash(), "the hash was replaced");
+    assert!(!axess_factors::password_needs_rehash_for(
+        &now,
+        current_cost()
+    ));
     assert!(axess_factors::verify_password("Sample2+", &now).is_ok());
 }
 
@@ -138,7 +162,7 @@ async fn a_hash_under_old_parameters_is_replaced_on_login() {
 async fn a_rehash_does_not_drop_the_login_that_caused_it() {
     // The password hash feeds the flow's credential epoch. Without a
     // re-stamp the second factor would find the credentials "changed".
-    let r = rig(OLD_PARAMETERS, true, KdfExecutor::inline(), policy(5));
+    let r = rig(&old_hash(), true, KdfExecutor::inline(), policy(5));
     let session = test_session();
     let first = r
         .svc
@@ -149,7 +173,7 @@ async fn a_rehash_does_not_drop_the_login_that_caused_it() {
         matches!(first, FactorOutcome::FactorRequired(_)),
         "{first:?}"
     );
-    assert_ne!(stored_hash(&r).await, OLD_PARAMETERS);
+    assert_ne!(stored_hash(&r).await, old_hash());
 
     let code = generate_totp_code(SECRET, r.clock.now().try_into().unwrap());
     let second = r
@@ -165,7 +189,7 @@ async fn a_rehash_does_not_drop_the_login_that_caused_it() {
 /// dropped at its next step as if the password had been changed.
 #[tokio::test]
 async fn a_rehash_does_not_drop_another_login_of_the_same_user() {
-    let r = rig(OLD_PARAMETERS, true, KdfExecutor::inline(), policy(5));
+    let r = rig(&old_hash(), true, KdfExecutor::inline(), policy(5));
     let first = test_session();
     let second = test_session();
     r.svc.begin_login("alice", "default", &first).await.unwrap();
@@ -181,7 +205,7 @@ async fn a_rehash_does_not_drop_another_login_of_the_same_user() {
     );
     assert_ne!(
         stored_hash(&r).await,
-        OLD_PARAMETERS,
+        old_hash(),
         "the first login rehashed"
     );
 
@@ -204,13 +228,14 @@ async fn a_rehash_does_not_drop_another_login_of_the_same_user() {
 /// carries the other login on.
 #[tokio::test]
 async fn a_rehash_does_not_drop_a_login_on_another_instance() {
-    let r = rig(OLD_PARAMETERS, true, KdfExecutor::inline(), policy(5));
+    let r = rig(&old_hash(), true, KdfExecutor::inline(), policy(5));
     let other = AuthnService::builder(r.identity.clone(), r.factors.clone())
         .with_clock(r.clock.clone())
         .with_kdf_executor(r.kdf.clone())
+        .with_argon2_cost(current_cost())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let first = test_session();
     let second = test_session();
     r.svc.begin_login("alice", "default", &first).await.unwrap();
@@ -221,7 +246,7 @@ async fn a_rehash_does_not_drop_a_login_on_another_instance() {
     r.svc.verify_factor(&pw("Sample2+"), &first).await.unwrap();
     assert_ne!(
         stored_hash(&r).await,
-        OLD_PARAMETERS,
+        old_hash(),
         "the first login rehashed"
     );
 
@@ -236,7 +261,7 @@ async fn a_rehash_does_not_drop_a_login_on_another_instance() {
 /// was replaced is still dropped.
 #[tokio::test]
 async fn a_replaced_password_still_drops_a_flow_begun_before_it() {
-    let r = rig(OLD_PARAMETERS, true, KdfExecutor::inline(), policy(5));
+    let r = rig(&old_hash(), true, KdfExecutor::inline(), policy(5));
     let first = test_session();
     let second = test_session();
     r.svc.begin_login("alice", "default", &first).await.unwrap();
@@ -246,7 +271,7 @@ async fn a_replaced_password_still_drops_a_flow_begun_before_it() {
         .unwrap();
     r.svc.verify_factor(&pw("Sample2+"), &first).await.unwrap();
     let rehashed = stored_hash(&r).await;
-    assert_ne!(rehashed, OLD_PARAMETERS);
+    assert_ne!(rehashed, old_hash());
 
     // A password change by any other path: a fresh hash of another password.
     r.factors
@@ -265,7 +290,7 @@ async fn a_replaced_password_still_drops_a_flow_begun_before_it() {
 
 #[tokio::test]
 async fn a_wrong_password_leaves_an_old_hash_alone() {
-    let r = rig(OLD_PARAMETERS, false, KdfExecutor::inline(), policy(5));
+    let r = rig(&old_hash(), false, KdfExecutor::inline(), policy(5));
     let session = test_session();
     let outcome = r
         .svc
@@ -273,12 +298,12 @@ async fn a_wrong_password_leaves_an_old_hash_alone() {
         .await
         .unwrap();
     assert!(matches!(outcome, FactorOutcome::InvalidCredential));
-    assert_eq!(stored_hash(&r).await, OLD_PARAMETERS);
+    assert_eq!(stored_hash(&r).await, old_hash());
 }
 
 #[tokio::test]
 async fn a_current_hash_is_not_rewritten() {
-    let current = axess_factors::generate_password_hash("Sample2+");
+    let current = current_hash();
     let r = rig(&current, false, KdfExecutor::inline(), policy(5));
     let session = test_session();
     r.svc
@@ -292,12 +317,7 @@ async fn a_current_hash_is_not_rewritten() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_guesses_cannot_pass_the_attempt_limit() {
-    let r = rig(
-        &axess_factors::generate_password_hash("Sample2+"),
-        false,
-        KdfExecutor::pool(),
-        policy(3),
-    );
+    let r = rig(&current_hash(), false, KdfExecutor::pool(), policy(3));
     // Twenty flows, each begun and so past every lockout read, then all
     // guessing at once. A check-then-act lockout lets all twenty run their
     // verifier; a reservation lets the first three.
@@ -325,9 +345,11 @@ async fn parallel_guesses_cannot_pass_the_attempt_limit() {
             locked += 1;
         }
     }
+    // Each reserved guess is two jobs: its check, and the refusal's run at
+    // the earlier cost the service at `current_cost` names.
     assert_eq!(
         r.kdf.jobs_started() - jobs_before,
-        3,
+        3 * 2,
         "only the reserved guesses reached the verifier"
     );
     assert_eq!(r.identity.failed_attempts_for("u1"), 3);
@@ -428,26 +450,25 @@ async fn a_counter_outage_lets_a_guess_through_when_the_policy_allows() {
     );
 }
 
-/// A wrong password against a hash made under old parameters spends an
-/// Argon2 operation at the current parameters, as a wrong password for an
-/// unknown identifier and for a current hash do, so a dormant account whose
-/// hash predates a cost change is not cheaper to probe than any other
-/// answer. The old verification itself still runs: it is the only way to
-/// know the password was wrong.
+/// A wrong password against a hash made under an earlier cost spends the
+/// work a wrong password for an unknown identifier spends, run for run, so a
+/// dormant account whose hash predates a cost change is not cheaper or
+/// dearer to probe than any other answer. The old verification itself still
+/// runs: it is the only way to know the password was wrong.
 #[tokio::test]
-async fn a_wrong_password_against_an_old_hash_costs_the_current_parameters_too() {
-    use axess_factors::password::recording::take_runs;
+async fn a_wrong_password_against_an_old_hash_spends_what_an_unknown_identifier_spends() {
+    use axess_factors::password::recording;
     let r = rig(
-        OLD_PARAMETERS,
+        &old_hash(),
         false,
         KdfExecutor::inline(),
         LockoutPolicy::default().without_throttle(),
     );
-    let current = axess_factors::Argon2Cost::default();
-    let current = (current.m_cost_kib(), current.t_cost(), current.p_cost());
-    // The dummy hash is made once per service; make it before measuring.
+    let pinned = axess_factors::Argon2Cost::default();
+    let pinned = (pinned.m_cost_kib(), pinned.t_cost(), pinned.p_cost());
+    // The dummy hashes are made once per service; make them before measuring.
     r.svc.burn_password_check("warm").await.unwrap();
-    take_runs();
+    let recording = recording::start();
 
     let unknown = r
         .svc
@@ -455,8 +476,8 @@ async fn a_wrong_password_against_an_old_hash_costs_the_current_parameters_too()
         .await
         .unwrap();
     assert!(matches!(unknown, FactorOutcome::InvalidCredential));
-    let unknown_runs = take_runs();
-    assert_eq!(unknown_runs, vec![current], "an unknown identifier");
+    let mut unknown_runs = recording.take();
+    unknown_runs.sort_unstable();
 
     let old = r
         .svc
@@ -464,15 +485,15 @@ async fn a_wrong_password_against_an_old_hash_costs_the_current_parameters_too()
         .await
         .unwrap();
     assert!(matches!(old, FactorOutcome::InvalidCredential));
-    let old_runs = take_runs();
+    let mut old_runs = recording.take();
+    old_runs.sort_unstable();
     assert!(
-        old_runs.contains(&(8, 1, 1)),
+        old_runs.contains(&pinned),
         "the old hash is verified under its own parameters: {old_runs:?}"
     );
-    assert!(
-        old_runs.contains(&current),
-        "a wrong password against an old hash spends an operation at the current parameters \
-         as every other refusal does: {old_runs:?}"
+    assert_eq!(
+        old_runs, unknown_runs,
+        "a wrong password against an old hash spends what an unknown identifier spends"
     );
 }
 
@@ -485,7 +506,7 @@ async fn an_account_closed_before_the_password_spends_what_an_unknown_identifier
     let clock = common::test_clock();
     use axess_core::authn::types::{EntityState, StatusDetail};
     use axess_core::testing::mock_authn::CallLog;
-    use axess_factors::password::recording::take_runs;
+    use axess_factors::password::recording;
     let log = CallLog::new();
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
@@ -503,16 +524,17 @@ async fn an_account_closed_before_the_password_spends_what_an_unknown_identifier
         .with_kdf_executor(kdf.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     svc.burn_password_check("warm").await.unwrap();
+    let recording = recording::start();
     let measure = async |identifier: &str| {
-        take_runs();
+        recording.take();
         let jobs = kdf.jobs_started();
         let outcome = svc
             .login_with_password(identifier, "default", "Sample2+", &test_session())
             .await
             .unwrap();
-        let mut runs = take_runs();
+        let mut runs = recording.take();
         runs.sort_unstable();
         (outcome, runs, kdf.jobs_started() - jobs)
     };

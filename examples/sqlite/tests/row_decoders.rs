@@ -166,13 +166,22 @@ async fn an_audit_row_names_its_session_by_the_key_and_reads_an_older_row_as_its
         .await
         .expect("query")
         .events;
-    let mut sessions: Vec<Option<SessionKey>> = read.iter().map(|e| e.session_id).collect();
+    let mut sessions: Vec<Option<SessionKey>> = read.iter().map(|e| e.session_key).collect();
     sessions.sort();
     let mut expected = vec![Some(written), Some(SessionKey::of(&older))];
     expected.sort();
     assert_eq!(
         sessions, expected,
         "a row of this release reads as its key, a row holding a session id as the key of that id"
+    );
+    let planted = read
+        .iter()
+        .find(|e| e.session_key == Some(SessionKey::of(&older)))
+        .expect("the planted row");
+    assert_eq!(
+        planted.ip_source,
+        axess::authn::IpSource::Unknown,
+        "a row stored as `unknown` reads back as no client attributed"
     );
 
     plant_event(&pool, "corrupt", "not a session").await;
@@ -191,7 +200,7 @@ async fn an_audit_row_names_its_session_by_the_key_and_reads_an_older_row_as_its
         "a row whose session column names no session is not read: {read:?}"
     );
     assert!(
-        read.iter().all(|e| e.session_id.is_some()),
+        read.iter().all(|e| e.session_key.is_some()),
         "no row is read as an event of no session: {read:?}"
     );
 }
@@ -290,11 +299,16 @@ async fn an_audit_query_answers_the_rows_it_read_and_counts_those_it_could_not_b
     let logged = capture.text();
     drop(capture);
 
-    let sessions: Vec<_> = trail.events.iter().map(|e| e.session_id).collect();
+    let sessions: Vec<_> = trail.events.iter().map(|e| e.session_key).collect();
     assert_eq!(
         sessions,
         vec![Some(good)],
         "the good row is read, and only it"
+    );
+    assert_eq!(
+        trail.events[0].ip_source,
+        axess::authn::IpSource::Unknown,
+        "the planted `unknown` reads back as no client attributed"
     );
     assert_eq!(
         trail.unreadable,

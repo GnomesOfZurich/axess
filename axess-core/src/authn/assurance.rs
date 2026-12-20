@@ -1,6 +1,11 @@
 //! What each verified factor proved: the record a session keeps at login and
 //! at every step-up, read by Cedar through
-//! [`AssuranceContext`](crate::authz::assurance::AssuranceContext) (feature
+#![cfg_attr(
+    feature = "authz",
+    doc = "[`AssuranceContext`](crate::authz::assurance::AssuranceContext)"
+)]
+#![cfg_attr(not(feature = "authz"), doc = "`AssuranceContext`")]
+//! (feature
 //! `authz`).
 //!
 //! See `docs/authorization/assurance.md` for the design: the per-factor

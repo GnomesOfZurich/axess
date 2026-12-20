@@ -2,10 +2,10 @@
 //!
 //! Public surface for adopters that need to verify a JWT against an
 //! externally supplied JWKS (workload identity, federated OIDC, custom
-//! logout flows). Algorithm allowlist excludes symmetric (`HS*`) and
-//! `none` by design, and [`verify_jwt`] refuses `HS*` even when a caller
-//! puts one in the allowlist. A JWK marked `use: enc` is not a signature key
-//! and is refused.
+//! logout flows). A token verifies only under an algorithm its
+//! [`JwsPolicy`] holds, and a policy holds asymmetric algorithms alone:
+//! `HS*` cannot be listed, and `none` is not an algorithm `jsonwebtoken`
+//! parses. A JWK marked `use: enc` is not a signature key and is refused.
 //!
 //! # DST
 //!
@@ -23,38 +23,10 @@ use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode_header};
 
 use super::decode;
+pub use super::policy::{JwsPolicy, JwsPolicyError};
 
 use axess_clock::Clock;
 use std::time::Duration;
-
-/// Default allowed asymmetric algorithms for JWT verification.
-///
-/// Covers the two most common asymmetric families issued by mainstream
-/// IdPs: RSA-PKCS#1-v1.5 (`RS*`) and ECDSA over the NIST curves (`ES256`,
-/// `ES384`). Symmetric (`HS*`) and `none` are excluded by design: the
-/// former requires shared-secret distribution that defeats the JWKS
-/// model, and the latter has been a recurring source of CVEs.
-///
-/// **RSA-PSS (`PS256` / `PS384` / `PS512`) and Ed25519 (`EdDSA`) are
-/// also asymmetric and well-supported by `jsonwebtoken`, but are
-/// excluded from the default to keep the parsed-token attack surface
-/// small.** Adopters that need them (notably FAPI 2.0 deployments,
-/// which prefer PSS, and Microsoft Entra in some configurations) can
-/// opt in per verifier via
-/// [`JwtVerifier::with_algorithms`](crate::jwt::verifier::JwtVerifier::with_algorithms),
-/// e.g. `JwtVerifier::new().with_algorithms([Algorithm::PS256, Algorithm::ES256])`.
-pub const ALLOWED_ALGORITHMS: &[Algorithm] = &[
-    Algorithm::RS256,
-    Algorithm::RS384,
-    Algorithm::RS512,
-    Algorithm::ES256,
-    Algorithm::ES384,
-];
-
-/// Whether `alg` is an HMAC algorithm (`HS256`, `HS384`, `HS512`).
-fn is_symmetric(alg: Algorithm) -> bool {
-    matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)
-}
 
 /// Most bytes of a `kid` that [`JwtError::UnknownKid`] carries.
 pub const MAX_KID_ECHO_BYTES: usize = 128;
@@ -90,7 +62,7 @@ pub enum JwtError {
     #[error("invalid JWT header: {0}")]
     InvalidHeader(String),
 
-    /// The JWT's algorithm is not in the caller's allowlist.
+    /// The JWT's algorithm is not in the verifier's [`JwsPolicy`].
     #[error("disallowed JWT algorithm: {0:?}")]
     DisallowedAlgorithm(Algorithm),
 
@@ -120,6 +92,17 @@ pub enum JwtError {
     /// Failed to construct a decoding key from the JWK.
     #[error("failed to build key from JWK: {0}")]
     KeyConstruction(String),
+
+    /// The JWK is an RSA key whose modulus is shorter than the
+    /// [`JwsPolicy`]'s minimum. Refused before a key is built from it or any
+    /// signature is checked, on either crypto backend.
+    #[error("the RSA key is {bits} bits, under the {min_bits}-bit minimum of the JWS policy")]
+    WeakRsaKey {
+        /// The length of the key's modulus, in bits.
+        bits: u32,
+        /// The policy's minimum, in bits.
+        min_bits: u32,
+    },
 
     /// The JWT signature or claim validation failed.
     #[error("JWT verification failed: {0}")]
@@ -189,6 +172,30 @@ impl ValidationConfig {
     }
 }
 
+impl ValidationConfig {
+    /// Judge the configuration as [`verify_jwt`] judges it before it reads a
+    /// token, so a deployment finds a bad one at startup and not at the
+    /// first token: a leeway with a fraction of a second or above
+    /// [`MAX_LEEWAY`], or no pinned audience or issuer without its waiver,
+    /// is refused with the [`JwtError::VerificationFailed`] that verification
+    /// would answer, naming the setting.
+    ///
+    /// ```
+    /// use axess_factors::jwt::validation::{MAX_LEEWAY, ValidationConfig};
+    /// use std::time::Duration;
+    ///
+    /// let mut config = ValidationConfig::new();
+    /// config.issuer = Some("https://idp.example.com".into());
+    /// config.audience = Some("example-api".into());
+    /// assert!(config.validate().is_ok());
+    /// config.leeway = MAX_LEEWAY + Duration::from_secs(1);
+    /// assert!(config.validate().unwrap_err().to_string().contains("leeway"));
+    /// ```
+    pub fn validate(&self) -> Result<(), JwtError> {
+        refuse_unbounded_config(self)
+    }
+}
+
 impl Default for ValidationConfig {
     fn default() -> Self {
         Self::new()
@@ -207,7 +214,7 @@ pub(crate) fn verify_jwt_signature(
     token: &str,
     jwks: &JwkSet,
     expected_audience: Option<&str>,
-    allowed_algorithms: &[Algorithm],
+    policy: &JwsPolicy,
 ) -> Result<serde_json::Value, JwtError> {
     let mut config = ValidationConfig::new();
     config.audience = expected_audience.map(String::from);
@@ -217,16 +224,17 @@ pub(crate) fn verify_jwt_signature(
         token,
         jwks,
         &config,
-        allowed_algorithms,
+        policy,
         &axess_clock::testing::MockClock::at_reference(),
     )
 }
 
-/// Verify a JWT signature and validate registered claims per the
-/// supplied [`ValidationConfig`] against an injected [`Clock`].
+/// Verify a JWT signature under `policy` and validate registered claims per
+/// the supplied [`ValidationConfig`] against an injected [`Clock`].
 ///
-/// Refuses a config that pins no audience or no issuer unless its
-/// `allow_any_audience` or `allow_any_issuer` is set.
+/// A token signed under an algorithm `policy` does not hold is
+/// [`JwtError::DisallowedAlgorithm`]. Refuses a config that pins no audience
+/// or no issuer unless its `allow_any_audience` or `allow_any_issuer` is set.
 ///
 /// Beyond signature verification it adds four knobs:
 /// 1. **Issuer pinning**: when `config.issuer` is `Some`, `iss` mismatch is rejected.
@@ -244,10 +252,10 @@ pub fn verify_jwt(
     token: &str,
     jwks: &JwkSet,
     config: &ValidationConfig,
-    allowed_algorithms: &[Algorithm],
+    policy: &JwsPolicy,
     clock: &dyn Clock,
 ) -> Result<serde_json::Value, JwtError> {
-    verify_jwt_with_typ(token, jwks, config, allowed_algorithms, clock, None)
+    verify_jwt_with_typ(token, jwks, config, policy, clock, None)
 }
 
 /// As [`verify_jwt`], and when `expected_typ` is `Some`, the token's JOSE
@@ -271,7 +279,7 @@ pub fn verify_jwt_with_typ(
     token: &str,
     jwks: &JwkSet,
     config: &ValidationConfig,
-    allowed_algorithms: &[Algorithm],
+    policy: &JwsPolicy,
     clock: &dyn Clock,
     expected_typ: Option<&str>,
 ) -> Result<serde_json::Value, JwtError> {
@@ -279,7 +287,7 @@ pub fn verify_jwt_with_typ(
         token,
         jwks,
         config,
-        allowed_algorithms,
+        policy,
         clock,
         expected_typ,
         KeyChoice::ByKid,
@@ -313,7 +321,7 @@ pub(crate) fn verify_jwt_choosing(
     token: &str,
     jwks: &JwkSet,
     config: &ValidationConfig,
-    allowed_algorithms: &[Algorithm],
+    policy: &JwsPolicy,
     clock: &dyn Clock,
     expected_typ: Option<&str>,
     choice: KeyChoice,
@@ -342,17 +350,17 @@ pub(crate) fn verify_jwt_choosing(
         )));
     }
 
-    // 2. Check algorithm against allowlist. A symmetric algorithm is refused
-    // whatever the allowlist says: a JWKS is public, so an HMAC key in it
-    // verifies for anyone who can read the set and forge for anyone who can
-    // write it, and the key-confusion attacks all start from an HS* token
-    // verified with a key meant for RS*/ES*.
-    if !allowed_algorithms.contains(&header.alg) || is_symmetric(header.alg) {
+    // 2. Check the algorithm against the policy. A policy never holds a
+    // symmetric algorithm: a JWKS is public, so an HMAC key in it verifies
+    // for anyone who can read the set and forges for anyone who can write
+    // it, and the key-confusion attacks all start from an HS* token verified
+    // with a key meant for RS*/ES*.
+    if !policy.allows(header.alg) {
         return Err(JwtError::DisallowedAlgorithm(header.alg));
     }
 
     // 3. The rules every key must meet, whichever picks it.
-    let validation = validation_for(header.alg, allowed_algorithms, config);
+    let validation = validation_for(header.alg, policy, config);
 
     // 4. The key, and the signature under it. A token with a `kid` takes
     // the key of that `kid` or none: it never falls through to the others.
@@ -361,7 +369,7 @@ pub(crate) fn verify_jwt_choosing(
             let jwk = jwks
                 .find(kid)
                 .ok_or_else(|| JwtError::UnknownKid(echo_kid(kid)))?;
-            check_key_for(jwk, header.alg)?;
+            check_key_for(jwk, header.alg, policy)?;
             let decoding_key = DecodingKey::from_jwk(jwk)
                 .map_err(|e| JwtError::KeyConstruction(crate::remote_text::error_text(&e)))?;
             decode::<serde_json::Value>(token, &decoding_key, &validation)
@@ -369,7 +377,9 @@ pub(crate) fn verify_jwt_choosing(
         }
         (None, KeyChoice::ByKid) => return Err(JwtError::MissingKid),
         #[cfg(feature = "jwt-svid")]
-        (None, KeyChoice::EachKey) => decode_with_each_key(token, jwks, header.alg, &validation)?,
+        (None, KeyChoice::EachKey) => {
+            decode_with_each_key(token, jwks, header.alg, policy, &validation)?
+        }
     };
 
     check_time_claims(&token_data.claims, config, clock)?;
@@ -378,8 +388,9 @@ pub(crate) fn verify_jwt_choosing(
 }
 
 /// The key `jwk`, picked by `kid`, may verify a token under `alg`: it is
-/// published for signatures, and the algorithm it names, if any, is `alg`.
-fn check_key_for(jwk: &Jwk, alg: Algorithm) -> Result<(), JwtError> {
+/// published for signatures, the algorithm it names, if any, is `alg`, and
+/// an RSA key meets `policy`'s floor.
+fn check_key_for(jwk: &Jwk, alg: Algorithm, policy: &JwsPolicy) -> Result<(), JwtError> {
     // A key published for another use (`enc`) is not a signature key
     // (RFC 7517 §4.2). An absent `use` is unrestricted and passes.
     if !published_for_signatures(jwk) {
@@ -398,6 +409,24 @@ fn check_key_for(jwk: &Jwk, alg: Algorithm) -> Result<(), JwtError> {
             header_alg: alg,
             jwk_alg: format!("{jwk_alg}"),
         });
+    }
+    check_rsa_floor(jwk, policy)
+}
+
+/// An RSA `jwk` has a modulus of at least `policy`'s minimum; a key of any
+/// other type passes. Checked on the JWK, before `jsonwebtoken` builds a
+/// key from it, so both backends refuse the same keys: RustCrypto's own
+/// floor is 1024 bits and aws-lc's 2048.
+fn check_rsa_floor(jwk: &Jwk, policy: &JwsPolicy) -> Result<(), JwtError> {
+    let jsonwebtoken::jwk::AlgorithmParameters::RSA(rsa) = &jwk.algorithm else {
+        return Ok(());
+    };
+    let bits = super::policy::rsa_modulus_bits(&rsa.n).ok_or_else(|| {
+        JwtError::KeyConstruction("the RSA JWK's `n` is not base64url".to_string())
+    })?;
+    let min_bits = policy.min_rsa_bits();
+    if bits < min_bits {
+        return Err(JwtError::WeakRsaKey { bits, min_bits });
     }
     Ok(())
 }
@@ -419,7 +448,8 @@ fn published_for_signatures(jwk: &Jwk) -> bool {
 /// refused, when it cannot have made the signature, since the token names
 /// none: one published for another use, one whose `alg` member names
 /// another algorithm, one whose type or curve does not sign under `alg`,
-/// and one `jsonwebtoken` cannot build. When no key verifies, the answer is
+/// an RSA key under `policy`'s floor, and one `jsonwebtoken` cannot build.
+/// When no key verifies, the answer is
 /// one refusal that names no key, so the set's contents are not read back
 /// one key at a time.
 #[cfg(feature = "jwt-svid")]
@@ -427,6 +457,7 @@ fn decode_with_each_key(
     token: &str,
     jwks: &JwkSet,
     alg: Algorithm,
+    policy: &JwsPolicy,
     validation: &Validation,
 ) -> Result<jsonwebtoken::TokenData<serde_json::Value>, JwtError> {
     if jwks.keys.len() > MAX_KEYLESS_KEYS {
@@ -442,6 +473,7 @@ fn decode_with_each_key(
                 .key_algorithm
                 .is_none_or(|jwk_alg| format!("{jwk_alg}") == format!("{alg:?}"))
             && key_type_signs(jwk, alg)
+            && check_rsa_floor(jwk, policy).is_ok()
     });
     for jwk in candidates {
         let Ok(key) = DecodingKey::from_jwk(jwk) else {
@@ -486,21 +518,17 @@ fn key_type_signs(jwk: &Jwk, alg: Algorithm) -> bool {
 }
 
 /// The checks `jsonwebtoken` makes beside the signature for a token under
-/// `alg`: the caller's algorithms of that family, the pinned audience and
+/// `alg`: the policy's algorithms of that family, the pinned audience and
 /// issuer, and no time checks of its own (the injected clock makes them).
-fn validation_for(
-    alg: Algorithm,
-    allowed_algorithms: &[Algorithm],
-    config: &ValidationConfig,
-) -> Validation {
+fn validation_for(alg: Algorithm, policy: &JwsPolicy, config: &ValidationConfig) -> Validation {
     let mut validation = Validation::new(alg);
-    // jsonwebtoken 10.x requires all algorithms in the Validation list to share
-    // the same family as the verifying key. Filter the caller's allowlist to the
-    // header algorithm's family so mixed RSA+EC allowlists don't trip the check.
+    // jsonwebtoken requires all algorithms in the Validation list to share
+    // the family of the verifying key. Keep the policy's algorithms of the
+    // header algorithm's family, so a policy of RSA and EC algorithms does
+    // not trip the check.
     let family = alg.family();
-    validation.algorithms = allowed_algorithms
-        .iter()
-        .copied()
+    validation.algorithms = policy
+        .algorithms()
         .filter(|a| a.family() == family)
         .collect();
 
@@ -663,3 +691,5 @@ fn check_time_claims(
 
 #[cfg(test)]
 mod jwt_validation_tests;
+#[cfg(test)]
+mod rsa_floor_tests;

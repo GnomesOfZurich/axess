@@ -3,10 +3,12 @@
 //! cookie. Nothing here calls a handler directly.
 
 use axess::authn::AuditContext;
+use axess::authn::RequestAudit;
+use axess::federation::oauth::JwsPolicy;
 use axess::federation::oauth::OAuthCallbackRoute;
 use axess::federation::oauth::OAuthLoginOptions;
 use axess_example_oauth::app::{self, App, ClientAuth, Config, ProviderSettings};
-use axess_example_oauth::provisioning::Provisioning;
+use axess_example_oauth::provisioning::{EmailVerification, Provisioning};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -49,13 +51,13 @@ impl Idp {
     async fn start_with(client_id: &str, dpop: bool) -> Self {
         let server = MockServer::start().await;
         let issuer = server.uri();
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("key");
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("key");
         let public = key.to_public_key();
         let kid = "idp-key".to_string();
         let jwk = json!({
             "kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
-            "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
-            "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+            "n": URL_SAFE_NO_PAD.encode(public.n_bytes()),
+            "e": URL_SAFE_NO_PAD.encode(public.e_bytes()),
         });
         let discovery = json!({
             "issuer": issuer,
@@ -266,7 +268,7 @@ struct Browser {
 impl Browser {
     fn new(app: &App) -> Self {
         Self {
-            router: app.router.clone(),
+            router: app.test_router(),
             cookies: HashMap::new(),
         }
     }
@@ -381,19 +383,29 @@ fn settings(name: &str, idp: &Idp) -> ProviderSettings {
         base_url: BASE.to_string(),
         // The provider signs with RS256, the OpenID Connect default; naming
         // it keeps the pinned path under test.
-        id_token_algs: vec!["RS256".to_string()],
+        id_token_policy: JwsPolicy::new([Algorithm::RS256]).expect("asymmetric"),
     }
 }
 
 async fn app_with(providers: Vec<ProviderSettings>, provisioning: Provisioning) -> App {
+    app_on(providers, provisioning, clock()).await
+}
+
+/// [`app_with`], on `clock`.
+async fn app_on(
+    providers: Vec<ProviderSettings>,
+    provisioning: Provisioning,
+    clock: std::sync::Arc<dyn axess::Clock>,
+) -> App {
+    axess::tls::install_default_provider().expect("the default provider is in force");
     app::build_on(
         Config {
             providers,
             provisioning,
-            require_verified_email: false,
+            email_verification: EmailVerification::NotRequired,
             secure_cookies: false,
         },
-        clock(),
+        clock,
     )
     .await
     .expect("app")
@@ -549,7 +561,9 @@ async fn linked_only_tenant_admits_a_linked_identity() {
 async fn claims_that_are_not_this_sessions_do_not_complete() {
     let idp = Idp::start("client-a").await;
     let app = app_with(vec![settings("idp", &idp)], Provisioning::JustInTime).await;
-    let authn = app.authn.with_audit_context(AuditContext::default());
+    let authn = app
+        .authn
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     for forged in [true, false] {
         let session = axess_core::testing::test_session();
@@ -638,15 +652,17 @@ async fn callback_on_another_providers_path_is_refused() {
 }
 
 /// A provider that did not verify the address cannot create a user under a
-/// policy that asks for one.
+/// policy that asks for one, which is the policy a tenant has unless it
+/// names another.
 #[tokio::test]
 async fn unverified_email_is_refused_when_the_policy_requires_it() {
+    axess::tls::install_default_provider().expect("the default provider is in force");
     let idp = Idp::start("client-a").await;
     let app = app::build_on(
         Config {
             providers: vec![settings("idp", &idp)],
             provisioning: Provisioning::JustInTime,
-            require_verified_email: true,
+            email_verification: EmailVerification::default(),
             secure_cookies: false,
         },
         clock(),
@@ -696,7 +712,7 @@ async fn back_channel_logout_ends_the_session() {
     let mut browser = Browser::new(&app);
     browser.sign_in(&idp, "idp", &ALICE).await;
 
-    let forger = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("key");
+    let forger = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("key");
     let forged = idp.logout_token(ALICE.sid, forger.to_pkcs1_der().expect("der").as_bytes());
     let refused = back_channel(&app, &forged).await;
     assert_eq!(refused, StatusCode::BAD_REQUEST);
@@ -716,8 +732,7 @@ async fn back_channel(app: &App, token: &str) -> StatusCode {
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(format!("logout_token={token}")))
         .expect("request");
-    app.router
-        .clone()
+    app.test_router()
         .oneshot(request)
         .await
         .expect("response")
@@ -768,7 +783,7 @@ async fn concurrent_refreshes_present_the_stored_token_once() {
     let mut first = Browser::new(&app);
     first.sign_in_with(&idp, "idp", &ALICE, Some("r1")).await;
     let mut second = Browser {
-        router: app.router.clone(),
+        router: app.test_router(),
         cookies: first.cookies.clone(),
     };
 
@@ -812,6 +827,166 @@ async fn concurrent_refreshes_present_the_stored_token_once() {
 
     let later = first.post("/auth/refresh").await;
     assert_eq!(later.status, StatusCode::OK, "{}", later.body);
+}
+
+/// A browser that gives up on a refresh while the IdP is answering loses no
+/// token: the IdP rotated `r1` to `r2`, and the next refresh presents `r2`.
+/// When the rotated token is kept only by the request's own session write,
+/// the dropped request takes it along, and the next refresh finds none.
+#[tokio::test]
+async fn a_dropped_refresh_request_loses_no_token() {
+    let idp = Idp::start("client-a").await;
+    let app = app_with(vec![settings("idp", &idp)], Provisioning::JustInTime).await;
+    let mut browser = Browser::new(&app);
+    browser.sign_in_with(&idp, "idp", &ALICE, Some("r1")).await;
+
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("refresh_token=r1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(300))
+                .set_body_json(json!({
+                    "access_token": "access-2", "token_type": idp.token_type,
+                    "expires_in": 3600, "refresh_token": "r2",
+                })),
+        )
+        .up_to_n_times(1)
+        .mount(&idp.server)
+        .await;
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        browser.post("/auth/refresh"),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the refresh answered before the IdP did");
+
+    // The IdP's answer arrives after the browser left. Until the detached
+    // exchange has written it back, the session's grant is under way and a
+    // refresh answers 409 without asking the IdP; once it has, the refresh
+    // presents `r2`. A grant the dropped request took along never comes
+    // back, and the wait ends after about ten seconds.
+    idp.queue_refresh("r2", "r3", None).await;
+    let mut tries = 500;
+    let next = loop {
+        let reply = browser.post("/auth/refresh").await;
+        tries -= 1;
+        if reply.status != StatusCode::CONFLICT || tries == 0 {
+            break reply;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    let presented: Vec<String> = idp
+        .token_requests()
+        .await
+        .into_iter()
+        .map(|(_, body)| body)
+        .filter(|body| body.contains("grant_type=refresh_token"))
+        .collect();
+    assert_eq!(presented.len(), 2, "{presented:?}");
+    assert!(presented[1].contains("refresh_token=r2"), "{presented:?}");
+}
+
+/// A refresh the IdP answered and the library refused may have spent the
+/// token that was sent: the IdP had rotated it before the answer was judged.
+/// The token is not put back, so no later refresh presents it again, which a
+/// rotating IdP would read as theft.
+#[tokio::test]
+async fn a_token_sent_with_a_refused_refresh_is_not_presented_again() {
+    let idp = Idp::start("client-a").await;
+    let app = app_with(vec![settings("idp", &idp)], Provisioning::JustInTime).await;
+    let mut browser = Browser::new(&app);
+    browser
+        .sign_in_with(&idp, "idp", &ALICE, Some("refresh-1"))
+        .await;
+    let now = unix_now();
+    let wrong = idp.sign(
+        &json!({
+            "iss": "https://elsewhere.example", "sub": ALICE.subject, "aud": idp.client_id,
+            "exp": now + 3600, "iat": now,
+        }),
+        &idp.der,
+    );
+    idp.queue_refresh("refresh-1", "refresh-2", Some(wrong))
+        .await;
+    let refused = browser.post("/auth/refresh").await;
+    assert_eq!(refused.status, StatusCode::BAD_GATEWAY, "{}", refused.body);
+
+    idp.queue_refresh("refresh-1", "refresh-9", None).await;
+    let again = browser.post("/auth/refresh").await;
+
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    let presented = idp
+        .token_requests()
+        .await
+        .into_iter()
+        .filter(|(_, body)| body.contains("refresh_token=refresh-1"))
+        .count();
+    assert_eq!(presented, 1, "the spent token was presented again");
+}
+
+/// A session that ends where no handler sees it, here at its idle timeout,
+/// takes its refresh token with it: the sweep drops the entry and revokes
+/// the token at the IdP. A live session's token is kept.
+#[tokio::test]
+async fn the_sweep_revokes_the_refresh_token_of_a_session_that_timed_out() {
+    let idp = Idp::start("client-a").await;
+    let clock = axess::testing::MockClock::at_reference();
+    let app = app_on(
+        vec![settings("idp", &idp)],
+        Provisioning::JustInTime,
+        std::sync::Arc::new(clock.clone()),
+    )
+    .await;
+    let sweep = app.refresh_token_sweep();
+    let mut browser = Browser::new(&app);
+    browser.sign_in_with(&idp, "idp", &ALICE, Some("r1")).await;
+
+    // Within the strict profile's 15 minutes of idle time.
+    clock.advance_secs(10 * 60);
+    assert_eq!(sweep.sweep().await, 0, "a live session's token was swept");
+    assert!(idp.revocation_requests().await.is_empty());
+
+    clock.advance_secs(16 * 60);
+    assert_eq!(sweep.sweep().await, 1);
+
+    let revoked = idp.revocation_requests().await;
+    assert_eq!(revoked.len(), 1, "{revoked:?}");
+    assert!(revoked[0].contains("token=r1"), "{revoked:?}");
+    assert_eq!(sweep.sweep().await, 0, "the entry was not dropped");
+}
+
+/// A session the IdP ends through the back-channel takes its refresh token
+/// with it, though the browser never comes back: the registry no longer
+/// holds the session valid, so the sweep drops the entry and revokes the
+/// token while the session's row still waits in the store.
+#[tokio::test]
+async fn the_sweep_revokes_the_refresh_token_of_a_session_ended_by_the_idp() {
+    let idp = Idp::start("client-a").await;
+    let clock = axess::testing::MockClock::at_reference();
+    let app = app_on(
+        vec![settings("idp", &idp)],
+        Provisioning::JustInTime,
+        std::sync::Arc::new(clock.clone()),
+    )
+    .await;
+    let sweep = app.refresh_token_sweep();
+    let mut browser = Browser::new(&app);
+    browser.sign_in_with(&idp, "idp", &ALICE, Some("r1")).await;
+    // Past the minute an entry waits before it is swept, and within the
+    // two minutes the logout token below is good for.
+    clock.advance_secs(61);
+    assert_eq!(sweep.sweep().await, 0, "a live session's token was swept");
+
+    let logout = idp.logout_token(ALICE.sid, &idp.der);
+    assert_eq!(back_channel(&app, &logout).await, StatusCode::OK);
+    assert_eq!(sweep.sweep().await, 1);
+
+    let revoked = idp.revocation_requests().await;
+    assert_eq!(revoked.len(), 1, "{revoked:?}");
+    assert!(revoked[0].contains("token=r1"), "{revoked:?}");
 }
 
 /// An IdP that advertises DPoP binds the tokens to a key the login made; the
@@ -951,6 +1126,22 @@ async fn logout_and_refresh_refuse_a_post_from_another_origin() {
     }
     let profile = browser.get("/profile").await;
     assert_eq!(profile.status, StatusCode::OK, "the session must survive");
+}
+
+// ── Security profile ─────────────────────────────────────────────────────────
+
+/// The authentication service runs under the strict profile: the Argon2id
+/// cost, the reset lifetimes and the recency checks a deployment that holds
+/// money or regulated data runs with.
+#[tokio::test]
+async fn the_service_runs_under_the_strict_profile() {
+    let idp = Idp::start("client-a").await;
+    let app = app_with(vec![settings("idp", &idp)], Provisioning::JustInTime).await;
+
+    assert_eq!(
+        app.authn.security_profile(),
+        Some(axess::profile::SecurityProfile::Strict)
+    );
 }
 
 // ── Client authentication ────────────────────────────────────────────────────

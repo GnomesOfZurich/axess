@@ -61,6 +61,7 @@ async fn idp_with(code: &str, description_first: bool, description_bytes: usize)
 }
 
 async fn provider(server: &MockServer) -> OAuthProviderConfig {
+    install_provider();
     let clock = axess_clock::testing::MockClock::at_reference();
     OAuthProviderConfig::discover_screened(
         "idp",
@@ -184,4 +185,10 @@ async fn a_refusal_past_the_success_cap_keeps_its_error_code() {
         .await
         .expect_err("refused");
     assert!(err.to_string().contains("invalid_grant"), "refresh: {err}");
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

@@ -304,11 +304,11 @@ async fn test_custom_header_name() {
 /// Verifies that multiple layers can be added to the service.
 async fn test_multiple_layers() {
     let service = tower::ServiceBuilder::new()
-        .layer(RequestIdLayer::default())
-        .layer(RequestIdLayer::new(MockGenerator::default()))
-        .layer(RequestIdLayer::new(CustomHeaderGenerator))
-        .layer(RequestIdLayer::new(MockGenerator::default()))
-        .layer(RequestIdLayer::default())
+        .layer(RequestIdConfig::default().layer())
+        .layer(RequestIdConfig::new(MockGenerator::default()).layer())
+        .layer(RequestIdConfig::new(CustomHeaderGenerator).layer())
+        .layer(RequestIdConfig::new(MockGenerator::default()).layer())
+        .layer(RequestIdConfig::default().layer())
         .service(MockService);
 
     let req = Request::new(Body::empty());
@@ -340,12 +340,18 @@ async fn test_multiple_layers() {
 /// should overwrite the first layer when `accept-client-id` feature isn't activated.
 async fn test_duplicate_layers_overriden_without_accept_client_id() {
     let service = tower::ServiceBuilder::new()
-        .layer(RequestIdLayer::new(MockGenerator {
-            counter: Arc::new(AtomicUsize::new(2000)),
-        }))
-        .layer(RequestIdLayer::new(MockGenerator {
-            counter: Arc::new(AtomicUsize::new(8888)),
-        }))
+        .layer(
+            RequestIdConfig::new(MockGenerator {
+                counter: Arc::new(AtomicUsize::new(2000)),
+            })
+            .layer(),
+        )
+        .layer(
+            RequestIdConfig::new(MockGenerator {
+                counter: Arc::new(AtomicUsize::new(8888)),
+            })
+            .layer(),
+        )
         .service(MockService);
 
     let req = Request::new(Body::empty());
@@ -363,7 +369,7 @@ async fn test_duplicate_layers_overriden_without_accept_client_id() {
 }
 
 /// (`accept-client-id` only): when an inbound request has a
-/// well-formed client-supplied request ID AND a stale `RequestId`
+/// well-formed client-supplied request ID AND a stale `AssignedId`
 /// extension whose inner value differs from the header, the
 /// extension must be replaced so downstream handlers and logs see
 /// the same ID the header carries. Pins three guard mutations on
@@ -388,7 +394,7 @@ fn ensure_request_id_replaces_stale_extension_when_header_present() {
         .insert(X_REQUEST_ID, HeaderValue::from_static("client-A"));
     // Pre-existing stale extension that differs from the header.
     req.extensions_mut()
-        .insert(RequestId("STALE-VAL".to_string()));
+        .insert(AssignedId("STALE-VAL".to_string()));
 
     let returned = service.ensure_request_id(&mut req);
     assert_eq!(
@@ -401,7 +407,7 @@ fn ensure_request_id_replaces_stale_extension_when_header_present() {
     //; i.e., the stale extension was replaced.
     let ext = req
         .extensions()
-        .get::<RequestId>()
+        .get::<AssignedId>()
         .expect("extension must remain present");
     assert_eq!(
         ext.0, "client-A",
@@ -415,11 +421,11 @@ fn ensure_request_id_replaces_stale_extension_when_header_present() {
     req.headers_mut()
         .insert(X_REQUEST_ID, HeaderValue::from_static("client-B"));
     req.extensions_mut()
-        .insert(RequestId("client-B".to_string()));
+        .insert(AssignedId("client-B".to_string()));
     let returned = service.ensure_request_id(&mut req);
     assert_eq!(returned.to_str().unwrap(), "client-B");
     assert_eq!(
-        req.extensions().get::<RequestId>().unwrap().0,
+        req.extensions().get::<AssignedId>().unwrap().0,
         "client-B",
         "matching extension must be preserved"
     );
@@ -451,43 +457,24 @@ fn ensure_request_id_rejects_wrong_length_client_id() {
     );
 }
 
-/// `RequestIdExt::request_id` returns the inner string of
-/// the `RequestId` extension when present, and `None` otherwise.
-/// Pins the three body replacements (`-> None`, `-> Some("")`,
-/// `-> Some("xyzzy")`); none of the existing tests called the
-/// extension trait, so the accessor was unobserved.
-#[test]
-fn request_id_ext_returns_extension_value_or_none() {
-    // No extension → None.
-    let req = Request::new(Body::empty());
-    assert!(
-        req.request_id().is_none(),
-        "missing extension must return None"
-    );
-
-    // Extension present → Some(inner).
-    let mut req = Request::new(Body::empty());
-    req.extensions_mut()
-        .insert(RequestId("req-abc-123".to_string()));
-    assert_eq!(
-        req.request_id(),
-        Some("req-abc-123"),
-        "must return the exact extension value, not None / '' / 'xyzzy'"
-    );
-}
-
 #[cfg_attr(feature = "accept-client-id", tokio::test)]
 #[cfg(feature = "accept-client-id")]
 /// Verifies that multiple header layers can be added to the service. The second layer
 /// should NOT overwrite the first layer when `accept-client-id` feature is activated.
 async fn test_duplicate_layers_not_overriden_with_accept_client_id() {
     let service = tower::ServiceBuilder::new()
-        .layer(RequestIdLayer::new(MockGenerator {
-            counter: Arc::new(AtomicUsize::new(5555)),
-        }))
-        .layer(RequestIdLayer::new(MockGenerator {
-            counter: Arc::new(AtomicUsize::new(1000)),
-        }))
+        .layer(
+            RequestIdConfig::new(MockGenerator {
+                counter: Arc::new(AtomicUsize::new(5555)),
+            })
+            .layer(),
+        )
+        .layer(
+            RequestIdConfig::new(MockGenerator {
+                counter: Arc::new(AtomicUsize::new(1000)),
+            })
+            .layer(),
+        )
         .service(MockService);
 
     let req = Request::new(Body::empty());
@@ -524,7 +511,10 @@ fn a_non_ascii_generator_value_falls_back_to_a_uuid_without_panicking() {
     let returned = service.ensure_request_id(&mut req);
     let id = returned.to_str().expect("replacement is ASCII");
     assert!(Uuid::parse_str(id).is_ok(), "{id}");
-    assert_eq!(req.request_id(), Some(id));
+    assert_eq!(
+        req.extensions().get::<AssignedId>().map(|a| a.0.as_str()),
+        Some(id)
+    );
 }
 
 /// (`accept-client-id` only): a client id of the right length is still
@@ -552,4 +542,28 @@ fn ensure_request_id_rejects_client_ids_with_other_characters() {
     req.headers_mut()
         .insert(X_REQUEST_ID, HeaderValue::from_static("Ab-9Z-x0"));
     assert_eq!(service.ensure_request_id(&mut req), "Ab-9Z-x0");
+}
+
+/// The request-id service passes its inner service's readiness on: pending
+/// while the inner service is pending, and the inner service's error when
+/// its readiness fails. Answering `Ready` by itself would take requests the
+/// inner service has no room for.
+#[test]
+fn the_request_id_service_passes_readiness_through() {
+    use axess_testing::readiness::{NotReady, Unready, poll_ready_once};
+    let config = RequestIdConfig::new(RngUuidGenerator::new(axess_rng::testing::MockRng::new(7)));
+
+    let inner = Unready::<Response<Body>>::pending();
+    let mut service = config.layer().layer(inner.clone());
+    assert!(poll_ready_once::<_, Request<Body>>(&mut service).is_pending());
+    assert_eq!(inner.polls(), 1, "the inner service was asked");
+
+    let inner = Unready::<Response<Body>>::failing();
+    let mut service = config.layer().layer(inner.clone());
+    assert_eq!(
+        poll_ready_once::<_, Request<Body>>(&mut service),
+        Poll::Ready(Err(NotReady::Failed)),
+        "the inner service's readiness error is the service's"
+    );
+    assert_eq!(inner.polls(), 1, "the inner service was asked");
 }

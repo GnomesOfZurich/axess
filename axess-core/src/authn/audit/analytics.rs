@@ -1,31 +1,17 @@
 //! Denormalised authentication telemetry for operational analytics.
 //!
-//! axess's regulatory audit path is [`AuthEvent`] →
-//! [`IdentityAuthnLog::record_event`](crate::authn::store::IdentityAuthnLog::record_event):
-//! every login attempt, factor verification, session creation, and
-//! revocation event lands in the adopter's `authn_hist` table.
-//! That table answers regulator questions ("did this user authenticate
-//! on date X?") but is wrong-shaped for SOC dashboards, fraud
-//! investigation, or product analytics: those want denormalised,
-//! join-free records they can stream into a columnar store (DuckDB,
-//! ClickHouse, Snowflake) and aggregate cheaply.
+//! The audit record is an [`AuthEvent`] written through
+//! [`IdentityAuthnLog::record_event`](crate::authn::store::IdentityAuthnLog::record_event).
+//! It answers audit questions ("did this user authenticate on date X?").
+//! Dashboards, fraud investigation and product analytics want denormalised
+//! records for a columnar store (DuckDB, ClickHouse, Snowflake) instead.
 //!
-//! This module defines the **shape** of that analytics stream so
-//! multiple adopters can share downstream consumers. axess does not
-//! ship a concrete sink; adopters wire their own pipeline (typical:
-//! rkyv-serialise → Iggy / Kafka → columnar store).
-//!
-//! # Why not extend `AuthEvent`?
-//!
-//! `AuthEvent` is the regulatory record. Adding analytics fields to it
-//! would either bloat every audit row (extra storage) or make some
-//! fields silently optional (regulator can't tell whether the field
-//! was missing or unrecorded: a finding waiting to happen).
-//!
-//! `RichAuthnEvent` carries `event: AuthEvent` as its core plus
-//! adopter-supplied enrichment that doesn't survive in the audit
-//! table. Adopters who enable the analytics path get the rich record;
-//! adopters who don't pay nothing.
+//! This module defines that stream's shape: [`RichAuthnEvent`], the
+//! `AuthEvent` plus enrichment the audit table does not keep. axess ships
+//! no sink; wire your own pipeline (for example rkyv, then Kafka, then a
+//! columnar store). A deployment that does not enable the stream pays
+//! nothing. The enrichment stays off `AuthEvent` so every audit row has the
+//! same fields.
 //!
 //! # Hot path
 //!
@@ -618,10 +604,11 @@ where
     fn record_failed_attempt(
         &self,
         user_id: &crate::authn::ids::UserId,
+        policy: &crate::authn::types::LockoutPolicy,
     ) -> impl std::future::Future<
         Output = Result<u32, <L as crate::authn::store::IdentityLookup>::Error>,
     > + Send {
-        self.inner.record_failed_attempt(user_id)
+        self.inner.record_failed_attempt(user_id, policy)
     }
 
     fn reserve_attempt(
@@ -646,13 +633,14 @@ where
     fn failed_attempts(
         &self,
         user_id: &crate::authn::ids::UserId,
+        policy: &crate::authn::types::LockoutPolicy,
     ) -> impl std::future::Future<
         Output = Result<
             (u32, Option<axess_clock::Timestamp>),
             <L as crate::authn::store::IdentityLookup>::Error,
         >,
     > + Send {
-        self.inner.failed_attempts(user_id)
+        self.inner.failed_attempts(user_id, policy)
     }
 
     fn reset_failed_attempts(

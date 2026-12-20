@@ -8,9 +8,7 @@
 /// Longest refusal text kept from the token endpoint's `error_description`.
 const MAX_DENIAL_BYTES: usize = 512;
 
-use super::super::types::{
-    DeviceAuthResponse, DeviceTokenOutcome, DpopKey, DpopSigner, OAuthError,
-};
+use super::super::types::{DeviceAuthResponse, DeviceTokenOutcome, DpopSigner, OAuthError};
 use super::OAuthProviderConfig;
 use std::sync::Arc;
 
@@ -136,7 +134,7 @@ pub(super) async fn poll_device_token(
                     "device code flow: ID token extraction failed: {e}"
                 ))
             })?;
-        claims.dpop_key = dpop.map(|s| Arc::new(DpopKey::from_seed(*s.key.to_seed_bytes())));
+        claims.dpop_key = dpop.map(|s| Arc::new(s.key.duplicate()));
 
         return Ok(DeviceTokenOutcome::Authorized(Box::new(claims)));
     }

@@ -28,11 +28,15 @@
 //!
 //! # SPIFFE-spec adapter
 //!
-//! [`JwtSvidResolver`](super::super::jwt::svid::JwtSvidResolver) is the
-//! one exception: it implements the SPIFFE JWT-SVID *spec* (mandatory
-//! `spiffe://` URI format in `sub`, trust-domain extracted from the
-//! URI, etc.), not just a claim shape. Use it when the IdP advertises
-//! SPIFFE compliance.
+#![cfg_attr(
+    feature = "jwt-svid",
+    doc = "[`JwtSvidResolver`](crate::jwt::svid::JwtSvidResolver)"
+)]
+#![cfg_attr(not(feature = "jwt-svid"), doc = "`JwtSvidResolver`")]
+//! (`jwt-svid` feature) is the one exception: it
+//! implements the SPIFFE JWT-SVID *spec* (mandatory `spiffe://` URI format
+//! in `sub`, trust-domain extracted from the URI, etc.), not only a claim
+//! shape. Use it when the IdP advertises SPIFFE compliance.
 //!
 //! # Recipes for common issuers
 //!
@@ -143,9 +147,14 @@ where
     /// wrapped [`JwtVerifier`], which must pin both an issuer and an
     /// audience: resolving through a verifier that pins either of them
     /// loosely answers `NotAuthenticated`, as
-    /// [`JwtSvidResolver`](crate::jwt::svid::JwtSvidResolver) does. The claim-mapping closure is invoked
-    /// on successful verification. The `issuer` parameter is recorded
-    /// verbatim on the resulting [`WorkloadPrincipal`] for audit
+    #[cfg_attr(
+        feature = "jwt-svid",
+        doc = " [`JwtSvidResolver`](crate::jwt::svid::JwtSvidResolver)"
+    )]
+    #[cfg_attr(not(feature = "jwt-svid"), doc = " `JwtSvidResolver`")]
+    /// (`jwt-svid` feature) does. The claim-mapping closure
+    /// is invoked on successful verification. The `issuer` parameter is
+    /// recorded verbatim on the resulting [`WorkloadPrincipal`] for audit
     /// attribution; use [`Issuer::OAuth`] for generic JWT-bearer flows
     /// or [`Issuer::Custom`] with a stable short label
     /// (e.g. `"github_actions"`, `"kubernetes"`) when audit logs need

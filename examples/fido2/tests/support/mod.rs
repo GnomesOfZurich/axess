@@ -345,9 +345,12 @@ pub async fn world() -> World {
 pub async fn world_with(settings: Settings) -> World {
     let clock = MockClock::at_reference();
     let authenticator = Authenticator::new(settings.provider().expect("a relying party"));
-    let (app, _) = build_router_on(Arc::new(clock.clone()), authenticator.clone(), &settings)
+    let (served, _) = build_router_on(Arc::new(clock.clone()), authenticator.clone(), &settings)
         .await
         .expect("the application builds");
+    // Every request from one browser on the loopback address, as a local
+    // run serves them.
+    let app = served.into_test_router("127.0.0.1:50000".parse().expect("an address"));
     World {
         browser: Browser::new(app.clone()),
         app,

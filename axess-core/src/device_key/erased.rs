@@ -22,6 +22,16 @@ pub(crate) type KeyRefusal = DeviceKeyError<StoreFault>;
 
 type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, KeyRefusal>> + Send + 'a>>;
 
+/// A key service as a session assembly holds its sessions to it.
+#[derive(Clone)]
+pub(crate) struct HeldKeys {
+    pub(crate) service: std::sync::Arc<dyn ErasedDeviceKeys>,
+    /// Whether the assembly mounts the two key routes. Only then does its
+    /// layer mark a `POST` to either path, which CSRF lets through without
+    /// a token: an assembly beside the one that mounts them answers neither.
+    pub(crate) routes_mounted: bool,
+}
+
 /// A registration as the layer hands it over.
 pub(crate) struct Registration<'a> {
     pub(crate) tenant: &'a TenantId,
@@ -150,11 +160,25 @@ impl<S: DeviceStore> ErasedDeviceKeys for DeviceKeyService<S> {
         Box::pin(async move {
             match DeviceKeyService::claim_for_binding(self, proven, user, now).await {
                 Ok(owned) => owned,
+                // A device that is gone binds nothing, and says so to no one.
                 Err(DeviceKeyError::Ended) => false,
-                Err(refusal) => {
+                Err(refusal @ DeviceKeyError::Store(_)) => {
                     tracing::error!(error = %refusal, "the device's owner could not be read; the session is not bound");
                     false
                 }
+                // Reading the row and claiming its owner refuse in none of
+                // these ways; were one to come, nothing is bound.
+                Err(
+                    DeviceKeyError::Proof(_)
+                    | DeviceKeyError::Registered
+                    | DeviceKeyError::NotOwner
+                    | DeviceKeyError::Keyless
+                    | DeviceKeyError::Stale { .. }
+                    | DeviceKeyError::Contended
+                    | DeviceKeyError::Replayed
+                    | DeviceKeyError::ReplayStore(_)
+                    | DeviceKeyError::RequestProofsOff,
+                ) => false,
             }
         })
     }
@@ -175,7 +199,20 @@ impl<S: DeviceStore> ErasedDeviceKeys for DeviceKeyService<S> {
             match self.prove_request(tenant, device, sender, proof, now).await {
                 Ok(proven) => Some(proven),
                 Err(DeviceKeyError::RequestProofsOff) => None,
-                Err(refusal) => {
+                // The proof proves nothing; the service has already counted
+                // it, and logged a store that did not answer.
+                Err(
+                    refusal @ (DeviceKeyError::Proof(_)
+                    | DeviceKeyError::Registered
+                    | DeviceKeyError::NotOwner
+                    | DeviceKeyError::Keyless
+                    | DeviceKeyError::Ended
+                    | DeviceKeyError::Stale { .. }
+                    | DeviceKeyError::Contended
+                    | DeviceKeyError::Replayed
+                    | DeviceKeyError::ReplayStore(_)
+                    | DeviceKeyError::Store(_)),
+                ) => {
                     tracing::debug!(error = %refusal, "a request proof did not stand");
                     None
                 }

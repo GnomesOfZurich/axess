@@ -1,0 +1,32 @@
+# Every helper of `axess_core::validation`, run in a build of `axess-core`
+# with no feature on and nothing beside it.
+#
+# `cargo test` builds a library together with its dev-dependencies, and
+# cargo unifies their features into it: a feature of a dependency that only
+# a test dependency turns on is on in every test run of `axess-core`, so its
+# own tests cannot see a build that lacks it. (The format helpers once ran
+# `regex` patterns that panicked in such a build; `regex` is now the tests'
+# oracle alone, and the helpers are written by hand.) This crate has no
+# dev-dependency and asks for no feature, and run alone it builds
+# `axess-core` with what an application that takes it with
+# `default-features = false` gets:
+#
+#   cargo run -p axess-check-validation-no-dev-deps
+#
+# CI runs it so in a job of its own (`validation_no_dev_deps` in
+# .github/workflows/ci.yml). Built beside other members (`--workspace`), it
+# would take their features and prove nothing.
+[package]
+name = "axess-check-validation-no-dev-deps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The workspace entry sets `default-features = false`; no feature is added.
+axess-core = { workspace = true }

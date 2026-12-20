@@ -41,19 +41,25 @@ pub(crate) fn require_https_or_loopback(url: &Url) -> Result<(), &'static str> {
     }
 }
 
-/// The default HTTP client of a credential-bearing outbound client (token
-/// exchange, stored delegation, the cloud STS adapters) could not be built,
-/// which happens when the TLS backend fails to initialise. Nothing is sent:
-/// the alternative, a stock `reqwest::Client`, follows redirects and has no
-/// timeouts, so it would carry the credentials wherever a redirect points and
-/// hang on a stalled endpoint. The builder's error is the source.
-#[derive(Debug, thiserror::Error)]
-#[error("HTTP client could not be built: {0}")]
-pub struct ClientBuildError(#[source] reqwest::Error);
+/// The HTTP client of a credential-bearing outbound client (token exchange,
+/// stored delegation, the cloud STS adapters) could not be built: the
+/// process installed no rustls crypto provider, or the TLS configuration was
+/// refused (a root or client certificate that does not parse, or trust
+/// anchors from an operating system store that holds no certificate).
+/// Nothing is sent: the alternative, a stock `reqwest::Client`,
+/// follows redirects and has no timeouts, so it would carry the credentials
+/// wherever a redirect points and hang on a stalled endpoint, and it would
+/// run on a crypto provider the process did not choose.
+pub use axess_factors::egress::ClientBuildError;
 
 /// The HTTP client of a credential-bearing outbound client: built by the
-/// unscreened egress policy, so it follows no redirect, with a connect and
-/// a request timeout first and the caller's settings after them.
+/// unscreened egress policy, believing `trust_anchors` unless the caller's
+/// settings name others, as a client that carries credentials, so it
+/// follows no redirect, with a connect and a request timeout first and the
+/// caller's settings after them, the timeouts held to
+/// [`MAX_CREDENTIAL_CONNECT_TIMEOUT`](axess_factors::egress::MAX_CREDENTIAL_CONNECT_TIMEOUT)
+/// and
+/// [`MAX_CREDENTIAL_REQUEST_TIMEOUT`](axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT).
 ///
 /// Unscreened, because these endpoints are the adopter's own configuration
 /// (a cloud STS endpoint, a token endpoint it registered) and each request
@@ -65,14 +71,18 @@ pub struct ClientBuildError(#[source] reqwest::Error);
 ///
 /// # Errors
 ///
-/// [`ClientBuildError`] when the client cannot be built; it is never
-/// swallowed.
+/// [`ClientBuildError`] when the client cannot be built (no crypto
+/// provider installed, or the TLS configuration refused, as when the trust
+/// anchors are the operating system's and its store holds no certificate);
+/// it is never swallowed.
 pub(crate) fn hardened_client(
+    trust_anchors: &axess_factors::egress::TrustAnchors,
     configure: impl FnOnce(
         axess_factors::egress::ClientSettings,
     ) -> axess_factors::egress::ClientSettings,
 ) -> Result<reqwest::Client, ClientBuildError> {
-    hardened_screened_client(configure).map(axess_factors::egress::ScreenedClient::into_inner)
+    hardened_egress_client(trust_anchors, configure)
+        .map(axess_factors::egress::EgressClient::into_inner)
 }
 
 /// [`hardened_client`], kept in the type that says the library built it,
@@ -81,20 +91,21 @@ pub(crate) fn hardened_client(
 /// # Errors
 ///
 /// [`ClientBuildError`] when the client cannot be built.
-pub(crate) fn hardened_screened_client(
+pub(crate) fn hardened_egress_client(
+    trust_anchors: &axess_factors::egress::TrustAnchors,
     configure: impl FnOnce(
         axess_factors::egress::ClientSettings,
     ) -> axess_factors::egress::ClientSettings,
-) -> Result<axess_factors::egress::ScreenedClient, ClientBuildError> {
+) -> Result<axess_factors::egress::EgressClient, ClientBuildError> {
     axess_factors::egress::EgressPolicy::unscreened()
-        .build_client(|settings| {
+        .with_trust_anchors(trust_anchors.clone())
+        .build_credential_client(|settings| {
             configure(
                 settings
                     .connect_timeout(CONNECT_TIMEOUT)
                     .timeout(REQUEST_TIMEOUT),
             )
         })
-        .map_err(ClientBuildError)
 }
 
 #[cfg(test)]
@@ -129,13 +140,17 @@ mod tests {
     /// backend the feature set resolves to.
     #[test]
     fn a_client_that_cannot_be_built_is_an_error_not_a_default_client() {
-        let result = hardened_client(|settings| settings.user_agent("not a\nheader value"));
+        crate::tls::install_default_provider().expect("the default provider is in force");
+        let platform = axess_factors::egress::TrustAnchors::platform();
+        let result = hardened_client(&platform, |settings| {
+            settings.user_agent("not a\nheader value")
+        });
         assert!(
             result.is_err(),
             "a failed build must surface, not fall back to an unhardened client"
         );
         assert!(
-            hardened_client(|settings| settings).is_ok(),
+            hardened_client(&platform, |settings| settings).is_ok(),
             "the default build still succeeds"
         );
     }

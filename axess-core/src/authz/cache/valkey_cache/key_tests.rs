@@ -50,7 +50,7 @@ fn cache_key_distinguishes_inputs_and_carries_components() {
         "key must carry principal/resource/action: {k1}"
     );
     assert!(
-        k1.starts_with(&format!("{DEFAULT_PREFIX}:authz-entities:")),
+        k1.starts_with(&format!("{{{DEFAULT_PREFIX}}}:authz-entities:")),
         "key must carry prefix namespace: {k1}"
     );
     assert_ne!(k1, k2, "different resources must yield different keys");
@@ -141,14 +141,48 @@ fn a_resource_or_action_named_like_a_tenant_segment_is_not_that_tenant() {
     assert_ne!(tenant_part(Some("a:b")), tenant_part(Some("a%3Ab")));
 }
 
-/// SCAN MATCH as the server reads it, for the patterns this cache writes:
-/// `*` any run, `?` any one character, `\` the next character literally.
+/// SCAN MATCH as the server reads it: `*` any run, `?` any one character,
+/// `[..]` one character of a class (`^` negates it, `a-z` is a range, `\`
+/// takes the next character literally), and `\` the next character
+/// literally.
 fn glob_matches(pattern: &str, text: &str) -> bool {
+    /// The class at the start of `p` (after its `[`): whether `c` is in it,
+    /// and the pattern after its `]`; `None` for a class with no `]`.
+    fn class(p: &[char], c: char) -> Option<(bool, &[char])> {
+        let (negated, mut p) = match p.split_first() {
+            Some(('^', rest)) => (true, rest),
+            _ => (false, p),
+        };
+        let mut hit = false;
+        loop {
+            match p {
+                [] => return None,
+                [']', rest @ ..] => return Some((hit != negated, rest)),
+                ['\\', x, rest @ ..] => {
+                    hit |= *x == c;
+                    p = rest;
+                }
+                [lo, '-', hi, rest @ ..] if *hi != ']' => {
+                    let (lo, hi) = if lo <= hi { (*lo, *hi) } else { (*hi, *lo) };
+                    hit |= (lo..=hi).contains(&c);
+                    p = rest;
+                }
+                [x, rest @ ..] => {
+                    hit |= *x == c;
+                    p = rest;
+                }
+            }
+        }
+    }
     fn go(p: &[char], t: &[char]) -> bool {
         match p.split_first() {
             None => t.is_empty(),
             Some(('*', rest)) => (0..=t.len()).any(|i| go(rest, &t[i..])),
             Some(('?', rest)) => !t.is_empty() && go(rest, &t[1..]),
+            Some(('[', rest)) => match t.split_first() {
+                Some((c, t)) => class(rest, *c).is_some_and(|(hit, rest)| hit && go(rest, t)),
+                None => false,
+            },
             Some(('\\', rest)) => match rest.split_first() {
                 Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
                 None => false,
@@ -159,6 +193,56 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     go(&p, &t)
+}
+
+/// The matcher reads a class as the server does, so a test of a prefix
+/// that holds one shows what the server would match.
+#[test]
+fn the_matcher_reads_a_class_as_the_server_does() {
+    assert!(glob_matches("a[1]", "a1"));
+    assert!(!glob_matches("a[1]", "a[1]"));
+    assert!(glob_matches("a[^1]", "a2"));
+    assert!(glob_matches("a[0-9]b", "a7b"));
+    assert!(glob_matches(r"a\[1\]", "a[1]"));
+}
+
+/// The cache's prefix may hold a glob character: the patterns its
+/// invalidations scan with still match each of its own keys and no key of
+/// a cache under another prefix that the character would read as a glob
+/// over.
+#[test]
+fn a_prefix_holding_a_glob_character_is_matched_literally() {
+    let p = uid(r#"App::User::"alice""#);
+    let r = uid(r#"App::Doc::"doc-1""#);
+    let a = uid(r#"App::Action::"View""#);
+    for (prefix, other) in [
+        ("app[1]", "app1"),
+        ("app*", "app-other"),
+        ("app?", "appX"),
+        (r"app\x", "appx"),
+        ("a[^b]", "ac"),
+    ] {
+        let ours = cache().with_prefix(prefix);
+        let theirs = cache().with_prefix(other);
+        let own = ours.cache_key(&p, Some("acme"), &r, &a, Some("s"));
+        let foreign = theirs.cache_key(&p, Some("acme"), &r, &a, Some("s"));
+        for pattern in [
+            ours.key_prefix_pattern(),
+            ours.tenant_pattern("acme"),
+            ours.principal_pattern(&p),
+            ours.resource_pattern(&r),
+            ours.entry_pattern(&p, Some("acme"), &r, &a),
+        ] {
+            assert!(
+                glob_matches(&pattern, &own),
+                "{pattern} misses its own key {own}"
+            );
+            assert!(
+                !glob_matches(&pattern, &foreign),
+                "{pattern} reaches {foreign} of the prefix {other:?}"
+            );
+        }
+    }
 }
 
 /// A hash tag is the prefix's first `{` and the first `}` after it, with

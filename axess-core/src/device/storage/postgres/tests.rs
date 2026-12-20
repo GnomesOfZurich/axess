@@ -18,6 +18,15 @@ async fn store(connections: u32) -> PostgresDeviceStore {
     store
 }
 
+/// The health check answers `Healthy` from a server that is up, whatever
+/// type the server gives the literal of its `SELECT 1` (CockroachDB's is
+/// `INT8`, which a 32-bit decode refuses).
+#[tokio::test]
+#[ignore = "requires a running Postgres (POSTGRES_URL)"]
+async fn a_live_server_is_healthy() {
+    assert_eq!(store(1).await.check().await, HealthStatus::Healthy);
+}
+
 #[tokio::test]
 #[ignore = "requires a running Postgres (POSTGRES_URL)"]
 async fn device_key_contract() {
@@ -67,6 +76,8 @@ async fn shared_contract() {
     shared::two_swaps_from_one_read_have_one_winner(store(4).await).await;
     shared::two_trust_changes_from_one_level_have_one_winner(store(4).await).await;
     shared::two_claims_of_one_unowned_device_have_one_winner(store(4).await).await;
+    shared::concurrent_first_sightings_at_the_bound_settle_back_to_it(store(4).await).await;
+    shared::a_missing_device_deletes_quietly_and_refuses_a_trust_change(store(4).await).await;
     shared::sweep_decisions_agree_to_the_second(
         store(4).await.with_sweep_config(shared::tight_config()),
     )
@@ -114,6 +125,48 @@ async fn a_losing_bindings_swap_reports_a_conflict_on_a_one_connection_pool() {
         outcomes,
         vec![BindingsUpdate::Conflict, BindingsUpdate::Written]
     );
+}
+
+/// The by-user indexes of earlier releases, which lack the `id` tie-break
+/// the lookups order by, are replaced by `init_schema` with ones that carry
+/// it, and running it again changes nothing.
+#[tokio::test]
+#[ignore = "requires a running Postgres (POSTGRES_URL)"]
+async fn init_schema_replaces_the_old_user_indexes_once() {
+    let store = store(1).await;
+    for old in [
+        "CREATE INDEX IF NOT EXISTS idx_devices_user \
+         ON devices (tenant_id, user_id, last_seen_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint \
+         ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC)",
+    ] {
+        sqlx::query(old).execute(&store.pool).await.unwrap();
+    }
+    store.init_schema().await.unwrap();
+    store.init_schema().await.unwrap();
+    let indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname, indexdef FROM pg_indexes \
+         WHERE schemaname = current_schema() AND tablename = 'devices' \
+           AND indexname LIKE 'idx_devices_user%' ORDER BY indexname",
+    )
+    .fetch_all(&store.pool)
+    .await
+    .unwrap();
+    let names: Vec<&str> = indexes.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["idx_devices_user_fingerprint_seen", "idx_devices_user_seen"]
+    );
+    // CockroachDB, which the PostgreSQL store also runs on, spells an
+    // ascending key part with `ASC`; PostgreSQL leaves it out.
+    for (name, definition) in &indexes {
+        assert!(
+            definition
+                .replace(" ASC", "")
+                .ends_with("last_seen_at DESC, id)"),
+            "{name}: {definition}"
+        );
+    }
 }
 
 /// A revoked row without a revocation time, as an older version could save
@@ -287,6 +340,8 @@ async fn the_family_index_insert_is_idempotent() {
     );
 }
 
+mod create_lock;
+mod isolation;
 mod reseal;
 
 /// A revocation that commits while a sweep stage is waiting on the row must
@@ -335,4 +390,29 @@ async fn a_sweep_racing_a_revocation_leaves_the_device_revoked() {
         DeviceTrustLevel::Revoked,
         "{changed} rows changed"
     );
+}
+
+/// A crash part-way through `init_schema` leaves the statements before it
+/// applied and the rest not; the next `init_schema` finishes the schema,
+/// whichever statement the crash came before.
+#[tokio::test]
+#[ignore = "requires a running Postgres (POSTGRES_URL)"]
+async fn init_schema_finishes_a_schema_a_crash_left_partial() {
+    use crate::testing::schema_repair::{PostgresCatalog, init_finishes_every_partial_schema};
+    let store = PostgresDeviceStore::plaintext_insecure(sql_live::postgres_pool(1).await);
+    // What `init_schema` creates, in the order its statements create it.
+    let created = [
+        "devices",
+        "idx_devices_fingerprint_seen",
+        "idx_devices_sweep",
+        "idx_devices_revoked_at",
+        "idx_devices_user_seen",
+        "idx_devices_user_fingerprint_seen",
+        "device_bindings_refresh",
+        "idx_device_bindings_refresh_family",
+    ];
+    init_finishes_every_partial_schema(&PostgresCatalog(&store.pool), &created, || {
+        store.init_schema()
+    })
+    .await;
 }

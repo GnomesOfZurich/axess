@@ -38,6 +38,22 @@ use crate::session::extractor::AuthSession;
 use crate::session::store::note_revocation;
 use std::ops::ControlFlow;
 
+impl<I, F> crate::authn::service::AuthnService<I, F>
+where
+    I: IdentityStore,
+    F: FactorStore<Error = I::Error>,
+{
+    /// The admission of a session whose checks ran at `checked_at`, read
+    /// from the injected clock, for a registration made now: the registry
+    /// refuses it when the user's sessions were ended since.
+    pub(crate) fn admitted_since(
+        &self,
+        checked_at: axess_clock::Timestamp,
+    ) -> crate::session::store::Admission {
+        crate::session::store::Admission::since(checked_at, self.inner.clock.now())
+    }
+}
+
 impl<I, F> RequestAuthnService<I, F>
 where
     I: IdentityStore,
@@ -114,7 +130,7 @@ where
     /// is already authenticated and registered. Returning the error alone
     /// would leave a live session behind a failed login, so end it: drop the
     /// registry entry and wipe the session state. The entry dropped is the
-    /// one the registry holds ([`AuthSession::registered_key`]): after a
+    /// one the registry holds ([`ReadOnlySession::registered_key`]): after a
     /// step-up under a layer that moves the entry itself, the session's own
     /// key names none until the layer's move.
     pub(crate) async fn end_session_after_audit_failure(
@@ -163,7 +179,7 @@ where
     /// row naming `not_active` and is [`AuthnError::NotActive`]. A
     /// status-read failure revokes and clears too, and is an error (fail
     /// closed). The entry revoked is the one the registry holds
-    /// ([`AuthSession::registered_key`]); the rows name the session's own
+    /// ([`ReadOnlySession::registered_key`]); the rows name the session's own
     /// key.
     async fn recheck_status_after_register(
         &self,
@@ -242,6 +258,12 @@ where
         session: &AuthSession,
     ) -> Result<(), AuthnError<I::Error>> {
         let sid = session.session_key().await;
+        // The login's checks ran up to the factor that completed it; a
+        // registry that ended the user's sessions since refuses it.
+        let admission = match session.snapshot().await {
+            Some(signed_in) => self.admitted_since(signed_in.authn_time),
+            None => crate::session::store::Admission::immediate(),
+        };
         // Enforce concurrent session limit: evict oldest sessions.
         if let Some(max) = self.inner.max_sessions_per_user {
             // A registry that cannot list the sessions cannot enforce the
@@ -262,7 +284,7 @@ where
         // Register-failure must clear the session and refuse
         // authentication. Without this, the just-set Authenticated state
         // would ride out as a cookie that `invalidate_user` cannot reach.
-        if !reg.register(user_id, &sid).await {
+        if !reg.register(user_id, &sid, admission).await {
             tracing::error!(
                 user_id = %user_id,
                 "complete_factor_step register failed; clearing session and \

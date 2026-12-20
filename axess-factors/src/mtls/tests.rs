@@ -15,14 +15,16 @@ fn sample_tenant() -> TenantId {
 fn cert_with_san_uri(uri: &str) -> CertificateDer<'static> {
     let mut params = CertificateParams::new(Vec::<String>::new()).expect("CertificateParams::new");
     params.subject_alt_names = vec![SanType::URI(uri.try_into().expect("Ia5String"))];
-    let signing_key = KeyPair::generate().expect("KeyPair::generate");
+    let signing_key =
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("KeyPair::generate_for");
     let cert = params.self_signed(&signing_key).expect("self_signed");
     cert.der().clone()
 }
 
 fn cert_with_no_san() -> CertificateDer<'static> {
     let params = CertificateParams::new(Vec::<String>::new()).expect("CertificateParams::new");
-    let signing_key = KeyPair::generate().expect("KeyPair::generate");
+    let signing_key =
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("KeyPair::generate_for");
     let cert = params.self_signed(&signing_key).expect("self_signed");
     cert.der().clone()
 }
@@ -30,7 +32,8 @@ fn cert_with_no_san() -> CertificateDer<'static> {
 fn cert_with_dns_san_only() -> CertificateDer<'static> {
     let params =
         CertificateParams::new(vec!["host.example".to_string()]).expect("CertificateParams::new");
-    let signing_key = KeyPair::generate().expect("KeyPair::generate");
+    let signing_key =
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("KeyPair::generate_for");
     let cert = params.self_signed(&signing_key).expect("self_signed");
     cert.der().clone()
 }
@@ -203,21 +206,6 @@ async fn mtls_resolver_rejects_non_spiffe_cert() {
 }
 
 #[test]
-fn peer_cert_chain_leaf_returns_first_cert() {
-    let cert = cert_with_san_uri("spiffe://example.org/compute-worker/acme");
-    let chain = PeerCertChain::new(vec![cert.clone()]);
-    assert_eq!(chain.leaf().map(|c| c.as_ref()), Some(cert.as_ref()));
-    assert_eq!(chain.as_slice().len(), 1);
-}
-
-#[test]
-fn peer_cert_chain_leaf_is_none_for_empty_chain() {
-    let chain = PeerCertChain::new(Vec::new());
-    assert!(chain.leaf().is_none());
-    assert!(chain.as_slice().is_empty());
-}
-
-#[test]
 fn issuer_mtls_wire_string_is_stable() {
     assert_eq!(Issuer::Mtls.as_str(), "mtls");
 }
@@ -229,7 +217,7 @@ async fn from_chain_takes_the_leaf_and_resolves() {
     // must ignore. Picking the wrong element would resolve the wrong
     // SPIFFE ID, so assert on the identity rather than on success.
     let intermediate = cert_with_san_uri("spiffe://example.org/ca/intermediate");
-    let chain = PeerCertChain::new(vec![cert, intermediate]);
+    let chain: Vec<CertificateDer<'static>> = vec![cert, intermediate];
 
     let resolver = MtlsResolver::from_chain(
         &chain,
@@ -252,7 +240,7 @@ fn from_chain_rejects_an_empty_chain() {
     // `MtlsResolver` deliberately has no `Debug` (it holds a peer
     // certificate), so match rather than `expect_err`.
     match MtlsResolver::from_chain(
-        &PeerCertChain::new(Vec::new()),
+        &[],
         TrustDomain::new("example.org").unwrap(),
         tenant_lookup(),
     ) {
@@ -263,7 +251,7 @@ fn from_chain_rejects_an_empty_chain() {
 }
 
 fn cert_with(params: CertificateParams) -> CertificateDer<'static> {
-    let key = KeyPair::generate().expect("KeyPair::generate");
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("KeyPair::generate_for");
     params.self_signed(&key).expect("self_signed").der().clone()
 }
 

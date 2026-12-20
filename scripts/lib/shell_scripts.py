@@ -1,6 +1,7 @@
 """The shell scripts of the repository and the scripts of its workflows.
 
-Used by scripts/check-pipe-readers.sh and scripts/check-lint-allowances.sh.
+Used by scripts/check-pipe-readers.sh, scripts/check-lint-allowances.sh and
+scripts/check-remote-refs.sh.
 A shell script is a file whose name ends in `.sh`, whose first line is a
 `#!` naming a shell, or whose first line is a `# shellcheck shell=`
 directive (a file only ever sourced), as scripts/check-shellcheck.sh

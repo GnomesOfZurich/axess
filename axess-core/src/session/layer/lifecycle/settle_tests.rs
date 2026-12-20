@@ -71,7 +71,11 @@ async fn settle(
 async fn registry_holding(held: &[SessionKey]) -> RegistryDouble {
     let registry = RegistryDouble::new();
     for key in held {
-        registry.inner().register(&user(), key).await.unwrap();
+        registry
+            .inner()
+            .register(&user(), key, crate::Admission::immediate())
+            .await
+            .unwrap();
     }
     registry
 }

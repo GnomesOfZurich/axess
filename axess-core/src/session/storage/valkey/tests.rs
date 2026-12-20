@@ -152,6 +152,10 @@ fn key_helpers_produce_expected_strings() {
         "axess:fwd-at:{00000000-0000-0000-0000-000000000000}"
     );
     assert_eq!(
+        keys.ended_at,
+        "axess:ended-at:{00000000-0000-0000-0000-000000000000}"
+    );
+    assert_eq!(
         revocation_session_channel("axess", "s-1"),
         "axess:revoked-session:s-1"
     );
@@ -381,7 +385,11 @@ async fn register_propagates_error_against_unreachable_valkey() {
     let user = axess_identity::testing::user("u");
     let rng = SystemRng;
     let sid = SessionKey::of(&SessionId::new(&rng));
-    let result = tokio::time::timeout(Duration::from_secs(3), registry.register(&user, &sid)).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        registry.register(&user, &sid, crate::Admission::immediate()),
+    )
+    .await;
     assert!(
         matches!(result, Ok(Err(_))),
         "register must return Err: {result:?}"
@@ -559,7 +567,11 @@ async fn valkey_integration() {
     let user_id = &user_id;
     let reg_sid = SessionId::new(&rng);
     registry
-        .register(user_id, &SessionKey::of(&reg_sid))
+        .register(
+            user_id,
+            &SessionKey::of(&reg_sid),
+            crate::Admission::immediate(),
+        )
         .await
         .expect("register");
     assert!(
@@ -586,11 +598,19 @@ async fn valkey_integration() {
     let sid_a = SessionId::new(&rng);
     let sid_b = SessionId::new(&rng);
     registry
-        .register(user_id, &SessionKey::of(&sid_a))
+        .register(
+            user_id,
+            &SessionKey::of(&sid_a),
+            crate::Admission::immediate(),
+        )
         .await
         .expect("reg a");
     registry
-        .register(user_id, &SessionKey::of(&sid_b))
+        .register(
+            user_id,
+            &SessionKey::of(&sid_b),
+            crate::Admission::immediate(),
+        )
         .await
         .expect("reg b");
     registry
@@ -880,7 +900,7 @@ async fn valkey_refuses_an_unbound_blob_and_the_next_save_seals_the_current_form
         .unwrap();
     let after: Vec<u8> = client.get(&redis_key).await.unwrap();
     assert!(BoundFormat::SESSION.marks(&after), "sealed by the save");
-    assert_eq!(after[..4], [0x41, 0x58, 0x53, 0x82]);
+    assert_eq!(after[..4], [0x41, 0x58, 0x53, 0xC2]);
     let ttl: i64 = client.ttl(&redis_key).await.unwrap();
     assert!((1..=600).contains(&ttl), "the key has its expiry: {ttl}");
     assert!(store.load(&id).await.unwrap().is_some());
@@ -1190,10 +1210,16 @@ async fn valkey_registry_ends_every_session_but_the_one_kept() {
         .map(|_| SessionKey::of(&SessionId::new(&rng)))
         .collect();
     for s in &sessions {
-        registry.register(&alice, s).await.unwrap();
+        registry
+            .register(&alice, s, crate::Admission::immediate())
+            .await
+            .unwrap();
     }
     let bobs = SessionKey::of(&SessionId::new(&rng));
-    registry.register(&bob, &bobs).await.unwrap();
+    registry
+        .register(&bob, &bobs, crate::Admission::immediate())
+        .await
+        .unwrap();
 
     // Another user's session, and one never registered, are not Alice's to
     // keep: nothing is ended around them.
@@ -1208,7 +1234,7 @@ async fn valkey_registry_ends_every_session_but_the_one_kept() {
         assert_eq!(registry.active_sessions(&alice).await.unwrap().len(), 4);
     }
 
-    let CutOff::KeptOne(mut ended) = registry
+    let CutOff::KeptOne { mut ended, .. } = registry
         .invalidate_other_sessions(&alice, &sessions[1])
         .await
         .unwrap()
@@ -1236,10 +1262,16 @@ async fn valkey_registry_ends_every_session_but_the_one_kept() {
             .invalidate_other_sessions(&alice, &sessions[1])
             .await
             .unwrap(),
-        CutOff::KeptOne(Vec::new())
+        CutOff::KeptOne {
+            ended: Vec::new(),
+            missed: None,
+        }
     );
     let later = SessionKey::of(&SessionId::new(&rng));
-    registry.register(&alice, &later).await.unwrap();
+    registry
+        .register(&alice, &later, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert!(registry.is_valid(&alice, &later).await.unwrap());
 }
 
@@ -1259,17 +1291,29 @@ async fn valkey_registry_ends_nothing_around_a_lapsed_session() {
         SessionKey::of(&SessionId::new(&rng)),
         SessionKey::of(&SessionId::new(&rng)),
     );
-    registry.register(&alice, &lapsed).await.unwrap();
-    registry.register(&alice, &other).await.unwrap();
+    registry
+        .register(&alice, &lapsed, crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&alice, &other, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(
         registry
             .invalidate_other_sessions(&alice, &lapsed)
             .await
             .unwrap(),
-        CutOff::KeptOne(vec![other]),
+        CutOff::KeptOne {
+            ended: vec![other],
+            missed: None,
+        },
         "the control: while it is live, the session is kept and the other ended"
     );
-    registry.register(&alice, &other).await.unwrap();
+    registry
+        .register(&alice, &other, crate::Admission::immediate())
+        .await
+        .unwrap();
     clock.advance_secs(61);
 
     assert_eq!(
@@ -1300,9 +1344,18 @@ async fn valkey_registry_tells_the_watchers_of_the_ended_sessions_only() {
         SessionKey::of(&SessionId::new(&rng)),
         SessionKey::of(&SessionId::new(&rng)),
     );
-    registry.register(&alice, &keep).await.unwrap();
-    registry.register(&alice, &other).await.unwrap();
-    registry.register(&bob, &last).await.unwrap();
+    registry
+        .register(&alice, &keep, crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&alice, &other, crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&bob, &last, crate::Admission::immediate())
+        .await
+        .unwrap();
     let watch = |user, session| {
         let registry = registry.clone();
         tokio::spawn(async move { registry.watch_revocation(&user, &session).await })
@@ -1326,7 +1379,7 @@ async fn valkey_registry_tells_the_watchers_of_the_ended_sessions_only() {
             .invalidate_other_sessions(&alice, &keep)
             .await
             .unwrap(),
-        CutOff::KeptOne(_)
+        CutOff::KeptOne { .. }
     ));
 
     tokio::time::timeout(Duration::from_secs(5), watching_other)

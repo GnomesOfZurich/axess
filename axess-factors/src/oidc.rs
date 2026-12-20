@@ -1,4 +1,5 @@
-//! OIDC discovery and JWKS retrieval primitives.
+//! OIDC discovery and JWKS retrieval and rotation primitives (`oidc`
+//! feature).
 //!
 //! The same hardened fetch-and-rotate plumbing used by the OAuth ceremony
 //! surface, exposed for adopters that verify JWTs without taking it:

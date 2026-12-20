@@ -25,7 +25,7 @@
 //! // `timestamp` as well.
 //! let ctx = StandardRequestContext::at(
 //!     mfa_complete,
-//!     client_ip.get(),
+//!     Some(client_address.ip()),
 //!     clock.now(),
 //! );
 //!
@@ -57,10 +57,18 @@
 //! "String", "required": false }` if you call `at(..)` with an explicit
 //! timestamp.
 
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
 use axess_clock::Timestamp;
+use axum::extract::RawPathParams;
+use axum::http::request::Parts;
+use axum::http::{Extensions, HeaderMap, Method, Uri};
 use cedar_policy::{Context, RestrictedExpression};
 
 use super::error::AuthzError;
+use crate::client_address::{ClientAddress, Resolved};
+use crate::request_target::{RouteParams, only_value};
+use crate::session::ReadOnlySession;
 
 // ── BuildRequestContext ───────────────────────────────────────────────────────
 
@@ -92,34 +100,34 @@ pub trait BuildRequestContext: Send + Sync {
 /// Builds the Cedar [`Context`] for one request of a `require_authz!` gate.
 ///
 /// The gate takes the provider from its
-/// [`AuthzInstallation`](super::installation::AuthzInstallation) and calls
-/// [`context_for`](Self::context_for) with the session and the request head.
-/// Hand it to
-/// [`AuthzInstallation::new`](super::installation::AuthzInstallation::new)
-/// together with the policy store and the entity provider; there is no
-/// other way to give a gate a context provider.
+/// [`AuthzGates`](super::gate::AuthzGates) handle and calls
+/// [`context_for`](Self::context_for) with a [`ContextRequest`]: the
+/// session, read only, and what the gate reads of the request.
+/// Hand it to [`AuthzGates::new`](super::gate::AuthzGates::new) together
+/// with the policy store, the entity provider and the session validator;
+/// there is no other way to give a gate a context provider.
 ///
-/// Derive facts such as MFA status from the session or from state the
-/// application's own layers wrote into the request extensions, never from a
-/// header, a query parameter or any other value the caller writes.
+/// Derive facts such as MFA status from the session, the request's address
+/// and headers, and state the provider holds by value; the provider is
+/// async, so a lookup belongs here.
 ///
 /// # Without a provider
 ///
 /// When a policy or template of the store reads the `context` variable
 /// ([`PolicyStore::mentions_context`](super::store::PolicyStore::mentions_context)),
-/// the installation cannot be built without a provider:
-/// `AuthzInstallation::new` answers
+/// the handle cannot be built without a provider: `AuthzGates::new` answers
 /// [`AuthzError::ContextProviderRequired`], because an empty context would
 /// let a `forbid` that guards an optional attribute with `context has ..`
 /// stop applying while the `permit` beside it allows. When none reads it the
-/// installation takes `None` and its gates evaluate with an empty context.
+/// handle takes `None` and its gates evaluate with an empty context.
 /// The store answers from the parsed policies, so the word in a comment or a
 /// string is not a read.
 ///
-/// A policy reload can bring a read in after the installation was built
-/// with `None`. The gate then refuses each request with a 500 and an error
-/// log until a set that does not read `context` is in force again, so an
-/// application that reloads policies passes a provider from the start.
+/// A handle built with `None` holds its store against a policy reload that
+/// would bring a read in: the reload is refused with
+/// [`AuthzError::ContextProviderRequired`] and the set in force stays, so
+/// an application whose reloads may bring a read in passes a provider from
+/// the start.
 /// Declare the attributes policies rely on as required.
 ///
 /// # Errors
@@ -129,9 +137,157 @@ pub trait RequestContextProvider: Send + Sync {
     /// Produce the Cedar context for this request.
     fn context_for<'a>(
         &'a self,
-        session: &'a crate::session::AuthSession,
-        request: &'a axum::http::request::Parts,
+        request: &'a ContextRequest<'_>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>;
+}
+
+// ── ContextRequest ────────────────────────────────────────────────────────────
+
+/// What a [`RequestContextProvider`] reads of one request, as a
+/// `require_authz!` gate hands it.
+///
+/// It holds the session, read only, since a gate may stand between the
+/// session and CSRF; the request's method, URI and headers; the parameters
+/// of the route it matched; and the client address the stack's edge
+/// resolved. It holds no extension map, so a provider reads what the stack
+/// established and nothing an outer layer put beside it.
+///
+/// The parameters and the address are read when a provider asks for them,
+/// so a provider that reads neither costs its gate no lookup; a gate whose
+/// resource names a parameter hands over the parameters it read, so they
+/// are not read again. Only a gate builds one, and a test through
+#[cfg_attr(feature = "testing", doc = "[`for_test`](Self::for_test).")]
+#[cfg_attr(not(feature = "testing"), doc = "`for_test`.")]
+pub struct ContextRequest<'a> {
+    session: &'a ReadOnlySession,
+    method: &'a Method,
+    uri: &'a Uri,
+    headers: &'a HeaderMap,
+    /// The request's extensions, where the router left the matched
+    /// parameters and the edge the address: read under the lock, when asked.
+    extensions: Mutex<&'a mut Extensions>,
+    /// The matched parameters.
+    params: Params<'a>,
+}
+
+/// Where a [`ContextRequest`] finds the matched parameters.
+enum Params<'a> {
+    /// Read from the extensions at the first ask.
+    Asked(OnceLock<RouteParams>),
+    /// The ones the gate read for its resource; `None` when there are none
+    /// to read, as outside a matched route or when one is not UTF-8.
+    Read(Option<&'a RawPathParams>),
+}
+
+impl<'a> ContextRequest<'a> {
+    /// The request whose head is `head`, under `session`.
+    pub(crate) fn new(session: &'a ReadOnlySession, head: &'a mut Parts) -> Self {
+        Self {
+            session,
+            method: &head.method,
+            uri: &head.uri,
+            headers: &head.headers,
+            extensions: Mutex::new(&mut head.extensions),
+            params: Params::Asked(OnceLock::new()),
+        }
+    }
+
+    /// The same, with `read` the parameters the gate already read of the
+    /// request.
+    pub(crate) fn with_params(self, read: Option<&'a RawPathParams>) -> Self {
+        Self {
+            params: Params::Read(read),
+            ..self
+        }
+    }
+
+    /// The request whose head is `head`, under `session`, for a test of a
+    /// provider: a handler of the test's own takes the session and the head
+    /// (`Parts` is an extractor), whose extensions hold the matched route's
+    /// parameters and the client address the edge resolved, and hands them
+    /// to the provider as its gate would. Not available in a production
+    /// build.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_test(session: &'a ReadOnlySession, head: &'a mut Parts) -> Self {
+        Self::new(session, head)
+    }
+
+    /// The request's session, read only.
+    pub fn session(&self) -> &'a ReadOnlySession {
+        self.session
+    }
+
+    /// The request's method.
+    pub fn method(&self) -> &'a Method {
+        self.method
+    }
+
+    /// The request's URI.
+    pub fn uri(&self) -> &'a Uri {
+        self.uri
+    }
+
+    /// The request's headers. Every one of them is the client's to write,
+    /// unless a proxy of the deployment's sets it.
+    pub fn headers(&self) -> &'a HeaderMap {
+        self.headers
+    }
+
+    /// One parameter of the route the request matched, as axum hands it to
+    /// the handler's `Path`: in-segment parameters and a nest prefix's
+    /// included, percent-decoded. `None`:
+    ///
+    /// - for a name the match does not hold;
+    /// - for a name it holds more than once (a route nested under a prefix
+    ///   that names the parameter alike, or one that names it twice), since
+    ///   a handler may read either value;
+    /// - for every name when any parameter of the match is not UTF-8;
+    /// - outside a matched route: a gate in a session assembly's slot reads
+    ///   the parameters of the route the request matched, and none on a
+    ///   request the fallback answers.
+    pub fn path_param(&self, name: &str) -> Option<&str> {
+        match &self.params {
+            Params::Asked(params) => params
+                .get_or_init(|| RouteParams::of_extensions(&mut self.extensions()))
+                .get(name),
+            Params::Read(read) => only_value(*read, name),
+        }
+    }
+
+    /// The client address the stack's edge resolved, and how it was arrived
+    /// at. Every request a served stack hands a gate has one: `None` only
+    /// where an application layer between the edge and the session layer
+    /// rebuilt the request without its extensions; an error line then says
+    /// so.
+    pub fn address(&self) -> Option<ClientAddress> {
+        let address = Resolved::of(&self.extensions()).map(ClientAddress::from_resolved);
+        if address.is_none() {
+            tracing::error!(
+                target: "axess::authz",
+                "a context provider asked for the client address of a request that holds no \
+                 client address from the stack's edge: a layer between the edge and the \
+                 session layer rebuilt it without its extensions; the provider reads none"
+            );
+        }
+        address
+    }
+
+    /// The request's extensions, under the lock.
+    fn extensions(&self) -> MutexGuard<'_, &'a mut Extensions> {
+        self.extensions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for ContextRequest<'_> {
+    /// The URI and the headers are left out: a path, a query or a cookie can
+    /// carry a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextRequest")
+            .field("method", self.method)
+            .finish_non_exhaustive()
+    }
 }
 
 // ── NoContext ─────────────────────────────────────────────────────────────────
@@ -250,7 +406,7 @@ impl StandardRequestContext {
 
     /// Emit `assurance` as well: the session's record, built with
     /// [`AssuranceContext::from_session`](super::assurance::AssuranceContext::from_session)
-    /// from [`AuthSession::assurance`](crate::session::extractor::AuthSession::assurance)
+    /// from [`ReadOnlySession::assurance`](crate::session::extractor::ReadOnlySession::assurance)
     /// and the clock reading of this request.
     #[must_use]
     pub fn with_assurance(mut self, assurance: super::assurance::AssuranceContext) -> Self {
@@ -260,7 +416,7 @@ impl StandardRequestContext {
 
     /// Emit `key_bound` as well: whether the request ran as a session bound
     /// to a device key and proved that key, as
-    /// [`AuthSession::key_bound`](crate::session::extractor::AuthSession::key_bound)
+    /// [`ReadOnlySession::key_bound`](crate::session::extractor::ReadOnlySession::key_bound)
     /// answers. A deployment that prefers device keys without requiring them
     /// can then demand one for the actions that warrant it:
     ///

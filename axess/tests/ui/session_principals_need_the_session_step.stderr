@@ -1,0 +1,49 @@
+error[E0308]: mismatched types
+  --> tests/ui/session_principals_need_the_session_step.rs:21:31
+   |
+21 |         .sessions(sessions(), WorkloadSteps::new(steps));
+   |          --------             ^^^^^^^^^^^^^^^^^^^^^^^^^ expected `SessionPrincipals`, found `WorkloadSteps`
+   |          |
+   |          arguments to this method are incorrect
+   |
+   = note: expected struct `SessionPrincipals`
+              found struct `WorkloadSteps`
+note: method defined here
+  --> $WORKSPACE/axess-core/src/stack/assembly.rs
+   |
+   |     pub fn sessions<St, D, Pk>(
+   |            ^^^^^^^^
+
+error[E0599]: no associated function or constant named `new` found for struct `SessionPrincipals<K>` in the current scope
+  --> tests/ui/session_principals_need_the_session_step.rs:22:32
+   |
+22 |     let _ = SessionPrincipals::new();
+   |                                ^^^ associated function or constant not found in `SessionPrincipals<_>`
+   |
+note: if you're trying to build a new `SessionPrincipals<_>` consider using one of the following associated functions:
+      SessionPrincipals::session
+      SessionPrincipals::session_and
+  --> $WORKSPACE/axess-core/src/principal/steps.rs
+   |
+   |     pub fn session() -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn session_and<K>(steps: WorkloadSteps<K>) -> SessionPrincipals<K> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `default` found for struct `SessionPrincipals<K>` in the current scope
+  --> tests/ui/session_principals_need_the_session_step.rs:23:32
+   |
+23 |     let _ = SessionPrincipals::default();
+   |                                ^^^^^^^ associated function or constant not found in `SessionPrincipals<_>`
+   |
+note: if you're trying to build a new `SessionPrincipals<_>` consider using one of the following associated functions:
+      SessionPrincipals::session
+      SessionPrincipals::session_and
+  --> $WORKSPACE/axess-core/src/principal/steps.rs
+   |
+   |     pub fn session() -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn session_and<K>(steps: WorkloadSteps<K>) -> SessionPrincipals<K> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -16,8 +16,10 @@
 //!
 //! The request is an `authorization_code` grant with a code drawn from the
 //! RNG, which the endpoint never issued. It goes through a
-//! [`ScreenedClient`], so it follows no redirect and, under a screened
-//! policy, reaches no reserved address.
+//! [`EgressClient`], so it follows no redirect and, under a screened
+//! policy, reaches no reserved address, and each request is bounded by
+//! [`EgressClient::credential_request_timeout`], since it carries the
+//! client's credential.
 //!
 //! A refusal of the grant proves the client only if the endpoint checked
 //! the credential first, and not every endpoint does: one may skip client
@@ -43,7 +45,7 @@
 //! that use it.
 
 use crate::client_assertion::{CLIENT_ASSERTION_TYPE_JWT_BEARER, ClientAssertionSigner};
-use crate::egress::ScreenedClient;
+use crate::egress::EgressClient;
 use crate::http_body::ErrorBody;
 use crate::secret::ZeroizedString;
 use axess_clock::Clock;
@@ -160,7 +162,7 @@ impl ClientAuthProbe {
 /// as an authorization-code request carries it. `clock` and `rng` sign a
 /// `private_key_jwt` assertion; `rng` also draws the codes.
 pub async fn probe_client_authentication(
-    client: &ScreenedClient,
+    client: &EgressClient,
     token_endpoint: &str,
     auth: ProbeClientAuth<'_>,
     redirect_uri: &str,
@@ -222,7 +224,7 @@ enum Presented {
 
 /// What every request of one probe shares.
 struct ProbeRequest<'a> {
-    client: &'a ScreenedClient,
+    client: &'a EgressClient,
     token_endpoint: &'a str,
     redirect_uri: &'a str,
     clock: &'a dyn Clock,
@@ -246,7 +248,11 @@ impl ProbeRequest<'_> {
             ("code", ZeroizedString::new(code)),
             ("redirect_uri", self.redirect_uri.into()),
         ];
-        let mut request = self.client.inner().post(self.token_endpoint);
+        let mut request = self
+            .client
+            .inner()
+            .post(self.token_endpoint)
+            .timeout(self.client.credential_request_timeout());
         match auth {
             ProbeClientAuth::SecretBasic {
                 client_id,

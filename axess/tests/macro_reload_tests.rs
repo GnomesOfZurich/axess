@@ -1,21 +1,22 @@
 //! `require_authz!` and live policy reload: the gate must decide on the
 //! policy set a reload put in force, with the wiring the examples show (one
-//! `Arc<PolicyStore>` handed to both the installation and the store).
+//! `Arc<PolicyStore>` handed to both the gates handle and the store).
 //!
-//! The installation checks its context provider against the policies in
-//! force when it is built. A reload can bring a read of `context` in
-//! afterwards; the last group holds the gate to refusing such a set when the
-//! installation has no provider, and to deciding it with the provider when
-//! one was given up front.
+//! The handle checks its context provider against the policies in force
+//! when it is built, and holds its store against a reload that would bring
+//! a read of `context` in afterwards. The last group holds the reload to
+//! refusing such a set while a handle without a provider lives, so the gate
+//! keeps deciding with the set in force, and the gate to deciding it with
+//! the provider when one was given up front.
 
 #![cfg(all(feature = "memory", feature = "authz", feature = "testing"))]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axess::authz::{AuthzInstallation, PolicyStore, RequestContextProvider, RequestEntityProvider};
+use axess::authz::{AuthzGates, PolicyStore, RequestContextProvider, RequestEntityProvider};
 use axess::testing::AuthSessionTestExt;
-use axess::{MemorySessionStore, SessionLayer, require_authz};
+use axess::{MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked};
 use axess_core::authz::{AuthzEntityProvider, AuthzError, AuthzStore, make_entity_uid};
 use axum::{
     Router,
@@ -25,6 +26,27 @@ use axum::{
 };
 use cedar_policy::{Context, Entities, Entity, EntityUid, RestrictedExpression, Schema};
 use tower::ServiceExt;
+
+/// `routes` inside `sessions`, with CSRF opted out by name, served for a
+/// test.
+fn serve_session_only<St>(
+    routes: axum::Router<axess::Stacked<axess::SessionOnly>>,
+    sessions: axess::Sessions<St>,
+) -> axum::Router
+where
+    St: axess::SessionStore + Clone + Send + Sync + 'static,
+    St::Error: Send + Sync + 'static,
+{
+    let stack = axess::AuthStack::new((), axess::testing::test_edge());
+    let routes = stack
+        .session_without_csrf(routes)
+        .sessions(sessions, axess::SessionPrincipals::session())
+        .expect("the test's session settings stand");
+    stack
+        .edge(routes)
+        .serve()
+        .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)))
+}
 
 const SCHEMA: &str = r#"{
     "App": {
@@ -61,7 +83,7 @@ struct Provider;
 impl RequestEntityProvider for Provider {
     fn entities_for<'a>(
         &'a self,
-        _: &'a axess::AuthSession,
+        _: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         _: &'a EntityUid,
@@ -117,49 +139,55 @@ impl AuthzEntityProvider for Provider {
     }
 }
 
-/// The installation of a policy store that reads no `context`: no context
+/// The gates of a policy store that reads no `context`: no context
 /// provider.
-fn installed(ps: Arc<PolicyStore>) -> AuthzInstallation {
-    AuthzInstallation::new(ps, Arc::new(Provider), None)
-        .expect("the policies in force read no `context`")
+fn installed(ps: Arc<PolicyStore>, clock: &axess::testing::MockClock) -> AuthzGates {
+    gates_with(ps, None, clock).expect("the policies in force read no `context`")
 }
 
-fn router(installation: AuthzInstallation) -> Router {
-    let clock = axess::testing::MockClock::at_reference();
-    Router::new()
-        .route(
-            "/doc/{id}",
-            get(|| async { "ok" }).layer(require_authz!(
-                "App",
-                "View",
-                "Doc:{id}",
-                validator = session_validator(&clock)
-            )),
+/// The gates of `ps`, with `context`, their validator on `clock`.
+fn gates_with(
+    ps: Arc<PolicyStore>,
+    context: Option<Arc<dyn RequestContextProvider>>,
+    clock: &axess::testing::MockClock,
+) -> Result<AuthzGates, AuthzError> {
+    AuthzGates::new(
+        ps,
+        Arc::new(Provider),
+        context,
+        session_validator(clock),
+        "App",
+    )
+}
+
+fn router(gates: AuthzGates, clock: &axess::testing::MockClock) -> Router {
+    let routes: Router<Stacked<SessionOnly>> = Router::new().route(
+        "/login",
+        axum::routing::post(|session: axess::AuthSession| async move {
+            session
+                .set_authenticated(
+                    axess::testing::user("alice"),
+                    axess::testing::tenant("t1"),
+                    axess::testing::MockClock::reference_time(),
+                )
+                .await;
+            StatusCode::NO_CONTENT
+        }),
+    );
+    let routes = axess::route_gate!(routes, "/doc/{id}",
+        get(|| async { "ok" }) => require_authz!(gates, "View", "Doc:{id}"),
+    );
+    serve_session_only(
+        routes,
+        Sessions::without_registry_insecure(
+            MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
+            axess::testing::test_signing_key(42),
+            axess::session::UnrecordedSessionEnds::insecure(),
         )
-        .route(
-            "/login",
-            axum::routing::post(|session: axess::AuthSession| async move {
-                session
-                    .set_authenticated(
-                        axess::testing::user("alice"),
-                        axess::testing::tenant("t1"),
-                        axess::testing::MockClock::reference_time(),
-                    )
-                    .await;
-                StatusCode::NO_CONTENT
-            }),
-        )
-        .layer(installation)
-        .layer(
-            SessionLayer::without_registry_insecure(
-                MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-                axess::testing::test_key(42),
-                std::sync::Arc::new(axess::session::UnrecordedSessionEnds),
-            )
-            .with_clock(clock.clone())
-            .with_ttl(std::time::Duration::from_secs(3600))
-            .with_secure(false),
-        )
+        .with_clock(clock.clone())
+        .with_ttl(std::time::Duration::from_secs(3600))
+        .with_secure(false),
+    )
 }
 
 async fn login_cookie(app: &Router) -> String {
@@ -204,7 +232,8 @@ async fn status(app: &Router, cookie: &str, path: &str) -> StatusCode {
 async fn a_reload_to_a_forbid_reaches_the_gate_with_the_shared_policy_store() {
     let ps = Arc::new(PolicyStore::from_text(PERMIT_ALL, SCHEMA).unwrap());
     let authz = AuthzStore::try_new(ps.clone(), Arc::new(Provider), "App").unwrap();
-    let app = router(installed(ps));
+    let clock = axess::testing::MockClock::at_reference();
+    let app = router(installed(ps, &clock), &clock);
     let cookie = login_cookie(&app).await;
     assert_eq!(status(&app, &cookie, "/doc/1").await, StatusCode::OK);
 
@@ -217,7 +246,8 @@ async fn a_reload_to_a_forbid_reaches_the_gate_with_the_shared_policy_store() {
 async fn a_second_reload_back_to_a_permit_reaches_the_gate() {
     let ps = Arc::new(PolicyStore::from_text(PERMIT_ALL, SCHEMA).unwrap());
     let authz = AuthzStore::try_new(ps.clone(), Arc::new(Provider), "App").unwrap();
-    let app = router(installed(ps.clone()));
+    let clock = axess::testing::MockClock::at_reference();
+    let app = router(installed(ps.clone(), &clock), &clock);
     let cookie = login_cookie(&app).await;
 
     authz.reload_policies(FORBID_VIEW, SCHEMA).await.unwrap();
@@ -329,8 +359,7 @@ struct Mfa(bool);
 impl RequestContextProvider for Mfa {
     fn context_for<'a>(
         &'a self,
-        _: &'a axess::AuthSession,
-        _: &'a axum::http::request::Parts,
+        _: &'a axess::authz::ContextRequest<'_>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>
     {
         let mfa = self.0;
@@ -345,74 +374,56 @@ impl RequestContextProvider for Mfa {
 }
 
 /// The path a reload takes to the gate: `AuthzStore::reload_policies` builds
-/// the new set and the `PolicyStore` the installation also holds adopts it.
-/// The installation was built, and accepted without a provider, while the
-/// policies read nothing; the reloaded set reads `context`. The gate refuses
-/// every request with a 500 and an error line, and serves again when a
-/// reload takes the read out.
+/// the new set and the `PolicyStore` the gates handle also holds adopts it.
+/// The handle was built, and accepted without a provider, while the
+/// policies read nothing; the reloaded set reads `context`, which a gate
+/// without a provider would decide on an empty context. The reload is
+/// refused while the handle lives, and the gate goes on deciding with the
+/// set in force.
 #[tokio::test]
-async fn a_reload_that_begins_to_read_context_is_refused_at_the_gate_without_a_provider() {
-    let ps = Arc::new(PolicyStore::from_text(PERMIT_ALL, CONTEXT_SCHEMA).unwrap());
+async fn a_reload_that_begins_to_read_context_is_refused_while_a_handle_without_a_provider_lives() {
+    let ps = Arc::new(PolicyStore::from_text(FORBID_VIEW, CONTEXT_SCHEMA).unwrap());
     let authz = AuthzStore::try_new(ps.clone(), Arc::new(Provider), "App").unwrap();
-    let app = router(installed(ps.clone()));
+    let clock = axess::testing::MockClock::at_reference();
+    let app = router(installed(ps.clone(), &clock), &clock);
     let cookie = login_cookie(&app).await;
-    assert_eq!(status(&app, &cookie, "/doc/1").await, StatusCode::OK);
+    assert_eq!(status(&app, &cookie, "/doc/1").await, StatusCode::FORBIDDEN);
 
-    authz
-        .reload_policies(OPTIONAL_GUARD, CONTEXT_SCHEMA)
-        .await
-        .unwrap();
-    assert!(ps.mentions_context(), "the reloaded set reads `context`");
+    let refused = authz.reload_policies(OPTIONAL_GUARD, CONTEXT_SCHEMA).await;
 
-    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    assert!(
+        matches!(refused, Err(AuthzError::ContextProviderRequired)),
+        "{:?}",
+        refused.map(|reloaded| reloaded.digest)
+    );
+    assert!(
+        !ps.mentions_context(),
+        "the set in force reads no `context`"
+    );
     assert_eq!(
         status(&app, &cookie, "/doc/1").await,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "an empty context would allow this request; the gate must refuse it"
+        StatusCode::FORBIDDEN,
+        "the gate decides with the set in force"
     );
-    let refusals: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|e| {
-            e.level == axess_core::tracing::Level::ERROR
-                && e.message.contains(
-                    "the policies in force read `context` and the AuthzInstallation holds no \
-                     RequestContextProvider",
-                )
-        })
-        .collect();
-    assert_eq!(refusals.len(), 1, "one error line: {:?}", capture.events());
-    // The line names the gate and the action, and says what to build.
-    for field in [
-        "macro_name=require_authz!",
-        "action=View",
-        "build the AuthzInstallation with a context provider",
-    ] {
-        assert!(
-            refusals[0].message.contains(field),
-            "{field} not in {}",
-            refusals[0].message
-        );
-    }
-    drop(capture);
 
     authz
         .reload_policies(PERMIT_ALL, CONTEXT_SCHEMA)
         .await
-        .unwrap();
+        .expect("a set that reads no `context` is taken");
     assert_eq!(status(&app, &cookie, "/doc/1").await, StatusCode::OK);
 }
 
-/// An installation given a provider up front decides the reloaded set with
-/// it: what an application that reloads policies is told to do.
+/// A handle given a provider up front decides the reloaded set with it:
+/// what an application that reloads policies is told to do.
 #[tokio::test]
 async fn a_reload_that_begins_to_read_context_is_decided_with_a_provider_given_up_front() {
     for (mfa, expected) in [(false, StatusCode::FORBIDDEN), (true, StatusCode::OK)] {
         let ps = Arc::new(PolicyStore::from_text(PERMIT_ALL, CONTEXT_SCHEMA).unwrap());
         let authz = AuthzStore::try_new(ps.clone(), Arc::new(Provider), "App").unwrap();
-        let installation = AuthzInstallation::new(ps, Arc::new(Provider), Some(Arc::new(Mfa(mfa))))
-            .expect("a provider is never refused");
-        let app = router(installation);
+        let clock = axess::testing::MockClock::at_reference();
+        let gates =
+            gates_with(ps, Some(Arc::new(Mfa(mfa))), &clock).expect("a provider is never refused");
+        let app = router(gates, &clock);
         let cookie = login_cookie(&app).await;
         assert_eq!(status(&app, &cookie, "/doc/1").await, StatusCode::OK);
 

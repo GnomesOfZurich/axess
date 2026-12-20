@@ -167,7 +167,8 @@ where
             self.derived_lockout_for(&user.id, &tenant.id, session)
                 .await?
         } else {
-            let _ = self.inner.identity.failed_attempts(&user.id).await;
+            let policy = self.lockout_policy(&tenant.id);
+            let _ = self.inner.identity.failed_attempts(&user.id, &policy).await;
             None
         };
 
@@ -251,10 +252,14 @@ where
         // rather than ending the login while a later method is usable: dropping
         // only that step would let the login pass with fewer steps than the
         // method requires.
-        let usable = methods
-            .into_iter()
-            .find(crate::authn::store::AuthMethod::is_complete)
-            .map(|method| (method.name, method.steps));
+        let usable = methods.into_iter().find_map(|method| {
+            let first_kind = method.first_factor()?.clone();
+            Some(FirstFactor {
+                method_name: method.name,
+                steps: method.steps,
+                first_kind,
+            })
+        });
 
         // No method, or none with a usable step, has to emit, for the same
         // reason every other branch here does. A known account with no
@@ -263,7 +268,7 @@ where
         // succeeds while every other path fails, which is an enumeration
         // signal, narrow but of exactly the shape this flow exists to
         // remove.
-        let Some((method_name, steps)) = usable else {
+        let Some(first) = usable else {
             self.inner.metrics.auth_flow.auth_failure();
             self.emit_audit(
                 AuthEventBuilder::failure(AuthEventType::LoginAttempt)
@@ -276,12 +281,7 @@ where
             return Ok(ControlFlow::Break(LoginOutcome::InvalidCredentials));
         };
 
-        let first_kind = steps[0].primary().cloned().ok_or(AuthnError::NoFlow)?;
-        Ok(ControlFlow::Continue(FirstFactor {
-            method_name,
-            steps,
-            first_kind,
-        }))
+        Ok(ControlFlow::Continue(first))
     }
 
     /// Refuse a login attempt that is turned away before any user is known.
@@ -474,7 +474,8 @@ where
 
     /// Start a WebAuthn authentication ceremony for the current `Fido2` step.
     ///
-    /// Without a configured relying party the step is `Ready`; otherwise the
+    /// Without a FIDO2 provider attached the step is `Ready`, with an error
+    /// logged, and its verification fails; otherwise the
     /// ceremony state and its start time go into the session and the
     /// challenge is returned for the browser.
     #[cfg(feature = "fido2")]
@@ -490,7 +491,7 @@ where
         self.clear_ceremony_state(session, fido2_keys::AUTH_STATE)
             .await;
 
-        let fido2 = self.inner.fido2.load_full();
+        let fido2 = self.fido2_provider("prepare a FIDO2 factor");
         let webauthn = match &fido2 {
             Some(w) => w,
             None => return Ok(PrepareOutcome::Ready),
@@ -604,9 +605,31 @@ where
             Err(outcome) => return Ok(outcome),
         };
 
-        // FIDO2 + LDAP have their own verification methods (different
-        // ceremony shape, network call) and short-circuit with their
-        // own FactorOutcome. The local-hash factors continue below.
+        let outcome = self
+            .verify_prepared_factor(credential, session, &user_id, &tenant_id, prepared)
+            .await?;
+        // The step is passed, whichever verifier passed it: the pick belonged
+        // to it, not to the next one.
+        if matches!(
+            outcome,
+            FactorOutcome::Authenticated | FactorOutcome::FactorRequired(_)
+        ) {
+            session.remove_custom(prepare::CHOSEN_FACTOR).await;
+        }
+        Ok(outcome)
+    }
+
+    /// Run the verifier of the prepared step's factor. FIDO2 and LDAP have
+    /// their own (another ceremony shape, a network call); the local-hash
+    /// factors share one.
+    async fn verify_prepared_factor(
+        &self,
+        credential: &FactorCredential,
+        session: &AuthSession,
+        user_id: &crate::authn::ids::UserId,
+        tenant_id: &crate::authn::ids::TenantId,
+        prepared: PreparedFactorStep,
+    ) -> Result<FactorOutcome, AuthnError<I::Error>> {
         #[cfg(feature = "fido2")]
         if prepared.current_kind == FactorKind::Fido2 {
             return self
@@ -614,8 +637,8 @@ where
                     credential,
                     &prepared.config,
                     &prepared.user_scope,
-                    &user_id,
-                    &tenant_id,
+                    user_id,
+                    tenant_id,
                     session,
                 )
                 .await;
@@ -624,7 +647,7 @@ where
         // cannot all pass the limit (a passkey assertion is not a guess and
         // is not metered).
         let reserved = match self
-            .reserve_guess(&user_id, &tenant_id, &prepared.current_kind, session)
+            .reserve_guess(user_id, tenant_id, &prepared.current_kind, session)
             .await?
         {
             GuessSlot::Reserved(count) => Some(count),
@@ -637,27 +660,15 @@ where
                 .verify_ldap_factor(
                     credential,
                     &prepared.config,
-                    &user_id,
-                    &tenant_id,
+                    user_id,
+                    tenant_id,
                     session,
                     reserved,
                 )
                 .await;
         }
-
-        let outcome = self
-            .verify_local_factor(
-                credential, session, &user_id, &tenant_id, prepared, reserved,
-            )
-            .await?;
-        // The step is passed: the pick belonged to it, not to the next one.
-        if matches!(
-            outcome,
-            FactorOutcome::Authenticated | FactorOutcome::FactorRequired(_)
-        ) {
-            session.remove_custom(prepare::CHOSEN_FACTOR).await;
-        }
-        Ok(outcome)
+        self.verify_local_factor(credential, session, user_id, tenant_id, prepared, reserved)
+            .await
     }
 
     /// Log out the current session: clear it and invalidate it in the registry.
@@ -666,7 +677,7 @@ where
     /// phone) stay signed in; use
     /// [`invalidate_user_sessions`](crate::authn::service::RequestAuthnService::invalidate_user_sessions)
     /// to end all of them. The registry entry ended is the one the registry
-    /// holds for the session ([`AuthSession::registered_key`]), also after
+    /// holds for the session ([`ReadOnlySession::registered_key`](crate::session::ReadOnlySession::registered_key)), also after
     /// a rotation earlier in the same request.
     ///
     /// The session is cleared and its id rotated **whatever the audit store

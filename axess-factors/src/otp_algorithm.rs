@@ -1,11 +1,11 @@
-//! HMAC algorithm choice shared by [`TotpConfig`]
-//! and [`HotpConfig`].
+//! [`OtpAlgorithm`]: the storage-shape HMAC algorithm tag shared by
+//! `TotpConfig` (`totp` feature) and `HotpConfig` (`hotp` feature), and
+//! compiled with either, since nothing else uses it.
 //!
-//! Not collapsed with the verifier-internal [`TotpAlgorithm`]
-//! and [`HotpAlgorithm`]; those are the
-//! per-verifier algorithm tags (one with `SHA1` casing, the other with
-//! `Sha1` casing). This enum is the storage shape that round-trips through
-//! `FactorConfig` and the adopter-facing JSON. Unifying the three is a separate concern.
+//! It is distinct from the verifier-internal `TotpAlgorithm` and
+//! `HotpAlgorithm`, the per-verifier algorithm tags (one with `SHA1`
+//! casing, the other with `Sha1` casing). This enum is the storage shape
+//! that round-trips through `FactorConfig` and the adopter-facing JSON.
 
 use serde::{Deserialize, Serialize};
 

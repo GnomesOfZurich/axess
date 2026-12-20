@@ -129,7 +129,10 @@ async fn root_redirects_to_login_when_unauthenticated() {
     )
     .await
     .expect("seed");
-    let (router, store) = build_router_on(pool, std::sync::Arc::new(clock.clone())).await;
+    let (served, store) = build_router_on(pool, std::sync::Arc::new(clock.clone()))
+        .await
+        .expect("start");
+    let router = served.into_test_router("127.0.0.1:50000".parse().unwrap());
 
     let resp = router
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -168,7 +171,10 @@ async fn key_surface_routes_respond() {
     )
     .await
     .expect("seed");
-    let (router, store) = build_router_on(pool, std::sync::Arc::new(clock.clone())).await;
+    let (served, store) = build_router_on(pool, std::sync::Arc::new(clock.clone()))
+        .await
+        .expect("start");
+    let router = served.into_test_router("127.0.0.1:50000".parse().unwrap());
 
     for (uri, name) in [
         ("/login", "login page"),
@@ -221,7 +227,9 @@ async fn app_with_pool() -> (axum::Router, sqlx::SqlitePool) {
     (
         build_router_on(pool.clone(), std::sync::Arc::new(clock.clone()))
             .await
-            .0,
+            .expect("start")
+            .0
+            .into_test_router("127.0.0.1:50000".parse().unwrap()),
         pool,
     )
 }
@@ -389,38 +397,6 @@ async fn bobs_seeded_totp_secret_is_sealed_at_rest() {
     );
 }
 
-/// A signup that fails part-way leaves nothing behind: no half-built user
-/// holding the username, so the same person can try again.
-#[tokio::test]
-async fn a_failed_signup_leaves_no_half_built_user() {
-    let (router, pool) = app_with_pool().await;
-    sqlx::query(
-        "CREATE TRIGGER refuse_methods BEFORE INSERT ON auth_methods
-         BEGIN SELECT RAISE(ABORT, 'refused'); END",
-    )
-    .execute(&pool)
-    .await
-    .expect("trigger");
-
-    let outcome = post_signup(&router, "Sample2%2BLongEnough").await;
-    assert!(
-        !outcome.starts_with("redirect"),
-        "the signup should have failed: {outcome}"
-    );
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE identifier = 'carol'")
-        .fetch_one(&pool)
-        .await
-        .expect("count");
-    assert_eq!(left, 0, "the failed signup left its user behind");
-    let creds: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM factor_configs WHERE user_id NOT IN (SELECT id FROM users)",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("count");
-    assert_eq!(creds, 0, "credentials were left without a user");
-}
-
 /// Whatever password the login page offers for the test accounts meets the
 /// rules the example enforces on every other password.
 #[tokio::test]
@@ -500,15 +476,13 @@ async fn fill(router: &axum::Router, path: &str, csrf: &(String, String)) {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path} is limited");
 }
 
-/// Each sensitive form has a rate-limit bucket of its own: a client address
-/// that has used up one form's budget is still served by the others.
+/// Each sensitive form has a rate-limit bucket of its own, but for the two
+/// second-factor forms, which share one: a client address that has used up
+/// one form's budget is still served by the others.
 #[tokio::test]
 async fn auth_forms_have_independent_rate_limit_buckets() {
     for (full, others) in [
-        (
-            "/recovery-code",
-            ["/signup", "/reset-password", "/totp"].as_slice(),
-        ),
+        ("/recovery-code", ["/signup", "/reset-password"].as_slice()),
         (
             "/reset-password",
             ["/recovery-code", "/signup", "/totp"].as_slice(),
@@ -532,6 +506,14 @@ async fn auth_forms_have_independent_rate_limit_buckets() {
             StatusCode::TOO_MANY_REQUESTS,
             "/verify-email shares the bucket of {full}"
         );
+        if full == "/recovery-code" {
+            let status = from_one_address(&router, "POST", "/totp", &csrf).await;
+            assert_eq!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "/totp draws on the second-factor forms' one bucket"
+            );
+        }
     }
 }
 

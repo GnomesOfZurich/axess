@@ -118,7 +118,10 @@ async fn a_resend_while_the_first_delivery_runs_is_retryable_and_a_later_one_is_
     let rng = MockRng::new(9);
     let session = SessionKey::of(&SessionId::new(&rng));
     let user = axess_identity::testing::user("user-slow");
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     sid_map.insert(
         (ISS.to_string(), "sid-slow".to_string()),
         "idp-subject-slow",
@@ -231,7 +234,10 @@ async fn cancelled_while_settling(committed_first: bool) -> (Arc<jti_log::JtiLog
     let sid_map = SidMap::new();
     let session = SessionKey::of(&SessionId::new(&MockRng::new(11)));
     let user = axess_identity::testing::user("user-cancel");
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     sid_map.insert(
         (ISS.to_string(), "sid-slow".to_string()),
         "idp-subject-cancel",

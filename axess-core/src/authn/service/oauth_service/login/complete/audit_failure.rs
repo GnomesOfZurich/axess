@@ -48,7 +48,9 @@ async fn login(arm_failure: bool) -> (bool, usize, usize) {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_registry(registry.clone())
         .build();
-    let req = svc.with_audit_context(crate::authn::event::AuditContext::default());
+    let req = svc.with_audit_context(crate::authn::RequestAudit::for_test(
+        crate::authn::event::AuditContext::default(),
+    ));
     let session = test_session();
     let c = claims();
     let lock = compute_claim_lock("test", &c.subject, &session).await;
@@ -109,7 +111,9 @@ async fn a_refused_login_does_not_end_the_session_it_would_have_displaced() {
     let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_registry(registry.clone())
         .build();
-    let req = svc.with_audit_context(crate::authn::event::AuditContext::default());
+    let req = svc.with_audit_context(crate::authn::RequestAudit::for_test(
+        crate::authn::event::AuditContext::default(),
+    ));
 
     let c = claims();
     let first_session = test_session();
@@ -167,7 +171,9 @@ async fn a_successful_login_still_ends_the_session_it_displaces() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_registry(registry.clone())
         .build();
-    let req = svc.with_audit_context(crate::authn::event::AuditContext::default());
+    let req = svc.with_audit_context(crate::authn::RequestAudit::for_test(
+        crate::authn::event::AuditContext::default(),
+    ));
 
     let c = claims();
     let mut ids = Vec::new();
@@ -215,7 +221,9 @@ async fn a_refused_login_leaves_the_displaced_users_sid_mapping_in_place() {
     let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_registry(registry.clone())
         .build();
-    let req = svc.with_audit_context(crate::authn::event::AuditContext::default());
+    let req = svc.with_audit_context(crate::authn::RequestAudit::for_test(
+        crate::authn::event::AuditContext::default(),
+    ));
 
     let c = claims();
     let first_session = test_session();

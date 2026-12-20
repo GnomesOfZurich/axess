@@ -77,7 +77,7 @@ impl Scripted {
         for id in &self.held {
             registry
                 .inner()
-                .register(&user(), &SessionKey::of(id))
+                .register(&user(), &SessionKey::of(id), crate::Admission::immediate())
                 .await
                 .unwrap();
         }
@@ -94,7 +94,10 @@ async fn fill_move_records(registry: &crate::session::store::MemorySessionRegist
             bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
             SessionKey::from_bytes(bytes)
         };
-        registry.register(&user(), &key(0xA0)).await.unwrap();
+        registry
+            .register(&user(), &key(0xA0), crate::Admission::immediate())
+            .await
+            .unwrap();
         assert_eq!(
             registry
                 .move_session(&user(), &key(0xA0), &key(0xB0))
@@ -286,13 +289,16 @@ impl Rotated {
         self.settle_in(&self.store, registry, known, unknown).await
     }
 
+    /// The record of the rotated session ending for `reason`, stamped by
+    /// the claim the settlement writes on its row.
     fn record(&self, reason: SessionEndReason) -> LayerSessionEnded {
         LayerSessionEnded {
             user_id: user(),
             tenant_id: ids::tenant("t"),
-            session_id: SessionKey::of(&self.new),
+            session_key: SessionKey::of(&self.new),
             impersonator: Some(admin()),
             reason,
+            claimed_at: Some(MockClock::reference_time()),
         }
     }
 
@@ -340,12 +346,16 @@ async fn a_session_ended_while_its_key_rotated_is_claimed_and_recorded_before_it
 }
 
 /// When the sink fails, none of those endings is performed: the claim is
-/// taken back, the row stays as it was stored and the cookie of the new key
-/// is set, so the next request presents the session to the load. The
-/// registry does not hold it, which is what ends it there.
+/// taken back and the row stays as it was stored. A session the registry
+/// did not track keeps the cookie of its new key, so the next request
+/// presents it to the load; the registry does not hold it, which is what
+/// ends it there.
 #[tokio::test]
 async fn a_rotation_ending_that_cannot_be_recorded_is_not_performed() {
     for case in cases() {
+        if case.reason != SessionEndReason::NotTracked {
+            continue;
+        }
         let name = case.name;
         let rotated = Rotated::new().await;
         rotated.sink.failing.store(true, Ordering::SeqCst);
@@ -373,6 +383,37 @@ async fn a_rotation_ending_that_cannot_be_recorded_is_not_performed() {
     }
 }
 
+/// A session revoked while its request ran, whose ending cannot be
+/// recorded, gets no cookie: the revoker recorded the revocation itself, and
+/// a cookie would let the session be served again wherever the registry
+/// cannot answer and the layer accepts that. Its row stays under the new
+/// key, which no cookie names, until the store's lifetime ends it.
+#[tokio::test]
+async fn a_session_revoked_during_rotation_whose_ending_cannot_be_recorded_gets_no_cookie() {
+    for case in cases() {
+        if case.reason != SessionEndReason::RevokedDuringRotation {
+            continue;
+        }
+        let name = case.name;
+        for unknown in [UnknownLiveness::Reject, UnknownLiveness::Accept] {
+            let rotated = Rotated::new().await;
+            rotated.sink.failing.store(true, Ordering::SeqCst);
+            let registry = (case.registry)(rotated.old, rotated.new).registry().await;
+
+            let cookie = rotated.settle(&registry, case.known, unknown).await;
+
+            assert!(!cookie, "{name} ({unknown:?}): no cookie is set");
+            assert_eq!(rotated.sink.told().len(), 1, "{name}: the sink was asked");
+            let row = rotated.row().await.expect("the row stands");
+            assert_eq!(row.ending, None, "{name}: the claim is taken back");
+            assert!(
+                !holds(&registry, &rotated.new).await,
+                "{name}: not registered"
+            );
+        }
+    }
+}
+
 /// A session left stored because its ending could not be recorded is ended
 /// by the next request that presents it, with its row: the registry does
 /// not hold it, so the load refuses it, records it and removes it.
@@ -380,7 +421,12 @@ async fn a_rotation_ending_that_cannot_be_recorded_is_not_performed() {
 async fn the_next_request_ends_a_session_whose_ending_could_not_be_recorded() {
     let rotated = Rotated::new().await;
     rotated.sink.failing.store(true, Ordering::SeqCst);
-    let registry = Scripted::holding(&[]).registry().await;
+    let registry = Scripted {
+        move_fails: true,
+        ..Scripted::holding(&[rotated.old])
+    }
+    .registry()
+    .await;
     assert!(
         rotated
             .settle(&registry, Known::Arrived, UnknownLiveness::Reject)
@@ -394,7 +440,7 @@ async fn the_next_request_ends_a_session_whose_ending_could_not_be_recorded() {
 
     assert_eq!(told.len(), 2);
     assert_eq!(told[1].ended.reason, SessionEndReason::NotRegistered);
-    assert_eq!(told[1].ended.session_id, SessionKey::of(&new));
+    assert_eq!(told[1].ended.session_key, SessionKey::of(&new));
 }
 
 /// Present the cookie of `id` to the load, with `registry` and `sink`:
@@ -444,10 +490,11 @@ async fn present(
 }
 
 /// A store that fails the removal after the sink answered leaves the row
-/// under the new key claimed with its reason; the request that presents it
-/// later finishes the ending for the SAME reason, and the row goes.
+/// under the new key claimed with its reason and marked recorded; the
+/// request that presents it later finishes the ending for the SAME reason
+/// without a second audit row, and the row goes.
 #[tokio::test]
-async fn a_settlement_ending_whose_removal_fails_is_finished_for_the_same_reason() {
+async fn a_settlement_ending_whose_removal_fails_is_finished_without_a_second_record() {
     let rotated = Rotated::new().await;
     let faulty = Faulty::over(&rotated.store);
     faulty.faults.deletes.store(usize::MAX, Ordering::SeqCst);
@@ -460,14 +507,18 @@ async fn a_settlement_ending_whose_removal_fails_is_finished_for_the_same_reason
     assert!(!cookie);
     let claimed = rotated.row().await.expect("the row is left claimed");
     assert_eq!(
-        claimed.ending.map(|claim| claim.reason),
-        Some(SessionEndReason::RevokedDuringRotation)
+        claimed.ending.map(|claim| (claim.reason, claim.recorded)),
+        Some((SessionEndReason::RevokedDuringRotation, true))
     );
     // The registry holds the new key from here on, so only the claim can
     // make the later request end the session, and for the claim's reason.
     registry
         .inner()
-        .register(&user(), &SessionKey::of(&rotated.new))
+        .register(
+            &user(),
+            &SessionKey::of(&rotated.new),
+            crate::Admission::immediate(),
+        )
         .await
         .unwrap();
 
@@ -477,8 +528,12 @@ async fn a_settlement_ending_whose_removal_fails_is_finished_for_the_same_reason
     let reasons: Vec<_> = told.iter().map(|t| t.ended.reason).collect();
     assert_eq!(
         reasons,
-        vec![SessionEndReason::RevokedDuringRotation; 2],
-        "the later request records the reason the claim keeps"
+        vec![SessionEndReason::RevokedDuringRotation],
+        "the ending is recorded once, for the reason the claim keeps"
+    );
+    assert!(
+        store.load(&SessionKey::of(&new)).await.unwrap().is_none(),
+        "the later request removes the row"
     );
 }
 
@@ -584,7 +639,11 @@ async fn an_impersonation_the_settlement_ends_loses_its_administrators_entry() {
     let rotated = Rotated::new().await;
     let anchor = SessionKey::of(&SessionId::new(&MockRng::new(43)));
     let registry = Scripted::holding(&[]).registry().await;
-    registry.inner().register(&admin(), &anchor).await.unwrap();
+    registry
+        .inner()
+        .register(&admin(), &anchor, crate::Admission::immediate())
+        .await
+        .unwrap();
     let outcome = FinalizeOutcome {
         session: CookieSession::of_id(rotated.new),
         session_changed: true,
@@ -674,6 +733,8 @@ impl Failing {
     }
 }
 
+/// The record of a stored session a failed rotation ends, stamped by the
+/// claim written on its row.
 fn rotation_failed(
     user_id: crate::authn::ids::UserId,
     session_id: SessionId,
@@ -682,9 +743,23 @@ fn rotation_failed(
     LayerSessionEnded {
         user_id,
         tenant_id: ids::tenant("t"),
-        session_id: SessionKey::of(&session_id),
+        session_key: SessionKey::of(&session_id),
         impersonator,
         reason: SessionEndReason::RotationFailed,
+        claimed_at: Some(MockClock::reference_time()),
+    }
+}
+
+/// The record of a session a failed rotation ends that no row held: no
+/// claim stands behind it.
+fn never_stored(
+    user_id: crate::authn::ids::UserId,
+    session_id: SessionId,
+    impersonator: Option<crate::authn::ids::UserId>,
+) -> LayerSessionEnded {
+    LayerSessionEnded {
+        claimed_at: None,
+        ..rotation_failed(user_id, session_id, impersonator)
     }
 }
 
@@ -772,10 +847,13 @@ async fn a_failed_rotation_whose_removal_fails_leaves_the_session_claimed() {
     assert_eq!(
         row.ending,
         Some(EndingClaim {
-            since: MockClock::reference_time(),
-            reason: SessionEndReason::RotationFailed,
+            recorded: true,
+            ..EndingClaim::new(
+                MockClock::reference_time(),
+                SessionEndReason::RotationFailed
+            )
         }),
-        "claimed, so the load refuses it and finishes the ending"
+        "claimed and marked recorded, so the load refuses it and removes it"
     );
     assert!(outcome.session_changed, "the cookie is replaced");
 }
@@ -826,7 +904,7 @@ async fn a_login_the_store_cannot_keep_is_recorded_under_its_new_id() {
 
     let (outcome, sink, store) = failing.finalize().await;
 
-    assert_eq!(sink.the_call().ended, rotation_failed(user(), new, None));
+    assert_eq!(sink.the_call().ended, never_stored(user(), new, None));
     assert!(
         store
             .inner
@@ -858,7 +936,7 @@ async fn a_failed_change_of_user_records_the_stored_session_and_the_one_never_st
         told,
         [
             rotation_failed(admin(), old, None),
-            rotation_failed(user(), new, Some(admin())),
+            never_stored(user(), new, Some(admin())),
         ]
     );
     assert!(

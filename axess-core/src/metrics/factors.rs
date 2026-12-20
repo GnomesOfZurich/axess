@@ -36,4 +36,15 @@ pub trait FactorMetrics: Send + Sync + 'static {
     /// retired secret: it should be regenerated, and the previous pepper
     /// dropped once this stops firing.
     fn recovery_codes_under_previous_pepper(&self) {}
+
+    /// A password attempt met a stored hash this deployment does not verify:
+    /// another algorithm or version, a hash that does not parse, or Argon2id
+    /// version 19 at parameters that are neither the current cost nor a named
+    /// earlier one. The password was not checked against it, and the attempt
+    /// was answered as for an unknown user, its audit row carrying
+    /// [`PasswordHashUnusable`](crate::authn::event::AuthFailureReason::PasswordHashUnusable).
+    /// Alert on any count: the account cannot sign in with its password
+    /// until the password is reset or, for an Argon2id version 19 hash, its
+    /// cost is named.
+    fn password_hash_unusable(&self) {}
 }

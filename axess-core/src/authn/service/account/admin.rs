@@ -29,10 +29,14 @@ where
 {
     /// Suspend a user account of `expected_tenant` on behalf of `actor`.
     ///
-    /// Updates the user's status in the identity store and invalidates all
-    /// active sessions for the user via the session registry (if configured),
-    /// removing the stored rows too when the service was given the session
-    /// store. The audit event records `actor` as its `actor_id`
+    /// Updates the user's status in the identity store, revokes the user's
+    /// refresh tokens (when the service was given the refresh store), and
+    /// then invalidates all active sessions for the user via the session
+    /// registry (if configured), removing the stored rows too when the
+    /// service was given the session store. The tokens go first: once the
+    /// sessions are ended, no token is left to refresh into a new one, and a
+    /// refresh whose checks ran before the ending cannot register its
+    /// session after it. The audit event records `actor` as its `actor_id`
     /// (none for [`Actor::System`]).
     ///
     /// **Tenant boundary**: refuses with [`AuthnError::CrossTenant`] when the
@@ -84,20 +88,22 @@ where
             .await
             .map_err(AuthnError::Store)?;
 
-        // Drop every session from the registry. A session is refused on its
-        // next request only where the registry is consulted: behind
-        // `require_valid_session`, or everywhere when the session layer was
-        // built with a registry. Behind `require_authn!` alone the stored
-        // session keeps working until its TTL.
-        // A registry that fails is reported after the audit row below, like a
-        // refresh-token revocation that fails.
-        let sessions_ended = self.end_user_sessions(user_id).await;
-
         // Refresh tokens are a separate credential: a suspended account's
         // holder could otherwise refresh into a new session the moment the
         // suspension lapsed, or through a path that does not check status.
-        // The failure is returned after the audit row is written.
+        // They go before the sessions, so that no token is left to refresh
+        // into a session once the sessions are ended. The failure is returned
+        // after the audit row is written.
         let revoked = self.revoke_refresh_tokens(user_id).await;
+
+        // Drop every session from the registry. A session is refused on its
+        // next request only where the registry is consulted: everywhere when
+        // the sessions were built with a registry, and otherwise behind
+        // `AuthGate::live`. Behind `AuthGate::authenticated` alone, sessions
+        // built without one keep the stored session working until its TTL.
+        // A registry that fails is reported after the audit row below, like a
+        // refresh-token revocation that fails.
+        let sessions_ended = self.end_user_sessions(user_id).await;
 
         let mut builder = AuthEventBuilder::success(AuthEventType::AccountSuspended)
             .attributed_to(&user.id, &user.tenant_id);
@@ -148,11 +154,12 @@ where
     /// GDPR right-to-erasure verb, done in the order the store alone cannot
     /// manage.
     ///
-    /// The user's registered sessions are ended first (registry entries and,
-    /// with [`with_session_store`](crate::authn::service::AuthnServiceBuilder::with_session_store),
-    /// the stored rows), then every refresh token is revoked (with
+    /// Every refresh token of the user is revoked first (with
     /// [`with_refresh_store`](crate::authn::service::AuthnServiceBuilder::with_refresh_store)),
-    /// then [`IdentityAdmin::delete_user`](crate::authn::store::IdentityAdmin::delete_user)
+    /// so none is left to refresh into a session, then the user's registered
+    /// sessions are ended (registry entries and, with
+    /// [`with_session_store`](crate::authn::service::AuthnServiceBuilder::with_session_store),
+    /// the stored rows), then [`IdentityAdmin::delete_user`](crate::authn::store::IdentityAdmin::delete_user)
     /// erases the user and every row naming them, and an `AccountDeleted`
     /// row records `actor`. A session or token that could not be ended stops
     /// the erasure before the user is deleted, so no live credential is left
@@ -201,9 +208,10 @@ where
         // Credentials first, user last: a registry or token store that
         // cannot be reached stops the erasure here, before anything is
         // gone, rather than leaving a live session or token for a user the
-        // store no longer knows.
-        self.end_user_sessions(user_id).await?;
+        // store no longer knows. The tokens go before the sessions, so that
+        // no token is left to refresh into a session once they are ended.
         self.revoke_refresh_tokens(user_id).await?;
+        self.end_user_sessions(user_id).await?;
 
         self.inner
             .identity

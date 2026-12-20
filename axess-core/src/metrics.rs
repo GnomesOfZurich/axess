@@ -5,18 +5,20 @@
 //! components through [`MetricSinks`]. Every trait method defaults to a
 //! no-op, and a concern you do not implement costs nothing, so a counter
 //! added to one concern never touches the implementors of another.
+//! [`NoopMetrics`] implements every concern as a no-op, for a build with no
+//! metrics backend.
 //!
 //! | Trait | Concern | Fed by |
 //! |-------|---------|--------|
 //! | [`AuthFlowMetrics`] | logins and lockouts | `AuthnService` |
 //! | [`FactorMetrics`] | factor verification, throttle, lockout store | `AuthnService` |
-//! | [`SessionMetrics`] | session lifecycle, binding, the `sid` map | `AuthnService`, `SessionLayer` |
-//! | [`RotationMetrics`] | previous-key use during a rotation; SVID and bundle rotation from a SPIRE agent | `SessionCrypto`, `SessionLayer`, `SpireClient` |
+//! | [`SessionMetrics`] | session lifecycle, binding, the `sid` map | `AuthnService`, `Sessions` |
+//! | [`RotationMetrics`] | previous-key use during a rotation; SVID and bundle rotation from a SPIRE agent | `SessionCrypto`, `Sessions`, `SpireClient` |
 //! | [`ProviderRegistryMetrics`] | duplicate provider registrations, live provider reloads | `AuthnService` |
-//! | [`RequestGuardMetrics`] | rate limiting and CSRF | `RateLimitLayer`, `CsrfLayer` |
+//! | [`RequestGuardMetrics`] | rate limiting and CSRF | `RateLimitConfig`, `CsrfConfig` |
 //! | [`AuthzCacheMetrics`] | entity-cache hits and misses | `EntityCache::flush_metrics` |
 //! | [`AuditMetrics`] | audit store outage and shedding | `AuthnService` |
-//! | [`DeviceKeyMetrics`] | device-key registrations, proofs, bound sessions | `DeviceKeyService`, `SessionLayer` |
+//! | [`DeviceKeyMetrics`] | device-key registrations, proofs, bound sessions | `DeviceKeyService`, `Sessions` |
 //!
 //! # One exporter for every concern
 //!
@@ -57,7 +59,7 @@
 //!     .with_metrics(sinks.clone())
 //!     .build();
 //! let sessions =
-//!     SessionLayer::new(store, key, registry, authn.session_end_audit()).with_metrics(sinks);
+//!     Sessions::new(store, key, registry, authn.session_end_audit()).with_metrics(sinks);
 //! ```
 //!
 //! The rules for what is a metric, the naming scheme and the labels an

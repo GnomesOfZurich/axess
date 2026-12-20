@@ -514,17 +514,26 @@ fn a_displaced_mapping_is_restored_only_into_a_vacant_key_for_a_live_session() {
     assert_eq!(displaced.inserted_at, at(5));
 
     // The key is taken, so nothing is restored over it.
-    assert!(!map.restore_if_vacant(key(ISS, "x"), displaced.clone()));
+    assert_eq!(
+        map.restore_if_vacant(key(ISS, "x"), displaced.clone()),
+        RestoreOutcome::Taken
+    );
     assert_eq!(map.get(&key(ISS, "x")).map(|e| e.0), Some(b));
 
     map.remove_session(&sb);
-    assert!(map.restore_if_vacant(key(ISS, "x"), displaced.clone()));
+    assert_eq!(
+        map.restore_if_vacant(key(ISS, "x"), displaced.clone()),
+        RestoreOutcome::Restored
+    );
     assert_eq!(map.get(&key(ISS, "x")), Some((a, sa, at(5))));
     assert_consistent(&map);
 
     // An ended session is not resurrected.
     map.remove_if(&key(ISS, "x"), |_| true);
-    assert!(!map.restore_if_vacant(key(ISS, "x"), displaced));
+    assert_eq!(
+        map.restore_if_vacant(key(ISS, "x"), displaced),
+        RestoreOutcome::Gone
+    );
 }
 
 /// A mapping and a subject record carry the tenant they were recorded for. A
@@ -584,7 +593,10 @@ fn a_restored_mapping_keeps_its_tenant() {
         .expect("displaced");
     assert_eq!(displaced.tenant, Some(acme));
     map.remove_session(&sb);
-    assert!(map.restore_if_vacant(key(ISS, "x"), displaced));
+    assert_eq!(
+        map.restore_if_vacant(key(ISS, "x"), displaced),
+        RestoreOutcome::Restored
+    );
     assert!(map.get_in(&key(ISS, "x"), Some(&acme)).is_some());
 }
 
@@ -740,4 +752,76 @@ fn two_keys_that_log_alike_are_two_sessions() {
     );
     assert_eq!(map.get(&key(ISS, "sid-2")).map(|e| e.1), Some(second));
     assert_consistent(&map);
+}
+
+/// What the login path writes owes a displaced session an end, from the time
+/// of the mapping that displaced it, until the end is settled or the mapping
+/// is put back; a mapping of the same session written again owes nothing,
+/// and neither does a plain `insert`.
+#[test]
+fn a_displaced_session_is_owed_an_end_until_it_is_settled_or_put_back() {
+    let map = SidMap::new();
+    let s = Sessions::new();
+    let (a, b) = (user("a"), user("b"));
+    let (sa, sb) = (s.next(), s.next());
+    reg(&map, ISS, a, sa);
+    reg(&map, ISS, b, sb);
+    map.insert_owing(key(ISS, "x"), "sub", None, a, sa, at(1));
+    map.insert_owing(key(ISS, "x"), "sub", None, a, sa, at(2));
+    assert!(map.owed_ends_before(at(100), 8).is_empty());
+
+    map.insert_owing(key(ISS, "x"), "sub", None, b, sb, at(5));
+    assert_eq!(
+        map.owed_ends_before(at(6), 8),
+        vec![(ISS.to_string(), a, sa)]
+    );
+    assert!(
+        map.owed_ends_before(at(5), 8).is_empty(),
+        "only ends owed since before the cutoff"
+    );
+    assert!(map.owed_ends_before(at(6), 0).is_empty());
+    assert!(map.settle_owed_end(&sa));
+    assert!(!map.settle_owed_end(&sa), "settled once");
+    assert!(map.owed_ends_before(at(100), 8).is_empty());
+
+    // Displaced again, then put back: no longer owed.
+    map.insert_owing(key(ISS, "y"), "sub", None, a, sa, at(10));
+    let displaced = map
+        .insert_owing(key(ISS, "y"), "sub", None, b, sb, at(11))
+        .expect("a's mapping under y is displaced");
+    assert_eq!(map.owed_ends_before(at(12), 8).len(), 1);
+    map.remove_if(&key(ISS, "y"), |entry| entry.1 == sb);
+    assert_eq!(
+        map.restore_if_vacant(key(ISS, "y"), displaced),
+        RestoreOutcome::Restored
+    );
+    assert!(map.owed_ends_before(at(100), 8).is_empty());
+
+    put(&map, key(ISS, "z"), a, sa, at(20));
+    put(&map, key(ISS, "z"), b, sb, at(21));
+    assert!(
+        map.owed_ends_before(at(100), 8).is_empty(),
+        "a plain insert owes nothing"
+    );
+}
+
+/// The owed ends come oldest first, at most the number asked for.
+#[test]
+fn owed_ends_come_oldest_first_within_the_bound() {
+    let map = SidMap::new();
+    let s = Sessions::new();
+    let owner = user("a");
+    let sessions: Vec<SessionKey> = (0..4).map(|_| s.next()).collect();
+    for (n, session) in sessions.iter().enumerate() {
+        let sid = format!("sid-{n}");
+        let t = i64::try_from(n).unwrap();
+        map.insert_owing(key(ISS, &sid), "sub", None, owner, *session, at(10 - t));
+        map.insert_owing(key(ISS, &sid), "sub", None, owner, s.next(), at(10 - t));
+    }
+    let owed: Vec<SessionKey> = map
+        .owed_ends_before(at(100), 3)
+        .into_iter()
+        .map(|(_, _, session)| session)
+        .collect();
+    assert_eq!(owed, vec![sessions[3], sessions[2], sessions[1]]);
 }

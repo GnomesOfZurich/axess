@@ -5,7 +5,10 @@
 //! to the second, a sweep that walks the retention ladder one level per call
 //! and counts what it wrote, and the three conditional writes (a bindings
 //! swap, a trust change from an expected level, an owner claim), each of
-//! which two concurrent callers cannot both win.
+//! which two concurrent callers cannot both win. Two cases more: concurrent
+//! first sightings of a user at the bound on `Unknown` devices settle back
+//! to it, and a delete of a missing device succeeds where a trust change of
+//! one fails.
 //!
 //! The three race cases run their two calls at once on one task. A store
 //! with real I/O interleaves them by itself; the in-memory stores are run
@@ -1011,6 +1014,136 @@ where
             row.user_id,
             Some(winner),
             "round {round}: the winner owns it"
+        );
+    }
+}
+
+/// Four first sightings at once of a user who holds the bound of six
+/// `Unknown` devices: each is given a device of its own, and once all four
+/// have finished the user holds six `Unknown` devices again, the four new
+/// ones and the two most recently seen of the earlier ones. A request makes
+/// room after it writes its device and never evicts the device it wrote,
+/// so with fewer requests at once than the bound none of them loses its
+/// device, whatever order the store's calls run in.
+pub(crate) async fn concurrent_first_sightings_at_the_bound_settle_back_to_it<S>(store: S)
+where
+    S: DeviceStore,
+    S::Error: Debug,
+{
+    use crate::device::lifecycle::{DeviceLifecycleService, DeviceRequest};
+    const BOUND: usize = 6;
+    let (t, u) = (tenant(), testing::user("bound-user"));
+    let service = DeviceLifecycleService::new(store).with_max_unknown_devices_per_user(BOUND);
+    for n in 0..BOUND {
+        let seen = at(90_000 + i64::try_from(n).unwrap());
+        let mut held = device(
+            &format!("bound-held-{n}"),
+            0xc1,
+            DeviceTrustLevel::Unknown,
+            seen,
+        );
+        held.user_id = Some(u);
+        service.store().save(&held, seen).await.unwrap();
+    }
+
+    let now = at(90_100);
+    let rng = axess_rng::testing::MockRng::new(17);
+    let sight = |label: &'static str| {
+        let (service, t, u, rng) = (&service, &t, &u, &rng);
+        async move {
+            let request = DeviceRequest {
+                tenant: t,
+                user: Some(u),
+                fingerprint: Some(FingerprintHash::from_bytes([0xc2; 32])),
+                presented: &[],
+                session_device: None,
+                keys: crate::device_key::KeyEnforcement::none_for_tests(),
+            };
+            let id = dev_id(label);
+            service
+                .resolve_or_keep(request, now, rng, || id)
+                .await
+                .unwrap()
+                .expect("a first sighting with a fingerprint is given a device")
+                .id()
+        }
+    };
+    let given = tokio::join!(
+        sight("bound-new-a"),
+        sight("bound-new-b"),
+        sight("bound-new-c"),
+        sight("bound-new-d"),
+    );
+    assert_eq!(
+        [given.0, given.1, given.2, given.3],
+        ["bound-new-a", "bound-new-b", "bound-new-c", "bound-new-d"].map(dev_id),
+        "each request is given the device it created"
+    );
+
+    let mut held: Vec<DeviceId> = service
+        .store()
+        .find_for_user(&t, &u, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.trust_level == DeviceTrustLevel::Unknown)
+        .map(|d| d.id)
+        .collect();
+    held.sort();
+    let mut expected = [
+        "bound-new-a",
+        "bound-new-b",
+        "bound-new-c",
+        "bound-new-d",
+        "bound-held-4",
+        "bound-held-5",
+    ]
+    .map(dev_id)
+    .to_vec();
+    expected.sort();
+    assert_eq!(
+        held, expected,
+        "the bound holds once every sighting has finished"
+    );
+}
+
+/// A delete of a device that does not exist succeeds, as a delete of one
+/// already deleted does, and a trust change of one is an error: the trust
+/// change names a row it must find, the delete only a row that must not be
+/// left.
+pub(crate) async fn a_missing_device_deletes_quietly_and_refuses_a_trust_change<S>(store: S)
+where
+    S: DeviceStore,
+    S::Error: Debug,
+{
+    let t = tenant();
+    let missing = dev_id("never-saved");
+    store
+        .delete(&t, &missing)
+        .await
+        .expect("deleting a device that does not exist succeeds");
+
+    let gone = device("deleted-twice", 0xc3, DeviceTrustLevel::Seen, at(91_000));
+    store.save(&gone, at(91_000)).await.unwrap();
+    store.delete(&t, &gone.id).await.unwrap();
+    store
+        .delete(&t, &gone.id)
+        .await
+        .expect("deleting a device a second time succeeds");
+
+    for id in [missing, gone.id] {
+        for level in [DeviceTrustLevel::Trusted, DeviceTrustLevel::Revoked] {
+            assert!(
+                store
+                    .set_trust_level(&t, &id, level, at(91_001))
+                    .await
+                    .is_err(),
+                "a trust change to {level:?} of a device that does not exist is an error"
+            );
+        }
+        assert!(
+            store.load(&t, &id).await.unwrap().is_none(),
+            "the refused trust change wrote no row"
         );
     }
 }

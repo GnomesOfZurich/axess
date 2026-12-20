@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::session::id::{SessionId, SessionKey};
-use crate::session::layer::SessionLayer;
 use crate::session::store::MemorySessionStore;
 use axess_rng::testing::MockRng;
 use axum::Router;
@@ -24,32 +23,23 @@ fn csrf_cookie(resp: &Response<Body>) -> String {
 
 #[tokio::test]
 async fn the_minted_token_is_the_seeded_rngs_nonce_bound_to_the_session() {
-    let app = Router::new()
-        .route(
-            "/safe",
-            get(
-                |axum::Extension(token): axum::Extension<CsrfToken>| async move {
-                    // Using the token is what asks for the session to be stored.
-                    assert!(!token.as_str().is_empty());
-                    "ok"
-                },
-            ),
-        )
-        .layer(CsrfLayer::new(
-            CsrfConfig::new([7u8; 32])
-                .secure(false)
-                .rng(MockRng::new(2)),
-        ))
-        .layer(
-            SessionLayer::new(
-                MemorySessionStore::new(),
-                crate::testing::test_key(42),
-                crate::MemorySessionRegistry::new().handle(),
-                std::sync::Arc::new(crate::session::UnrecordedSessionEnds),
-            )
+    let routes: Router<crate::stack::Stacked<crate::stack::Guarded>> = Router::new().route(
+        "/safe",
+        get(|token: CsrfFormToken| async move {
+            // Taking the token is what asks for the session to be stored.
+            assert!(!token.into_string().is_empty());
+            "ok"
+        }),
+    );
+    let app = crate::testing::fixtures::serve_guarded(
+        routes,
+        CsrfConfig::new([7u8; 32])
+            .secure(false)
+            .rng(MockRng::new(2)),
+        crate::testing::test_sessions(MemorySessionStore::new())
             .with_secure(false)
             .with_rng(MockRng::new(1)),
-        );
+    );
 
     let resp = app
         .oneshot(Request::get("/safe").body(Body::empty()).unwrap())

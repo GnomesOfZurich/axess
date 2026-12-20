@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # axess: no new `rsa::` call site in production code.
 #
-# The `rsa` crate's 0.9 line carries RUSTSEC-2023-0071 (a timing side channel
-# on RSA private-key operations, fixed in 0.10.0, which jsonwebtoken and
-# openidconnect do not accept yet), which `deny.toml` ignores for the whole
-# workspace because cargo-deny cannot scope an ignore to a feature or a file. The ignore is sound only while the crate
-# is named where it was reviewed: the one module, compiled with
-# `local-idp-rsa` alone, that generates and parses the local IdP's RSA keys
-# and bridges the random-number traits key generation asks for. None of that
-# is a private-key operation. Signing itself goes through `jsonwebtoken`'s
-# backend.
+# The `rsa` crate's private-key operations are what RUSTSEC-2023-0071
+# describes (a timing side channel, fixed in 0.10.0). The workspace requires
+# 0.10.0 wherever it names the crate, and openidconnect still holds the 0.9
+# line, with which it only verifies. `deny.toml` keeps ignoring the advisory
+# for that line, held to openidconnect as its one dependent. An ignore names
+# crates, never files, and cargo-audit's covers the whole lockfile. So the
+# crate is named only where it was reviewed: the one module, compiled with
+# `local-idp-rsa` alone, that generates and parses the local IdP's RSA keys.
+# None of that is a private-key operation. Signing itself goes through
+# `jsonwebtoken`'s backend.
 #
 # This fails when any other production file under a crate's `src/` names
 # `rsa::` or `use rsa`. Test code (`tests/`, `testing/`, `tests.rs`,

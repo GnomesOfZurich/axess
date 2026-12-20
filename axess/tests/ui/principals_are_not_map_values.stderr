@@ -1,0 +1,88 @@
+error[E0425]: cannot find type `PrincipalResolverChain` in module `axess_core::principal`
+  --> tests/ui/principals_are_not_map_values.rs:15:42
+   |
+15 |     let _: Option<axess_core::principal::PrincipalResolverChain> = None;
+   |                                          ^^^^^^^^^^^^^^^^^^^^^^ not found in `axess_core::principal`
+   |
+note: similarly named trait `PrincipalResolver` defined here
+  --> $WORKSPACE/axess-identity/src/resolver.rs
+   |
+   | pub trait PrincipalResolver: Send + Sync {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a trait with a similar name exists
+   |
+15 -     let _: Option<axess_core::principal::PrincipalResolverChain> = None;
+15 +     let _: Option<axess_core::principal::PrincipalResolver> = None;
+   |
+
+error[E0277]: the trait bound `SessionPrincipals: Clone` is not satisfied
+  --> tests/ui/principals_are_not_map_values.rs:16:51
+   |
+16 |     let _: Router = Router::new().layer(Extension(SessionPrincipals::session()));
+   |                                   -----           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `Clone` is not implemented for `SessionPrincipals`
+   |                                   |
+   |                                   required by a bound introduced by this call
+   |
+help: the trait `tower_layer::Layer<S>` is conditionally implemented for `Extension<T>`
+  --> $CARGO/axum-$VERSION/src/extension.rs
+   |
+   | / impl<S, T> tower_layer::Layer<S> for Extension<T>
+   | | where
+   | |     T: Clone + Send + Sync + 'static,
+   | |________-----________________________^
+   |          |
+   |          unsatisfied requirement introduced here: `SessionPrincipals: Clone`
+   = note: required for `Extension<SessionPrincipals>` to implement `tower_layer::Layer<Route>`
+note: required by a bound in `Router::<S>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | impl<S> Router<S>
+...
+   |     pub fn layer<L>(self, layer: L) -> Router<S>
+   |     where
+   |         L: Layer<Route> + Clone + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `WorkloadSteps: Clone` is not satisfied
+  --> tests/ui/principals_are_not_map_values.rs:17:51
+   |
+17 |     let _: Router = Router::new().layer(Extension(WorkloadSteps::new(steps)));
+   |                                   -----           ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `Clone` is not implemented for `WorkloadSteps`
+   |                                   |
+   |                                   required by a bound introduced by this call
+   |
+help: the trait `tower_layer::Layer<S>` is conditionally implemented for `Extension<T>`
+  --> $CARGO/axum-$VERSION/src/extension.rs
+   |
+   | / impl<S, T> tower_layer::Layer<S> for Extension<T>
+   | | where
+   | |     T: Clone + Send + Sync + 'static,
+   | |________-----________________________^
+   |          |
+   |          unsatisfied requirement introduced here: `WorkloadSteps: Clone`
+   = note: required for `Extension<WorkloadSteps>` to implement `tower_layer::Layer<Route>`
+note: required by a bound in `Router::<S>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | impl<S> Router<S>
+...
+   |     pub fn layer<L>(self, layer: L) -> Router<S>
+   |     where
+   |         L: Layer<Route> + Clone + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `SessionPrincipals: Clone` is not satisfied
+  --> tests/ui/principals_are_not_map_values.rs:19:37
+   |
+19 |     request.extensions_mut().insert(SessionPrincipals::session());
+   |                              ------ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `Clone` is not implemented for `SessionPrincipals`
+   |                              |
+   |                              required by a bound introduced by this call
+   |
+note: required by a bound in `Extensions::insert`
+  --> $CARGO/http-$VERSION/src/extensions.rs
+   |
+   | impl Extensions {
+...
+   |     pub fn insert<T: Clone + Send + Sync + 'static>(&mut self, val: T) -> Option<T> {
+   |                      ^^^^^ required by this bound in `Extensions::insert`

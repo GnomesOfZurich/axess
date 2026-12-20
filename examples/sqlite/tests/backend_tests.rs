@@ -59,7 +59,10 @@ impl Browser {
         )
         .await
         .expect("seed");
-        let (router, _) = build_router_on(pool.clone(), std::sync::Arc::new(clock.clone())).await;
+        let (served, _) = build_router_on(pool.clone(), std::sync::Arc::new(clock.clone()))
+            .await
+            .expect("start");
+        let router = served.into_test_router("127.0.0.1:50000".parse().unwrap());
         Self {
             router,
             clock,
@@ -246,13 +249,14 @@ async fn a_recovery_code_stands_in_for_totp_once() {
         .await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains("Wrong code"), "{}", page.body);
-    // The wrong guess earned this browser a second's delay: a code typed
-    // straight away is refused unread, and runs once the second has passed.
+    // The wrong guess earned this browser the strict profile's first delay
+    // of two seconds: a code typed straight away is refused unread, and runs
+    // once the delay has passed.
     let page = browser
         .post("/totp", "/recovery-code", vec![("code", &codes[1])])
         .await;
     assert!(page.body.contains("Too many wrong codes"), "{}", page.body);
-    browser.clock.advance_secs(1);
+    browser.clock.advance_secs(2);
     let page = browser
         .post("/totp", "/recovery-code", vec![("code", &codes[1])])
         .await;
@@ -632,8 +636,9 @@ async fn user_status(pool: &sqlx::SqlitePool, username: &str) -> Option<String> 
         .expect("status")
 }
 
-/// A signup does not activate the account or sign anyone in: that waits for
-/// the link mailed to the address, opened in the browser that signed up.
+/// A signup creates no account and signs nobody in: that waits for the link
+/// mailed to the address, opened in the browser that signed up, which
+/// creates the account active.
 #[tokio::test]
 async fn a_signup_is_completed_by_the_emailed_link() {
     let (log, guard) = MailLog::capture();
@@ -642,10 +647,7 @@ async fn a_signup_is_completed_by_the_emailed_link() {
     let page = browser.sign_up("carol").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert!(page.body.contains("Check your email"), "{}", page.body);
-    assert_eq!(
-        user_status(&browser.pool, "carol").await.as_deref(),
-        Some("candidate")
-    );
+    assert_eq!(user_status(&browser.pool, "carol").await.as_deref(), None);
     let dashboard = browser.send("GET", "/dashboard", None).await;
     assert!(
         dashboard.status.is_redirection(),
@@ -683,10 +685,7 @@ async fn a_wrong_or_foreign_verification_link_completes_nothing() {
     let mut stranger = browser.another_visitor();
     let page = stranger.send("GET", &link, None).await;
     assert!(page.location.is_none(), "{}", page.body);
-    assert_eq!(
-        user_status(&browser.pool, "carol").await.as_deref(),
-        Some("candidate")
-    );
+    assert_eq!(user_status(&browser.pool, "carol").await.as_deref(), None);
     drop(guard);
 }
 

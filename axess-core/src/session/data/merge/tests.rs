@@ -381,3 +381,24 @@ fn a_binding_taken_from_the_stored_row_is_not_proven_by_this_request() {
         assert!(merge_rows(&loaded, &proved, &touched).key_proven);
     }
 }
+
+/// A merged row is in this release's shape, so it carries this release's
+/// version, whichever version the stored row was written with: a newer
+/// release's label on the stored row is not kept, and neither is one this
+/// request set.
+#[test]
+fn a_merged_row_carries_this_releases_version() {
+    let base = SessionData::default();
+    let newer = super::super::SESSION_DATA_VERSION + 1;
+    let fresh = SessionData {
+        version: newer,
+        ..base.clone()
+    };
+    for merged in [
+        merge_concurrent(&base, &base, &fresh),
+        merge_rotating(&base, &base, &fresh),
+        merge_concurrent(&fresh, &base, &fresh),
+    ] {
+        assert_eq!(merged.version, super::super::SESSION_DATA_VERSION);
+    }
+}

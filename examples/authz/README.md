@@ -1,14 +1,18 @@
 # Axess Example: Cedar Policy Authorization
 
-Demonstrates the Axess authorization layer in isolation. No database, no sessions, no authentication. Pure Cedar Policy evaluation with RBAC, ReBAC, and ABAC in a single application.
+The authorization layer on its own: Cedar policies with RBAC, ReBAC and ABAC
+in one application. No database, sessions or authentication. Start here to
+learn how Cedar policies work with Axess.
 
-If you want to understand how Cedar policies work with Axess before integrating authentication, start here.
-
-**What to copy and what not to.** The policies, the schema and the entity provider are the reusable part. The acting user in the URL path and the `?mfa=true` flag are demo inputs so `curl` can drive the policies; both are chosen by the caller. In a service the principal comes from the authenticated session and the MFA fact from that session's verified factors, never from the request.
+**What to copy.** The policies, the schema and the entity provider. The
+acting user in the URL path and the `?mfa=true` flag are demo inputs that
+let `curl` drive the policies; the caller chooses both. In a service the
+principal comes from the authenticated session and the MFA fact from its
+verified factors, never from the request.
 
 ## Scenario
 
-A document management system with three users and three authorization patterns working together.
+A document system with three users and three authorization patterns.
 
 ### RBAC (role-based)
 
@@ -20,11 +24,11 @@ A document management system with three users and three authorization patterns w
 
 ### ReBAC (relationship-based)
 
-Document owners can always view and edit their own documents, regardless of role. Bob is a viewer but owns `doc-3`, so he can edit it.
+An owner can view and edit their own documents, whatever their role. Bob is a viewer but owns `doc-3`, so he can edit it.
 
 ### ABAC (attribute-based)
 
-Deleting a document requires MFA verification. Even admins get a 403 without `?mfa=true`. This is enforced by a Cedar `forbid` policy that checks `context.mfa_verified`.
+Deleting a document requires MFA. An admin without `?mfa=true` gets a 403, from a Cedar `forbid` policy on `context.mfa_verified`.
 
 ## Running
 
@@ -80,27 +84,37 @@ policies/
 
 ## Key patterns
 
-**AuthzStore.** Created once at startup. Holds the compiled Cedar policies, entity provider, and Cedar namespace. Passed via `Arc` in Axum state.
+**AuthzStore.** Built once at startup and shared through `Arc` in Axum
+state. Holds the compiled policies, the entity provider and the Cedar
+namespace.
 
 ```rust
 let policy_store = Arc::new(PolicyStore::from_text(policy_text, schema_json)?);
 let provider = Arc::new(DocEntityProvider::new(data, "DocApp"));
-// try_new validates the provider against the schema: a mismatch is a startup error
+// try_new checks the provider against the schema: a mismatch is a startup error.
 let authz = Arc::new(AuthzStore::try_new(policy_store, provider, "DocApp")?);
 ```
 
-**AuthzEntityProvider.** Your application implements this trait to build Cedar entity graphs from your data. The provider loads users, roles, and resources and constructs Cedar `Entity` values with attributes and parent relationships.
+**AuthzEntityProvider.** The application implements this trait. It loads
+users, roles and resources and builds Cedar `Entity` values with their
+attributes and parents.
 
-**AuthzSession.** Created per-request from the store. Three methods:
-- `require(action, resource)` returns `Ok(())` or `Err(AuthzDenied)` (403)
-- `is_permitted(action, resource)` returns a boolean (for UI capability hints)
-- `batch_check(checks)` evaluates multiple (action, resource) pairs in one call
+**AuthzSession.** Built per request from the store:
 
-**ABAC context.** A policy set that reads `context` (here, the delete rule's `context.mfa_verified`) is never decided for a session without one: `for_user_id()` answers `AuthzError::ContextRequired` on such a store, on every route, because an empty context would switch a guarded `forbid` off. So every handler of this example begins its session with `for_user_id_with_context()`. In a service, build the session from the authenticated session with `for_session()`, and read the MFA fact from that session's factor history:
+- `require(action, resource)` returns `Ok(())` or `Err(AuthzDenied)` (403);
+- `is_permitted(action, resource)` returns a boolean, for UI hints;
+- `batch_check(checks)` evaluates several (action, resource) pairs in one call.
+
+**ABAC context.** On a store whose policies read `context` (here the delete
+rule's `context.mfa_verified`), `for_user_id()` returns
+`AuthzError::ContextRequired`, because an empty context would switch a
+guarded `forbid` off. So every handler here starts with
+`for_user_id_with_context()`. A service builds the session with
+`for_session()` and reads the MFA fact from the session's factors:
 
 ```rust
-// Never take user_id or MFA from the request: the principal and the MFA fact
-// come from the authenticated session.
+// The principal and the MFA fact come from the authenticated session,
+// never from the request.
 let mfa = auth_session.has_completed_factor(&FactorKind::Totp).await;
 let ctx = StandardRequestContext::new(mfa, ip_address);
 let authz = state.authz.for_session(&auth_session, ctx).await?;

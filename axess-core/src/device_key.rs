@@ -1,8 +1,9 @@
 //! Device keys: the values a device-bound session is made of.
 //!
-//! A device key is a P-256 key pair the client generates where the private
-//! half can be used and cannot be read. The server keeps the public half on
-//! the device row, and from then on serves a bound session, and counts the
+//! A device key is a key pair the client generates where the private half
+//! can be used and cannot be read: P-256 from a browser, P-384 or P-256 from
+//! an app. The server keeps the public half, with its curve, on the device
+//! row, and from then on serves a bound session, and counts the
 //! device as proven, only for a request that proves the key: by a
 //! short-lived proof cookie minted against a signature by that key, or by a
 //! request proof signed by it. The design, the threat it
@@ -13,6 +14,15 @@
 //! so a stored device row and a stored session have one shape in every
 //! build. The service that registers and proves keys, the proof cookie and
 //! the routes are behind the `device-keys` feature.
+
+// Every request that carries a proof cookie, a key proof or a device's
+// identifier reaches this code, so none of it may panic: an `unwrap`, an
+// `expect` or a `panic!` outside the tests is refused when the code is
+// linted.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use crate::authn::ids::{DeviceId, TenantId, UserId};
 use crate::session::data::AuthState;
@@ -30,7 +40,7 @@ pub(crate) mod erased;
 mod service;
 
 #[cfg(feature = "device-keys")]
-pub use config::{DeviceKeyConfig, DeviceKeyConfigError, RequestHead};
+pub use config::{DeviceKeyConfig, DeviceKeyConfigError, KeyOrigin, RequestHead};
 #[cfg(feature = "device-keys")]
 pub use service::{
     DeviceKeyError, DeviceKeyService, KeyProof, MAX_REQUEST_PROOF_AGE, ProvedKey,
@@ -115,16 +125,109 @@ impl std::fmt::Debug for KeyThumbprint {
     }
 }
 
-/// A P-256 public key as its two affine coordinates, as stored on a device
-/// row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct P256PublicKey {
-    /// The x coordinate, big-endian.
-    #[serde(with = "hex32")]
-    pub x: [u8; 32],
-    /// The y coordinate, big-endian.
-    #[serde(with = "hex32")]
-    pub y: [u8; 32],
+/// A device's public key as its row stores it: the two affine coordinates,
+/// big-endian, of a point on P-256 or P-384.
+///
+/// Stored as `crv` (`P-256` or `P-384`) and the coordinates `x` and `y` in
+/// hex. A row written by 0.20, when every device key was P-256, holds `x`
+/// and `y` alone and reads as a P-256 key through 0.21.x; 0.22 reads only
+/// the form with `crv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DevicePublicKey {
+    /// A P-256 key, whose proofs are signed with `ES256`.
+    P256 {
+        /// The x coordinate, big-endian.
+        x: [u8; 32],
+        /// The y coordinate, big-endian.
+        y: [u8; 32],
+    },
+    /// A P-384 key, whose proofs are signed with `ES384`.
+    P384 {
+        /// The x coordinate, big-endian.
+        x: [u8; 48],
+        /// The y coordinate, big-endian.
+        y: [u8; 48],
+    },
+}
+
+/// The row form of a [`DevicePublicKey`] as it is written.
+#[derive(Serialize)]
+struct StoredKeyOut {
+    crv: &'static str,
+    x: String,
+    y: String,
+}
+
+/// The row form of a [`DevicePublicKey`] as it is read: `crv` is absent from
+/// a row 0.20 wrote.
+#[derive(Deserialize)]
+struct StoredKeyIn {
+    #[serde(default)]
+    crv: Option<String>,
+    x: String,
+    y: String,
+}
+
+impl Serialize for DevicePublicKey {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let (crv, x, y): (_, &[u8], &[u8]) = match self {
+            Self::P256 { x, y } => ("P-256", x, y),
+            Self::P384 { x, y } => ("P-384", x, y),
+        };
+        StoredKeyOut {
+            crv,
+            x: axess_rng::hex::encode(x),
+            y: axess_rng::hex::encode(y),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for DevicePublicKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        fn coordinate<E: serde::de::Error, const N: usize>(text: &str) -> Result<[u8; N], E> {
+            let mut out = [0u8; N];
+            axess_rng::hex::decode_to_slice(text, &mut out)
+                .map_err(|_| E::custom(format_args!("expected {} hex characters", 2 * N)))?;
+            Ok(out)
+        }
+        let row = StoredKeyIn::deserialize(d)?;
+        match row.crv.as_deref() {
+            // No `crv`: a row from before P-384 keys, which were all P-256.
+            None | Some("P-256") => Ok(Self::P256 {
+                x: coordinate(&row.x)?,
+                y: coordinate(&row.y)?,
+            }),
+            Some("P-384") => Ok(Self::P384 {
+                x: coordinate(&row.x)?,
+                y: coordinate(&row.y)?,
+            }),
+            Some(_) => Err(serde::de::Error::custom(
+                "a device key's `crv` must be `P-256` or `P-384`",
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "device-keys")]
+impl From<axess_factors::key_proof::EcPublicKey> for DevicePublicKey {
+    fn from(key: axess_factors::key_proof::EcPublicKey) -> Self {
+        use axess_factors::key_proof::EcPublicKey;
+        match key {
+            EcPublicKey::P256 { x, y } => Self::P256 { x, y },
+            EcPublicKey::P384 { x, y } => Self::P384 { x, y },
+        }
+    }
+}
+
+#[cfg(feature = "device-keys")]
+impl From<DevicePublicKey> for axess_factors::key_proof::EcPublicKey {
+    fn from(key: DevicePublicKey) -> Self {
+        match key {
+            DevicePublicKey::P256 { x, y } => Self::P256 { x, y },
+            DevicePublicKey::P384 { x, y } => Self::P384 { x, y },
+        }
+    }
 }
 
 /// Which front-end registered a key, and so which shape its proofs have.
@@ -197,20 +300,22 @@ pub struct ProvenKey {
     pub thumbprint: KeyThumbprint,
 }
 
-/// Placed in the request extensions by a session layer that enforces device
-/// keys, before the device resolver runs: the keys this request proved, if
-/// any.
+/// What a session layer that enforces device keys verified of one request,
+/// left for the device resolution of the same request: the keys the request
+/// proved, if any.
 ///
 /// Its presence is what turns enforcement on. With it, a device that has a
 /// key is proven only by that key, and its token alone proves nothing. A
-/// layer with no key service, or one whose policy is off, places nothing,
-/// and a device is proven by its token as before.
+/// layer with no key service, or one whose policy is off, leaves none, and a
+/// device is proven by its token.
 ///
-/// Only the session layer makes one: what it holds is what the layer
-/// verified, so nothing else can say a request proved a key. A device
-/// resolution reads it through `KeyEnforcement::of`.
+/// Only the session layer makes one, and it stays inside axess: what it
+/// holds is what the layer verified, so nothing else can say a request
+/// proved a key. A device resolution reads it through the request's
+/// [`ResolveContext::keys`](crate::device::ResolveContext::keys).
+#[cfg(feature = "device-keys")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyCheck {
+pub(crate) struct KeyCheck {
     /// The keys the request proved: one per device registered in the
     /// browser profile whose proof it carried, usually one or none.
     proven: Vec<ProvenKey>,
@@ -220,77 +325,68 @@ pub struct KeyCheck {
 /// proved: what a device resolution is held to
 /// ([`DeviceRequest::keys`](crate::device::DeviceRequest)).
 ///
-/// [`of`](Self::of) reads it from the request the session layer prepared,
-/// and nothing else makes one, so a resolver cannot leave enforcement out
+/// [`ResolveContext::keys`](crate::device::ResolveContext::keys) answers it
+/// from what the session layer verified, and nothing else makes one with
+/// enforcement on outside a test, so a resolver cannot leave enforcement out
 /// or claim a proof the layer did not verify: under an enforcing layer a
 /// device that has a key is proven only by that key, whichever resolver
 /// asks.
 #[cfg(feature = "device")]
 #[derive(Debug, Clone, Copy)]
-pub struct KeyEnforcement<'a>(Option<&'a KeyCheck>);
+pub struct KeyEnforcement<'a>(Option<&'a [ProvenKey]>);
 
 #[cfg(feature = "device")]
 impl<'a> KeyEnforcement<'a> {
-    /// What the session layer left for this request: enforcement and the
-    /// proven keys under a layer that enforces device keys, no enforcement
-    /// under one that does not.
-    pub fn of(parts: &'a axum::http::request::Parts) -> Self {
-        Self(parts.extensions.get::<KeyCheck>())
+    /// Enforcement with `proven`, the keys the request proved, or none
+    /// where the layer enforces no keys.
+    pub(crate) fn from_proven(proven: Option<&'a [ProvenKey]>) -> Self {
+        Self(proven)
     }
 
-    /// The layer's check, `None` where keys are not enforced.
-    pub(crate) fn check(self) -> Option<&'a KeyCheck> {
+    /// The keys the request proved, `None` where keys are not enforced.
+    pub(crate) fn proven(self) -> Option<&'a [ProvenKey]> {
         self.0
     }
 
-    /// No enforcement, for a test that resolves a device with no request.
-    /// Not available in a production build.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn none_for_tests() -> Self {
-        Self(None)
-    }
-
-    /// Enforcement with `check`, for a test that resolves a device with no
-    /// request. Not available in a production build.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn for_tests(check: &'a KeyCheck) -> Self {
-        Self(Some(check))
-    }
-}
-
-impl KeyCheck {
-    /// What the layer verified of one request.
-    #[cfg(any(test, feature = "testing", feature = "device-keys"))]
-    pub(crate) fn new(proven: Vec<ProvenKey>) -> Self {
-        Self { proven }
-    }
-
-    /// A check holding `proven`, for a test that has no layer to verify a
-    /// proof. Not available in a production build.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn for_tests(proven: Vec<ProvenKey>) -> Self {
-        Self::new(proven)
-    }
-
-    /// The key the request proved for `device` of `tenant`, if it proved one.
-    pub fn for_device(&self, tenant: &TenantId, device: &DeviceId) -> Option<&ProvenKey> {
-        self.proven
+    /// The key the request proved for `device` of `tenant`, if keys are
+    /// enforced and it proved one.
+    pub(crate) fn for_device(self, tenant: &TenantId, device: &DeviceId) -> Option<&'a ProvenKey> {
+        self.0?
             .iter()
             .find(|proven| proven.tenant == *tenant && proven.device == *device)
     }
 
     /// The proven key that names `device` and has `thumbprint`, with the
     /// tenant its proof was made for.
-    #[cfg(feature = "device")]
-    pub(crate) fn key_of(
-        &self,
-        device: &DeviceId,
-        thumbprint: &KeyThumbprint,
-    ) -> Option<ProvenKey> {
-        self.proven
+    pub(crate) fn key_of(self, device: &DeviceId, thumbprint: &KeyThumbprint) -> Option<ProvenKey> {
+        self.0?
             .iter()
             .find(|proven| proven.device == *device && proven.thumbprint.matches(thumbprint))
             .copied()
+    }
+
+    /// No enforcement, for a test that resolves a device with no request.
+    /// A test that enforces keys builds a
+    /// [`ResolveContext`](crate::device::ResolveContext) with the keys the
+    /// request proved (`ResolveContext::with_proven_keys`) and reads its
+    /// [`keys`](crate::device::ResolveContext::keys). Not available in a
+    /// production build.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn none_for_tests() -> Self {
+        Self(None)
+    }
+}
+
+#[cfg(feature = "device-keys")]
+impl KeyCheck {
+    /// What the layer verified of one request.
+    pub(crate) fn new(proven: Vec<ProvenKey>) -> Self {
+        Self { proven }
+    }
+
+    /// The keys the request proved.
+    pub(crate) fn proven(&self) -> &[ProvenKey] {
+        &self.proven
     }
 }
 
@@ -365,14 +461,29 @@ mod tests {
             thumbprint
         );
 
-        let key = P256PublicKey {
+        let key = DevicePublicKey::P256 {
             x: [1; 32],
             y: [2; 32],
         };
         let json = serde_json::to_value(key).unwrap();
+        assert_eq!(json["crv"], "P-256");
         assert_eq!(json["x"], "01".repeat(32));
         assert_eq!(json["y"], "02".repeat(32));
-        assert_eq!(serde_json::from_value::<P256PublicKey>(json).unwrap(), key);
+        assert_eq!(
+            serde_json::from_value::<DevicePublicKey>(json).unwrap(),
+            key
+        );
+        let key = DevicePublicKey::P384 {
+            x: [3; 48],
+            y: [4; 48],
+        };
+        let json = serde_json::to_value(key).unwrap();
+        assert_eq!(json["crv"], "P-384");
+        assert_eq!(json["x"], "03".repeat(48));
+        assert_eq!(
+            serde_json::from_value::<DevicePublicKey>(json).unwrap(),
+            key
+        );
 
         let challenge = KeyChallenge::from_bytes([3; 32]);
         let json = serde_json::to_string(&challenge).unwrap();
@@ -410,6 +521,7 @@ mod tests {
         assert_eq!(format!("{thumbprint:?}"), format!("KeyThumbprint({text})"));
     }
 
+    #[cfg(feature = "device")]
     #[test]
     fn a_key_check_answers_only_for_its_own_tenant_and_device() {
         let tenant = crate::authn::ids::testing::tenant("t");
@@ -419,13 +531,21 @@ mod tests {
             device,
             thumbprint: KeyThumbprint::from_bytes([5; 32]),
         };
-        let check = KeyCheck::new(vec![proven]);
+        let proven_keys = [proven];
+        let check = KeyEnforcement::from_proven(Some(&proven_keys));
         assert_eq!(check.for_device(&tenant, &device), Some(&proven));
         let other_tenant = crate::authn::ids::testing::tenant("other");
         let other_device = crate::authn::ids::testing::device("other");
         assert_eq!(check.for_device(&other_tenant, &device), None);
         assert_eq!(check.for_device(&tenant, &other_device), None);
-        assert_eq!(KeyCheck::new(Vec::new()).for_device(&tenant, &device), None);
+        assert_eq!(
+            KeyEnforcement::from_proven(Some(&[])).for_device(&tenant, &device),
+            None
+        );
+        assert_eq!(
+            KeyEnforcement::from_proven(None).for_device(&tenant, &device),
+            None
+        );
     }
 
     #[test]

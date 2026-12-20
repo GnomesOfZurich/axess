@@ -1,9 +1,90 @@
 //! The [`SessionRegistry`] trait: which sessions of a user are valid, the
-//! one-step move of a session to a new key, and the records a move leaves.
+//! one-step move of a session to a new key, the records a move leaves, and
+//! the time each user's sessions were last ended, which refuses a session
+//! admitted before it.
 
 use crate::authn::ids::UserId;
 use crate::session::id::SessionKey;
 use std::future::Future;
+use std::time::Duration;
+
+/// When the checks that admitted a session ran (the account's status, the
+/// credentials, the refresh token), as [`SessionRegistry::register`] is
+/// told: how long before the registration, measured on the caller's own
+/// clock.
+///
+/// The registry sets that age back from its own clock to find when the
+/// session was admitted, and refuses the session when the user's sessions
+/// were ended at or after that time
+/// ([`invalidate_user`](SessionRegistry::invalidate_user)). So a sign-in or
+/// a refresh whose checks passed before an ending cannot register its
+/// session after it, on whichever path it registers. An age is carried
+/// rather than a time, so the caller's clock and the registry's (a Valkey
+/// server's) need not agree: what can go wrong is the time a call spends
+/// on the way to the registry, by which an ending that lands just after
+/// the checks may look as if it came first.
+///
+/// ```rust
+/// use axess_clock::Timestamp;
+/// use axess_core::session::store::Admission;
+/// use std::time::Duration;
+///
+/// // A refresh checked at `checked_at`, registered at `now`, both read from
+/// // one clock.
+/// let checked_at = Timestamp::from_unix_seconds(1_800_000_000).unwrap();
+/// let now = Timestamp::from_unix_seconds(1_800_000_002).unwrap();
+/// assert_eq!(Admission::since(checked_at, now).age(), Duration::from_secs(2));
+/// // A clock read backwards counts as no time at all.
+/// assert_eq!(Admission::since(now, checked_at).age(), Duration::ZERO);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admission {
+    age: Duration,
+}
+
+impl Admission {
+    /// Checks that ran at `checked_at`, for a registration made at `now`,
+    /// both read from the same clock. A `checked_at` after `now` (a clock
+    /// stepped back) counts as checks made just now.
+    pub fn since(checked_at: axess_clock::Timestamp, now: axess_clock::Timestamp) -> Self {
+        let age = Duration::try_from(now.since(checked_at)).unwrap_or(Duration::ZERO);
+        Self { age }
+    }
+
+    /// Checks that ran as the session is registered, with nothing between
+    /// them that waits: a session made and registered in one step, or a
+    /// test's.
+    pub const fn immediate() -> Self {
+        Self {
+            age: Duration::ZERO,
+        }
+    }
+
+    /// How long before the registration the checks ran.
+    pub const fn age(self) -> Duration {
+        self.age
+    }
+
+    /// When the checks ran on a clock that reads `now`: `now` set back by
+    /// the age, or the earliest time there is when that lies before it.
+    pub fn admitted_at(self, now: axess_clock::Timestamp) -> axess_clock::Timestamp {
+        axess_clock::SignedDuration::try_from(self.age)
+            .ok()
+            .and_then(|age| now.checked_sub(age))
+            .unwrap_or(axess_clock::Timestamp::MIN)
+    }
+}
+
+/// What [`SessionRegistry::register`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    /// The registry holds the session for the user.
+    Registered,
+    /// The user's sessions were ended at or after the time the session was
+    /// admitted ([`Admission`]). Nothing was registered, and the session is
+    /// not valid: the caller ends it.
+    EndedSince,
+}
 
 /// What [`SessionRegistry::move_session`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,17 +100,37 @@ pub enum MoveOutcome {
     Full,
 }
 
+/// A notice of ended sessions that the registry could not give: the
+/// sessions are ended in the registry, and the watchers of them elsewhere
+/// ([`SessionRegistry::watch_revocation`] on other nodes) were not told. A
+/// long-lived connection one of them holds stays open until it checks the
+/// registry again. Carries why the notice failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the ended sessions' watchers were not told: {0}")]
+pub struct MissedNotice(pub String);
+
 /// What [`SessionRegistry::invalidate_other_sessions`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum CutOff {
     /// The registry holds the session to keep: every other session of the
-    /// user was ended, and these are their keys.
-    KeptOne(Vec<SessionKey>),
+    /// user was ended.
+    KeptOne {
+        /// The keys of the sessions that were ended.
+        ended: Vec<SessionKey>,
+        /// The notice of their ending the registry could not give, when it
+        /// could not. The sessions are ended either way.
+        missed: Option<MissedNotice>,
+    },
     /// The session to keep had been moved to another key before this step
-    /// ran, so every session of the user was ended, that one included; these
-    /// are their keys.
-    KeptNone(Vec<SessionKey>),
+    /// ran, so every session of the user was ended, that one included.
+    KeptNone {
+        /// The keys of the sessions that were ended.
+        ended: Vec<SessionKey>,
+        /// The notice of their ending the registry could not give, when it
+        /// could not. The sessions are ended either way.
+        missed: Option<MissedNotice>,
+    },
     /// The registry holds no session under the key to keep and no record
     /// of a move from it. Nothing was ended.
     NotHeld,
@@ -45,7 +146,12 @@ pub const MAX_MOVE_RECORDS_PER_USER: usize = 1024;
 
 /// Tracks which sessions are valid for each user, enabling forced logout.
 ///
-/// Implementors: [`MemorySessionRegistry`](super::MemorySessionRegistry),
+/// Implementors:
+#[cfg_attr(
+    feature = "memory",
+    doc = "[`MemorySessionRegistry`](super::MemorySessionRegistry),"
+)]
+#[cfg_attr(not(feature = "memory"), doc = "`MemorySessionRegistry`,")]
 /// `ValkeySessionRegistry`.
 ///
 /// A session is named by its [`SessionKey`], the name the session store and
@@ -81,6 +187,20 @@ pub const MAX_MOVE_RECORDS_PER_USER: usize = 1024;
 /// record kept under the key it registers: a registered key is not a former
 /// one.
 ///
+/// # The ending of all of a user's sessions
+///
+/// [`invalidate_user`](Self::invalidate_user) records when it ran, on the
+/// registry's clock, beside removing the user's entries.
+/// [`register`](Self::register) refuses a session admitted at or before
+/// that time ([`RegisterOutcome::EndedSince`]), and
+/// [`is_valid`](Self::is_valid) does not hold valid an entry admitted at or
+/// before it, should one have stayed. The time is kept for the registry's
+/// own lifetime of an entry: a session admitted earlier than that and not
+/// yet registered is a sign-in no deployment keeps waiting. So a sign-in or
+/// a refresh that passed its checks before the ending, and registers after
+/// it, is refused on every path, a caller's own registration included,
+/// whether or not it checks again.
+///
 /// What a holder of a former key can rely on: the first former key of a
 /// session finds it for as long as the session lives; any other former key
 /// finds it until the session has rotated past the bound since, which a
@@ -99,16 +219,32 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     /// The error type returned by registry operations.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Register a session as belonging to a user. A move record kept under
-    /// `session` as a former key is removed.
+    /// Register a session as belonging to a user, admitted when
+    /// `admission` says its checks ran. A move record kept under `session`
+    /// as a former key is removed.
+    ///
+    /// When the user's sessions were ended at or after the time the session
+    /// was admitted, nothing is registered and the answer is
+    /// [`RegisterOutcome::EndedSince`]. A registration of a key the registry
+    /// holds already keeps the time the session was first admitted.
+    ///
+    /// The check of the ending and the registration are one step of the
+    /// store, as an ending is: a registration either finds the time of an
+    /// ending made before it, or is removed by an ending made after it.
+    /// **This method is required** to make that one step: a registry that
+    /// read the time and then wrote the entry would let an ending fall
+    /// between the two.
     fn register(
         &self,
         user_id: &UserId,
         session: &SessionKey,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+        admission: Admission,
+    ) -> impl Future<Output = Result<RegisterOutcome, Self::Error>> + Send;
 
     /// Return `true` if the given session is still valid for the user. A
-    /// key the session was moved away from is not valid.
+    /// key the session was moved away from is not valid, and neither is an
+    /// entry admitted at or before the time the user's sessions were last
+    /// ended.
     fn is_valid(
         &self,
         user_id: &UserId,
@@ -116,7 +252,16 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
     /// Invalidate all sessions for a user (e.g. global logout, credential
-    /// rotation), and every move record of the user with them.
+    /// rotation), and every move record of the user with them, and record
+    /// when, so that a session admitted at or before that time cannot
+    /// register afterwards (see the type's documentation). The time kept
+    /// never moves back: of two endings of the user that overlap, the later
+    /// time stays, whichever lands last.
+    ///
+    /// `Ok` once the sessions are ended. A registry that tells their
+    /// watchers afterwards and could not logs it and still answers `Ok`, as
+    /// [`invalidate_session`](Self::invalidate_session) does: an error says
+    /// the sessions may still be valid.
     fn invalidate_user(
         &self,
         user_id: &UserId,
@@ -130,6 +275,10 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     /// session held before a rotation (the session limit's eviction from a
     /// list read a moment earlier, a provider's logout by the key it knows)
     /// ends the session.
+    ///
+    /// `Ok` once the session is ended. A registry that tells its watchers
+    /// afterwards and could not logs it and still answers `Ok`: an error
+    /// says the session may still be valid.
     fn invalidate_session(
         &self,
         user_id: &UserId,
@@ -146,6 +295,12 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     ///   every record of the user is removed; [`CutOff::KeptNone`] with
     ///   their keys.
     /// - Otherwise nothing is ended: [`CutOff::NotHeld`].
+    ///
+    /// The answer is `Ok` once the step is made. A registry that tells the
+    /// watchers of the ended sessions afterwards (a publish) and could not
+    /// says so in the answer's `missed`, never with an error: the sessions
+    /// are ended, and the caller removes their rows and records the cut-off
+    /// as made.
     ///
     /// Why a moved `keep` ends the moved session too: a cut-off names the
     /// session to keep by the key the caller's request holds. When that key

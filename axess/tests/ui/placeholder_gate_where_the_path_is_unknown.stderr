@@ -1,0 +1,71 @@
+error[E0277]: `AuthGate<true>` is not a gate that may wrap a whole router
+  --> tests/ui/placeholder_gate_where_the_path_is_unknown.rs:19:15
+   |
+19 |         .gate(require_authz!(gates, "A", "Doc:{id}"));
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `AuthGate<true>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+help: the trait `RouterWide` is implemented for `AuthGate<false, K>`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<K> RouterWide for AuthGate<false, K> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |                                ^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+error[E0277]: `AuthGate<true>` is not a gate that may wrap a whole router
+  --> tests/ui/placeholder_gate_where_the_path_is_unknown.rs:22:22
+   |
+22 |         .gate_routes(require_authz!(gates, "A", "Doc:{id}"));
+   |          ----------- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `AuthGate<true>`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+help: the trait `RouterWide` is implemented for `AuthGate<false, K>`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<K> RouterWide for AuthGate<false, K> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `axess::RouterGates::gate_routes`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate_routes<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |                                ^^^^^^^^^^ required by this bound in `RouterGates::gate_routes`
+
+error[E0277]: `AuthGate<true>` is not a gate that may wrap a whole router
+  --> tests/ui/placeholder_gate_where_the_path_is_unknown.rs:25:24
+   |
+25 |         get(page).gate(require_authz!(gates, "A", "Doc:{id}")),
+   |                   ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RouterWide` is not implemented for `AuthGate<true>`
+   |                   |
+   |                   required by a bound introduced by this call
+   |
+   = note: attach a gate whose resource is a path placeholder through `route_gate!`
+help: the trait `RouterWide` is implemented for `AuthGate<false, K>`
+  --> $WORKSPACE/axess-core/src/stack/auth_gate.rs
+   |
+   | impl<K> RouterWide for AuthGate<false, K> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `axess::MethodGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait MethodGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |                                ^^^^^^^^^^ required by this bound in `MethodGates::gate`

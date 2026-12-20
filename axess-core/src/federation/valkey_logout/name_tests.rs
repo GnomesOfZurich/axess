@@ -65,21 +65,18 @@ async fn names_matching(client: &Client, pattern: &str) -> Vec<String> {
 }
 
 /// Every name a store builds for one login: the mapping, the subject hash,
-/// the session record and its set, and the stem the scripts extend.
+/// the session record and its set, the stem the scripts extend, and the two
+/// names of the sessions owed an end.
 fn names(store: &ValkeySidStore, key: &SidKey, subject: &str, session: &SessionKey) -> Vec<String> {
+    let [owed, owed_who] = store.owed_keys();
     vec![
-        store.sid_key(key).expect("an accepted prefix"),
-        store
-            .subject_key(&key.0, subject)
-            .expect("an accepted prefix"),
-        store
-            .session_record_key(session)
-            .expect("an accepted prefix"),
-        store.sids_key(session).expect("an accepted prefix"),
-        format!(
-            "{}{session}",
-            store.sessions_stem().expect("an accepted prefix")
-        ),
+        store.sid_key(key),
+        store.subject_key(&key.0, subject),
+        store.session_record_key(session),
+        store.sids_key(session),
+        format!("{}{session}", store.sessions_stem()),
+        owed,
+        owed_who,
     ]
 }
 
@@ -92,7 +89,9 @@ fn names(store: &ValkeySidStore, key: &SidKey, subject: &str, session: &SessionK
 async fn valkey_logout_a_login_writes_the_four_names_and_names_its_session_by_the_key() {
     let sweep = sweep("shapes");
     let prefix = sweep.prefix().to_owned();
-    let s = ValkeySidStore::new(client().await).with_prefix(prefix.clone());
+    let s = ValkeySidStore::new(client().await)
+        .with_prefix(prefix.clone())
+        .expect("a prefix with a tag");
     let id = SessionId::new(&MockRng::new(61));
     let session = SessionKey::of(&id);
     let user = axess_identity::testing::user("alice");
@@ -177,7 +176,9 @@ async fn valkey_logout_records_of_the_earlier_release_are_never_read() {
     let sweep = sweep("earlier");
     let prefix = sweep.prefix().to_owned();
     let c = client().await;
-    let s = ValkeySidStore::new(c.clone()).with_prefix(prefix.clone());
+    let s = ValkeySidStore::new(c.clone())
+        .with_prefix(prefix.clone())
+        .expect("a prefix with a tag");
     let id = SessionId::new(&MockRng::new(62));
     let user = axess_identity::testing::user("alice");
     let planted = plant_earlier_records(&c, &prefix, &id, &user).await;
@@ -272,7 +273,9 @@ fn every_name_the_store_builds_lies_in_one_slot_under_an_accepted_prefix() {
         ("a{b", Some(13340)),
     ];
     for (prefix, expected) in expected_slots {
-        let store = ValkeySidStore::new(idle_client()).with_prefix(prefix);
+        let store = ValkeySidStore::new(idle_client())
+            .with_prefix(prefix)
+            .expect("an accepted prefix");
         let mut slots = BTreeSet::new();
         for i in 0..64u8 {
             let key: SidKey = (
@@ -288,106 +291,6 @@ fn every_name_the_store_builds_lies_in_one_slot_under_an_accepted_prefix() {
         assert_eq!(slots.len(), 1, "{prefix}: the names lie in {slots:?}");
         if let Some(slot) = expected {
             assert_eq!(slots.first(), Some(&slot), "{prefix}");
-        }
-    }
-}
-
-/// Whether `answer` came back in time and is the refusal of a prefix that
-/// would split the store.
-fn refused<T>(answer: Result<Result<T, SidStoreError>, tokio::time::error::Elapsed>) -> bool {
-    matches!(answer, Ok(Err(SidStoreError(text))) if text == REFUSED_PREFIX)
-}
-
-/// A prefix that is empty or begins with a closing brace would leave the
-/// hash tag empty and split the store over several slots: every method
-/// answers the refusal at once, on a client that was never connected, so
-/// nothing was sent.
-#[tokio::test]
-async fn a_prefix_that_would_split_the_store_is_refused_by_every_method() {
-    let user = axess_identity::testing::user("alice");
-    let session = SessionKey::from_bytes([7; 32]);
-    let key: SidKey = (ISS.to_string(), "sid".to_string());
-    let at = axess_clock::testing::MockClock::reference_time();
-    let displaced = DisplacedSid {
-        subject: "sub".to_string(),
-        tenant: None,
-        user,
-        session,
-        inserted_at: at,
-    };
-    let wait = Duration::from_secs(2);
-    for prefix in ["", "}x"] {
-        let s = ValkeySidStore::new(idle_client()).with_prefix(prefix);
-        let answers = [
-            (
-                "insert_displacing",
-                refused(
-                    tokio::time::timeout(
-                        wait,
-                        s.insert_displacing(key.clone(), "sub", None, user, session, at),
-                    )
-                    .await,
-                ),
-            ),
-            (
-                "restore_if_vacant",
-                refused(
-                    tokio::time::timeout(wait, s.restore_if_vacant(key.clone(), displaced.clone()))
-                        .await,
-                ),
-            ),
-            (
-                "get",
-                refused(tokio::time::timeout(wait, s.get(&key, None)).await),
-            ),
-            (
-                "remove_if_session",
-                refused(tokio::time::timeout(wait, s.remove_if_session(&key, &session)).await),
-            ),
-            (
-                "register_subject_session",
-                refused(
-                    tokio::time::timeout(
-                        wait,
-                        s.register_subject_session(ISS, "sub", None, user, session),
-                    )
-                    .await,
-                ),
-            ),
-            (
-                "forget_subject_session",
-                refused(
-                    tokio::time::timeout(wait, s.forget_subject_session(ISS, &user, &session))
-                        .await,
-                ),
-            ),
-            (
-                "subject_sessions",
-                refused(tokio::time::timeout(wait, s.subject_sessions(ISS, "sub", None)).await),
-            ),
-            (
-                "sweep_subject_candidates",
-                refused(tokio::time::timeout(wait, s.sweep_subject_candidates(8)).await),
-            ),
-            (
-                "remove_session",
-                refused(tokio::time::timeout(wait, s.remove_session(&session)).await),
-            ),
-            (
-                "evict_inserted_before",
-                refused(tokio::time::timeout(wait, s.evict_inserted_before(at, 8)).await),
-            ),
-            (
-                "evict_oldest",
-                refused(tokio::time::timeout(wait, s.evict_oldest(8)).await),
-            ),
-            (
-                "mapping_count",
-                refused(tokio::time::timeout(wait, s.mapping_count()).await),
-            ),
-        ];
-        for (method, was_refused) in answers {
-            assert!(was_refused, "{prefix:?}: {method} was not refused");
         }
     }
 }
@@ -446,5 +349,58 @@ mod valkey_cluster {
             .expect("insert_displacing again");
         assert_eq!(s.remove_session(&session).await.expect("remove_session"), 1);
         assert!(s.get(&key, None).await.expect("get").is_none());
+    }
+
+    /// On a cluster, the scripts of the ends owed a displaced session run:
+    /// the displacement that records one, the read, the settlement, and the
+    /// restore that drops one.
+    #[tokio::test]
+    #[ignore = "requires a Valkey cluster (VALKEY_CLUSTER_URL)"]
+    async fn valkey_logout_cluster_the_owed_ends_scripts_run() {
+        let sweep = crate::testing::valkey_sweep::on_cluster("names_owed");
+        let s = ValkeySidStore::new(crate::testing::valkey_cluster::cluster_client().await)
+            .with_prefix(sweep.prefix())
+            .expect("a prefix with a tag");
+        let rng = MockRng::new(83);
+        let (first, second) = (
+            SessionKey::of(&SessionId::new(&rng)),
+            SessionKey::of(&SessionId::new(&rng)),
+        );
+        let user = axess_identity::testing::user("alice");
+        let key: SidKey = (ISS.to_string(), "sid-owed".to_string());
+        let at = axess_clock::testing::MockClock::reference_time();
+        s.register_subject_session(ISS, "sub", None, user, first)
+            .await
+            .expect("register_subject_session");
+        s.insert_displacing(key.clone(), "sub", None, user, first, at)
+            .await
+            .expect("insert_displacing");
+        let displaced = s
+            .insert_displacing(key.clone(), "sub", None, user, second, at)
+            .await
+            .expect("insert_displacing again")
+            .expect("the first session is displaced");
+        let owed = || async {
+            s.owed_ends_before(axess_clock::Timestamp::MAX, 8)
+                .await
+                .expect("owed_ends_before")
+        };
+        assert_eq!(owed().await, vec![(ISS.to_string(), user, first)]);
+
+        s.remove_session(&second).await.expect("remove_session");
+        assert_eq!(
+            s.restore_if_vacant(key.clone(), displaced)
+                .await
+                .expect("restore_if_vacant"),
+            RestoreOutcome::Restored
+        );
+        assert!(owed().await.is_empty(), "a mapping put back owes nothing");
+
+        s.insert_displacing(key.clone(), "sub", None, user, second, at)
+            .await
+            .expect("insert_displacing a third time");
+        assert!(s.settle_owed_end(&first).await.expect("settle_owed_end"));
+        assert!(owed().await.is_empty(), "a settled end is owed no more");
+        drop(sweep);
     }
 }

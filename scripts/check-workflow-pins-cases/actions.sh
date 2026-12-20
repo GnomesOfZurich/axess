@@ -67,6 +67,12 @@ case_ "a short commit is refused" 1 "not pinned to a full commit SHA" c.yml "job
   a:
     steps:
       - uses: actions/upload-artifact@${SHA:0:12} # v1.2.3"
+# zizmor drops its own pin finding behind an inline ignore; this check reads
+# no ignore, so it is the gate that refuses the tag there.
+case_ "a tag behind a zizmor ignore comment is refused" 1 "not pinned to a full commit SHA with a version comment: 4:" c.yml "jobs:
+  a:
+    steps:
+      - uses: actions/upload-artifact@v4 # zizmor: ignore[unpinned-uses]"
 case_ "a flow-style image is refused" 1 "flow-style mapping" d.yml "jobs:
   a:
     services: {db: {image: postgres:17}}"

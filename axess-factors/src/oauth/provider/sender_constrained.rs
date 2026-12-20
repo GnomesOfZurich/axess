@@ -14,7 +14,6 @@
 
 use super::{OAuthProviderConfig, dpop};
 use crate::oauth::types::*;
-use openidconnect::reqwest;
 use std::future::Future;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -132,6 +131,7 @@ impl OAuthProviderConfig {
         access_token: Option<&str>,
         server_nonce: Option<&str>,
     ) -> Result<String, OAuthError> {
+        self.permit_dpop_key(signer.key)?;
         let mut jti = [0u8; 16];
         signer.rng.fill_bytes(&mut jti);
         let proof = dpop::generate_dpop_proof_with_nonce(
@@ -146,6 +146,25 @@ impl OAuthProviderConfig {
         Ok(proof.proof_jwt)
     }
 
+    /// Refuse a key on a curve the provider's profile does not permit: under
+    /// the FAPI profile with DPoP every proof is signed
+    /// [`FAPI_ALGORITHM`](dpop::FAPI_ALGORITHM), whatever key the caller
+    /// passes. Every proof the provider signs goes through here, so no call
+    /// sends one FAPI 2.0 does not permit.
+    pub(super) fn permit_dpop_key(&self, key: &DpopKey) -> Result<(), OAuthError> {
+        let fapi_binds = self
+            .fapi
+            .as_ref()
+            .is_some_and(|f| f.sender_constraint.binds_dpop());
+        if fapi_binds && key.algorithm() != dpop::FAPI_ALGORITHM {
+            return Err(OAuthError::DpopKeyAlgorithm {
+                key: key.algorithm(),
+                required: dpop::FAPI_ALGORITHM,
+            });
+        }
+        Ok(())
+    }
+
     /// The signer a token request must use: the caller's when it passed one,
     /// and a refusal when the provider binds tokens to a DPoP key and the
     /// caller passed none. Sending that request bare would hand a bearer
@@ -154,7 +173,7 @@ impl OAuthProviderConfig {
         &self,
         dpop: Option<DpopSigner<'s>>,
     ) -> Result<Option<DpopSigner<'s>>, OAuthError> {
-        if dpop.is_none() && self.dpop {
+        if dpop.is_none() && self.dpop.is_some() {
             return Err(OAuthError::DpopKeyRequired);
         }
         Ok(dpop)
@@ -347,7 +366,8 @@ impl OAuthProviderConfig {
     /// `dpop` is given. A revocation issues no token, so there is no bearer
     /// token a request without a proof could be handed; it is therefore sent
     /// without one, not refused, and a signer is attached when the caller
-    /// holds the key the token is bound to.
+    /// holds the key the token is bound to. A key the profile does not
+    /// permit is refused, as on every other call.
     pub(super) async fn revoke_token_constrained(
         &self,
         token: &str,
@@ -474,7 +494,7 @@ impl OAuthProviderConfig {
         ];
         let response = self.token_grant(&mut form, dpop, "token request").await?;
         let mut claims = self.extract_claims_from_response(&response, &nonce).await?;
-        claims.dpop_key = dpop.map(|s| Arc::new(DpopKey::from_seed(*s.key.to_seed_bytes())));
+        claims.dpop_key = dpop.map(|s| Arc::new(s.key.duplicate()));
         Ok(claims)
     }
 

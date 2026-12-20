@@ -1,18 +1,14 @@
-//! Production in-process IdP. Mints workload-identity JWTs against an
-//! adopter-supplied key store, serves the matching JWKS, and emits
-//! issuance events through the same audit hook the test fixture uses.
+//! In-process IdP for production: mints workload-identity JWTs with keys from
+//! a [`LocalIdpKeyStore`] (file, Vault, KMS, ...), serves the matching JWKS,
+//! and reports each issuance to an audit hook.
 //!
-//! `LocalIdp` is the production counterpart to `LocalIdpFixture` (under
-//! `crate::testing::local_idp`). The fixture generates a fresh keypair
-//! per `new()` (test-only; tokens become unverifiable across restarts),
-//! while production loads its current + historical signing keys from a
-//! [`LocalIdpKeyStore`] implementation (file, Vault, KMS, ...). Both
-//! variants share the primitives in [`primitives`], so tokens minted by
-//! either are byte-identical when the same key drives them.
+//! It issues tokens only: no authorization-code flow, refresh tokens,
+//! end-session endpoint or consent screens. Use a full OAuth authorization
+//! server for those.
 //!
-//! Scope: issuance only. No authorization-code flow, refresh tokens,
-//! end-session endpoint, or consent UX; those belong to a full OAuth
-//! Authorization Server (Keycloak / Ory Hydra).
+//! The test fixture `LocalIdpFixture` (in `crate::testing::local_idp`) shares
+//! the [`primitives`] and generates a fresh key on each `new()`. With the
+//! same key, both mint the same bytes.
 //!
 //! # Example
 //!
@@ -62,12 +58,6 @@ pub use self::primitives::{IssuanceEvent, IssuanceListener, LocalIdpSigningKey, 
 #[cfg(any(test, feature = "testing"))]
 pub use crate::testing::local_idp::{MockIssuanceListener, RecordedIssuance};
 
-/// Primitive types (`LocalIdpSigningKey`, `MintClaims`, `IssuanceEvent`,
-/// `IssuanceListener`, plus internal helpers) shared between the
-/// production [`LocalIdp`] and the test
-/// [`LocalIdpFixture`](crate::testing::local_idp::LocalIdpFixture). Lives
-/// outside `crate::testing` so production code does not have to import
-/// from a test module.
 pub mod primitives;
 
 pub mod discovery;
@@ -81,12 +71,9 @@ pub use errors::{IssuanceError, LifetimeFault};
 
 /// Atomic snapshot of a `LocalIdpKeyStore`'s contents.
 ///
-/// Returned by [`LocalIdpKeyStore::load_all`] so the store can serve
-/// its current + historical keys from a single consistent read
-/// (single transaction for SQL backends, single MGET for Valkey,
-/// single file read for file-backed stores). Per the design decision
-/// (combined `load_all` over split `load_current` + `load_historical`)
-/// this is the only shape adopter backends need to implement.
+/// Returned by [`LocalIdpKeyStore::load_all`]: the current and historical
+/// keys from one consistent read (one SQL transaction, one Valkey `MGET`,
+/// one file read).
 #[derive(Debug, Clone)]
 pub struct LoadedKeys {
     /// The key that signs new mints. JWKS lists its public JWK first.
@@ -99,14 +86,9 @@ pub struct LoadedKeys {
 
 /// Persistent key storage trait for production [`LocalIdp`].
 ///
-/// Adopters implement this against their key material (file on disk,
-/// HashiCorp Vault, AWS KMS, GCP KMS, ...). The trait stays minimal:
-/// `load_all` for the startup + JWKS-rebuild path and `rotate` for
-/// admin-triggered key rotation.
-///
-/// Async-trait shape mirrors [`crate::SessionStore`]: explicit
-/// `impl Future<Output = ...> + Send` rather than `#[async_trait]`,
-/// per the workspace convention.
+/// Implement it over your key material (a file, HashiCorp Vault, a cloud
+/// KMS). `load_all` serves startup and reloads; `rotate` and `retire` change
+/// the key set.
 pub trait LocalIdpKeyStore: Send + Sync + 'static {
     /// The error type returned by storage operations. Surfaces through
     /// [`IssuanceError::KeyStore`] without being type-erased, so adopters
@@ -116,11 +98,9 @@ pub trait LocalIdpKeyStore: Send + Sync + 'static {
 
     /// Load the full key set in one atomic snapshot.
     ///
-    /// Backends MUST return current + historical from a single
-    /// consistent read so the resulting JWKS reflects a coherent
-    /// rotation state. Interleaving a separate `load_current` and
-    /// `load_historical` could observe a rotation in progress and
-    /// build a JWKS that's missing the just-rotated-out key.
+    /// Backends MUST return the current and historical keys from one
+    /// consistent read. Two reads can straddle a rotation and build a JWKS
+    /// without the key just rotated out.
     fn load_all(&self)
     -> impl std::future::Future<Output = Result<LoadedKeys, Self::Error>> + Send;
 
@@ -156,11 +136,9 @@ pub use memory_store::{MemoryLocalIdpKeyStore, MemoryLocalIdpKeyStoreError};
 
 use discovery::RESERVED_METADATA_FIELDS;
 
-/// Production-grade in-process IdP.
+/// In-process IdP over a [`LocalIdpKeyStore`].
 ///
-/// See module docs for the full architecture. `LocalIdp` is
-/// parameterized over the [`LocalIdpKeyStore`] implementation so
-/// backend errors surface with their original type through
+/// The store's error type reaches the caller unchanged, in
 /// [`IssuanceError::KeyStore`].
 pub struct LocalIdp<K: LocalIdpKeyStore> {
     state: Arc<AsyncRwLock<LocalIdpState>>,
@@ -313,10 +291,16 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
     /// Cap the maximum lifetime of minted tokens. When set, [`mint`](Self::mint)
     /// returns [`IssuanceError::LifetimeExceedsCap`] for over-cap
     /// claim sets; the lifetime is `exp` less the IdP clock's now. Contrast with
-    /// [`crate::testing::local_idp::LocalIdpFixture::with_max_ttl`],
-    /// which panics at the misuse site (fixture mints have no error
-    /// channel because they're test-time). A cap of no time admits no
-    /// token: every mint is refused with [`IssuanceError::InvalidLifetime`].
+    #[cfg_attr(
+        feature = "testing",
+        doc = "[`crate::testing::local_idp::LocalIdpFixture::with_max_ttl`],"
+    )]
+    #[cfg_attr(
+        not(feature = "testing"),
+        doc = "`crate::testing::local_idp::LocalIdpFixture::with_max_ttl`,"
+    )]
+    /// which panics instead. A cap of no time admits no token: every mint is
+    /// refused with [`IssuanceError::InvalidLifetime`].
     pub fn with_max_ttl(mut self, ttl: Duration) -> Self {
         self.max_ttl = Some(ttl);
         self
@@ -339,40 +323,42 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
         self
     }
 
-    /// Install an [`IssuanceListener`] fired after every successful
-    /// mint. Same trait the fixture uses; production wires this to a
-    /// real audit sink, the fixture wires it to assertion-side
-    /// recording.
+    /// Install an [`IssuanceListener`], called after every successful mint:
+    /// the place to write an audit record.
     pub fn with_issuance_listener(mut self, listener: Arc<dyn IssuanceListener>) -> Self {
         self.issuance_listener = Some(listener);
         self
     }
 
     /// Inject a [`Clock`] (typically [`SystemClock`] for production,
-    /// [`crate::testing::MockClock`] for tests). Drives the
-    /// max-TTL reference time when claims omit `iat`.
+    #[cfg_attr(feature = "testing", doc = "[`crate::testing::MockClock`]")]
+    #[cfg_attr(not(feature = "testing"), doc = "`crate::testing::MockClock`")]
+    /// for tests). Its `now` is the start of the lifetime the max-TTL cap
+    /// measures; a claim set's `iat` is not.
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
     }
 
-    /// Mint a signed JWT. The fixture sets `iss`, header `kid`, and
-    /// header `alg` automatically; caller supplies the rest via
-    /// [`MintClaims`]. Returns [`IssuanceError::LifetimeExceedsCap`]
-    /// if the configured `max_ttl` is exceeded, instead of panicking:
-    /// production must refuse rather than reject loudly.
+    /// Mint a signed JWT. The IdP sets `iss` and the header's `kid` and
+    /// `alg`; [`MintClaims`] supplies the rest.
+    ///
+    /// # Errors
+    ///
+    /// [`IssuanceError::LifetimeExceedsCap`] past the max-TTL cap;
+    /// [`IssuanceError::InvalidLifetime`] for a cap of no time, a token
+    /// already expired, or `nbf` after `exp`;
+    /// [`IssuanceError::MissingAudience`] for a claim set with no `aud`, or
+    /// with an empty `aud` entry, unless
+    /// [`allow_no_audience`](Self::allow_no_audience) was called; and
+    /// [`IssuanceError::Encoding`] if the token cannot be encoded.
     pub async fn mint(&self, claims: &MintClaims) -> Result<String, IssuanceError<K::Error>> {
         self.mint_with_header(claims, Header::default()).await
     }
 
-    /// Mint with caller-supplied header. Adopters reach for this when
-    /// they need to set unusual header fields (e.g. `typ`, `cty`,
-    /// `x5t` thumbprint). `kid` and `alg` are the signing key's, and the
-    /// key-location fields `jku`, `jwk`, `x5u` and `x5c` are cleared. The
-    /// fixture's parallel method takes
-    /// `&mut Header` for in-place mutation; the production shape
-    /// takes `Header` by value since the caller's customization is
-    /// always built up before mint, never amended after.
+    /// Mint with a header of your own, for fields such as `typ`, `cty` or
+    /// `x5t`. `kid` and `alg` are set to the signing key's, and `jku`,
+    /// `jwk`, `x5u` and `x5c` are cleared. Errors as [`mint`](Self::mint).
     pub async fn mint_with_header(
         &self,
         claims: &MintClaims,
@@ -570,10 +556,17 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
         self.state.read().await.signing_key.algorithm()
     }
 
-    /// Algorithms the fixture's JWKS can verify: the union of the
-    /// current signing key, every historical signing key, and any
-    /// extra public JWKs that declare an `alg` field. Mirrors
-    /// [`crate::testing::local_idp::LocalIdpFixture::verifier_algorithms`].
+    /// Algorithms this IdP's JWKS can verify: those of the current signing
+    /// key, every historical signing key, and any extra public JWK that
+    /// declares an `alg`. Mirrors
+    #[cfg_attr(
+        feature = "testing",
+        doc = "[`crate::testing::local_idp::LocalIdpFixture::verifier_algorithms`]."
+    )]
+    #[cfg_attr(
+        not(feature = "testing"),
+        doc = "`crate::testing::local_idp::LocalIdpFixture::verifier_algorithms`."
+    )]
     pub async fn verifier_algorithms(&self) -> Vec<Algorithm> {
         let state = self.state.read().await;
         let mut out = Vec::new();
@@ -596,9 +589,8 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
         out
     }
 
-    /// Borrow the current public-key JWKS as a clone. Use this to
-    /// serve over HTTP at a `.well-known/jwks.json` endpoint
-    /// (L3 will ship an Axum handler for this).
+    /// A copy of the current public-key JWKS. [`router`](Self::router)
+    /// serves it at `/jwks.json`.
     pub async fn jwks(&self) -> JwkSet {
         self.state.read().await.jwks.clone()
     }

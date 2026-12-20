@@ -6,8 +6,9 @@ use std::sync::Arc;
 use axess_clock::Clock;
 
 use crate::authn::ids::{DeviceId, TenantId, UserId};
-use crate::device::cascade::cascade_revoke_devices_and_tokens;
+use crate::device::cascade::cascade_and_tally;
 use crate::device::store::DeviceStore;
+use crate::metrics::{MetricSinks, NoopMetrics, SessionMetrics};
 use crate::session::refresh::{
     DeviceTokenRevocation, RefreshToken, RefreshTokenId, RefreshTokenStore, RotationOutcome,
     TokenFamilyId,
@@ -20,18 +21,26 @@ use crate::session::refresh::{
 /// [`on_token_compromise`](RefreshTokenStore::on_token_compromise) only logs,
 /// because a refresh store has no device store to act on. This decorator
 /// holds one: when reuse of a rotated-out token is detected it runs
-/// [`cascade_revoke_devices_and_tokens`] on each device the refresh functions collected (the
+/// [`cascade_revoke_devices_and_tokens`](crate::device::cascade::cascade_revoke_devices_and_tokens) on each device the refresh functions collected (the
 /// device and every refresh token it holds), then calls the wrapped store's own hook (so an alerting
 /// override there still fires). Everything else is forwarded unchanged.
 ///
 /// A failure to revoke one device is logged and does not stop the others,
 /// as in [`cascade_revoke_devices`](crate::device::cascade_revoke_devices); the compromise hook cannot fail the
-/// refresh that detected the reuse, which has already refused it.
+/// refresh that detected the reuse, which has already refused it. A
+/// compromise that leaves any of its devices live (the device, its refresh
+/// tokens or both) is logged at `error` with how many it left, and counted
+/// by [`SessionMetrics::device_cascade_shortfall`] on the sinks
+/// [`with_metrics`](Self::with_metrics) gives: that is the event to alert on.
+/// A device whose row is already gone (evicted, erased or deleted) and whose
+/// refresh tokens were revoked leaves nothing usable, so it is not counted
+/// as left live.
 #[derive(Clone)]
 pub struct CascadingRefreshStore<R, D> {
     refresh: R,
     devices: D,
     clock: Arc<dyn Clock>,
+    metrics: Arc<dyn SessionMetrics>,
 }
 
 impl<R, D> CascadingRefreshStore<R, D>
@@ -46,7 +55,16 @@ where
             refresh,
             devices,
             clock,
+            metrics: Arc::new(NoopMetrics),
         }
+    }
+
+    /// Count a compromise that leaves devices live on the session concern
+    /// of `metrics`
+    /// ([`SessionMetrics::device_cascade_shortfall`]).
+    pub fn with_metrics(mut self, metrics: MetricSinks) -> Self {
+        self.metrics = metrics.session.clone();
+        self
     }
 }
 
@@ -132,20 +150,31 @@ where
     ) -> impl Future<Output = ()> + Send {
         let now = self.clock.now();
         async move {
-            let revoked = cascade_revoke_devices_and_tokens(
-                &self.devices,
-                &self.refresh,
-                compromised_devices,
-                now,
-            )
-            .await;
-            tracing::warn!(
-                %user_id,
-                %family_id,
-                devices = compromised_devices.len(),
-                revoked,
-                "refresh token compromise: linked devices revoked"
-            );
+            let tally =
+                cascade_and_tally(&self.devices, &self.refresh, compromised_devices, now).await;
+            let devices = compromised_devices.len();
+            let (revoked, gone, left_live) = (tally.revoked, tally.gone, tally.left_live);
+            if left_live == 0 {
+                tracing::warn!(
+                    %user_id,
+                    %family_id,
+                    devices,
+                    revoked,
+                    gone,
+                    "refresh token compromise: linked devices revoked"
+                );
+            } else {
+                tracing::error!(
+                    %user_id,
+                    %family_id,
+                    devices,
+                    revoked,
+                    gone,
+                    left_live,
+                    "refresh token compromise: linked devices left live, whose devices or refresh tokens may still be usable"
+                );
+                self.metrics.device_cascade_shortfall(left_live);
+            }
             self.refresh
                 .on_token_compromise(user_id, family_id, compromised_devices)
                 .await;
@@ -154,88 +183,4 @@ where
 }
 
 #[cfg(all(test, feature = "testing"))]
-mod tests {
-    use super::*;
-    use crate::device::store::MemoryDeviceStore;
-    use crate::device::types::{Device, DeviceBinding, DeviceTrustLevel, FingerprintHash};
-    use crate::testing::MemoryRefreshTokenStore;
-    use axess_clock::testing::Shift;
-    use axess_rng::testing::MockRng;
-
-    fn token(
-        rng: &MockRng,
-        hash: &str,
-        family: Option<TokenFamilyId>,
-        dev: DeviceId,
-    ) -> RefreshToken {
-        let now = axess_clock::testing::MockClock::reference_time();
-        RefreshToken {
-            id: RefreshTokenId::new(rng),
-            user_id: axess_identity::testing::user("u1"),
-            tenant_id: axess_identity::testing::tenant("t1"),
-            token_hash: hash.to_string(),
-            issued_at: now,
-            expires_at: axess_clock::Until::At(now.plus(axess_clock::SignedDuration::days(1))),
-            revoked: false,
-            device_info: None,
-            family_id: family,
-            device_id: Some(dev),
-            authn_time: None,
-            revoked_reason: None,
-            revoked_at: None,
-        }
-    }
-
-    /// A compromised family revokes its devices and every other refresh
-    /// token those devices hold, whatever family they belong to.
-    #[tokio::test]
-    async fn a_compromise_revokes_the_devices_other_tokens_too() {
-        let rng = MockRng::new(11);
-        let tenant = axess_identity::testing::tenant("t1");
-        let device_id = axess_identity::testing::device("dev-a");
-        let now =
-            crate::device::store::whole_second(axess_clock::testing::MockClock::reference_time());
-        let devices = MemoryDeviceStore::new();
-        devices
-            .save(
-                &Device {
-                    id: device_id,
-                    tenant_id: tenant,
-                    user_id: Some(axess_identity::testing::user("u1")),
-                    trust_level: DeviceTrustLevel::Trusted,
-                    fingerprint_hash: FingerprintHash::from_bytes([1; 32]),
-                    first_seen_at: now,
-                    last_seen_at: now,
-                    revoked_at: None,
-                    demoted_at: None,
-                    bindings: Vec::<DeviceBinding>::new(),
-                },
-                now,
-            )
-            .await
-            .unwrap();
-        let refresh = MemoryRefreshTokenStore::new();
-        // A token of another family, on the same device.
-        let other = token(&rng, "other", None, device_id);
-        refresh.store_token(&other).await.unwrap();
-
-        let clock: Arc<dyn Clock> = Arc::new(axess_clock::testing::MockClock::at(now));
-        let store = CascadingRefreshStore::new(refresh.clone(), devices.clone(), clock);
-        let family = TokenFamilyId::try_new(uuid::Uuid::from_u128(7).to_string()).unwrap();
-        store
-            .on_token_compromise(
-                &axess_identity::testing::user("u1"),
-                &family,
-                &[(tenant, device_id)],
-            )
-            .await;
-
-        let dev = devices.load(&tenant, &device_id).await.unwrap().unwrap();
-        assert_eq!(dev.trust_level, DeviceTrustLevel::Revoked);
-        let other = refresh.find_token("other").await.unwrap();
-        assert!(
-            other.is_none_or(|t| t.revoked),
-            "the device's other refresh token must not stay usable"
-        );
-    }
-}
+mod tests;

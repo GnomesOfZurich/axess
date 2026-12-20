@@ -61,19 +61,21 @@ impl Held {
 
     /// The claim an ending of this session stamps.
     fn claim(&self) -> EndingClaim {
-        EndingClaim {
-            since: self.now,
-            reason: SessionEndReason::AgeCap,
-        }
+        EndingClaim::new(self.now, SessionEndReason::AgeCap)
     }
 
+    /// The record of this session's ending, as the sink is told of it:
+    /// stamped with the claim.
     fn record(&self) -> LayerSessionEnded {
-        ended_record(
-            &self.row,
-            SessionKey::of(&self.id),
-            SessionEndReason::AgeCap,
-        )
-        .expect("authenticated")
+        LayerSessionEnded {
+            claimed_at: Some(self.now),
+            ..ended_record(
+                &self.row,
+                SessionKey::of(&self.id),
+                SessionEndReason::AgeCap,
+            )
+            .expect("authenticated")
+        }
     }
 
     async fn stored(&self) -> Option<SessionData> {
@@ -230,7 +232,14 @@ async fn a_removal_that_keeps_failing_leaves_the_row_claimed() {
     assert_eq!(ended, Ended::Done, "the ending is recorded");
     assert_eq!(held.sink.told().len(), 1);
     let row = held.stored().await.expect("the store kept the row");
-    assert_eq!(row.ending, Some(held.claim()));
+    assert_eq!(
+        row.ending,
+        Some(EndingClaim {
+            recorded: true,
+            ..held.claim()
+        }),
+        "claimed, and marked recorded"
+    );
 }
 
 /// The claim's lease, to the second, in both directions: a stamp further in
@@ -240,10 +249,7 @@ fn a_claim_holds_for_one_lease_either_side_of_now() {
     let now = MockClock::reference_time();
     let lease = axess_clock::SignedDuration::try_from(ENDING_CLAIM_LEASE).unwrap();
     let second = axess_clock::SignedDuration::seconds(1);
-    let claimed_at = |since| EndingClaim {
-        since,
-        reason: SessionEndReason::AgeCap,
-    };
+    let claimed_at = |since| EndingClaim::new(since, SessionEndReason::AgeCap);
 
     assert!(claimed_at(now).holds_at(now));
     assert!(claimed_at(now.minus(lease).plus(second)).holds_at(now));
@@ -256,10 +262,10 @@ fn a_claim_holds_for_one_lease_either_side_of_now() {
 /// its reason under the tag the audit row carries.
 #[test]
 fn a_claim_is_stored_with_its_reason_under_the_audit_tag() {
-    let claim = EndingClaim {
-        since: MockClock::reference_time(),
-        reason: SessionEndReason::ImpersonationNotRegistered,
-    };
+    let claim = EndingClaim::new(
+        MockClock::reference_time(),
+        SessionEndReason::ImpersonationNotRegistered,
+    );
     let row = SessionData {
         ending: Some(claim),
         ..authenticated()
@@ -326,7 +332,7 @@ async fn a_release_clears_the_claim_on_a_row_another_request_wrote_meanwhile() {
     let mut inner = request_holding(&memory, id, &row);
     inner.data.custom = serde_json::json!({"cart": 1});
     inner.modified = true;
-    let outcome = finalize_telling(&memory, inner, Some(id), &UnrecordedSessionEnds).await;
+    let outcome = finalize_telling(&memory, inner, Some(id), &UnrecordedSessionEnds::quiet()).await;
     assert!(outcome.session_changed, "the write landed");
     let written = memory.load(&SessionKey::of(&id)).await.unwrap().unwrap();
     assert!(written.ending.is_some(), "and left the claim in place");
@@ -357,9 +363,10 @@ fn the_record_is_read_from_the_session() {
         LayerSessionEnded {
             user_id: user(),
             tenant_id: ids::tenant("t"),
-            session_id: SessionKey::of(&id),
+            session_key: SessionKey::of(&id),
             impersonator: None,
             reason: SessionEndReason::NotRegistered,
+            claimed_at: None,
         }
     );
     let impersonated = ended_record(
@@ -402,9 +409,10 @@ fn a_step_up_is_recorded_as_the_session_it_began_from() {
         Some(LayerSessionEnded {
             user_id: user(),
             tenant_id: ids::tenant("t"),
-            session_id: SessionKey::of(&id),
+            session_key: SessionKey::of(&id),
             impersonator: Some(super::audit_support::admin()),
             reason: SessionEndReason::AgeCap,
+            claimed_at: None,
         })
     );
 
@@ -455,10 +463,7 @@ async fn a_write_that_meets_a_claim_is_merged_and_leaves_the_claim() {
         let mut inner = request_holding(&held.memory, held.id, &held.row);
         inner.data.custom = serde_json::json!({"cart": 1});
         inner.modified = true;
-        let claim = EndingClaim {
-            since: held.now.minus(age),
-            reason: SessionEndReason::NotRegistered,
-        };
+        let claim = EndingClaim::new(held.now.minus(age), SessionEndReason::NotRegistered);
         let mut claimed = held.row.clone();
         claimed.revision += 1;
         claimed.ending = Some(claim);
@@ -467,8 +472,13 @@ async fn a_write_that_meets_a_claim_is_merged_and_leaves_the_claim() {
             .await
             .unwrap();
 
-        let outcome =
-            finalize_telling(&held.memory, inner, Some(held.id), &UnrecordedSessionEnds).await;
+        let outcome = finalize_telling(
+            &held.memory,
+            inner,
+            Some(held.id),
+            &UnrecordedSessionEnds::quiet(),
+        )
+        .await;
 
         assert!(outcome.session_changed, "the change is written: {age:?}");
         let row = held.stored().await.expect("the row stays");
@@ -525,10 +535,7 @@ async fn a_one_shot_value_taken_from_a_claimed_row_leaves_the_claim() {
     };
     memory.save(&SessionKey::of(&id), &row, TTL).await.unwrap();
     let mut inner = request_holding(&memory, id, &row);
-    let claim = EndingClaim {
-        since: MockClock::reference_time(),
-        reason: SessionEndReason::AgeCap,
-    };
+    let claim = EndingClaim::new(MockClock::reference_time(), SessionEndReason::AgeCap);
     let mut claimed = row.clone();
     claimed.revision += 1;
     claimed.ending = Some(claim);
@@ -572,10 +579,7 @@ async fn a_rotation_after_a_take_from_a_claimed_row_is_not_carried_out() {
     let mut inner = request_holding(&memory, new, &row);
     inner.regenerate = true;
     inner.pre_cycle = Some(SessionKey::of(&old));
-    let claim = EndingClaim {
-        since: MockClock::reference_time(),
-        reason: SessionEndReason::AgeCap,
-    };
+    let claim = EndingClaim::new(MockClock::reference_time(), SessionEndReason::AgeCap);
     let mut claimed = row.clone();
     claimed.revision += 1;
     claimed.ending = Some(claim);
@@ -588,7 +592,8 @@ async fn a_rotation_after_a_take_from_a_claimed_row_is_not_carried_out() {
         Some(serde_json::json!("state"))
     );
 
-    let outcome = finalize_telling(&memory, inner, Some(old), &UnrecordedSessionEnds).await;
+    let outcome =
+        finalize_telling(&memory, inner, Some(old), &UnrecordedSessionEnds::quiet()).await;
 
     assert!(!outcome.session_changed, "no cookie for the new id");
     assert!(outcome.rotation.is_none());
@@ -599,4 +604,145 @@ async fn a_rotation_after_a_take_from_a_claimed_row_is_not_carried_out() {
         .unwrap()
         .expect("the claimed row");
     assert_eq!(stays.ending, Some(claim));
+}
+
+// ── an ending finished after its record was written ────────────────────────
+
+/// The request that ended a session wrote its audit row and then could not
+/// remove the row. A request that finishes that ending after the claim's
+/// lease removes the row and writes no second audit row.
+#[tokio::test]
+async fn a_resumed_ending_whose_record_was_written_writes_no_second_row() {
+    let held = Held::new().await;
+    let store = Faulty::over(&held.memory);
+    store.faults.deletes.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(held.ending(store).run_detached().await, Ended::Done);
+    assert_eq!(held.sink.told().len(), 1);
+    let left = held.stored().await.expect("the store kept the row");
+
+    let lease = axess_clock::SignedDuration::try_from(ENDING_CLAIM_LEASE).unwrap();
+    let mut resumed = held.ending(held.memory.clone());
+    resumed.what.row = left;
+    resumed.what.resumed = true;
+    resumed.what.now = held.now.plus(lease);
+    let ended = resumed.run_detached().await;
+
+    assert_eq!(ended, Ended::Done);
+    assert_eq!(held.sink.told().len(), 1, "no second audit row");
+    assert!(held.stored().await.is_none(), "the row is removed");
+}
+
+/// The mark comes after the sink's answer: the sink sees the claim
+/// unmarked, and a later takeover of the recorded ending keeps the stamp of
+/// the first claim and the mark.
+#[tokio::test]
+async fn the_claim_is_marked_recorded_after_the_sink_answers() {
+    let held = Held::new().await;
+    let store = Faulty::over(&held.memory);
+    store.faults.deletes.store(usize::MAX, Ordering::SeqCst);
+
+    assert_eq!(held.ending(store).run_detached().await, Ended::Done);
+
+    let seen = held.sink.the_call().row.expect("stored when told");
+    assert_eq!(
+        seen.ending,
+        Some(held.claim()),
+        "not marked before the call"
+    );
+    let left = held.stored().await.expect("the store kept the row");
+    let marked = left.ending.expect("claimed");
+    assert!(marked.recorded, "marked after the call");
+    assert_eq!(
+        left.revision,
+        held.row.revision + 2,
+        "one write for the mark"
+    );
+
+    let lease = axess_clock::SignedDuration::try_from(ENDING_CLAIM_LEASE).unwrap();
+    let later = held.now.plus(lease);
+    let taken = marked.taken_over_at(later);
+    assert_eq!(taken.since, later, "a new lease");
+    assert_eq!(taken.stamp(), held.now, "the first claim's stamp");
+    assert!(taken.recorded, "still recorded");
+}
+
+/// A mark the store cannot write does not stop the ending: the row is
+/// removed all the same, and the ending was recorded once.
+#[tokio::test]
+async fn a_mark_the_store_cannot_write_still_removes_the_row() {
+    let held = Held::new().await;
+    let store = Faulty::over(&held.memory);
+    // The claim is written; the mark is not.
+    store.faults.swaps_before_failure.store(1, Ordering::SeqCst);
+
+    let ended = held.ending(store).run_detached().await;
+
+    assert_eq!(ended, Ended::Done);
+    assert_eq!(held.sink.told().len(), 1);
+    assert!(held.stored().await.is_none());
+}
+
+/// A claim written before the stamp of the first claim and the mark
+/// existed reads as a first claim whose record is not known to be written,
+/// and a first, unrecorded claim is written without the two fields, so a
+/// row reads the same to the release before.
+#[test]
+fn a_claim_without_the_new_fields_reads_as_a_first_unrecorded_claim() {
+    let now = MockClock::reference_time();
+    let fresh = EndingClaim::new(now, SessionEndReason::AgeCap);
+    let json = serde_json::to_value(fresh).unwrap();
+    assert!(json.get("first_claimed").is_none());
+    assert!(json.get("recorded").is_none());
+    let read: EndingClaim = serde_json::from_value(json).unwrap();
+    assert_eq!(read, fresh);
+    assert!(!read.recorded);
+    assert_eq!(read.stamp(), now);
+
+    let lease = axess_clock::SignedDuration::try_from(ENDING_CLAIM_LEASE).unwrap();
+    let taken = EndingClaim {
+        recorded: true,
+        ..fresh.taken_over_at(now.plus(lease))
+    };
+    let packed = rmp_serde::to_vec_named(&taken).unwrap();
+    let unpacked: EndingClaim = rmp_serde::from_slice(&packed).unwrap();
+    assert_eq!(unpacked, taken, "the stored form keeps both");
+}
+
+// ── a panic inside the spawned ending ──────────────────────────────────────
+
+/// A sink that panics inside every call.
+struct PanickingSink;
+
+impl crate::session::layer::audit::SessionEndAudit for PanickingSink {
+    fn session_ended<'a>(
+        &'a self,
+        _: &'a LayerSessionEnded,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { panic!("the audit sink panicked inside its call") })
+    }
+}
+
+/// A panic inside the spawned ending is not raised again in the request: it
+/// is logged at error with its text, the ending is deferred, so the request
+/// runs as a guest, and the row stays claimed until the claim lapses.
+#[tokio::test]
+async fn a_panic_in_the_spawned_ending_is_logged_and_defers_the_ending() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let held = Held::new().await;
+    let mut ending = held.ending(held.memory.clone());
+    ending.audit = Arc::new(PanickingSink);
+
+    let ended = ending.run_detached().await;
+
+    assert_eq!(ended, Ended::Deferred);
+    assert!(
+        capture.contains_at_level(
+            tracing::Level::ERROR,
+            "the audit sink panicked inside its call"
+        ),
+        "the panic is logged at error with its text: {:?}",
+        capture.events()
+    );
+    let row = held.stored().await.expect("the row is not removed");
+    assert_eq!(row.ending, Some(held.claim()), "the claim lapses by itself");
 }

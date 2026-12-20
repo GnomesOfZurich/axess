@@ -86,6 +86,7 @@ pub trait IdentityAuthnLog: IdentityLookup {
     fn record_failed_attempt(
         &self,
         user_id: &UserId,
+        policy: &crate::authn::types::LockoutPolicy,
     ) -> impl std::future::Future<Output = Result<u32, Self::Error>> + Send;
 
     /// The failed attempt counter for a user and when the last failure was
@@ -107,6 +108,11 @@ pub trait IdentityAuthnLog: IdentityLookup {
     /// lockout that is indefinite (`duration` is `None`) or longer than the
     /// window.
     ///
+    /// `policy` is the policy in force for the user's tenant, as the library
+    /// holds it (a security profile's held policy included): apply its window
+    /// and limit, never the store's own policy, or a store looser than the
+    /// profile reports failures the profile still counts as expired.
+    ///
     /// [`record_failed_attempt`](Self::record_failed_attempt) must store the
     /// time of the failure it counts, and
     /// [`reset_failed_attempts`](Self::reset_failed_attempts) must clear it.
@@ -115,6 +121,7 @@ pub trait IdentityAuthnLog: IdentityLookup {
     fn failed_attempts(
         &self,
         user_id: &UserId,
+        policy: &crate::authn::types::LockoutPolicy,
     ) -> impl std::future::Future<
         Output = Result<(u32, Option<axess_clock::Timestamp>), Self::Error>,
     > + Send;

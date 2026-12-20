@@ -153,12 +153,15 @@ fn gate_over(store: crate::device::store::MemoryDeviceStore, now: Timestamp) -> 
     let keys: Arc<dyn ErasedDeviceKeys> = Arc::new(service);
     let ring = SigningKeyRing::from_master(&crate::testing::test_key(5));
     let ending = LayerEnding {
-        audit: Arc::new(crate::session::layer::audit::UnrecordedSessionEnds),
+        audit: std::sync::Arc::new(crate::session::layer::audit::UnrecordedSessionEnds::quiet()),
         ttl: std::time::Duration::from_secs(3600),
         registry: None,
     };
     KeyGate::new(
-        keys,
+        crate::device_key::erased::HeldKeys {
+            service: keys,
+            routes_mounted: true,
+        },
         &ring,
         Arc::new(axess_clock::testing::MockClock::at(now)),
         SameSite::Lax,
@@ -216,7 +219,7 @@ fn session_in(state: AuthState) -> AuthSession {
     let session = crate::testing::test_session();
     {
         let mut inner = session
-            .0
+            .handle()
             .0
             .try_write()
             .expect("a fresh session is unshared");
@@ -261,13 +264,13 @@ async fn a_session_in_a_step_up_registers_as_the_signed_in_one() {
 /// The offer a response carries, if any.
 async fn offered(gate: &KeyGate, session: &AuthSession, due: OfferDue) -> Option<String> {
     let finalized = FinalizeOutcome {
-        session: session.0.0.read().await.session,
+        session: session.handle().0.read().await.session,
         session_changed: true,
         rotation: None,
         released: Vec::new(),
     };
     let mut response = axum::http::Response::new(());
-    offer(Some(gate), &session.0, &finalized, due, &mut response).await;
+    offer(Some(gate), session.handle(), &finalized, due, &mut response).await;
     let value = response.headers().get(draft::REGISTRATION_HEADER)?;
     // `(ES256);path="<path>";challenge="<offer>"`
     value.to_str().ok()?.split('"').nth(3).map(str::to_owned)
@@ -366,7 +369,7 @@ async fn the_offer_expires_with_the_logins_window() {
         device_changed: true,
     };
     let made = offered(&gate, &session, due).await.expect("an offer");
-    let key = *session.0.0.read().await.session.key();
+    let key = *session.handle().0.read().await.session.key();
     let holds = |secs| {
         key_cookie::offer_holds(
             &gate.cookie_keys,
@@ -436,7 +439,7 @@ async fn a_binding_made_for_another_person_does_not_stop_a_bind() {
     };
     let session = crate::testing::test_session();
     {
-        let mut inner = session.0.0.write().await;
+        let mut inner = session.handle().0.write().await;
         inner.data.auth_state = AuthState::Authenticated {
             user_id: owner,
             tenant_id: consistency::tenant(),
@@ -453,9 +456,9 @@ async fn a_binding_made_for_another_person_does_not_stop_a_bind() {
         inner.data.key_binding = Some(earlier);
     }
 
-    super::super::bind_after_handler(&gate, &session.0).await;
+    super::super::bind_after_handler(&gate, session.handle()).await;
 
-    let inner = session.0.0.read().await;
+    let inner = session.handle().0.read().await;
     let bound = inner.data.key_binding.expect("the session is bound");
     assert_eq!(
         (
@@ -466,6 +469,84 @@ async fn a_binding_made_for_another_person_does_not_stop_a_bind() {
         ),
         (owner, proven.tenant, proven.device, proven.thumbprint),
         "the binding is the key of the person signed in now, made for them"
+    );
+    assert!(inner.modified);
+}
+
+/// A session that, while its registration was stored, came to be signed in
+/// as another user, in another tenant, under another impersonator or on
+/// another device is not bound to the key: the registrant read before the
+/// write is no longer the session's. The one whose session stayed as it
+/// was is bound.
+#[tokio::test]
+async fn a_registrant_whose_session_changed_during_the_write_is_not_bound() {
+    let gate = gate_at(at(0));
+    let other_user = crate::authn::ids::testing::user("other");
+    let other_tenant = crate::authn::ids::testing::tenant("other");
+    let admin = crate::authn::ids::testing::user("admin");
+    let other_device = crate::authn::ids::testing::device("other");
+    // A change to the session: the user, tenant, administrator and device
+    // to change to are handed in, and each change takes the one it needs.
+    type Change = fn(&mut SessionData, UserId, TenantId, UserId, DeviceId);
+    let changes: [(&str, Change); 4] = [
+        ("user", |data, user, _, _, _| {
+            if let AuthState::Authenticated { user_id, .. } = &mut data.auth_state {
+                *user_id = user;
+            }
+        }),
+        ("tenant", |data, _, tenant, _, _| {
+            if let AuthState::Authenticated { tenant_id, .. } = &mut data.auth_state {
+                *tenant_id = tenant;
+            }
+        }),
+        ("impersonator", |data, _, _, admin, _| {
+            if let AuthState::Authenticated { impersonator, .. } = &mut data.auth_state {
+                *impersonator = Some(crate::session::data::Impersonation {
+                    admin,
+                    since: at(5),
+                });
+            }
+        }),
+        ("device", |data, _, _, _, device| {
+            data.device_id = Some(device)
+        }),
+    ];
+    let thumbprint = KeyThumbprint::from_bytes([4; 32]);
+    for (what, change) in changes {
+        let session = session_in(authenticated(0));
+        let who = registrant(&gate, &session, at(10))
+            .await
+            .expect("signed in, inside the window");
+        {
+            let mut inner = session.handle().0.write().await;
+            change(
+                &mut inner.data,
+                other_user,
+                other_tenant,
+                admin,
+                other_device,
+            );
+        }
+        bind_registrant(&session, &who, thumbprint, at(10)).await;
+        let inner = session.handle().0.read().await;
+        assert_eq!(inner.data.key_binding, None, "changed {what}: not bound");
+    }
+
+    let session = session_in(authenticated(0));
+    let who = registrant(&gate, &session, at(10))
+        .await
+        .expect("signed in, inside the window");
+    bind_registrant(&session, &who, thumbprint, at(10)).await;
+    let inner = session.handle().0.read().await;
+    let bound = inner.data.key_binding.expect("unchanged: bound");
+    assert_eq!(
+        (
+            bound.owner,
+            bound.tenant_id,
+            bound.device_id,
+            bound.thumbprint
+        ),
+        (user(), tenant(), device(), thumbprint)
     );
     assert!(inner.modified);
 }

@@ -1,6 +1,6 @@
 //! Three-way merge of a session that two requests wrote at once.
 
-use super::SessionData;
+use super::{SESSION_DATA_VERSION, SessionData};
 use serde_json::{Map, Value};
 
 /// Combine this request's changes with a write that landed meanwhile.
@@ -13,7 +13,9 @@ use serde_json::{Map, Value};
 /// key the concurrent request took stays taken unless this request set it
 /// anew, a key this request set or removed is set or removed, and a key the
 /// concurrent request added is kept. The revision and the refresh stamp are
-/// the store's: the caller sets them for its write. This request's proof of
+/// the store's: the caller sets them for its write. The merged row is in
+/// this release's shape, so it carries this release's version, whichever
+/// version either side was read with. This request's proof of
 /// its device and of its key binding stays only beside the device and the
 /// binding it proved: a merged row that takes another from the stored row
 /// is not proven by this request.
@@ -57,7 +59,7 @@ fn merge(
         fresh.device_id.and(base.device_id)
     };
     let mut merged = SessionData {
-        version: pick(&base.version, &local.version, &fresh.version),
+        version: SESSION_DATA_VERSION,
         auth_state: pick(&base.auth_state, &local.auth_state, &fresh.auth_state),
         fingerprint: pick(&base.fingerprint, &local.fingerprint, &fresh.fingerprint),
         device_id: pick(&base.device_id, &local.device_id, &fresh_device),

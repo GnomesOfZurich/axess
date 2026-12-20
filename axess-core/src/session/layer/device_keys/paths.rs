@@ -7,8 +7,9 @@ use crate::session::id::SessionKey;
 
 // ── The two paths ────────────────────────────────────────────────────────────
 
-/// The routes a key is registered and proven at. Merge them into the router
-/// inside the session layer; the layer supplies everything they need.
+/// The routes a key is registered and proven at: what a session assembly's
+/// `device_keys(..)` mounts inside the session layer it applies, which
+/// supplies everything they need.
 pub(crate) fn routes<St>(registration_path: &str, refresh_path: &str) -> axum::Router<St>
 where
     St: Clone + Send + Sync + 'static,
@@ -188,7 +189,7 @@ impl Registrant {
 /// or in a step-up of that session), inside the registration window its
 /// login opened, with a device.
 async fn registrant(gate: &KeyGate, session: &AuthSession, now: Timestamp) -> Option<Registrant> {
-    let inner = session.0.0.read().await;
+    let inner = session.handle().0.read().await;
     let signed_in = inner.data.auth_state.signed_in()?;
     if !gate.in_window(*signed_in.signed_in_at, now) {
         return None;
@@ -219,7 +220,7 @@ async fn register(request: Request<Body>) -> Response {
     let Some(origin) = config.origin_for(RequestHead::of(&request)) else {
         return empty(StatusCode::NOT_FOUND);
     };
-    let (session, headers) = (AuthSession(session), request.headers());
+    let (session, headers) = (AuthSession::from_handle(session), request.headers());
     let now = gate.now();
     let (Some(who), Some((jws, shape))) = (
         registrant(&gate, &session, now).await,
@@ -272,7 +273,22 @@ async fn register(request: Request<Body>) -> Response {
         Err(DeviceKeyError::Contended) => return empty(StatusCode::SERVICE_UNAVAILABLE),
         // A proof that does not stand, a second key, another user's device,
         // a device that is revoked or gone: no registration.
-        Err(_) => return empty(StatusCode::FORBIDDEN),
+        Err(
+            DeviceKeyError::Proof(_)
+            | DeviceKeyError::Registered
+            | DeviceKeyError::NotOwner
+            | DeviceKeyError::Ended,
+        ) => return empty(StatusCode::FORBIDDEN),
+        // A registration answers an offer, never a challenge, adds a key
+        // where there is none, and takes no request proof: it is refused in
+        // none of these ways, and were one to come, nothing is registered.
+        Err(
+            DeviceKeyError::Keyless
+            | DeviceKeyError::Stale { .. }
+            | DeviceKeyError::Replayed
+            | DeviceKeyError::ReplayStore(_)
+            | DeviceKeyError::RequestProofsOff,
+        ) => return empty(StatusCode::FORBIDDEN),
     };
     bind_registrant(&session, &who, registered.thumbprint, now).await;
 
@@ -300,16 +316,32 @@ async fn register(request: Request<Body>) -> Response {
 /// The binding's `SessionKeyBound` row is written by the layer once the
 /// response's write has stored it
 /// ([`record_binding`](super::record_binding)).
+///
+/// `who` was read before the device row was written, and another holder of
+/// the session's handle may have changed the session during that write. The
+/// session is bound only if, under its lock, it is still signed in as the
+/// same user in the same tenant, under the same impersonating administrator,
+/// on the same device; otherwise it is left unbound and the device keeps
+/// its key.
 async fn bind_registrant(
     session: &AuthSession,
     who: &Registrant,
     thumbprint: KeyThumbprint,
     now: Timestamp,
 ) {
-    let mut inner = session.0.0.write().await;
+    let mut inner = session.handle().0.write().await;
     // A session that is bound stays bound to what it was bound to: the
     // registration added a key to its device and binds nothing anew.
     if inner.data.key_binding_in_force().is_some() {
+        return;
+    }
+    let still = inner.data.auth_state.signed_in().is_some_and(|signed_in| {
+        *signed_in.user_id == who.user
+            && *signed_in.tenant_id == who.tenant
+            && signed_in.impersonator.map(|by| by.admin) == who.admin
+    }) && inner.device_in_force() == Some(who.device);
+    if !still {
+        tracing::debug!("the session changed while its key was registered; not binding");
         return;
     }
     inner.data.key_binding = Some(SessionKeyBinding {
@@ -369,13 +401,14 @@ async fn refresh(request: Request<Body>) -> Response {
             gate.keys.prove(&tenant, &device, proof, now).await
         }
         // No proof: hand out the challenge.
-        None => match gate.keys.challenge(&tenant, &device, now).await {
-            Ok((_, current)) => {
+        None => gate
+            .keys
+            .challenge(&tenant, &device, now)
+            .await
+            .and_then(|(_, current)| {
                 gate.keys.metrics().key_proof_challenged();
                 Err(DeviceKeyError::Stale { current })
-            }
-            Err(refusal) => Err(refusal),
-        },
+            }),
     };
     match outcome {
         Ok(proved) => {
@@ -399,7 +432,17 @@ async fn refresh(request: Request<Body>) -> Response {
         // A value that is no proof, a proof for another request, a
         // signature that is not the key's: final, and said with a status a
         // browser does not read as "sign again".
-        Err(_) => refused(),
+        Err(DeviceKeyError::Proof(_)) => refused(),
+        // A refresh proves a key the device has, for whoever holds it, and
+        // takes no request proof: it is refused in none of these ways, and
+        // were one to come, the answer is as final.
+        Err(
+            DeviceKeyError::Registered
+            | DeviceKeyError::NotOwner
+            | DeviceKeyError::Replayed
+            | DeviceKeyError::ReplayStore(_)
+            | DeviceKeyError::RequestProofsOff,
+        ) => refused(),
     }
 }
 

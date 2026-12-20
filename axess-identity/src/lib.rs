@@ -1,59 +1,38 @@
-//! Identity primitives for the axess workspace.
+//! Identity types for the axess workspace: typed ids and the principal.
 //!
-//! Two layers in one crate:
+//! - **Typed ids** ([`id`], re-exported at the root): [`TenantId`],
+//!   [`UserId`], [`DeviceId`], [`SessionId`] and [`EventId`] are `Copy`
+//!   newtypes over a `Uuid`. Declare your own (`AccountId`, `OrderId`)
+//!   with [`define_id!`]. [`SessionKey`] is the digest of a [`SessionId`]
+//!   that a session is stored, registered, recorded and logged under, so
+//!   none of those places holds the value the cookie carries.
+//! - **Principal**: a [`Principal`] is a [`HumanPrincipal`] (a user behind
+//!   a session) or a [`WorkloadPrincipal`] (a service, job or CI runner).
+//!   Both carry a [`TenantId`].
 //!
-//! 1. **Typed identifiers** ([`id`] module, re-exported at the crate
-//!    root): [`TenantId`], [`UserId`], [`DeviceId`], [`SessionId`],
-//!    [`EventId`]: all `FooId(Uuid)` newtypes (16 bytes, `Copy`)
-//!    minted via the [`define_id!`] macro. Adopters can declare their
-//!    own domain ids (`AccountId`, `OrderId`, …) with the same shape.
-//!    Beside them [`SessionKey`], the digest of a [`SessionId`] that a
-//!    session is stored, registered, recorded and logged under, so that
-//!    none of those places holds the value a cookie carries.
-//! 2. **Principal abstraction**: [`Principal`] unifies human and
-//!    workload identity under one type so authorization policies, audit
-//!    trails, and downstream consumers treat both kinds symmetrically.
-//!    [`HumanPrincipal`] (a user behind an authenticated session) and
-//!    [`WorkloadPrincipal`] (a service, batch job, agent, CI runner,
-//!    anything that authenticates without an interactive session) both
-//!    carry [`TenantId`] so the multi-tenant rail cuts through every
-//!    consumer uniformly.
+//! # Workload ids
 //!
-//! # Workload identity model
+//! A [`WorkloadId`] has the
+//! [SPIFFE ID](https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE-ID.md)
+//! shape `spiffe://<trust-domain>/<path>` whatever vouched for it. The
+//! [`Issuer`] says what did: the command line, a JWT-SVID, an X.509-SVID
+//! over mTLS, a bearer JWT, or a label of your own.
 //!
-//! Workload identifiers follow the [SPIFFE-ID](https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE-ID.md)
-//! URI shape from day one (`spiffe://<trust-domain>/<path>`), even when
-//! resolved from a non-SPIFFE source ([`Issuer::Cli`] today; JWT-SVID,
-//! mTLS, and SPIRE land later). Using the SPIFFE format up front means
-//! the on-wire identity string does not change when those resolution
-//! modes light up; only the [`Issuer`] variant flips.
+//! # Dependencies
 //!
-//! # Layering
-//!
-//! Foundation crate, deliberately small: depends only on `axess-rng`
-//! (for the DST-injectable `SecureRng` trait), `uuid`, `thiserror`, and
-//! `sha2` (a session's key is a SHA-256 of its id).
-//! No tokio, no axum, no Cedar. axess-core layers two more pieces on
-//! top:
-//! - `SessionResolver`: extracts a [`HumanPrincipal`] from an
-//!   authenticated `AuthSession` (depends on axess-core's session
-//!   state machine).
-//! - `ToCedarEntity` trait: emits `cedar_policy::Entity` values for
-//!   adopters using axess Cedar authorization (depends on cedar-policy).
-//!
-//! Downstream consumers that only need the principal *data* (event
-//! envelope stamping, log spans, audit attribution) pull in
-//! `axess-identity` directly and skip the heavier axess-core dep.
+//! The crate depends on `axess-rng`, `uuid`, `thiserror`, `sha2` and
+//! `serde_json`, with no tokio, axum or Cedar. A crate that needs only the
+//! principal data (event stamping, log spans, audit) can depend on it
+//! instead of axess-core. axess-core adds `SessionResolver`, which reads a
+//! [`HumanPrincipal`] from a session, and the `ToCedarEntity` trait.
 //!
 //! # Text for a log line
 //!
-//! [`log_text`] holds the workspace's one predicate for what outside text
-//! must not carry raw into a log line or an error: control characters, the
-//! line and paragraph separators, bidirectional controls, zero-width
-//! characters, the byte order mark and the Hangul fillers
-//! ([`log_text::escapes`]), and the escape and cut that make such text
-//! safe ([`log_text::log_safe`]). It lives here, in the crate every other
-//! axess crate depends on, so each one asks the same question.
+//! [`log_text`] decides which outside text must not go raw into a log line
+//! or an error ([`log_text::escapes`]: control characters, line and
+//! paragraph separators, bidirectional controls, zero-width characters,
+//! the byte order mark and the Hangul fillers) and escapes and cuts it
+//! ([`log_text::log_safe`]). Every axess crate uses it.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -97,9 +76,7 @@ pub use workload::{TrustDomain, WorkloadId, WorkloadIdComponents, WorkloadPrinci
 
 /// An authenticated principal: either a human user or a workload.
 ///
-/// Constructed by a [`PrincipalResolver`] impl once authentication has
-/// succeeded; consumers downstream (authorization, audit, event
-/// stamping) treat both kinds symmetrically via the shared accessors.
+/// A [`PrincipalResolver`] builds one after authentication succeeds.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,9 +88,8 @@ pub enum Principal {
 }
 
 impl Principal {
-    /// The tenant this principal belongs to. Both human and workload
-    /// principals are tenant-scoped; cross-tenant operations require
-    /// a separate principal per tenant.
+    /// The tenant this principal belongs to. A principal has exactly one;
+    /// work in another tenant needs another principal.
     pub fn tenant_id(&self) -> &TenantId {
         match self {
             Self::Human(h) => &h.tenant_id,
@@ -121,10 +97,8 @@ impl Principal {
         }
     }
 
-    /// Arbitrary key-value attributes attached to the principal.
-    /// Empty for baseline principals; populated from JWT claims or
-    /// other resolver-specific metadata once federated resolvers
-    /// land.
+    /// Key-value attributes the resolver attached, such as mapped JWT
+    /// claims. Empty unless the resolver sets them.
     pub fn attributes(&self) -> &BTreeMap<String, serde_json::Value> {
         match self {
             Self::Human(h) => &h.attributes,
@@ -133,17 +107,10 @@ impl Principal {
     }
 }
 
-/// How a principal's identity was vouched for at resolution time.
+/// What vouched for a principal's identity.
 ///
-/// The SPIRE variant lands when a concrete adopter use case arrives;
-/// it is deliberately not yet present so the enum doesn't carry a
-/// constructor that no resolver impl ever produces.
-///
-/// A custom issuer is built only through [`Issuer::custom`], which refuses a
-/// built-in label by name; the variant cannot be written out by hand. The
-/// two compile errors that guarantee it (a string where the label type is
-/// expected, and the label's private field) are held to their recorded text
-/// in `tests/ui/`; this example shows the first:
+/// A custom issuer is built only through [`Issuer::custom`], which refuses
+/// a built-in label; the variant cannot be written out by hand:
 ///
 /// ```compile_fail,E0308
 /// use axess_identity::Issuer;
@@ -161,25 +128,19 @@ pub enum Issuer {
     /// SPIFFE-aware IdP whose JWKS signed the token; the resolver
     /// pinned the trust domain at construction.
     JwtSvid,
-    /// Identity verified from a SPIFFE X509-SVID presented over mTLS.
-    /// Trust comes from the rustls peer-cert chain validation already
-    /// performed by the TLS terminator; the resolver pinned the trust
-    /// domain at construction and extracts the SPIFFE-ID from the leaf
-    /// certificate's `SAN URI` field.
+    /// Identity verified from a SPIFFE X.509-SVID presented over mTLS.
+    /// Trust comes from the TLS layer's chain validation; the resolver
+    /// pinned the trust domain and reads the SPIFFE ID from the leaf
+    /// certificate's URI SAN.
     Mtls,
-    /// Identity verified from a bearer JWT via the generic
-    /// [`WorkloadResolver`](https://docs.rs/axess-factors/latest/axess_factors/federation/struct.WorkloadResolver.html).
-    /// The adopter-supplied claim-mapping closure decides how the
-    /// verified JWT claims map onto the SPIFFE-shape `WorkloadId` +
-    /// tenant slug. Covers Kubernetes service accounts, GitHub Actions
-    /// OIDC, GitLab CI OIDC, Okta, Azure AD, Auth0, axess's
-    /// `LocalIdP`, and any other JWT-issuing IdP; adopters write a
-    /// small claim parser + mapper per issuer they care about.
+    /// Identity verified from a bearer JWT by axess-factors'
+    /// [`WorkloadResolver`](https://docs.rs/axess-factors/latest/axess_factors/federation/struct.WorkloadResolver.html),
+    /// whose claim-mapping closure turns the verified claims into a
+    /// [`WorkloadId`] and tenant slug. Fits any JWT issuer: Kubernetes
+    /// service accounts, CI OIDC tokens, a hosted IdP, axess's `LocalIdP`.
     OAuth,
-    /// Adopter-labelled issuer for cases where the generic [`OAuth`]
-    /// variant's wire-string (`"oauth"`) is not specific enough for
-    /// audit logs or Cedar policies. Construct via [`Issuer::custom`]
-    /// which validates the label format (`[a-z0-9_]{1,32}`).
+    /// An issuer with your own label, where `"oauth"` is not specific
+    /// enough for audit rows or policies. Built by [`Issuer::custom`].
     ///
     /// [`OAuth`]: Self::OAuth
     Custom(CustomLabel),
@@ -205,11 +166,13 @@ impl Issuer {
 
     /// Build an [`Issuer::Custom`] with a validated label.
     ///
-    /// Labels must match `[a-z0-9_]{1,32}` so that wire-strings
-    /// (audit events, Cedar attribute values, SIEM grep patterns)
-    /// stay short, stable, and grep-safe across issuers.
-    /// Pre-defined examples: `"github_actions"`, `"kubernetes"`,
-    /// `"gitlab_ci"`, `"circleci"`, `"buildkite"`, `"local_idp"`.
+    /// Examples: `"github_actions"`, `"kubernetes"`, `"local_idp"`.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::InvalidComponent`] when the label does not match
+    /// `[a-z0-9_]{1,32}` or is a built-in issuer's string (`cli`,
+    /// `jwt_svid`, `mtls`, `oauth`).
     pub fn custom(label: impl AsRef<str>) -> Result<Self, IdentityError> {
         let s = label.as_ref();
         if Self::BUILT_IN.iter().any(|built_in| built_in.as_str() == s) {
@@ -234,8 +197,8 @@ impl Issuer {
         Ok(Self::Custom(CustomLabel(s.to_string())))
     }
 
-    /// Stable lowercase wire-string for this variant. Use as the
-    /// Cedar attribute value and any other on-wire serialization.
+    /// The stable lowercase string for this issuer, used in Cedar
+    /// attributes and on the wire.
     pub fn as_str(&self) -> &str {
         match self {
             Self::Cli => "cli",
@@ -295,7 +258,9 @@ impl TryFrom<IssuerRepr> for Issuer {
 }
 
 /// Errors from principal construction and identity parsing.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Clone`, so a refusal kept for a request is handed to each reader of it.
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum IdentityError {
     /// A SPIFFE-ID URI failed validation.
     #[error("invalid SPIFFE identifier: {0}")]
@@ -310,9 +275,7 @@ pub enum IdentityError {
     #[error("invalid workload identifier component: {0}")]
     InvalidComponent(String),
 
-    /// A resolver was asked to produce a principal from a context
-    /// where no authenticated identity is available (e.g. a Guest
-    /// session, or a worker before identity bootstrap).
+    /// No authenticated identity is available, such as a guest session.
     #[error("no authenticated identity available")]
     NotAuthenticated,
 }

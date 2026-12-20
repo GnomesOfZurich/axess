@@ -9,6 +9,7 @@ use totp_code::generate_totp_code;
 
 use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{FactorCredential, ZeroizedString},
     service::{AuthnService, FactorOutcome, RequestAuthnService},
@@ -49,7 +50,7 @@ fn world() -> World {
         .with_kdf_executor(Arc::new(KdfExecutor::inline()))
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     World { svc, clock }
 }
 

@@ -69,6 +69,11 @@
 //!     MODIFY family_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;
 //! ```
 //!
+//! The second statement rebuilds the table's primary key; it fails with a
+//! duplicate-key error if two stored family ids differ only in case, in
+//! which case delete the rows of the family that is not meant to exist
+//! (the index is rebuilt from `devices.bindings` on the next `save`).
+//!
 //! The id columns are compared with a binary collation too (see
 //! `DEVICES_DDL`): without it `tenant_id`, `id` and `user_id` use the
 //! table's default, case-insensitive collation, so a device id differing
@@ -108,11 +113,6 @@
 //! Rows that were already `Seen` carry `NULL` and so read as never trusted:
 //! the first sweep after the upgrade revokes those idle for more than
 //! `seen_idle` (30 days by default), including ones demoted earlier.
-//!
-//! The second statement rebuilds the table's primary key; it fails with a
-//! duplicate-key error if two stored family ids differ only in case, in
-//! which case delete the rows of the family that is not meant to exist
-//! (the index is rebuilt from `devices.bindings` on the next `save`).
 //!
 //! A deployment created before `find_by_fingerprint_for_user` existed must
 //! also add the index that serves it (`CREATE TABLE IF NOT EXISTS` does not
@@ -154,19 +154,14 @@
 //!         (tenant_id, user_id, fingerprint_hash, last_seen_at DESC, id ASC);
 //! ```
 //!
-//! MySQL `CREATE INDEX` is not idempotent (no `IF NOT EXISTS` for
-//! indexes pre-MySQL 8.0.29 / MariaDB 10.5.4), so indexes are
-//! declared inline in `CREATE TABLE`. Mirrors the dialect strategy
-//! used by [`crate::session::storage::mysql::MysqlSessionStore`].
+//! The indexes are declared inside `CREATE TABLE`, as MySQL before 8.0.29
+//! and MariaDB before 10.5.4 have no `CREATE INDEX IF NOT EXISTS`.
 //!
-//! The three sighting indexes end in `last_seen_at DESC, id ASC`, the
-//! order the lookups ask for, so MySQL 8 reads the newest rows straight
-//! from the index: the live test
-//! `the_sighting_lookups_read_their_index_without_a_sort` checks each plan
-//! for its index and for the absence of a sort.
+//! The three sighting indexes end in `last_seen_at DESC, id ASC`, the order
+//! the lookups ask for, so MySQL 8 reads the newest rows from the index
+//! without a sort.
 
 use std::future::Future;
-use std::time::Duration;
 
 use axess_clock::Timestamp;
 use sqlx::MySqlPool;
@@ -585,23 +580,16 @@ impl DeviceStore for MysqlDeviceStore {
 // ── HealthCheck ──────────────────────────────────────────────────────
 
 use crate::health::{HealthCheck, HealthStatus};
+use crate::session::storage::sql_helpers::sql_health_probe;
 
 impl HealthCheck for MysqlDeviceStore {
     fn check(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send + '_>> {
-        Box::pin(async {
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool),
-            )
-            .await
-            {
-                Ok(Ok(_)) => HealthStatus::Healthy,
-                Ok(Err(e)) => HealthStatus::Unhealthy(format!("mysql SELECT 1 failed: {e}")),
-                Err(_) => HealthStatus::Unhealthy("mysql SELECT 1 timeout (2s)".into()),
-            }
-        })
+        Box::pin(sql_health_probe(
+            "mysql",
+            sqlx::query("SELECT 1").execute(&self.pool),
+        ))
     }
 }
 

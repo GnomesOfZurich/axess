@@ -24,6 +24,21 @@
 //! out with a time to live instead, so [`mapping_count`](SidStore::mapping_count), the sweep and
 //! the evictions answer empty: the capacity setting does not apply to it.
 //!
+//! # Owed ends
+//!
+//! A login that displaces another session's mapping owes that session an end,
+//! which it does on a task of its own once the login stands. A process that
+//! dies first takes the task with it. So the store records the displaced
+//! session as owed in the same step that displaces it
+//! ([`insert_displacing`](SidStore::insert_displacing)), and drops the record
+//! once the end is done ([`settle_owed_end`](SidStore::settle_owed_end)) or
+//! the mapping is put back ([`restore_if_vacant`](SidStore::restore_if_vacant)).
+//! Every login reads the records older than a live login takes to settle
+//! ([`owed_ends_before`](SidStore::owed_ends_before)) and ends those
+//! sessions, so a store that outlives the process carries the end through a
+//! crash and a restart. The in-process map keeps them as well, and loses
+//! them with the process.
+//!
 //! # Errors
 //!
 //! Every method can fail with [`SidStoreError`] when the backing store does.
@@ -41,7 +56,7 @@ use std::sync::Arc;
 
 use axess_clock::Timestamp;
 
-use super::sid_map::{DisplacedSid, SidEntry, SidKey, SidMap};
+use super::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidMap};
 use crate::authn::ids::{TenantId, UserId};
 use crate::session::id::SessionKey;
 
@@ -67,7 +82,9 @@ pub struct SidStoreError(pub String);
 /// recorded for a global provider (`None`) is never matched by a tenant
 /// scope.
 pub trait SidStore: Send + Sync + 'static {
-    /// Map `key` to `session`, returning the mapping it displaced.
+    /// Map `key` to `session`, returning the mapping it displaced. A
+    /// displaced mapping of another session is recorded, in the same step, as
+    /// owed an end since `inserted_at` (see the [module docs](self)).
     fn insert_displacing<'a>(
         &'a self,
         key: SidKey,
@@ -79,8 +96,27 @@ pub trait SidStore: Send + Sync + 'static {
     ) -> SidFuture<'a, Option<DisplacedSid>>;
 
     /// Put a displaced mapping back if its key is still vacant and its
-    /// session is still in the subject registry.
-    fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> SidFuture<'_, bool>;
+    /// session is still in the subject registry, and answer which of the
+    /// three [`RestoreOutcome`]s it found. A mapping put back is no longer
+    /// owed an end, in the same step.
+    fn restore_if_vacant(
+        &self,
+        key: SidKey,
+        displaced: DisplacedSid,
+    ) -> SidFuture<'_, RestoreOutcome>;
+
+    /// Up to `max` sessions owed an end since before `cutoff`, oldest first,
+    /// each as `(issuer, user, session)`: the issuer its mapping was under
+    /// and the user to end it for. Nothing is removed.
+    fn owed_ends_before(
+        &self,
+        cutoff: Timestamp,
+        max: usize,
+    ) -> SidFuture<'_, Vec<(String, UserId, SessionKey)>>;
+
+    /// The end owed `session` is done: drop its record. Whether there was
+    /// one.
+    fn settle_owed_end<'a>(&'a self, session: &'a SessionKey) -> SidFuture<'a, bool>;
 
     /// The mapping for `key`, if it was recorded for `scope`.
     fn get<'a>(
@@ -161,7 +197,7 @@ impl SidStore for SidMap {
         inserted_at: Timestamp,
     ) -> SidFuture<'a, Option<DisplacedSid>> {
         Box::pin(async move {
-            Ok(SidMap::insert_displacing(
+            Ok(SidMap::insert_owing(
                 self,
                 key,
                 subject,
@@ -173,8 +209,24 @@ impl SidStore for SidMap {
         })
     }
 
-    fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> SidFuture<'_, bool> {
+    fn restore_if_vacant(
+        &self,
+        key: SidKey,
+        displaced: DisplacedSid,
+    ) -> SidFuture<'_, RestoreOutcome> {
         Box::pin(async move { Ok(SidMap::restore_if_vacant(self, key, displaced)) })
+    }
+
+    fn owed_ends_before(
+        &self,
+        cutoff: Timestamp,
+        max: usize,
+    ) -> SidFuture<'_, Vec<(String, UserId, SessionKey)>> {
+        Box::pin(async move { Ok(SidMap::owed_ends_before(self, cutoff, max)) })
+    }
+
+    fn settle_owed_end<'a>(&'a self, session: &'a SessionKey) -> SidFuture<'a, bool> {
+        Box::pin(async move { Ok(SidMap::settle_owed_end(self, session)) })
     }
 
     fn get<'a>(

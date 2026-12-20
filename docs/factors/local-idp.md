@@ -1,48 +1,43 @@
 # Local IdP
 
-`axess::local_idp` is an in-process workload-identity issuer. It mints
-JWTs against a signing key it holds locally, exposes the matching
-JWKS, and serves an OpenID Connect Discovery document (the RFC 8414
-metadata shape). The crate offers
-this surface in two layers built on the same primitives:
+`axess::local_idp` is an in-process workload-identity issuer. It mints JWTs
+under a signing key it holds, publishes the matching JWKS, and serves an
+OpenID Connect Discovery document (the RFC 8414 metadata shape). It comes in
+two layers on the same primitives:
 
-- **Production** [`LocalIdp`](https://docs.rs/axess/latest/axess/local_idp/struct.LocalIdp.html).
-  The adopter wires a [`LocalIdpKeyStore`] implementation (file system,
-  Vault, KMS, ...); [`LocalIdp`] reads the current and historical
-  keys from it, mints, and rotates through the store on operator request.
+- **Production:** [`LocalIdp`](https://docs.rs/axess/latest/axess/local_idp/struct.LocalIdp.html).
+  You supply a `LocalIdpKeyStore` (file system, Vault, KMS, ...); `LocalIdp`
+  reads the current and historical keys from it, mints, and rotates through
+  it on request.
+- **Testing:** [`LocalIdpFixture`](https://docs.rs/axess/latest/axess/local_idp/struct.LocalIdpFixture.html).
+  An in-process value that mints with a generated keypair and exposes a
+  `JwkSet` handle a `JwtVerifier` can read. No HTTP endpoints and no key
+  store: `mint()` and `jwks_handle()`.
 
-- **Testing** [`LocalIdpFixture`](https://docs.rs/axess/latest/axess/local_idp/struct.LocalIdpFixture.html).
-  An in-process value that mints JWTs with a generated keypair and
-  exposes a `JwkSet` handle that a [`JwtVerifier`] can read. It has no HTTP
-  endpoints and no key store: just `mint()` and `jwks_handle()`.
+Both share `MintClaims`, `LocalIdpSigningKey` and the issuance pipeline in
+[`axess::local_idp::primitives`](https://docs.rs/axess/latest/axess/local_idp/primitives/index.html),
+so the same downstream verifier runs in tests and in production.
 
-Both layers share [`MintClaims`], [`LocalIdpSigningKey`], and the
-issuance pipeline that lives in
-[`axess::local_idp::primitives`](https://docs.rs/axess/latest/axess/local_idp/primitives/index.html).
-A token minted by either layer verifies against the same JWKS shape,
-so adopters can run the same downstream verifier in tests and in production.
+## What neither layer does
 
-## What both layers do NOT do
+Neither is an OAuth 2.0 Authorization Server. There is no authorization-code
+flow or PKCE, no end-session endpoint, no refresh-token rotation, no consent
+UI and no user store. Use an Authorization Server (Keycloak, Ory Hydra, Okta,
+Auth0, Azure AD) for those. `LocalIdp` is for direct workload-identity
+issuance: a process mints short-lived JWTs for service-to-service flows it
+controls.
 
-Neither layer is a full OAuth 2.0 Authorization Server. There is:
+## Feature flags
 
-- no authorization-code flow, no PKCE handshake;
-- no end-session endpoint;
-- no refresh-token rotation;
-- no consent UX;
-- no user store.
-
-Use a real Authorization Server (Keycloak, Ory Hydra, Okta, Auth0,
-Azure AD, etc.) when you need any of those. `LocalIdp` exists for
-**direct workload-identity issuance**: a process mints short-lived
-JWTs for service-to-service flows it controls.
-
-The feature flag is `local-idp` (off by default), enabled with
-`features = ["local-idp", "jwt-rust-crypto"]` on the `axess` facade. It
-pulls in `jwt` transitively and nothing else: minting and the JWKS need no
-OAuth machinery, so the feature does not enable `oauth` or `oidc`.
-`jwt` needs a crypto backend named beside it: `jwt-rust-crypto` (pure Rust) or `jwt-aws-lc`
-(FIPS-capable, needs a C toolchain).
+`local-idp` (off by default), with a JWT backend:
+`features = ["local-idp", "jwt-aws-lc"]` on the `axess` facade. It enables
+`jwt` and nothing else; it does not enable `oauth` or `oidc`. `jwt` needs a
+crypto backend beside it: `jwt-aws-lc` (aws-lc-rs: FIPS-capable, needs a C
+toolchain), for production, or `jwt-rust-crypto` (pure Rust), for a target
+without a C toolchain. The IdP signs ES256 or ES384: in aws-lc-rs on
+`jwt-aws-lc`, and in p256 0.14 and p384 0.14 on the pure-Rust backend. See
+[security posture](../production/security-posture.md#crypto-backends) for
+both backends.
 
 ---
 
@@ -50,26 +45,19 @@ OAuth machinery, so the feature does not enable `oauth` or `oidc`.
 
 ### When to use
 
-- A service needs to mint workload-identity JWTs for its own internal
-  flows (e.g. signing tokens that downstream services will verify via
-  the published JWKS).
+- A service mints workload-identity JWTs for its own flows, which downstream
+  services verify against the published JWKS.
+- A development or staging deployment needs a self-contained IdP. The code
+  path is the production one; only the `LocalIdpKeyStore` backend changes.
+- An air-gapped or single-tenant deployment issues tokens on the host, with
+  no external dependency.
 
-- A development or staging deployment needs a self-contained IdP
-  without standing up Keycloak. The same code path runs in
-  production; only the [`LocalIdpKeyStore`] backend changes.
-
-- An air-gapped or single-tenant deployment wants on-host token
-  issuance with no external dependency.
-
-### When not to use
-
-For a user-facing IdP with a login UI, the OIDC authorization code
-flow, refresh tokens or federation, use Keycloak, Ory Hydra or a
-similar server. `LocalIdp` stops at issuance.
+For a user-facing IdP with a login UI, the OIDC code flow, refresh tokens or
+federation, use an Authorization Server. `LocalIdp` stops at issuance.
 
 ### The `LocalIdpKeyStore` trait
 
-Adopters implement persistence against their own key material:
+You implement persistence against your own key material:
 
 ```rust,ignore
 pub trait LocalIdpKeyStore: Send + Sync + 'static {
@@ -89,34 +77,30 @@ pub struct LoadedKeys {
 }
 ```
 
-`load_all` returns the current and historical keys from one
-consistent read. The JWKS published at `/jwks.json`
-includes all of them, so tokens already in flight under a rotated-out
-key keep verifying until the operator removes that
-key from the store.
+`load_all` returns the current and historical keys from one consistent read.
+The JWKS at `/jwks.json` holds all of them, so tokens signed under a
+rotated-out key keep verifying until that key is removed from the store.
 
-`rotate` persists a new current key and demotes the previous current
-key to historical. The store makes that step atomic (a pointer flip, a
-transaction); axess does not add atomicity on top of it. The store also
-refuses a key whose `kid` it already holds, current or historical, and
-leaves the set as it was: `LocalIdp` checks the `kid` against its own
-snapshot first, but only the store sees a rotation another replica made
-since that snapshot was read. Adopters typically expose rotation through
-their own admin endpoint or out-of-band tooling.
+`rotate` stores a new current key and moves the previous one to historical.
+The store makes that step atomic (a pointer flip, a transaction); axess adds
+no atomicity of its own. The store also refuses a key whose `kid` it already
+holds, current or historical, and leaves the set unchanged. `LocalIdp` checks
+the `kid` against its own snapshot first, but only the store sees a rotation
+another replica made since. Expose rotation through your own admin endpoint
+or out-of-band tooling.
 
-`retire` removes a historical key so it leaves the JWKS. Call it through
-`LocalIdp::retire_historical_key` once no token signed under the key can
-still be valid: the time of the rotation plus the longest lifetime the IdP
-mints. The current key is refused. The key leaves this replica's JWKS even
-when the re-read of the store that follows fails (the failure is logged); the
-other replicas drop it at their next `reload`. Keep the removed key material
-(the file store moves it aside) so a later audit can still verify what it
-signed.
+`retire` removes a historical key from the JWKS. Call it through
+`LocalIdp::retire_historical_key` once no token signed under the key can be
+valid: the rotation time plus the longest lifetime the IdP mints. The current
+key is refused. The key leaves this replica's JWKS even when the store re-read
+that follows fails (the failure is logged); other replicas drop it at their
+next `reload`. Keep the removed key material (the file store moves it aside)
+so an audit can still verify what it signed.
 
 ### `MemoryLocalIdpKeyStore` for prototyping
 
-A `MemoryLocalIdpKeyStore` ships with the crate for dev and test
-deployments where keys can live in process memory:
+`MemoryLocalIdpKeyStore` keeps keys in process memory, for development and
+tests:
 
 ```rust,ignore
 use axess::local_idp::{LocalIdp, LocalIdpSigningKey, MemoryLocalIdpKeyStore};
@@ -128,12 +112,11 @@ let idp = LocalIdp::from_key_store("https://idp.example.com", store)
     .expect("load keys");
 ```
 
-Memory storage is not for production: restarts lose the keys, and
-every restart produces a fresh JWKS that breaks tokens already in
-flight. The `local-idp` binary of `examples/workload-identity/` implements a file-backed
-[`LocalIdpKeyStore`] with atomic rotation for a production store to
-follow; the same shape adapts to Vault, AWS KMS, GCP
-KMS, or any other key management backend.
+It is not for production: a restart loses the keys and publishes a fresh JWKS,
+which breaks tokens in flight. The `local-idp` binary of
+`examples/workload-identity/` implements a file-backed `LocalIdpKeyStore` with
+atomic rotation; the same shape adapts to Vault, AWS KMS, GCP KMS or another
+key management backend.
 
 ### Minting
 
@@ -155,26 +138,22 @@ let token = idp
 
 A new `LocalIdp` is strict by default:
 
-- Tokens are capped at one hour (`DEFAULT_MAX_TTL`). Set a higher or
-  lower cap with `with_max_ttl(...)`, which takes a `std::time::Duration`, or remove it
-  with `without_max_ttl()` when long-lived tokens are intended. A mint over the cap returns
-  `IssuanceError::LifetimeExceedsCap`.
-- A mint without an audience returns `IssuanceError::MissingAudience`. Every
-  verifier that does not pin an audience accepts a token with no `aud`, so
-  minting one is an explicit choice: `allow_no_audience()` makes it.
+- Tokens are capped at one hour (`DEFAULT_MAX_TTL`). `with_max_ttl(...)`, which
+  takes a `std::time::Duration`, sets another cap; `without_max_ttl()` removes
+  it. A mint over the cap returns `IssuanceError::LifetimeExceedsCap`.
+- A mint without an audience returns `IssuanceError::MissingAudience`. A
+  verifier that pins no audience accepts a token without `aud`, so minting
+  one takes `allow_no_audience()`.
 
-[`MintClaims`] is a builder: `new(subject, exp)` is the minimum;
-`with_audience`, `with_audiences` (multi-aud), `with_issued_at`,
-`with_not_before`, `with_jwt_id`, and `with_custom_claim` cover the
-standard JWT fields. `mint_with_header` accepts a caller-supplied
-`jsonwebtoken::Header` for cases that need custom header fields
-(`typ`, `cty`, etc.). The IdP sets `kid` and `alg` from the signing
-key and clears the key-location fields `jku`, `jwk`, `x5u` and `x5c`,
-because a token the IdP signs must be checked with the IdP's own key.
+`MintClaims` is a builder: `new(subject, exp)` is the minimum; `with_audience`,
+`with_audiences`, `with_issued_at`, `with_not_before`, `with_jwt_id` and
+`with_custom_claim` cover the standard fields. `mint_with_header` takes a
+caller-supplied `jsonwebtoken::Header` for custom header fields (`typ`, `cty`).
+The IdP sets `kid` and `alg` from the signing key and clears `jku`, `jwk`,
+`x5u` and `x5c`, because its tokens must be checked with its own key.
 
-`.with_clock(...)` injects the clock. Production wires
-`SystemClock`; [deterministic simulation tests](../intro/architecture.md#deterministic-simulation-testing)
-wire `MockClock` for reproducible issuance.
+`.with_clock(...)` sets the clock: `SystemClock` in production, `MockClock` in
+[deterministic simulation tests](../intro/architecture.md#deterministic-simulation-testing).
 
 ### Rotation
 
@@ -185,61 +164,58 @@ idp.rotate_signing_key(new_key).await?;
 
 The call:
 
-1. Takes the instance's write lock, so no mint runs against a half-rotated
-   state and two rotations on one instance run one after the other.
-2. Persists the new current via [`LocalIdpKeyStore::rotate`].
-3. Re-reads the key set from the store with `load_all` and rebuilds the JWKS
-   from that snapshot, so a rotation another replica made earlier is not
-   dropped.
+1. Takes the instance's write lock, so no mint sees a half-rotated state and
+   two rotations on one instance run in turn.
+2. Stores the new current key through `LocalIdpKeyStore::rotate`.
+3. Re-reads the key set with `load_all` and rebuilds the JWKS from it, so a
+   rotation another replica made is kept.
 
-In-flight verifications using the old `kid` continue to succeed
-because the historical entry stays in the published JWKS.
+Tokens under the old `kid` keep verifying: the historical key stays in the
+JWKS.
 
 #### Several replicas
 
 Each replica holds its own copy of the key set, loaded at startup and
 refreshed by its own `rotate_signing_key`, `retire_historical_key` and
-`reload`. The store is the single source of truth; the replicas converge
-only when they re-read it. To rotate a fleet:
+`reload`. The store is the source of truth; replicas converge when they re-read
+it. To rotate a fleet:
 
-1. Make the store the arbiter: its `rotate` must be atomic and must append to
-   the historical set rather than overwrite it (a pointer flip or one
-   transaction). Two replicas rotating at once then produce two ordered
+1. The store's `rotate` must be atomic and must append to the historical set,
+   not overwrite it. Two concurrent rotations then give two ordered
    rotations, not a lost one.
-2. Rotate on exactly one replica (an admin call routed to one instance).
-3. Call `reload()` on every other replica. Until a replica reloads, it keeps
-   signing under the previous key, which is still published, so tokens verify
+2. Rotate on exactly one replica.
+3. Call `reload()` on every other replica. Until it reloads, a replica signs
+   under the previous key, which is still published, so tokens verify
    throughout.
 4. Retire a historical key only after the longest token lifetime has passed,
    then `reload()` the others.
 
 `jwks_handle()` returns a snapshot. A handle given to a verifier before a
 rotation, retirement or reload does not see it: build a new handle from
-`jwks()` after the change, or serve the JWKS to verifiers over HTTP from
-`router()`.
+`jwks()`, or serve the JWKS to verifiers over HTTP from `router()`.
 
 ### Key algorithms and imported keys
 
-A local IdP key is ES256 (`generate_es256`, the `from_ec_*` loaders)
-unless the `local-idp-rsa` feature is on. That feature adds the RSA
-constructors (`generate_rsa`, `from_rsa_pem`, the DER forms) and compiles
-the `rsa` crate, which `local-idp` alone does not. Under `jwt-rust-crypto`,
-RSA signing goes through the 0.9 line of that crate, whose private-key
-operations carry a timing side channel: RUSTSEC-2023-0071, the Marvin
-attack, fixed in rsa 0.10.0, which `jsonwebtoken` does not accept yet.
-Under `jwt-aws-lc` it runs in aws-lc-rs. Use RSA only for a verifier that
-cannot take ES256, and then on `jwt-aws-lc` wherever someone else can time
-the signing.
+A key is an EC key unless the `local-idp-rsa` feature is on: ES256 over P-256
+(`generate_es256`) or ES384 over P-384 (`generate_es384`). The `from_ec_*`
+loaders read a key on the curve of the algorithm they are given.
 
-Constructors that load a key (`from_ec_pem`, `from_rsa_pem`, the DER forms)
-return `LocalIdpKeyError` instead of panicking: an unsupported algorithm is
-`UnsupportedAlgorithm`, and an RSA key under 2048 bits is `WeakKey`.
+`local-idp-rsa` adds the RSA constructors (`generate_rsa`, `from_rsa_pem`, the
+DER forms) and compiles the `rsa` crate. A generated RSA key is 3072 bits; an
+imported one must be at least 2048. RSA signatures run in `jsonwebtoken`'s
+backend: rsa 0.10.0 under `jwt-rust-crypto` (the release that fixes the
+timing side channel of RUSTSEC-2023-0071), aws-lc-rs under `jwt-aws-lc`. EC
+keys are faster to make and give smaller tokens; use RSA only for a verifier
+that cannot take EC.
+
+The loaders (`from_ec_pem`, `from_rsa_pem`, the DER forms) return
+`LocalIdpKeyError` instead of panicking: `UnsupportedAlgorithm` for an
+unsupported algorithm, `WeakKey` for an RSA key under 2048 bits.
 `try_generate_rsa_with_algorithm` is the non-panicking RSA generator.
 
-### Discovery + JWKS endpoints
+### Discovery and JWKS endpoints
 
-`LocalIdp::router()` returns a ready-to-mount Axum router that
-serves the two standard endpoints:
+`LocalIdp::router()` returns an Axum router for the two endpoints:
 
 ```rust,ignore
 let app = axum::Router::new()
@@ -247,36 +223,28 @@ let app = axum::Router::new()
     .route("/issue", axum::routing::post(issue));
 ```
 
-Routes:
-
 - `GET /.well-known/openid-configuration`: the OIDC Discovery document
   (RFC 8414 shape).
-- `GET /jwks.json`: current + historical public JWKs.
+- `GET /jwks.json`: the current and historical public JWKs.
 
-`with_base_url(...)` overrides the URL the discovery document
-advertises for `jwks_uri` when the IdP sits behind a reverse proxy.
-`with_metadata_field(name, value)` appends adopter-extension fields
-to the discovery document (`scopes_supported`, `claims_supported`,
-FAPI fields, etc.).
+`with_base_url(...)` sets the `jwks_uri` the discovery document advertises,
+for an IdP behind a reverse proxy. `with_metadata_field(name, value)` adds
+fields to the discovery document (`scopes_supported`, `claims_supported`, FAPI
+fields). The handlers in
+[`axess::local_idp::discovery`](https://docs.rs/axess/latest/axess/local_idp/discovery/index.html),
+`openid_configuration` and `jwks`, can be mounted on their own.
 
-For full control, the lower-level handlers in
-[`axess::local_idp::discovery`](https://docs.rs/axess/latest/axess/local_idp/discovery/index.html)
-expose `openid_configuration` and `jwks` as standalone Axum
-handlers.
-
-### Production-pattern example
+### Reference example
 
 The `local-idp` binary in [`examples/workload-identity/`](https://github.com/GnomesOfZurich/axess/tree/main/examples/workload-identity)
-(`cargo run -p axess-example-workload-identity --bin local-idp`) is the
-reference implementation:
+(`cargo run -p axess-example-workload-identity --bin local-idp`) has:
 
-- File-backed `LocalIdpKeyStore` (`FileLocalIdpKeyStore`) with the
-  directory layout `historical/{kid}.pem` and an atomic
-  `current.kid` pointer file.
-- `POST /admin/rotate` and `POST /admin/retire` operator endpoints.
-- `POST /issue` mint endpoint; it requires an audience and caps the
-  lifetime at one hour.
-- A curl walkthrough of the full discover-mint-rotate cycle.
+- a file-backed `LocalIdpKeyStore` (`FileLocalIdpKeyStore`) with
+  `historical/{kid}.pem` files and an atomic `current.kid` pointer file;
+- `POST /admin/rotate` and `POST /admin/retire` operator endpoints;
+- a `POST /issue` endpoint that requires an audience and caps the lifetime at
+  one hour;
+- a curl walkthrough of discover, mint and rotate.
 
 ---
 
@@ -284,32 +252,25 @@ reference implementation:
 
 ### When to use
 
-Integration tests that exercise:
+Integration tests of:
 
-- The inbound JWT-SVID resolver (`axess::jwt::svid::JwtSvidResolver`).
-- The OAuth Resource Server resolver path.
-- Any of the [cloud STS adapters](../workload-identity/cloud-sts.md).
-- The `JwtVerifier` shape generally.
+- the inbound JWT-SVID resolver (`axess::jwt::svid::JwtSvidResolver`);
+- the OAuth Resource Server resolver path;
+- the [cloud STS adapters](../workload-identity/cloud-sts.md);
+- any `JwtVerifier`.
 
-The fixture mints tokens that verify against its own JWKS, so a
-test can produce a token with `mint()` and pass it to the resolver
-under test without involving an external IdP.
+A test mints a token with `mint()` and passes it to the code under test, with
+no external IdP.
 
-### What it is NOT
+### What it is not
 
-The fixture is **not an HTTP service**. It is a value with `mint()`,
-`jwks_handle()`, and a handful of accessors. Tests use it by:
+The fixture is not an HTTP service: no authorize or token endpoint, no Tower
+service. A test constructs it, mints with `idp.mint(&MintClaims::...)`, and
+wires a `JwtVerifier` to `idp.jwks_handle()`, so verification reads the JWKS
+the fixture signed against.
 
-1. Constructing the fixture.
-2. Calling `idp.mint(&MintClaims::...)` to obtain a JWT.
-3. Wiring a `JwtVerifier` to `idp.jwks_handle()` so verification
-   reads the same JWKS the fixture signed against.
-
-The fixture has no authorize endpoint, no token endpoint and no Tower service
-wrapping.
-
-The feature flags are `testing` and `local-idp`. The fixture lives
-under `axess::local_idp::LocalIdpFixture`.
+It needs the `testing` and `local-idp` features and lives at
+`axess::local_idp::LocalIdpFixture`.
 
 ### Construction
 
@@ -319,43 +280,37 @@ use axess::local_idp::LocalIdpFixture;
 let idp = LocalIdpFixture::new("https://test.idp.local");
 ```
 
-`new(issuer)` generates a fresh P-256 keypair per call and signs with
-ES256 (see *Key algorithms and imported keys* above for why RSA is not the default).
+`new(issuer)` generates a fresh P-384 keypair per call and signs with ES384.
 Other constructors:
 
+- `LocalIdpFixture::with_algorithm(issuer, Algorithm::ES256)`: a key for the
+  given algorithm: ES256 or ES384, or RS256, RS384 and RS512 with
+  `local-idp-rsa`. `try_with_algorithm` returns `UnsupportedAlgorithm` instead
+  of panicking for any other algorithm, and for RSA without that feature.
 - `LocalIdpFixture::new_rsa(issuer)` (feature `local-idp-rsa`): a fresh
-  RSA-2048 keypair under RS256, for a verifier that cannot take ES256.
-- `LocalIdpFixture::with_algorithm(issuer, Algorithm::RS384)`:
-  generate a key for a specific signing algorithm: ES256, or RS256, RS384
-  and RS512 with `local-idp-rsa`. `try_with_algorithm` returns
-  `UnsupportedAlgorithm` instead of panicking for any other algorithm, and
-  for an RSA algorithm without that feature.
-- `LocalIdpFixture::with_signing_key(issuer, key)`: explicit key
-  (use when the test needs a stable keypair across runs, loaded from a
-  checked-in PEM file or an environment variable).
+  RSA-3072 keypair under RS256, for a verifier that cannot take EC.
+- `LocalIdpFixture::with_signing_key(issuer, key)`: an explicit key, for a
+  keypair stable across runs (from a checked-in PEM file or an environment
+  variable).
 
-Builder methods (chained on the constructed fixture):
+Builder methods:
 
-- `.with_clock(clock)`: mint at `clock`'s time. `mint`,
-  `mint_with_header` and `mint_jwt_svid` measure the max-TTL cap, and
-  the JWT-SVID's `iat` and `exp`, from the fixture's clock, which is the
-  system clock unless one is set. A test passes the `MockClock` its world
-  runs on, so its tokens belong to that world. The `_at` forms take
-  the instant as an argument instead.
+- `.with_clock(clock)`: `mint`, `mint_with_header` and `mint_jwt_svid` measure
+  the max-TTL cap, and the JWT-SVID's `iat` and `exp`, from this clock (the
+  system clock unless set). Pass the `MockClock` the test's world runs on. The
+  `_at` forms take the instant as an argument.
+- `.with_historical_signing_key(key)`: add a key to the JWKS without signing
+  with it, for JWKS-cache-refresh tests.
+- `.with_extra_public_jwk(jwk)`: add an external public JWK to the set.
+- `.rotate_signing_key(new_key)`: sign with a new key; the old key stays in
+  the JWKS as historical.
+- `.with_max_ttl(duration)`: cap the token lifetime at a
+  `std::time::Duration`. A mint over the cap panics.
+- `.with_issuance_listener(arc)`: install an `IssuanceListener` that records
+  issuances for assertions.
+- `.with_key_id(kid)`: override the generated `kid`.
 
-- `.with_historical_signing_key(key)`: add a key to the JWKS without
-  rotating to it. Drives JWKS-cache-refresh tests.
-- `.with_extra_public_jwk(jwk)`: add an externally-supplied public
-  JWK to the published set.
-- `.rotate_signing_key(new_key)`: swap the signing key; the old key
-  moves to historical and remains in the JWKS.
-- `.with_max_ttl(duration)`: cap the minted token lifetime at a
-  `std::time::Duration`. A mint over the cap panics (test-time misuse).
-- `.with_issuance_listener(arc)`: install an [`IssuanceListener`]
-  that records issuances for test assertions.
-- `.with_key_id(kid)`: override the auto-generated `kid`.
-
-### Minting
+### Minting in a test
 
 ```rust,ignore
 use axess::local_idp::{LocalIdpFixture, MintClaims};
@@ -384,31 +339,28 @@ let svid = idp.mint_jwt_svid(
 );
 ```
 
-`mint_with_header` accepts a caller-supplied header for cases that
-need custom fields.
-
 ### Sharing the JWKS with `JwtVerifier`
 
 ```rust,ignore
+use axess::jwt::policy::JwsPolicy;
 use axess::jwt::verifier::JwtVerifier;
 
 let verifier = JwtVerifier::new(idp.jwks_handle())
     .with_issuer(idp.issuer())
     .with_audience("https://api.example.com")
-    .with_algorithms(idp.verifier_algorithms());
+    .with_policy(JwsPolicy::new(idp.verifier_algorithms())?);
 
 let claims = verifier.verify::<MyClaims>(&token).await?;
 ```
 
 `jwks_handle()` returns an `Arc<RwLock<JwkSet>>` holding a snapshot of the
-JWKS at the time of the call. `rotate_signing_key` on the fixture returns a
-new fixture and does not touch a handle handed out earlier, so after a
-rotation, call `jwks_handle()` again and build a new verifier from it.
+JWKS. `rotate_signing_key` returns a new fixture and leaves earlier handles
+untouched, so after a rotation call `jwks_handle()` again and build a new
+verifier.
 
 ### Feeding a cloud STS adapter
 
-The fixture's `mint_jwt_svid` produces SPIFFE-shaped tokens suitable
-for cloud STS exchange tests:
+`mint_jwt_svid` produces SPIFFE-shaped tokens for cloud STS exchange tests:
 
 ```rust,ignore
 use axess::workload::outbound::cloud_sts::aws::AwsStsClient;
@@ -426,29 +378,18 @@ let token = idp.mint_jwt_svid(
 
 ---
 
-## Why both shapes coexist
+## How the two layers relate
 
-Production `LocalIdp` and the test `LocalIdpFixture` share the same
-primitives module (`axess::local_idp::primitives`). The primitives
-define `LocalIdpSigningKey`, `MintClaims`, `IssuanceEvent`,
-`IssuanceListener`, and the internal JWT-encode pipeline. Both
-layers route their `mint()` calls through these primitives.
+`LocalIdp` and `LocalIdpFixture` share `axess::local_idp::primitives`:
+`LocalIdpSigningKey`, `MintClaims`, `IssuanceEvent`, `IssuanceListener` and
+the JWT-encode pipeline. Both mint through it, so with the same signing key a
+fixture token verifies against `LocalIdp`'s published JWKS exactly as a
+production token does.
 
-The consequence: a token minted by the fixture in a test verifies
-identically against a `JwtVerifier` configured with production
-`LocalIdp`'s published JWKS, given the same signing key. Tests
-that sign with a fixed key exercise the same code paths that sign in
-production.
+Each adds what its setting needs:
 
-The split exists for what each layer adds on top:
-
-- Production carries the [`LocalIdpKeyStore`] abstraction so keys
-  survive process restarts and can rotate without code changes.
-- Testing carries the in-memory key generation, the
-  `MockIssuanceListener`, and builders for what test code typically
-  asserts.
-
-Neither replaces the other: the production type cannot mint without a
-key store, which a unit test does not want, and the fixture loses its
-in-memory keys on restart, which production cannot accept. Through the
-shared primitives both run the same JWT issuance code, with no duplication.
+- `LocalIdp` adds the `LocalIdpKeyStore`, so keys survive restarts and rotate
+  without code changes. It cannot mint without a key store.
+- `LocalIdpFixture` adds in-memory key generation, the
+  `MockIssuanceListener` and builders for test assertions. Its keys are lost
+  on restart.

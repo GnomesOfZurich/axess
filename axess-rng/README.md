@@ -6,27 +6,28 @@
 
 [crates.io](https://crates.io/crates/axess-rng) · [docs.rs](https://docs.rs/axess-rng) · [Book](https://gnomesofzurich.github.io/axess/) · [GitHub](https://github.com/GnomesOfZurich/axess)
 
-Injectable cryptographically-secure RNG trait for deterministic simulation testing (DST). Foundational primitive used by [Axess](https://github.com/GnomesOfZurich/axess) and adjacent crates.
+An injected cryptographically secure RNG trait, for deterministic simulation testing (DST) in [Axess](https://github.com/GnomesOfZurich/axess) and other crates.
 
-Production code depends on the `SecureRng` trait. Tests inject `MockRng` (a seeded PRNG) for reproducible randomness in auth flows, token issuance, and key generation; the same seed always produces the same byte stream.
+Production code takes a `SecureRng`. Tests inject `MockRng`, a seeded generator: the same seed gives the same bytes. `MockRng` is in `axess_rng::testing`, behind the `testing` feature.
 
 ## Usage
 
 ```rust
-use axess_rng::{MockRng, SecureRng, SystemRng};
+use axess_rng::testing::MockRng;
+use axess_rng::{SecureRng, SystemRng};
 use std::sync::Arc;
 
-// Production: pulls from the OS CSPRNG.
+// Production: the operating system's CSPRNG.
 let rng: Arc<dyn SecureRng> = Arc::new(SystemRng);
 
-// Tests: deterministic seed.
+// Tests: a fixed seed.
 let rng: Arc<dyn SecureRng> = Arc::new(MockRng::new(0xDEADBEEF));
 
 let mut buf = [0u8; 32];
 rng.fill_bytes(&mut buf);
 ```
 
-`SecureRng::fill_bytes(&self, …)` uses interior mutability so `Arc<dyn SecureRng>` is dyn-compatible. `MockRng` serialises its seed under `std::sync::Mutex` so concurrent calls never produce colliding byte streams while single-threaded determinism is preserved.
+`SecureRng::fill_bytes` takes `&self`, so one generator is shared as `Arc<dyn SecureRng>`. `MockRng` holds its state under a `Mutex`: concurrent calls never return the same bytes, and a single thread gets the same sequence every run.
 
 ## Licence
 

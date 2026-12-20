@@ -38,22 +38,24 @@ impl ValkeyDeviceStore {
     /// `Ok` when the keys of a write share a slot. A store built on a
     /// cluster and left on a prefix without a hash tag is refused here, at
     /// every write, with the error [`try_with_prefix`](Self::try_with_prefix)
-    /// returns; the log says so once, at `error`.
+    /// returns; the log says so once for each such store, at `error`.
     pub(super) fn keys_together(&self) -> Result<(), ValkeyDeviceStoreError> {
         if !self.keys_apart {
             return Ok(());
         }
-        static SAID: std::sync::Once = std::sync::Once::new();
         let refused = ValkeyDeviceStoreError::PrefixWithoutHashTag {
             prefix: self.prefix.to_string(),
         };
-        SAID.call_once(|| {
+        if !self
+            .refusal_said
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             tracing::error!(
                 error = %refused,
                 "ValkeyDeviceStore refuses every write: it was built on a cluster with a \
                  prefix that has no hash tag"
             );
-        });
+        }
         Err(refused)
     }
 }
@@ -191,5 +193,31 @@ mod tests {
             .try_with_prefix("{axess}")
             .expect("a hash tag is the remedy");
         assert!(fixed.keys_together().is_ok());
+    }
+
+    /// Each store that refuses its writes says so once, at `error`: a
+    /// second store refused for the same reason says so too, and a clone of
+    /// a store, which is the same store, does not say it again.
+    #[tokio::test]
+    async fn each_store_that_refuses_its_writes_says_so_once() {
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
+        let said = || {
+            capture
+                .events()
+                .iter()
+                .filter(|e| {
+                    e.level == tracing::Level::ERROR && e.message.contains("refuses every write")
+                })
+                .count()
+        };
+        let first = store_on(cluster_configured());
+        for refusing in [&first, &first.clone(), &first] {
+            assert!(refusing.keys_together().is_err());
+        }
+        assert_eq!(said(), 1, "the first store said so once");
+        let second = store_on(cluster_configured());
+        assert!(second.keys_together().is_err());
+        assert!(second.keys_together().is_err());
+        assert_eq!(said(), 2, "the second store said so too, once");
     }
 }

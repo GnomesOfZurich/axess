@@ -12,13 +12,13 @@ use std::fmt::Debug;
 use super::consistency::{at, dev_id, device, tenant};
 use super::{BindingsUpdate, DeviceStore};
 use crate::device::types::{DeviceBinding, DeviceTrustLevel};
-use crate::device_key::{KeyChallenge, KeyProofShape, KeyThumbprint, P256PublicKey};
+use crate::device_key::{DevicePublicKey, KeyChallenge, KeyProofShape, KeyThumbprint};
 
 /// A `Key` binding whose challenge is `challenge`, issued at `at(issued)`.
 pub(crate) fn key_binding(challenge: u8, issued: i64) -> DeviceBinding {
     DeviceBinding::Key {
         thumbprint: KeyThumbprint::from_bytes([0x11; 32]),
-        public_key: P256PublicKey {
+        public_key: DevicePublicKey::P256 {
             x: [0x22; 32],
             y: [0x33; 32],
         },

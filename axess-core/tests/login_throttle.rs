@@ -9,6 +9,8 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
+use axess_core::authn::event::IpSource;
 use axess_core::authn::ids::TenantId;
 use axess_core::authn::{
     error::AuthnError,
@@ -17,7 +19,6 @@ use axess_core::authn::{
     types::{LockoutPolicy, Throttle, ThrottleKey},
 };
 use axess_core::blocking::KdfExecutor;
-use axess_core::client_ip::Source;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_core::testing::test_session;
 use axess_testing::mock_tracing::TracingCapture;
@@ -67,16 +68,17 @@ impl World {
 
     /// A handle for a request from `address`, resolved by the peer.
     fn from(&self, address: IpAddr) -> RequestAuthnService<MockIdentityStore, MockFactorStore> {
-        self.service.with_audit_context(AuditContext {
-            ip_address: Some(address),
-            ip_source: Source::Peer,
-            ..AuditContext::default()
-        })
+        self.service
+            .with_audit_context(RequestAudit::for_test(AuditContext {
+                ip_address: Some(address),
+                ip_source: IpSource::Peer,
+                ..AuditContext::default()
+            }))
     }
 
-    /// A handle for a request whose address nothing resolved.
-    fn unresolved(&self) -> RequestAuthnService<MockIdentityStore, MockFactorStore> {
-        self.service.with_audit_context(AuditContext::default())
+    /// A handle for a flow that attributes no client.
+    fn without_client(&self) -> RequestAuthnService<MockIdentityStore, MockFactorStore> {
+        self.service.without_client()
     }
 
     fn advance_secs(&self, secs: i64) {
@@ -310,18 +312,18 @@ async fn without_throttle_rapid_wrong_guesses_are_only_wrong() {
 }
 
 #[tokio::test]
-async fn an_unresolved_address_falls_back_to_the_account_and_logs_an_error_once() {
+async fn a_flow_that_attributes_no_client_falls_back_to_the_account_and_logs_an_error_once() {
     let capture = TracingCapture::install();
     let world = World::new(throttle_only());
-    let unresolved = world.unresolved();
-    wrong(&unresolved).await;
+    let clientless = world.without_client();
+    wrong(&clientless).await;
     assert_eq!(
-        throttled_for(&wrong(&world.unresolved()).await),
+        throttled_for(&wrong(&world.without_client()).await),
         Some(Duration::from_secs(1)),
-        "every unresolved request shares the account's key"
+        "every flow that attributes no client shares the account's key"
     );
     world.advance_secs(1);
-    wrong(&unresolved).await;
+    wrong(&clientless).await;
     let errors: Vec<_> = capture
         .events()
         .into_iter()
@@ -330,29 +332,17 @@ async fn an_unresolved_address_falls_back_to_the_account_and_logs_an_error_once(
     assert_eq!(
         errors.len(),
         1,
-        "the missing layer is reported once, not per request: {errors:?}"
+        "a flow that attributes no client is reported once, not per request: {errors:?}"
     );
     assert!(
-        errors[0].message.contains("axess::client_ip::layer"),
-        "the error names the fix: {}",
+        errors[0].message.contains("attributes no client address"),
+        "the error says what the flow lacks: {}",
         errors[0].message
     );
-}
-
-#[tokio::test]
-async fn a_resolved_request_with_no_address_is_not_a_deployment_fault() {
-    let capture = TracingCapture::install();
-    let world = World::new(throttle_only());
-    let no_peer = world.service.with_audit_context(AuditContext {
-        ip_address: None,
-        ip_source: Source::Peer,
-        ..AuditContext::default()
-    });
-    wrong(&no_peer).await;
-    assert!(throttled_for(&wrong(&no_peer).await).is_some());
     assert!(
-        !capture.contains_at_level(tracing::Level::ERROR, "client address"),
-        "the layer is installed; the transport had no address to give"
+        errors[0].message.contains("AuthnService::without_client()"),
+        "the error names the call that makes such a flow: {}",
+        errors[0].message
     );
 }
 
@@ -450,11 +440,11 @@ mod known_device {
             .with_clock(clock)
             .with_device_store(devices)
             .build()
-            .with_audit_context(AuditContext {
+            .with_audit_context(RequestAudit::for_test(AuditContext {
                 ip_address: Some(ADDRESS_A),
-                ip_source: Source::Peer,
+                ip_source: IpSource::Peer,
                 ..AuditContext::default()
-            });
+            }));
 
         wrong(&service).await;
         assert!(throttled_for(&wrong(&service).await).is_some());

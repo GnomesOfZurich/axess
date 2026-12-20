@@ -12,6 +12,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorKind, FederatedProvider};
 use axess_core::authn::service::AuthnService;
 use axess_core::testing::{
@@ -57,7 +58,7 @@ async fn an_unknown_name_reaches_the_error_escaped_and_cut() {
     let authn = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let name = hostile_name();
     let session = test_session();
 
@@ -67,7 +68,14 @@ async fn an_unknown_name_reaches_the_error_escaped_and_cut() {
         .expect_err("nothing is registered");
     assert_carried_safely("begin", &unknown_name("begin", err));
 
-    let key = authn.new_dpop_key();
+    let err = authn
+        .oauth_global()
+        .new_dpop_key(&name)
+        .await
+        .expect_err("nothing is registered");
+    assert_carried_safely("dpop key", &unknown_name("dpop key", err));
+
+    let key = axess_factors::oauth::DpopKey::from_seed([1; 32]);
     let err = authn
         .oauth_global()
         .generate_dpop_proof(&name, &key, "GET", "https://api.example/", None)
@@ -97,7 +105,7 @@ async fn a_refresh_under_an_unknown_name_writes_the_name_escaped_and_cut() {
     let authn = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let name = hostile_name();
 
     let err = authn

@@ -176,7 +176,7 @@ where
         // The groups the directory returned for this bind, for the
         // application to map to roles: part of the login state, carried
         // into Authenticated by the advance below and read with
-        // `AuthSession::ldap_groups`.
+        // `ReadOnlySession::ldap_groups`.
         session.set_ldap_groups(groups).await;
 
         session
@@ -228,7 +228,7 @@ where
     }
 }
 
-impl AuthSession {
+impl crate::session::extractor::ReadOnlySession {
     /// The group memberships the directory returned when this session's
     /// LDAP bind factor verified, or `None` when the session did not
     /// authenticate through an LDAP bind (or the provider has no
@@ -239,14 +239,16 @@ impl AuthSession {
     /// later change in the directory is seen at the next login. Map them to
     /// roles or Cedar entities in the application.
     pub async fn ldap_groups(&self) -> Option<Vec<String>> {
-        let guard = self.0.0.read().await;
+        let guard = self.handle().0.read().await;
         guard.data.auth_state.ldap_groups().map(<[String]>::to_vec)
     }
+}
 
+impl AuthSession {
     /// Record the groups an LDAP bind returned on the login in flight; see
     /// `AuthState::set_ldap_groups`.
     pub(crate) async fn set_ldap_groups(&self, groups: Vec<String>) {
-        let mut guard = self.0.0.write().await;
+        let mut guard = self.handle().0.write().await;
         guard.data.auth_state.set_ldap_groups(groups);
         guard.modified = true;
     }

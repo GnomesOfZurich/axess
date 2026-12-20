@@ -17,7 +17,13 @@
 # tag, an explicit key (`? uses`), a merge key, a duplicate key, a second
 # document, a tab in the indentation, and anything that is not YAML. A
 # directory with no workflow file is refused: a checkout that lost its
-# workflows has nothing to pass.
+# workflows has nothing to pass. Two sets of differential cases hold the
+# readers to a reference: scripts/lib/workflow_yaml_differential_tests.py
+# reads every workflow, local action and crafted text with PyYAML too (the
+# version scripts/install-pyyaml.sh pins, in the Hardening workflow), and
+# scripts/lib/shell_words_differential_tests.py runs crafted scripts in
+# bash and compares the words and inputs bash hands to each command with
+# the ones the shell reader finds.
 #
 # Actions and images. A tag or a branch moves, so an action pinned to one
 # runs whatever its owner points it at on the day, with the job's token and
@@ -181,10 +187,13 @@
 # context (`toJSON(github)`, `format('{0}', 1, github)`); a property of
 # `github` other than `token` names nothing, and neither does a name that is
 # a property of another object (`matrix.github`) or text outside `${{ }}` (a
-# step name, a script, a comment). In a workflow another one calls (`on:
-# workflow_call`), the `inputs` context counts as a secret in any use, since
-# the caller may hand one in, and a job that hands its secrets to the
-# workflow it calls (`secrets:`) names one. An `if:` is an expression whole.
+# step name, a script, a comment). The `inputs` context names nothing, in a
+# workflow another one calls too, so a call hands no secret on as an input:
+# the runner and actionlint (Hardening) refuse the `secrets` context in a
+# call's `with:`, and the check refuses the job's token there, which the
+# runner admits (`github.token`, `toJSON(github)`); `secrets:` hands it on.
+# A job that hands its secrets to the workflow it calls (`secrets:`) names
+# one. An `if:` is an expression whole.
 # An expression outside `jobs:` reaches every job. A job that may ask for an
 # OIDC token (`id-token: write`, `permissions: write-all`) installs no tool
 # either, and nor does a job whose token can write or whose permissions are
@@ -192,31 +201,45 @@
 # without naming it, so a job that installs a tool holds a token that can
 # only read. A job's permissions are its own, or the workflow's when it
 # declares none. The OIDC permission is refused on the workflow as a whole,
-# where it reaches every job. In a workflow with a job that names a secret
-# or may ask for an OIDC token, every toolchain is an exact release: the
-# `toolchain` of a rust-toolchain step, `cargo +X.Y.Z`, the toolchain
-# `rustup` installs or selects and a `RUSTUP_TOOLCHAIN` in an `env:` or a
-# script, in the workflow, the repository scripts it runs and the local
-# actions it uses, and the channel of the repository's
-# `rust-toolchain.toml`. rustup takes that file over its default toolchain
-# and takes RUSTUP_TOOLCHAIN or a `+toolchain` over the file, so all of them
-# are held. What that workflow builds is what it signs or publishes. A
-# workflow it calls is held as its own.
+# where it reaches every job. In a job that names a secret or may ask for
+# an OIDC token, every toolchain is an exact release, or the release the run
+# resolved: the output of a job it needs (`${{ needs.J.outputs.O }}`), which
+# J declares as the output of one of its run steps, nothing beside it
+# (`${{ steps.S.outputs.N }}`), whose script tests the value as a release
+# (`^[0-9]+[.][0-9]+[.][0-9]+$`) before it first writes $GITHUB_OUTPUT. An
+# output J writes out, takes from the event or from an action, or writes
+# with no such test is refused: it could name a channel that moves, or one
+# whoever starts the run chooses. The test is read in the script's text,
+# ahead of the write; the check does not run it. That holds the
+# `toolchain` of a rust-toolchain step and a `RUSTUP_TOOLCHAIN` in an `env:`
+# of the job, of the workflow and of the local actions it uses (where only
+# a release counts), and the `cargo +X.Y.Z`, the toolchain `rustup`
+# installs or selects and the RUSTUP_TOOLCHAIN of its scripts and the
+# repository scripts they run. Where the repository's `rust-toolchain.toml`
+# names a channel (`stable`), rustup runs every program of the toolchain
+# from that channel unless RUSTUP_TOOLCHAIN names another, so such a job
+# that runs cargo, rustc or another of them sets RUSTUP_TOOLCHAIN in its
+# own `env:` or the workflow's; a RUSTUP_TOOLCHAIN on one step or a
+# `+toolchain` on one command is not read as covering the job. The same
+# holds every job such a job needs, directly or through other jobs, though
+# it holds nothing itself: what a held job signs or publishes may have been
+# built there, as release.yml's attest and publish jobs take what its
+# package job built, and docs.yml's deploy job what its build job made. A
+# job whose output another takes as its release, as above, is not held: it
+# resolves the release, and what it hands on is tested. A job beside a held
+# one that it does not need builds with any channel, and a workflow a job
+# calls is held as its own.
 #
-# The pinned toolchain, in every workflow. A release written out as a
-# toolchain (the `toolchain` of a rust-toolchain step, a RUSTUP_TOOLCHAIN in
-# an `env:`, in the workflow or a local action it uses) is the release the
-# repository's toolchain file pins, when that file pins one: a literal that
-# lags the file builds with another compiler than a checkout does, and the
-# move of the pin fails here until every literal moves with it. In a
-# workflow that runs on a push, a pull request, a release or a call from
-# another workflow, no toolchain is `stable`, `beta` or a two-part version:
-# such a job would meet a new stable release, and the lints it adds, the
-# day it ships, with no commit responsible. A job there reads the release
-# from the file (`.github/actions/pinned-toolchain` does) or names it.
-# A workflow that runs only on a schedule or on demand may run `stable` as
-# a canary. A script's own selector (`cargo +X.Y.Z`) is not compared with
-# the file: beside a secret it is held to an exact release above.
+# The toolchain file's release, in every workflow. Where the repository's
+# toolchain file pins a release, a release written out as a toolchain (the
+# `toolchain` of a rust-toolchain step, a RUSTUP_TOOLCHAIN in an `env:`, in
+# the workflow or a local action it uses) is that release: a literal that
+# lags the file builds with another compiler than a checkout does. Where the
+# file names the stable channel, as this repository's does, nothing is
+# compared: CI builds on stable as a checkout does, meets each stable
+# release the day it ships, and tests the next one in its beta job. A
+# script's own selector (`cargo +X.Y.Z`) is not compared with the file:
+# beside a secret it is held to an exact release above.
 #
 # The pinned nightly, in every workflow. The jobs that need what only a
 # nightly has (cargo-fuzz, Miri) install the dated nightly
@@ -228,6 +251,19 @@
 # and in a workflow that runs on a push, a pull request, a release or a
 # call, no nightly is undated: `nightly` is whatever the runner installs
 # that day. The file itself names a dated nightly with no host.
+#
+# The release tag (scripts/lib/workflow_release.py). A job that runs
+# scripts/tag-release.sh, which creates the tag a release is published
+# from, carries `if: github.ref == 'refs/heads/main'` (bare or as one
+# expression), and its workflow runs on a push to main and on nothing else:
+# no `workflow_dispatch`, no other branch, no tags. A tag on a commit that
+# is not on main cannot be moved afterwards, and a run started from another
+# branch would make one. The job is found by a word of its run steps that
+# names the script, by its path or by the path after an expansion. This
+# holds the guard on the copy of the workflow the check reads, which is a
+# guard against a mistake and binds nobody who writes another copy on a
+# branch: the tag rulesets are what bind a writer
+# (docs/project/publishing.md, settings steps 3 and 8).
 #
 # In every job. A program run by a path the repository does not hold
 # (`./tool`, `"$RUNNER_TEMP/tool"`, `~/.cargo/bin/x`, `target/release/x`)
@@ -461,7 +497,7 @@
 #     (docs/project/publishing.md), which changes the action's line when
 #     what it does changed. No listed action installs a tool named in its
 #     inputs but rust-toolchain, whose toolchain the rule above holds to an
-#     exact release.
+#     exact release in a job beside a secret or an OIDC permission.
 #   - The programs of the runner's image, or of the container a job names
 #     by digest. `git`, `gh`, `cargo` and the filters are whatever the image
 #     holds: it is not in the repository. What covers it: the image is

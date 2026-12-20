@@ -23,7 +23,6 @@ async fn issue(
             user_id: &fixture_user(),
             tenant_id: &fixture_tenant(),
             device_info: info.map(str::to_owned),
-            family_id: None,
             device_id,
         },
         config,
@@ -58,19 +57,19 @@ async fn rotation_checks_the_digest_and_the_child_keeps_it() {
 
     let wrong = Refresh::any_tenant(&plaintext, |_| async { true })
         .device_info(Some("other"))
-        .without_device_check()
+        .without_device_or_key_check()
         .run(&store, &config, &MockRng::new(6), now())
         .await;
     assert!(matches!(wrong, Err(RefreshError::DeviceMismatch)));
     let none = Refresh::any_tenant(&plaintext, |_| async { true })
-        .without_device_check()
+        .without_device_or_key_check()
         .run(&store, &config, &MockRng::new(6), now())
         .await;
     assert!(matches!(none, Err(RefreshError::DeviceMismatch)));
 
     let (_, child) = Refresh::any_tenant(&plaintext, |_| async { true })
         .device_info(Some("fp-hex"))
-        .without_device_check()
+        .without_device_or_key_check()
         .run(&store, &config, &MockRng::new(6), now())
         .await
         .unwrap();
@@ -176,6 +175,29 @@ fn a_raw_string_from_an_earlier_release_is_honoured_and_upgraded() {
     assert_eq!(upgraded, bind("iPhone/16", Some(&d), None));
     assert_eq!(verify(&row, Some("Android/15"), same(None)), Err(()));
     assert_eq!(verify(&row, None, same(None)), Err(()));
+}
+
+/// A stored value that starts with `hb1:` is read as a digest, whoever wrote
+/// it: a raw string of an earlier release with that prefix never matches,
+/// and neither does a stored digest presented as the device string, which a
+/// reader of the store holds.
+#[test]
+fn a_stored_value_with_the_digest_prefix_is_only_read_as_a_digest() {
+    let d = device("d1");
+    let legacy = row_with(Some("hb1:legacy-agent".to_string()), Some(d));
+    assert_eq!(
+        verify(&legacy, Some("hb1:legacy-agent"), same(None)),
+        Err(())
+    );
+
+    let digest = bind("fp", Some(&d), None);
+    let row = row_with(Some(digest.clone()), Some(d));
+    assert_eq!(
+        verify(&row, Some(digest.as_str()), same(None)),
+        Err(()),
+        "the stored digest is not a device string"
+    );
+    assert_eq!(verify(&row, Some("fp"), same(None)), Ok(Some(digest)));
 }
 
 #[test]

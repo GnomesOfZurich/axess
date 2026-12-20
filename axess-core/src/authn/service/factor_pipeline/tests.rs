@@ -8,7 +8,7 @@
 //! with a much smaller blast radius than chasing it through the full
 //! login flow.
 //!
-//! `AuthSession::authenticating_state` is a method of the session and
+//! `ReadOnlySession::authenticating_state` is a method of the session and
 //! is tested here all the same, because it pairs with the rest of the
 //! pipeline: its 3 branches (Authenticating / Guest / Authenticated)
 //! are pinned in `tests/authenticating_state.rs`.
@@ -19,6 +19,7 @@
 use super::AccountStatusEnforcement;
 use super::GuessSlot;
 use crate::authn::AuditContext;
+use crate::authn::RequestAudit;
 use crate::authn::{
     event::{AuthEvent, AuthEventStatus, AuthEventType},
     factor::{EmailOtpConfig, FactorConfig, FactorKind, HotpConfig, ZeroizedString},
@@ -151,8 +152,8 @@ fn build_service_with_user(
     // service runs; `MockIdentityStore` is `Clone` and shares the
     // underlying maps via `Arc`.
     let inspector = identity.clone();
-    let service =
-        service_over(identity, MockFactorStore::new()).with_audit_context(AuditContext::default());
+    let service = service_over(identity, MockFactorStore::new())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (service, inspector)
 }
 
@@ -176,7 +177,8 @@ fn build_service_with_factors(
         });
     let inspector = identity.clone();
     let factor_inspector = factors.clone();
-    let service = service_over(identity, factors).with_audit_context(AuditContext::default());
+    let service = service_over(identity, factors)
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (service, inspector, factor_inspector)
 }
 

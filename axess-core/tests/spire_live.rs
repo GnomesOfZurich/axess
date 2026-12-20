@@ -45,8 +45,9 @@ mod spire_live {
 
     use axess_clock::testing::MockClock;
     use axess_core::workload::spire::{
-        Endpoint, GrpcCode, SpireClient, SpireError, SvidSelector, WorkloadApiEvent,
-        WorkloadApiListener, WorkloadCredentialKind, X509Source,
+        Endpoint, GrpcCode, SpiffeClientCertVerifier, SpiffeServerCertVerifier, SpireClient,
+        SpireError, SvidSelector, WorkloadApiEvent, WorkloadApiListener, WorkloadCredentialKind,
+        X509Source,
     };
     use axess_factors::jwt::verifier::JwtVerifier;
     use axess_identity::{TrustDomain, WorkloadId};
@@ -268,14 +269,25 @@ mod spire_live {
 
     /// A mutual TLS handshake between two ends that both took their
     /// certificate and their bundles from `source`: each end is shown the
-    /// source's current leaf and verifies it against the agent's bundle.
+    /// source's current leaf, verifies it against the agent's bundle and
+    /// admits the source's SPIFFE ID alone.
     fn handshake_with_itself(source: &X509Source) {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = axess_core::tls::default_provider();
+        let own = source.svid().expect("an SVID").spiffe_id().clone();
+        let bundles = Arc::new(source.clone());
         let client = source
-            .rustls_client_config(provider.clone(), [trust_domain()])
+            .rustls_client_config_with(
+                provider.clone(),
+                SpiffeServerCertVerifier::new(bundles.clone(), provider.clone(), [trust_domain()])
+                    .with_peer_ids([own.clone()]),
+            )
             .expect("a client configuration");
         let server = source
-            .rustls_server_config(provider, [trust_domain()])
+            .rustls_server_config_with(
+                provider.clone(),
+                SpiffeClientCertVerifier::new(bundles, provider, [trust_domain()])
+                    .with_peer_ids([own]),
+            )
             .expect("a server configuration");
         let (servers, clients) = handshake(client, server).expect("a handshake");
         let leaf = source.svid().expect("an SVID").leaf().as_ref().to_vec();

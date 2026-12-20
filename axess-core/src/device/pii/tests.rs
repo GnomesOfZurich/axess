@@ -478,3 +478,182 @@ fn deserialising_a_token_checks_its_shape() {
         );
     }
 }
+
+/// A random number generator that hands out the same bytes for its first
+/// `repeats` draws and different ones after them.
+struct Repeating {
+    draws: std::sync::atomic::AtomicU8,
+    repeats: u8,
+}
+
+impl Repeating {
+    fn new(repeats: u8) -> Arc<Self> {
+        Arc::new(Self {
+            draws: std::sync::atomic::AtomicU8::new(0),
+            repeats,
+        })
+    }
+}
+
+impl SecureRng for Repeating {
+    fn fill_bytes(&self, dest: &mut [u8]) {
+        let draw = self
+            .draws
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        dest.fill(if draw <= self.repeats { 0x11 } else { draw });
+    }
+}
+
+/// A token the generator repeats is drawn again: the earlier mapping keeps
+/// its value, and each token resolves to the value it was recorded with.
+#[tokio::test]
+async fn a_repeated_token_does_not_overwrite_a_mapping() {
+    let store = MemoryDevicePiiStore::new().with_rng(Repeating::new(2));
+    let now = axess_clock::testing::MockClock::reference_time();
+    let (u, t) = (user("u1"), tenant("t1"));
+    let first = store
+        .record(
+            &u,
+            &t,
+            DevicePiiCategory::IpAddress,
+            "203.0.113.1".into(),
+            now,
+        )
+        .await
+        .unwrap();
+    let second = store
+        .record(
+            &u,
+            &t,
+            DevicePiiCategory::IpAddress,
+            "203.0.113.2".into(),
+            now,
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(first, second, "a repeated token is drawn again");
+    assert_eq!(store.len(), 2);
+    assert_eq!(
+        store.resolve(&first, &t).await.unwrap().as_deref(),
+        Some("203.0.113.1")
+    );
+    assert_eq!(
+        store.resolve(&second, &t).await.unwrap().as_deref(),
+        Some("203.0.113.2")
+    );
+}
+
+/// A generator that keeps repeating one token is not random: the store
+/// stops and says so, rather than overwrite a mapping or record nothing.
+#[tokio::test]
+#[should_panic(expected = "random number generator")]
+async fn a_generator_that_keeps_repeating_a_token_is_refused() {
+    let store = MemoryDevicePiiStore::new().with_rng(Repeating::new(u8::MAX));
+    let now = axess_clock::testing::MockClock::reference_time();
+    let (u, t) = (user("u1"), tenant("t1"));
+    for value in ["203.0.113.1", "203.0.113.2"] {
+        store
+            .record(&u, &t, DevicePiiCategory::IpAddress, value.into(), now)
+            .await
+            .unwrap();
+    }
+}
+
+/// One token's erase removes that mapping and no other: the subject's other
+/// mappings stay, and a token of another tenant is not erased by a call
+/// that names this one.
+#[tokio::test]
+async fn erasing_one_token_leaves_the_subjects_other_mappings() {
+    let store = MemoryDevicePiiStore::new();
+    let now = axess_clock::testing::MockClock::reference_time();
+    let (u, t, other) = (user("u1"), tenant("t1"), tenant("t2"));
+    let ip = store
+        .record(
+            &u,
+            &t,
+            DevicePiiCategory::IpAddress,
+            "203.0.113.5".into(),
+            now,
+        )
+        .await
+        .unwrap();
+    let name = store
+        .record(&u, &t, DevicePiiCategory::DisplayName, "laptop".into(), now)
+        .await
+        .unwrap();
+
+    assert!(
+        !store.erase_token(&ip, &other).await.unwrap(),
+        "another tenant's call"
+    );
+    assert!(store.erase_token(&ip, &t).await.unwrap(), "erased");
+    assert!(!store.erase_token(&ip, &t).await.unwrap(), "already gone");
+
+    assert_eq!(store.resolve(&ip, &t).await.unwrap(), None);
+    assert_eq!(
+        store.resolve(&name, &t).await.unwrap().as_deref(),
+        Some("laptop")
+    );
+    assert_eq!(store.list_for_subject(&u, &t).await.unwrap().len(), 1);
+}
+
+/// The sweep removes the mappings of its tenant whose category has a window
+/// they are past, and only those: a mapping within its window, one whose
+/// category has no window, and another tenant's mapping stay. It answers
+/// how many it removed.
+#[tokio::test]
+async fn the_sweep_removes_mappings_past_their_categorys_window() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+    let store = MemoryDevicePiiStore::new();
+    let start = axess_clock::testing::MockClock::reference_time();
+    let (u, t, other) = (user("u1"), tenant("t1"), tenant("t2"));
+    let record = |category, value: &str, tenant: TenantId| {
+        let (store, u, value) = (&store, u, value.to_string());
+        async move {
+            store
+                .record(&u, &tenant, category, value, start)
+                .await
+                .unwrap()
+        }
+    };
+    let old_ip = record(DevicePiiCategory::IpAddress, "203.0.113.6", t).await;
+    let name = record(DevicePiiCategory::DisplayName, "phone", t).await;
+    let other_ip = record(DevicePiiCategory::IpAddress, "203.0.113.7", other).await;
+    let fresh_ip = store
+        .record(
+            &u,
+            &t,
+            DevicePiiCategory::IpAddress,
+            "203.0.113.8".into(),
+            start.plus(axess_clock::SignedDuration::hours(20)),
+        )
+        .await
+        .unwrap();
+    let windows = HashMap::from([(DevicePiiCategory::IpAddress, Duration::from_secs(86_400))]);
+
+    let at_the_window = start.plus(axess_clock::SignedDuration::hours(24));
+    assert_eq!(store.sweep(&t, &windows, at_the_window).await.unwrap(), 0);
+    let past = start.plus(axess_clock::SignedDuration::hours(25));
+    assert_eq!(store.sweep(&t, &windows, past).await.unwrap(), 1);
+
+    assert_eq!(
+        store.resolve(&old_ip, &t).await.unwrap(),
+        None,
+        "past its window"
+    );
+    assert!(
+        store.resolve(&fresh_ip, &t).await.unwrap().is_some(),
+        "within it"
+    );
+    assert!(
+        store.resolve(&name, &t).await.unwrap().is_some(),
+        "no window"
+    );
+    assert!(
+        store.resolve(&other_ip, &other).await.unwrap().is_some(),
+        "another tenant's"
+    );
+}

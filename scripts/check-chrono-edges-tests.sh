@@ -40,7 +40,7 @@ case_() {
 }
 
 OK="ok: no public item names chrono"
-BOUNDARY=axess-factors/src/oauth/provider.rs
+BOUNDARY=axess-factors/src/oauth/chrono_bridge.rs
 
 case_ "library code that names no chrono passes" 0 "$OK" -- \
   axess-core/src/a.rs 'pub fn f(now: axess_clock::Timestamp) {}'
@@ -112,6 +112,8 @@ case_ "chrono in the body of a public function of the boundary file passes" 0 "$
     let _ = chrono::DateTime::from_timestamp(now.unix_seconds(), 0);
     true
 }'
+case_ "the provider beside the boundary file may not name chrono" 1 "axess-factors/src/oauth/provider.rs:1: library code names chrono outside the boundary" -- \
+  axess-factors/src/oauth/provider.rs 'fn lifetime(exp: chrono::DateTime<chrono::Utc>) -> i64 { exp.timestamp() }'
 
 echo "check-chrono-edges tests: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

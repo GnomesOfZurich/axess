@@ -17,6 +17,7 @@ use crate::workload::spire::{SpireClientBuilder, SvidSelector};
 const BILLING: &str = "spiffe://example.org/billing/acme";
 const API: &str = "spiffe://example.org/api/acme";
 const PARTNER: &str = "spiffe://partner.test/reports/acme";
+const REPORTS: &str = "spiffe://example.org/reports/acme";
 const HOUR: i64 = 3600;
 
 /// A maximum bundle age no test reaches: for the tests that jump the clock
@@ -25,7 +26,7 @@ const HOUR: i64 = 3600;
 const NEVER_STALE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    crate::tls::default_provider()
 }
 
 fn trust_domain(name: &str) -> TrustDomain {
@@ -304,7 +305,7 @@ async fn a_rotated_svid_is_presented_by_the_configuration_built_before_it() {
     // The agent rotates the client's SVID ahead of its expiry, and the first
     // certificate then expires: the configuration built at the start
     // presents the new one.
-    let renewed = domain.ca.svid(BILLING, Day(2), Day(3));
+    let renewed = domain.ca.svid(BILLING, Day(1), Day(3));
     domain.serve(&[&renewed, &api], &[]);
     let generation = client.generation();
     within(client.updated(generation)).await;
@@ -384,6 +385,98 @@ async fn no_session_is_resumed() {
         assert_ne!(server_end.handshake_kind(), Some(HandshakeKind::Resumed));
         assert!(client_end.handshake_kind().is_some());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spire_client_configuration_refuses_a_tls12_server() {
+    let domain = Domain::new("example.org");
+    let billing = domain.ca.svid(BILLING, Day(1), Day(2));
+    let api = domain.ca.svid(API, Day(1), Day(2));
+    domain.serve(&[&billing, &api], &[]);
+    let client = domain.source(BILLING).await;
+    let server = domain.source(API).await;
+    let own = [trust_domain("example.org")];
+    let client_config = client
+        .rustls_client_config(provider(), own.clone())
+        .expect("a client configuration");
+    // The server is built by hand around the pieces, as a peer that speaks
+    // TLS 1.2 alone.
+    let tls12_server = ServerConfig::builder_with_details(
+        provider(),
+        Arc::new(ClockTimeProvider::new(Arc::new(domain.world.clock.clone()))),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .expect("TLS 1.2")
+    .with_client_cert_verifier(Arc::new(SpiffeClientCertVerifier::new(
+        Arc::new(server.clone()),
+        provider(),
+        own,
+    )))
+    .with_cert_resolver(Arc::new(SvidCertResolver::new(server, provider())));
+
+    let refused = handshake(&client_config, &tls12_server).expect_err("a TLS 1.2 server");
+    assert!(refused.contains("incompatible"), "{refused}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_spire_server_configuration_refuses_a_tls12_client() {
+    let domain = Domain::new("example.org");
+    let billing = domain.ca.svid(BILLING, Day(1), Day(2));
+    let api = domain.ca.svid(API, Day(1), Day(2));
+    domain.serve(&[&billing, &api], &[]);
+    let client = domain.source(BILLING).await;
+    let server = domain.source(API).await;
+    let own = [trust_domain("example.org")];
+    let server_config = server
+        .rustls_server_config(provider(), own.clone())
+        .expect("a server configuration");
+    // The client is built by hand around the pieces, as a peer that speaks
+    // TLS 1.2 alone.
+    let tls12_client = ClientConfig::builder_with_details(
+        provider(),
+        Arc::new(ClockTimeProvider::new(Arc::new(domain.world.clock.clone()))),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .expect("TLS 1.2")
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(SpiffeServerCertVerifier::new(
+        Arc::new(client.clone()),
+        provider(),
+        own,
+    )))
+    .with_client_cert_resolver(Arc::new(SvidCertResolver::new(client, provider())));
+
+    let refused = handshake(&tls12_client, &server_config).expect_err("a TLS 1.2 client");
+    assert!(refused.starts_with("server: "), "{refused}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_with_no_tls13_cipher_suite_is_refused_as_the_provider_not_the_agent() {
+    let domain = Domain::new("example.org");
+    let billing = domain.ca.svid(BILLING, Day(1), Day(2));
+    domain.serve(&[&billing], &[]);
+    let source = domain.source(BILLING).await;
+    let own = [trust_domain("example.org")];
+    // A provider with TLS 1.2 cipher suites alone, which cannot speak the
+    // one version the configurations speak.
+    let tls12_only = Arc::new(CryptoProvider {
+        cipher_suites: vec![
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        ],
+        ..(*provider()).clone()
+    });
+
+    let client = source.rustls_client_config(tls12_only.clone(), own.clone());
+    let server = source.rustls_server_config(tls12_only, own);
+
+    assert!(
+        matches!(client, Err(SpireError::UnusableProvider(_))),
+        "{client:?}"
+    );
+    assert!(
+        matches!(server, Err(SpireError::UnusableProvider(_))),
+        "{server:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -593,7 +686,7 @@ async fn an_expired_svid_is_not_presented() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_client_can_admit_one_server_by_its_spiffe_id() {
+async fn a_client_admits_only_the_servers_it_names() {
     let domain = Domain::new("example.org");
     let billing = domain.ca.svid(BILLING, Day(1), Day(2));
     let api = domain.ca.svid(API, Day(1), Day(2));
@@ -604,22 +697,86 @@ async fn a_client_can_admit_one_server_by_its_spiffe_id() {
     let server_config = server
         .rustls_server_config(provider(), own.clone())
         .expect("a server configuration");
-    let expecting = |peer: &str| {
+    let expecting = |peers: &[&str]| {
         let verifier =
             SpiffeServerCertVerifier::new(Arc::new(client.clone()), provider(), own.clone())
-                .with_peer_id(id(peer));
+                .with_peer_ids(peers.iter().copied().map(id));
         client
             .rustls_client_config_with(provider(), verifier)
             .expect("a client configuration")
     };
 
-    assert!(handshake(&expecting(API), &server_config).is_ok());
-    let refused = handshake(
-        &expecting("spiffe://example.org/other/acme"),
-        &server_config,
-    )
-    .expect_err("another server");
-    assert!(refused.starts_with("client: "), "{refused}");
+    assert!(handshake(&expecting(&[API]), &server_config).is_ok());
+    assert!(handshake(&expecting(&[REPORTS, API]), &server_config).is_ok());
+    for peers in [&[REPORTS][..], &[], &[PARTNER]] {
+        let refused = handshake(&expecting(peers), &server_config).expect_err("a server not named");
+        assert!(refused.starts_with("client: "), "{peers:?}: {refused}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_admits_only_the_clients_it_names() {
+    let domain = Domain::new("example.org");
+    let billing = domain.ca.svid(BILLING, Day(1), Day(2));
+    let reports = domain.ca.svid(REPORTS, Day(1), Day(2));
+    let api = domain.ca.svid(API, Day(1), Day(2));
+    domain.serve(&[&billing, &reports, &api], &[]);
+    let server = domain.source(API).await;
+    let billing_source = domain.source(BILLING).await;
+    let reports_source = domain.source(REPORTS).await;
+    let own = [trust_domain("example.org")];
+    let billing = billing_source
+        .rustls_client_config(provider(), own.clone())
+        .expect("a client configuration");
+    let reports = reports_source
+        .rustls_client_config(provider(), own.clone())
+        .expect("a client configuration");
+    let answering = |peers: &[&str]| {
+        let verifier =
+            SpiffeClientCertVerifier::new(Arc::new(server.clone()), provider(), own.clone())
+                .with_peer_ids(peers.iter().copied().map(id));
+        server
+            .rustls_server_config_with(provider(), verifier)
+            .expect("a server configuration")
+    };
+
+    let named = answering(&[BILLING]);
+    assert_eq!(
+        handshake(&billing, &named),
+        Ok((API.to_owned(), BILLING.to_owned()))
+    );
+    let refused = handshake(&reports, &named).expect_err("a client not named");
+    assert!(refused.starts_with("server: "), "{refused}");
+
+    let both = answering(&[REPORTS, BILLING]);
+    assert!(handshake(&billing, &both).is_ok());
+    assert!(handshake(&reports, &both).is_ok());
+
+    // An empty list names nobody, and a listed client of a trust domain
+    // the server does not admit is refused for its trust domain.
+    let nobody: &[&str] = &[];
+    for peers in [nobody, &[PARTNER]] {
+        let refused = handshake(&billing, &answering(peers)).expect_err("a client not named");
+        assert!(refused.starts_with("server: "), "{peers:?}: {refused}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verifier_says_which_peers_it_admits() {
+    let domain = Domain::new("example.org");
+    let api = domain.ca.svid(API, Day(1), Day(2));
+    domain.serve(&[&api], &[]);
+    let source = domain.source(API).await;
+    let own = [trust_domain("example.org")];
+    let client = SpiffeClientCertVerifier::new(Arc::new(source.clone()), provider(), own.clone());
+    assert!(format!("{client:?}").contains("peers: None"), "{client:?}");
+    let client = client.with_peer_ids([id(BILLING)]);
+    assert!(format!("{client:?}").contains(BILLING), "{client:?}");
+    let server = SpiffeServerCertVerifier::new(Arc::new(source), provider(), own)
+        .with_peer_ids([id(REPORTS)])
+        .with_peer_ids([id(API)]);
+    let shown = format!("{server:?}");
+    assert!(shown.contains(API) && !shown.contains(REPORTS), "{shown}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -137,7 +137,9 @@ async fn no_command_the_server_receives_holds_a_session_id() {
     .expect("a registry")
     .with_clock(Arc::new(clock.clone()));
     let sid = RecordingSid::over(Arc::new(
-        ValkeySidStore::new(client.clone()).with_prefix(format!("{prefix}:logout")),
+        ValkeySidStore::new(client.clone())
+            .with_prefix(format!("{prefix}:logout"))
+            .expect("a prefix with a tag"),
     ));
     let w = crate::world::world(clock, store.clone(), registry, sid);
     let expected = crate::flows::run(&w, &store).await;

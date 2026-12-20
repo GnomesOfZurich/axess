@@ -177,7 +177,10 @@ pub(super) async fn a_moved_session_keeps_its_place(
     let alice = UserId::new(&SystemRng);
     let (first, old, last, new) = (new_key(), new_key(), new_key(), new_key());
     for key in [&first, &old, &last] {
-        registry.register(&alice, key).await.unwrap();
+        registry
+            .register(&alice, key, crate::Admission::immediate())
+            .await
+            .unwrap();
         clock.advance_secs(1);
     }
     assert_eq!(
@@ -193,7 +196,10 @@ pub(super) async fn a_moved_session_keeps_its_place(
     let carol = UserId::new(&SystemRng);
     let (moving, between, taken) = (new_key(), new_key(), new_key());
     for key in [&moving, &between, &taken] {
-        registry.register(&carol, key).await.unwrap();
+        registry
+            .register(&carol, key, crate::Admission::immediate())
+            .await
+            .unwrap();
         clock.advance_secs(1);
     }
     assert_eq!(
@@ -226,7 +232,10 @@ async fn valkey_a_lapsed_session_does_not_move() {
     let registry = sweep.registry().await.with_clock(Arc::new(clock.clone()));
     let user = UserId::new(&SystemRng);
     let (old, new) = (new_key(), new_key());
-    registry.register(&user, &old).await.unwrap();
+    registry
+        .register(&user, &old, crate::Admission::immediate())
+        .await
+        .unwrap();
     clock.advance_secs(91);
     assert_eq!(
         moved(&registry, &user, &old, &new).await,
@@ -244,7 +253,10 @@ async fn valkey_a_move_to_the_same_key_writes_no_record() {
     let registry = sweep.registry().await;
     let user = UserId::new(&SystemRng);
     let session = new_key();
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(
         moved(&registry, &user, &session, &session).await,
         MoveOutcome::Moved
@@ -266,7 +278,10 @@ async fn valkey_a_record_lives_with_its_target() {
     let user = UserId::new(&SystemRng);
     let keys = user_keys(sweep.prefix(), &user).expect("one slot");
     let (a, b) = (new_key(), new_key());
-    registry.register(&user, &a).await.unwrap();
+    registry
+        .register(&user, &a, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(moved(&registry, &user, &a, &b).await, MoveOutcome::Moved);
     // The clock of the scores is the test's, the keys' expiry the server's:
     // an expiry set by hand stands for the time a real session would have
@@ -295,7 +310,10 @@ async fn valkey_a_record_lives_with_its_target() {
     clock.advance_secs(91);
     assert_eq!(current(&registry, &user, &a).await, None);
     let (c, d) = (new_key(), new_key());
-    registry.register(&user, &c).await.unwrap();
+    registry
+        .register(&user, &c, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(moved(&registry, &user, &c, &d).await, MoveOutcome::Moved);
     assert_eq!(
         records(&admin, sweep.prefix(), &user).await,
@@ -318,10 +336,16 @@ async fn valkey_a_cut_off_does_not_follow_a_record_to_a_lapsed_session() {
     let registry = sweep.registry().await.with_clock(Arc::new(clock.clone()));
     let user = UserId::new(&SystemRng);
     let (a, b, other) = (new_key(), new_key(), new_key());
-    registry.register(&user, &a).await.unwrap();
+    registry
+        .register(&user, &a, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(moved(&registry, &user, &a, &b).await, MoveOutcome::Moved);
     clock.advance_secs(45);
-    registry.register(&user, &other).await.unwrap();
+    registry
+        .register(&user, &other, crate::Admission::immediate())
+        .await
+        .unwrap();
     clock.advance_secs(46);
     assert_eq!(
         registry
@@ -346,9 +370,15 @@ async fn valkey_a_registered_key_is_not_a_former_key() {
     let registry = sweep.registry().await.with_clock(Arc::new(clock.clone()));
     let user = UserId::new(&SystemRng);
     let (a, b) = (new_key(), new_key());
-    registry.register(&user, &a).await.unwrap();
+    registry
+        .register(&user, &a, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(moved(&registry, &user, &a, &b).await, MoveOutcome::Moved);
-    registry.register(&user, &a).await.unwrap();
+    registry
+        .register(&user, &a, crate::Admission::immediate())
+        .await
+        .unwrap();
     clock.advance_secs(45);
     assert!(registry.is_valid(&user, &b).await.unwrap());
     clock.advance_secs(46);
@@ -369,7 +399,10 @@ async fn valkey_a_session_that_rotates_past_the_bound_stays_signed_in() {
     let keys: Vec<SessionKey> = (0..2 * MAX_MOVE_RECORDS_PER_USER + 6)
         .map(|_| new_key())
         .collect();
-    registry.register(&user, &keys[0]).await.unwrap();
+    registry
+        .register(&user, &keys[0], crate::Admission::immediate())
+        .await
+        .unwrap();
     for (n, pair) in keys.windows(2).enumerate() {
         assert_eq!(
             moved(&registry, &user, &pair[0], &pair[1]).await,
@@ -404,9 +437,15 @@ async fn valkey_another_sessions_record_is_given_up_before_a_move_is_refused() {
     let registry = sweep.registry().await;
     let user = UserId::new(&SystemRng);
     let a: Vec<SessionKey> = (0..=MAX_MOVE_RECORDS_PER_USER).map(|_| new_key()).collect();
-    registry.register(&user, &a[0]).await.unwrap();
+    registry
+        .register(&user, &a[0], crate::Admission::immediate())
+        .await
+        .unwrap();
     let (b, b_new) = (new_key(), new_key());
-    registry.register(&user, &b).await.unwrap();
+    registry
+        .register(&user, &b, crate::Admission::immediate())
+        .await
+        .unwrap();
     for pair in a.windows(2) {
         assert_eq!(
             moved(&registry, &user, &pair[0], &pair[1]).await,
@@ -435,8 +474,14 @@ async fn valkey_the_earliest_record_goes_whichever_sessions_it_is() {
     let b: Vec<SessionKey> = (0..MAX_MOVE_RECORDS_PER_USER - 1)
         .map(|_| new_key())
         .collect();
-    registry.register(&user, &a[0]).await.unwrap();
-    registry.register(&user, &b[0]).await.unwrap();
+    registry
+        .register(&user, &a[0], crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&user, &b[0], crate::Admission::immediate())
+        .await
+        .unwrap();
     for pair in a.windows(2).chain(b.windows(2)) {
         assert_eq!(
             moved(&registry, &user, &pair[0], &pair[1]).await,
@@ -469,7 +514,10 @@ async fn valkey_a_move_is_refused_only_when_every_record_is_a_first_former_key()
     let mut firsts = Vec::new();
     for _ in 0..MAX_MOVE_RECORDS_PER_USER {
         let (old, new) = (new_key(), new_key());
-        registry.register(&user, &old).await.unwrap();
+        registry
+            .register(&user, &old, crate::Admission::immediate())
+            .await
+            .unwrap();
         assert_eq!(
             moved(&registry, &user, &old, &new).await,
             MoveOutcome::Moved
@@ -477,7 +525,10 @@ async fn valkey_a_move_is_refused_only_when_every_record_is_a_first_former_key()
         firsts.push((old, new));
     }
     let (old, new) = (new_key(), new_key());
-    registry.register(&user, &old).await.unwrap();
+    registry
+        .register(&user, &old, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(moved(&registry, &user, &old, &new).await, MoveOutcome::Full);
     assert!(registry.is_valid(&user, &old).await.unwrap());
     assert!(!registry.is_valid(&user, &new).await.unwrap());
@@ -497,7 +548,9 @@ pub(super) async fn of_two_moves_of_one_key_exactly_one_moves_it(
     for run in 0..RACE_RUNS {
         let user = UserId::new(&SystemRng);
         let (old, to_one, to_two) = (new_key(), new_key(), new_key());
-        one.register(&user, &old).await.unwrap();
+        one.register(&user, &old, crate::Admission::immediate())
+            .await
+            .unwrap();
         let (wait_one, wait_two) = stagger(run);
         let (first, second) = tokio::join!(
             async {
@@ -530,7 +583,10 @@ pub(super) async fn a_move_racing_the_end_of_every_session_leaves_none(
     for run in 0..RACE_RUNS {
         let user = UserId::new(&SystemRng);
         let (old, new) = (new_key(), new_key());
-        mover.register(&user, &old).await.unwrap();
+        mover
+            .register(&user, &old, crate::Admission::immediate())
+            .await
+            .unwrap();
         let (wait_move, wait_end) = stagger(run);
         let (move_done, end_done) = tokio::join!(
             async {
@@ -594,7 +650,10 @@ pub(super) async fn a_move_racing_a_cut_off_ends_in_one_of_two_states(
         let user = UserId::new(&SystemRng);
         let (old, x, y, new) = (new_key(), new_key(), new_key(), new_key());
         for session in [&old, &x, &y] {
-            mover.register(&user, session).await.unwrap();
+            mover
+                .register(&user, session, crate::Admission::immediate())
+                .await
+                .unwrap();
         }
         let (wait_move, wait_cut) = stagger(run);
         let (move_done, cut_done) = tokio::join!(
@@ -612,10 +671,10 @@ pub(super) async fn a_move_racing_a_cut_off_ends_in_one_of_two_states(
         let valid =
             |session: SessionKey| async move { mover.is_valid(&user, &session).await.unwrap() };
         match cut_done.unwrap() {
-            CutOff::KeptOne(ended) if sorted(&ended) == sorted(&[x, y]) => {
+            CutOff::KeptOne { ended, .. } if sorted(&ended) == sorted(&[x, y]) => {
                 assert!(valid(new).await, "run {run}: the kept session moved");
             }
-            CutOff::KeptNone(ended) if sorted(&ended) == sorted(&[new, x, y]) => {
+            CutOff::KeptNone { ended, .. } if sorted(&ended) == sorted(&[new, x, y]) => {
                 assert!(!valid(new).await, "run {run}: the moved session was ended");
             }
             other => panic!("run {run}: a third state: {other:?}"),
@@ -638,7 +697,10 @@ pub(super) async fn a_move_racing_an_ending_by_the_old_key_leaves_none(
     for run in 0..RACE_RUNS {
         let user = UserId::new(&SystemRng);
         let (old, new) = (new_key(), new_key());
-        mover.register(&user, &old).await.unwrap();
+        mover
+            .register(&user, &old, crate::Admission::immediate())
+            .await
+            .unwrap();
         let (wait_move, wait_end) = stagger(run);
         let (move_done, end_done) = tokio::join!(
             async {
@@ -693,8 +755,14 @@ async fn valkey_a_move_publishes_nothing() {
     let admin = connect().await;
     let user = UserId::new(&SystemRng);
     let (old, new, other) = (new_key(), new_key(), new_key());
-    registry.register(&user, &old).await.unwrap();
-    registry.register(&user, &other).await.unwrap();
+    registry
+        .register(&user, &old, crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&user, &other, crate::Admission::immediate())
+        .await
+        .unwrap();
 
     let listener = connect().await;
     let mut published = listener.message_rx();
@@ -760,8 +828,14 @@ async fn valkey_a_server_that_stops_running_scripts_still_ends_a_session_by_a_fo
         let registry = ValkeySessionRegistry::assembled(restricted, prefix.as_str().into(), TTL);
         let user = UserId::new(&SystemRng);
         let (old, new, other, former) = (new_key(), new_key(), new_key(), new_key());
-        registry.register(&user, &old).await.expect("register");
-        registry.register(&user, &other).await.expect("register");
+        registry
+            .register(&user, &old, crate::Admission::immediate())
+            .await
+            .expect("register");
+        registry
+            .register(&user, &other, crate::Admission::immediate())
+            .await
+            .expect("register");
 
         let refused = registry.move_session(&user, &old, &new).await;
         assert!(

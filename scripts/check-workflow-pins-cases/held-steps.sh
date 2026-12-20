@@ -75,7 +75,6 @@ steps_case "the actions of the release, tag and pages jobs pass beside a secret"
           path: attested
       - uses: actions/upload-artifact@$SHA # v7.0.2
       - uses: actions/attest-build-provenance@$SHA # v4.2.2
-      - uses: softprops/action-gh-release@$SHA # v3.0.4
       - uses: actions/configure-pages@$SHA # v6.0.0
       - uses: actions/upload-pages-artifact@$SHA # v5.0.0
       - uses: actions/deploy-pages@$SHA # v5.0.1
@@ -164,7 +163,7 @@ steps_case "an artifact unpacked into the temporary directory and a build pass" 
           path: \${{ runner.temp }}/attested
       - run: cargo publish --locked"
 steps_case "an artifact unpacked with no checkout and no code passes" 0 "OK: every action" "      - uses: actions/download-artifact@$SHA # v8.0.2
-      - uses: softprops/action-gh-release@$SHA # v3.0.4"
+      - run: gh release upload \"\$TAG\" --clobber axess.crate"
 steps_case "a branch checked out by git and a script run are refused" 1 "$CHANGED, line 8: git checkout, and line 9: ./scripts/check.sh" "      - run: |
           git fetch origin main
           git checkout FETCH_HEAD

@@ -97,6 +97,30 @@ pub async fn refresh_providers_jwks(
     failures
 }
 
+/// `interval`, raised to [`MIN_JWKS_REFRESH_INTERVAL`] with a warning when it
+/// is shorter.
+///
+/// A refresh inside that window is coalesced by the provider's own debounce,
+/// so a shorter interval buys no fresher keys and only spins the loop. A
+/// zero interval would panic inside the spawned task
+/// (`tokio::time::interval` refuses a zero period) and end the loop
+/// silently.
+///
+/// [`MIN_JWKS_REFRESH_INTERVAL`]: crate::oidc::MIN_JWKS_REFRESH_INTERVAL
+pub(crate) fn refresh_interval_at_floor(interval: std::time::Duration) -> std::time::Duration {
+    let floor = crate::oidc::MIN_JWKS_REFRESH_INTERVAL;
+    if interval < floor {
+        tracing::warn!(
+            requested_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+            floor_secs = floor.as_secs(),
+            "JWKS refresh interval below the floor; using the floor"
+        );
+        floor
+    } else {
+        interval
+    }
+}
+
 /// The refresh ticker. A stall (a suspended host, a long GC, a busy runtime)
 /// makes ticks late; the default `Burst` behaviour then fires every missed
 /// tick back to back, which is a burst of requests to an endpoint that
@@ -126,7 +150,9 @@ fn refresh_ticker(interval: std::time::Duration) -> tokio::time::Interval {
 /// before any cached old keys would be used to verify new tokens,
 /// slow enough that a single transient JWKS fetch failure has many
 /// retries before the cache goes stale. **Do not poll faster than
-/// every 5 minutes**; most IdPs rate-limit JWKS endpoints.
+/// every 5 minutes**; most IdPs rate-limit JWKS endpoints. An interval
+/// shorter than [`MIN_JWKS_REFRESH_INTERVAL`](crate::oidc::MIN_JWKS_REFRESH_INTERVAL),
+/// the refresh debounce of each provider, is raised to it with a warning.
 ///
 /// # Returned handle
 ///
@@ -151,15 +177,7 @@ pub fn spawn_jwks_refresh(
     provider: Arc<dyn OAuthProvider>,
     interval: std::time::Duration,
 ) -> tokio::task::JoinHandle<()> {
-    // `tokio::time::interval` panics on a zero period, which inside the
-    // spawned task would kill the refresh loop silently. Fall back to the
-    // JWKS debounce window instead.
-    let interval = if interval.is_zero() {
-        tracing::warn!("spawn_jwks_refresh: zero interval; using the 60 s default");
-        crate::oidc::MIN_JWKS_REFRESH_INTERVAL
-    } else {
-        interval
-    };
+    let interval = refresh_interval_at_floor(interval);
     tokio::spawn(async move {
         let mut ticker = refresh_ticker(interval);
         // Skip the immediate first tick; discovery just ran, JWKS is fresh.

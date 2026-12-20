@@ -184,7 +184,11 @@ pub enum ProviderReloadError {
         label: String,
     },
     /// A tenant provider was reloaded on a service built without
-    /// [`with_live_tenant_oauth_providers`](AuthnServiceBuilder::with_live_tenant_oauth_providers).
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "[`with_live_tenant_oauth_providers`](AuthnServiceBuilder::with_live_tenant_oauth_providers)."
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "`with_live_tenant_oauth_providers`.")]
     #[error("this service has no live tenant provider registry")]
     NoTenantRegistry,
     /// A FIDO2 reload would change the relying-party id, which orphans every

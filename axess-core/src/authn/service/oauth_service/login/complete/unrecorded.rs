@@ -8,7 +8,7 @@ use crate::authn::error::AuthnError;
 use crate::authn::event::AuthEventType;
 use crate::authn::ids::{TenantId, UserId};
 use crate::authn::service::AuthnService;
-use crate::federation::sid_map::{DisplacedSid, SidEntry, SidKey, SidMap};
+use crate::federation::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidMap};
 use crate::federation::sid_store::{SidFuture, SidStore, SidStoreError};
 use crate::session::id::SessionKey;
 use crate::session::{MemorySessionRegistry, store::SessionRegistry};
@@ -68,8 +68,24 @@ impl SidStore for FailingSid {
         )
     }
 
-    fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> SidFuture<'_, bool> {
+    fn restore_if_vacant(
+        &self,
+        key: SidKey,
+        displaced: DisplacedSid,
+    ) -> SidFuture<'_, RestoreOutcome> {
         SidStore::restore_if_vacant(&self.inner, key, displaced)
+    }
+
+    fn owed_ends_before(
+        &self,
+        cutoff: Timestamp,
+        max: usize,
+    ) -> SidFuture<'_, Vec<(String, UserId, SessionKey)>> {
+        SidStore::owed_ends_before(&self.inner, cutoff, max)
+    }
+
+    fn settle_owed_end<'a>(&'a self, session: &'a SessionKey) -> SidFuture<'a, bool> {
+        SidStore::settle_owed_end(&self.inner, session)
     }
 
     fn get<'a>(
@@ -189,7 +205,9 @@ async fn a_second_login_against_a_failing(write: Write) {
         .with_registry(registry.clone())
         .with_sid_store(store.clone())
         .build();
-    let req = svc.with_audit_context(crate::authn::event::AuditContext::default());
+    let req = svc.with_audit_context(crate::authn::RequestAudit::for_test(
+        crate::authn::event::AuditContext::default(),
+    ));
     let c = claims();
 
     let first_session = test_session();

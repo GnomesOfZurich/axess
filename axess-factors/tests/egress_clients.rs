@@ -50,6 +50,7 @@ fn basic() -> ClientAuthMethod {
 
 #[test]
 fn an_endpoint_on_a_reserved_address_is_refused_under_a_screened_policy() {
+    install_provider();
     let clock = MockClock::at_reference();
     for (url, range) in [
         ("https://10.0.0.5/token", "private"),
@@ -107,6 +108,7 @@ fn an_endpoint_on_a_reserved_address_is_refused_under_a_screened_policy() {
 /// on loopback where nothing listens. Under a proxy from the environment the
 /// request goes to the proxy; without one it fails on the spot.
 fn probe(policy: EgressPolicy) {
+    install_provider();
     let clock = MockClock::at_reference();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -114,7 +116,7 @@ fn probe(policy: EgressPolicy) {
         .unwrap();
     runtime.block_on(async {
         let token = "https://localhost:9/token";
-        let social = SocialProvider::new_screened(social_config(token), mapper, policy)
+        let social = SocialProvider::new_screened(social_config(token), mapper, policy.clone())
             .expect("the social provider builds");
         let auth = social.build_auth_url();
         let _ = social
@@ -203,4 +205,10 @@ fn an_unscreened_client_still_follows_the_environment() {
         connections_seen_by_the_proxy("unscreened") >= 2,
         "the probe did not reach the proxy from both clients under the unscreened policy"
     );
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

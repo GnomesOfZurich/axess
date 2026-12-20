@@ -1,0 +1,20 @@
+# What the examples share: the development-only cookie setting, honoured by
+# a debug build alone, and a server that stops when its background loop
+# does.
+[package]
+name = "axess-example-dev-env"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+description = "What the axess examples share: the development-only setting that sends cookies without Secure, honoured by a debug build alone, and a server that stops when its background loop does."
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { version = "2.0.21" }
+# `select!` for the server and its loop; the loop is a task on the runtime.
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
+

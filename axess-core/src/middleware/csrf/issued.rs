@@ -7,14 +7,14 @@ use super::*;
 pub(super) struct EntryToken {
     /// A fresh token minted for this response, when the client has no usable one.
     pub(super) provisional_mint: Option<String>,
-    /// The value the handler sees in the [`CsrfToken`] extension.
+    /// The value the handler sees as its [`CsrfFormToken`](super::CsrfFormToken).
     pub(super) extension_token: String,
 }
 
 /// Decide which token the handler sees at request entry.
 ///
 /// Handlers
-/// that read `CsrfToken` from the request extension (to embed
+/// that take `CsrfFormToken` (to embed
 /// in an HTML form, say) need SOME value; give them either
 /// the presented cookie or a fresh mint bound to the current
 /// session key. A token can only be minted when a session key
@@ -33,15 +33,14 @@ pub(super) fn entry_token(
     cookie_token: Option<&str>,
     session_key: Option<SessionKey>,
 ) -> EntryToken {
+    // The CSRF step stands inside the sessions of its assembly, so a request
+    // without the session is one a layer rebuilt without its extensions.
     if session_key.is_none() {
-        use std::sync::Once;
-        static WARN: Once = Once::new();
-        WARN.call_once(|| {
-            tracing::warn!(
-                "csrf: no session in request extensions; handlers get an empty CsrfToken. \
-                 Put the session layer outside the CSRF layer."
-            );
-        });
+        tracing::error!(
+            "csrf: no session on the request: it reached the CSRF step without the session the \
+             assembly's sessions leave on every request, so a layer rebuilt it without its \
+             extensions; handlers get an empty CsrfFormToken"
+        );
     }
     // Only a cookie that verifies against the session's key is handed on. With
     // no session key there is nothing to verify it against, and the value is
@@ -78,7 +77,7 @@ pub(super) fn entry_token(
 /// token for the new key is issued; otherwise only a token minted at entry is sent.
 pub(super) fn replacement_token(
     config: &CsrfConfig,
-    issuer: &CsrfIssuer,
+    issuer: &Issuer,
     provisional_mint: Option<String>,
     cookie_token: Option<&str>,
     session_key_after: Option<SessionKey>,

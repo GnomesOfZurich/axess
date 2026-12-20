@@ -1,0 +1,29 @@
+error[E0425]: cannot find type `SessionUser` in module `axess::device`
+ --> tests/ui/removed_device_names.rs:9:55
+  |
+9 |     let _ = request.extensions().get::<axess::device::SessionUser>();
+  |                                                       ^^^^^^^^^^^ not found in `axess::device`
+
+error[E0425]: cannot find type `KeyCheck` in module `axess::device_key`
+  --> tests/ui/removed_device_names.rs:10:59
+   |
+10 |     let _ = request.extensions().get::<axess::device_key::KeyCheck>();
+   |                                                           ^^^^^^^^ not found in `axess::device_key`
+
+error[E0425]: cannot find type `SessionTenant` in module `axess_core::device`
+  --> tests/ui/removed_device_names.rs:14:39
+   |
+14 |     let _: Option<axess_core::device::SessionTenant> = None;
+   |                                       ^^^^^^^^^^^^^ not found in `axess_core::device`
+
+error[E0425]: cannot find type `SessionDevice` in module `axess_core::device`
+  --> tests/ui/removed_device_names.rs:15:39
+   |
+15 |     let _: Option<axess_core::device::SessionDevice> = None;
+   |                                       ^^^^^^^^^^^^^ not found in `axess_core::device`
+
+error[E0425]: cannot find type `DeviceCookieSlot` in module `axess_core::device`
+  --> tests/ui/removed_device_names.rs:16:39
+   |
+16 |     let _: Option<axess_core::device::DeviceCookieSlot> = None;
+   |                                       ^^^^^^^^^^^^^^^^ not found in `axess_core::device`

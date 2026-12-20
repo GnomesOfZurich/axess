@@ -106,6 +106,14 @@ where
     /// [`begin_oauth_login_with_tenant_provider`](Self::begin_oauth_login_with_tenant_provider),
     /// the global registration otherwise. A tenant binding that does not
     /// read is [`OAuthError::NoFlow`].
+    ///
+    /// The kind the provider's configuration names is read with it, in one
+    /// read, and recorded in `session`: the rows of the ceremony that
+    /// follow, the login's row and the session's assurance name that kind,
+    /// so a change of the configuration after this read cannot have them
+    /// name another. A session whose custom data cannot hold the kind is
+    /// [`OAuthError::NoFlow`] too: the login could not record what it ran
+    /// against.
     pub(super) async fn ceremony_provider(
         &self,
         session: &AuthSession,
@@ -118,6 +126,12 @@ where
             Some(binding) => Scope::ceremony(binding, provider_name),
             None => Scope::global(),
         };
-        self.scoped_provider(&scope, provider_name).await
+        let (provider, kind) = self
+            .scoped_provider_with_kind(&scope, provider_name)
+            .await?;
+        if !super::state::record_ceremony_kind(session, &kind).await {
+            return Err(OAuthError::NoFlow);
+        }
+        Ok(provider)
     }
 }

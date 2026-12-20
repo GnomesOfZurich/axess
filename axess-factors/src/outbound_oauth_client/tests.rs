@@ -45,6 +45,7 @@ fn loopback_new(
     token_url: Url,
     auth_method: ClientAuthMethod,
 ) -> Result<OutboundOAuthClient, OAuthClientError> {
+    install_provider();
     OutboundOAuthClient::new_screened(
         token_url,
         auth_method,
@@ -56,3 +57,19 @@ mod caching;
 mod client_auth;
 mod responses;
 mod transport;
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// A token fetch carries the client's credential, so its bound is held to
+/// two minutes however long a bound the caller asks for.
+#[test]
+fn a_fetch_bound_over_two_minutes_is_held_to_two_minutes() {
+    let client = loopback_new(Url::parse("http://127.0.0.1:1/token").unwrap(), basic())
+        .expect("client")
+        .with_request_timeout(Duration::from_secs(600));
+    assert_eq!(client.request_timeout, Duration::from_secs(120));
+}

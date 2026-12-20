@@ -482,3 +482,23 @@ async fn spawn_cleanup_task_keeps_running_with_a_small_interval() {
     assert!(!handle.is_finished());
     handle.abort();
 }
+
+/// The health check answers `Healthy` from an open database.
+#[tokio::test]
+async fn an_open_database_is_healthy() {
+    assert_eq!(store().await.check().await, HealthStatus::Healthy);
+}
+
+/// A crash between the two statements of `init_schema` leaves the table
+/// without its expiry index; the next `init_schema` creates it.
+#[tokio::test]
+async fn init_schema_finishes_a_schema_a_crash_left_partial() {
+    use crate::testing::schema_repair::{SqliteCatalog, init_finishes_every_partial_schema};
+    let store = SqliteSessionStore::plaintext_insecure(memory_pool().await);
+    init_finishes_every_partial_schema(
+        &SqliteCatalog(&store.pool),
+        &["sessions", "idx_sessions_expires_at"],
+        || store.init_schema(),
+    )
+    .await;
+}

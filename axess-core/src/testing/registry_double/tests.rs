@@ -25,8 +25,14 @@ async fn every_method_records_its_call_with_its_arguments() {
     let (user, first, second) = ids();
     let double = RegistryDouble::new();
 
-    double.register(&user, &first).await.unwrap();
-    double.register(&user, &second).await.unwrap();
+    double
+        .register(&user, &first, crate::Admission::immediate())
+        .await
+        .unwrap();
+    double
+        .register(&user, &second, crate::Admission::immediate())
+        .await
+        .unwrap();
     double.is_valid(&user, &first).await.unwrap();
     double.active_sessions(&user).await.unwrap();
     assert_eq!(
@@ -34,7 +40,10 @@ async fn every_method_records_its_call_with_its_arguments() {
             .invalidate_other_sessions(&user, &first)
             .await
             .unwrap(),
-        CutOff::KeptOne(vec![second])
+        CutOff::KeptOne {
+            ended: vec![second],
+            missed: None,
+        }
     );
     double.invalidate_session(&user, &first).await.unwrap();
     double.invalidate_user(&user).await.unwrap();
@@ -43,10 +52,12 @@ async fn every_method_records_its_call_with_its_arguments() {
         RegistryCall::Register {
             user,
             session: first,
+            admission: crate::Admission::immediate(),
         },
         RegistryCall::Register {
             user,
             session: second,
+            admission: crate::Admission::immediate(),
         },
         RegistryCall::IsValid {
             user,
@@ -82,8 +93,14 @@ async fn a_forwarded_call_reaches_the_registry_inside() {
     let (user, first, second) = ids();
     let double = RegistryDouble::new().before(|_, _| async { Step::Forward });
 
-    double.register(&user, &first).await.unwrap();
-    double.register(&user, &second).await.unwrap();
+    double
+        .register(&user, &first, crate::Admission::immediate())
+        .await
+        .unwrap();
+    double
+        .register(&user, &second, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert!(double.inner().is_valid(&user, &first).await.unwrap());
     assert!(double.is_valid(&user, &second).await.unwrap());
     assert_eq!(
@@ -95,11 +112,18 @@ async fn a_forwarded_call_reaches_the_registry_inside() {
             .invalidate_other_sessions(&user, &first)
             .await
             .unwrap(),
-        CutOff::KeptOne(vec![second])
+        CutOff::KeptOne {
+            ended: vec![second],
+            missed: None,
+        }
     );
     double.invalidate_session(&user, &first).await.unwrap();
     assert!(!double.inner().is_valid(&user, &first).await.unwrap());
-    double.inner().register(&user, &second).await.unwrap();
+    double
+        .inner()
+        .register(&user, &second, crate::Admission::immediate())
+        .await
+        .unwrap();
     double.invalidate_user(&user).await.unwrap();
     assert!(
         double
@@ -121,12 +145,18 @@ async fn a_failed_call_answers_the_error_is_recorded_and_does_not_reach_the_regi
             _ => Step::Forward,
         }
     });
-    double.inner().register(&user, &first).await.unwrap();
+    double
+        .inner()
+        .register(&user, &first, crate::Admission::immediate())
+        .await
+        .unwrap();
     let rng = MockRng::new(70);
     let refused = SessionKey::of(&SessionId::new(&rng));
 
     assert_eq!(
-        double.register(&user, &refused).await,
+        double
+            .register(&user, &refused, crate::Admission::immediate())
+            .await,
         Err(RegistryDoubleError("down".to_owned()))
     );
     assert_eq!(
@@ -145,6 +175,7 @@ async fn a_failed_call_answers_the_error_is_recorded_and_does_not_reach_the_regi
             RegistryCall::Register {
                 user,
                 session: refused,
+                admission: crate::Admission::immediate(),
             },
             RegistryCall::InvalidateUser { user },
         ],
@@ -157,7 +188,11 @@ async fn a_held_call_is_still_pending_after_the_wait() {
     let (user, first, _) = ids();
     let double = RegistryDouble::new().before(|_, _| async { Step::Hang });
 
-    let held = tokio::time::timeout(HELD_FOR, double.register(&user, &first)).await;
+    let held = tokio::time::timeout(
+        HELD_FOR,
+        double.register(&user, &first, crate::Admission::immediate()),
+    )
+    .await;
 
     assert!(held.is_err(), "the held call answered: {held:?}");
     assert!(!double.inner().is_valid(&user, &first).await.unwrap());
@@ -166,6 +201,7 @@ async fn a_held_call_is_still_pending_after_the_wait() {
         vec![RegistryCall::Register {
             user,
             session: first,
+            admission: crate::Admission::immediate(),
         }],
         "a held call is recorded"
     );
@@ -179,7 +215,7 @@ async fn the_before_hook_runs_before_the_call_reaches_the_registry() {
     let double = RegistryDouble::new().before(move |call, inner| {
         let seen = seen.clone();
         async move {
-            if let RegistryCall::Register { user, session } = call {
+            if let RegistryCall::Register { user, session, .. } = call {
                 let held = inner.is_valid(&user, &session).await.unwrap();
                 seen.store(held, Ordering::SeqCst);
             }
@@ -187,7 +223,10 @@ async fn the_before_hook_runs_before_the_call_reaches_the_registry() {
         }
     });
 
-    double.register(&user, &first).await.unwrap();
+    double
+        .register(&user, &first, crate::Admission::immediate())
+        .await
+        .unwrap();
 
     assert!(
         !registered_before.load(Ordering::SeqCst),
@@ -214,7 +253,7 @@ async fn the_after_hook_runs_only_for_a_call_forwarded_and_answered() {
             let (count, seen) = (count.clone(), seen.clone());
             async move {
                 count.fetch_add(1, Ordering::SeqCst);
-                if let RegistryCall::Register { user, session } = call {
+                if let RegistryCall::Register { user, session, .. } = call {
                     seen.store(
                         inner.is_valid(&user, &session).await.unwrap(),
                         Ordering::SeqCst,
@@ -223,7 +262,10 @@ async fn the_after_hook_runs_only_for_a_call_forwarded_and_answered() {
             }
         });
 
-    double.register(&user, &first).await.unwrap();
+    double
+        .register(&user, &first, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(after.load(Ordering::SeqCst), 1);
     assert!(
         landed.load(Ordering::SeqCst),
@@ -249,7 +291,9 @@ async fn a_second_hook_replaces_the_first_and_clones_share_hooks_and_calls() {
     let double = double.before(|_, _| async { Step::Fail("second") });
 
     assert_eq!(
-        clone.register(&user, &first).await,
+        clone
+            .register(&user, &first, crate::Admission::immediate())
+            .await,
         Err(RegistryDoubleError("second".to_owned())),
         "the clone sees the hook set after it was made"
     );
@@ -269,7 +313,11 @@ async fn the_handle_carries_the_double() {
     });
     let handle = double.clone().handle();
 
-    assert!(handle.register(&user, &first).await);
+    assert!(
+        handle
+            .register(&user, &first, crate::Admission::immediate())
+            .await
+    );
     assert_eq!(
         handle.liveness(&user, &first).await,
         crate::session::store::SessionLiveness::Unknown
@@ -284,7 +332,10 @@ async fn the_handle_carries_the_double() {
 async fn the_double_records_a_move_and_keeps_the_registry_contract() {
     let (user, first, second) = ids();
     let double = RegistryDouble::new();
-    double.register(&user, &first).await.unwrap();
+    double
+        .register(&user, &first, crate::Admission::immediate())
+        .await
+        .unwrap();
     assert_eq!(
         double.move_session(&user, &first, &second).await.unwrap(),
         crate::session::store::MoveOutcome::Moved

@@ -21,6 +21,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor_secret::{FactorSecretCipher, FactorSecretError};
 use axess_core::authn::ids::TenantId;
 use axess_core::authn::service::OAuthCallbackRoute;
@@ -79,6 +80,18 @@ impl ClientKey {
             CLIENT_ID,
             EncodingKey::from_rsa_der(&self.der),
             Algorithm::RS256,
+        )
+        .expect("the key signs under its algorithm")
+        .with_key_id("client-key-1")
+    }
+
+    /// The client's signer under `PS256`, an algorithm the FAPI profile
+    /// permits for the client assertion.
+    fn fapi_signer(&self) -> ClientAssertionSigner {
+        ClientAssertionSigner::new(
+            CLIENT_ID,
+            EncodingKey::from_rsa_der(&self.der),
+            Algorithm::PS256,
         )
         .expect("the key signs under its algorithm")
         .with_key_id("client-key-1")
@@ -393,6 +406,7 @@ impl Idp {
         name: &str,
         signer: ClientAssertionSigner,
     ) -> OAuthProviderBuilder {
+        axess_core::tls::install_default_provider().expect("the default provider is in force");
         OAuthProviderConfig::discover_screened_with_private_key_jwt(
             name,
             &self.issuer,
@@ -438,7 +452,7 @@ fn global_service(clock: &MockClock, provider: OAuthProviderConfig) -> Authn {
     .with_clock(clock.clone())
     .with_oauth_provider(provider)
     .build()
-    .with_audit_context(AuditContext::default())
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 /// A global-provider login: begin, have the IdP issue, finish.
@@ -473,6 +487,7 @@ async fn global_login(
 
 #[tokio::test]
 async fn the_code_exchange_is_authenticated_by_a_verified_assertion_and_no_secret() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let key = ClientKey::new();
     let idp = Idp::plain(&key).await;
@@ -651,6 +666,7 @@ async fn revocation_and_client_credentials_use_the_assertion_too() {
 
 #[tokio::test]
 async fn under_fapi_the_assertion_is_for_the_issuer_and_dpop_still_binds_the_token() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     // FAPI wants PS256 ID tokens with `nbf`; the plain mock signs RS256, so
     // this test serves its own discovery and PAR.
@@ -730,7 +746,7 @@ async fn under_fapi_the_assertion_is_for_the_issuer_and_dpop_still_binds_the_tok
     let provider = OAuthProviderConfig::discover_screened_with_private_key_jwt(
         "p",
         &issuer,
-        key.signer(),
+        key.fapi_signer(),
         REDIRECT,
         axess_factors::egress::EgressPolicy::screened_allowing_loopback_http(),
     )
@@ -804,6 +820,8 @@ fn record(tenant_id: TenantId, issuer: &str, key: &ClientKey) -> TenantOAuthProv
         },
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }
@@ -812,6 +830,10 @@ fn tenant_service<S: TenantOAuthProviderStore>(
     clock: &MockClock,
     directory: &Arc<StoredTenantOAuthProviders<S>>,
 ) -> Authn {
+    // A tenant login builds an HTTP client, which needs the process's
+    // rustls provider; without this, the test passes only when another test
+    // of the binary installed it first.
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     AuthnService::builder(
         MockIdentityStore::new().with_clock(clock.clone()),
         MockFactorStore::new(),
@@ -819,7 +841,7 @@ fn tenant_service<S: TenantOAuthProviderStore>(
     .with_clock(clock.clone())
     .with_tenant_oauth_providers(directory.clone())
     .build()
-    .with_audit_context(AuditContext::default())
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 async fn tenant_login(
@@ -1110,7 +1132,7 @@ async fn the_global_registration_and_a_tenants_provider_of_one_name_never_shadow
     )
     .with_tenant_oauth_providers(directory.clone())
     .build()
-    .with_audit_context(AuditContext::default());
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let tenants = tenant_login(&authn, &tenant_idp, &tenant("acme"), "alice")
         .await
@@ -1124,7 +1146,7 @@ async fn the_global_registration_and_a_tenants_provider_of_one_name_never_shadow
 
 #[tokio::test]
 async fn without_a_tenant_source_a_tenant_login_names_an_unknown_provider() {
-    let authn = service().with_audit_context(AuditContext::default());
+    let authn = service().with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let refused = authn
         .begin_oauth_login_with_tenant_provider(
@@ -1301,6 +1323,7 @@ const ENTRA_TID: &str = "72f988bf-86f1-41af-91ab-2d7cd011db47";
 
 #[tokio::test]
 async fn entra_shaped_idp_certificate_credential_and_tid_claim() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let key = ClientKey::new();
     let jwk = key.jwk.clone();
@@ -1401,6 +1424,7 @@ async fn idp_login_with_tid(authn: &Authn, idp: &Idp) -> OAuthClaims {
 
 #[tokio::test]
 async fn keycloak_shaped_idp_private_key_jwt_with_the_issuer_or_token_endpoint_as_audience() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let key = ClientKey::new();
     let jwk = key.jwk.clone();
@@ -1742,7 +1766,7 @@ mod sqlite {
         .with_clock(clock.clone())
         .with_tenant_oauth_providers(directory.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         tenant_login(&authn, &idp, &tenant("acme"), "alice")
             .await
             .expect("login from a row read back out of SQLite");
@@ -1778,7 +1802,7 @@ async fn a_tenant_login_row_is_the_tenants_and_names_no_user_from_the_subject() 
         .with_clock(clock.clone())
         .with_tenant_oauth_providers(directory.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     // A subject shaped like a local user id, which must still not be one.
     let mallory = axess_identity::testing::user("mallory");
     tenant_login(&authn, &idp, &tenant("acme"), &mallory.to_string())
@@ -1836,7 +1860,7 @@ async fn a_scoped_refresh_row_names_the_tenant_and_user_it_was_given() {
         .with_clock(clock.clone())
         .with_tenant_oauth_providers(directory.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let mallory = axess_identity::testing::user("mallory");
     let claims = tenant_login(&authn, &idp, &tenant("acme"), &mallory.to_string())
         .await
@@ -1909,7 +1933,7 @@ async fn a_tenant_provider_gone_at_the_callback_is_audited_and_clears_the_ceremo
         .with_clock(clock.clone())
         .with_tenant_oauth_providers(directory.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     authn
         .begin_oauth_login_with_tenant_provider(

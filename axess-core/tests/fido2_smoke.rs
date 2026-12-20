@@ -6,6 +6,8 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
+use axess_core::authn::store::IdentityLookup;
 use axess_core::{
     authn::service::AuthnService,
     testing::{
@@ -57,7 +59,7 @@ async fn service_begin_registration_with_mock_returns_error() {
         .with_clock(clock.clone())
         .with_fido2(MockFido2Provider::new())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = session_for(&test_user("u1", "alice")).await;
     let result = service
@@ -80,7 +82,7 @@ async fn service_begin_registration_without_provider_returns_no_flow() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = session_for(&test_user("u1", "alice")).await;
     let result = service
@@ -102,7 +104,7 @@ async fn service_discoverable_login_without_provider_returns_no_flow() {
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let result = service.begin_discoverable_login(&session).await;
@@ -127,11 +129,11 @@ async fn real_provider_begin_registration_stores_ceremony_state() {
         .with_default_tenant(test_tenant())
         .with_user(test_user("u1", "alice"));
     let factors = MockFactorStore::new();
-    let service = AuthnService::builder(identity, factors)
+    let service = AuthnService::builder(identity.clone(), factors)
         .with_clock(clock.clone())
         .with_fido2(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = session_for(&test_user("u1", "alice")).await;
     let result = service
@@ -142,7 +144,7 @@ async fn real_provider_begin_registration_stores_ceremony_state() {
         result.is_ok(),
         "begin_registration should succeed: {result:?}"
     );
-    let (challenge_json, new_webauthn_id) = result.unwrap();
+    let challenge_json = result.unwrap();
 
     assert!(
         challenge_json.is_object(),
@@ -153,10 +155,15 @@ async fn real_provider_begin_registration_stores_ceremony_state() {
         "challenge should contain publicKey"
     );
 
-    // Since test_user has no webauthn_id, a new one should be generated.
+    // Since test_user has no webauthn_id, a new one is minted and stored.
+    let stored = identity
+        .get_user(&test_user("u1", "alice").id)
+        .await
+        .unwrap()
+        .and_then(|user| user.webauthn_id);
     assert!(
-        new_webauthn_id.is_some(),
-        "new webauthn_id should be generated for user without one"
+        stored.is_some(),
+        "a webauthn_id is minted and stored for a user without one"
     );
 
     let reg_state = session.get_custom("axess.fido2.reg_state").await;
@@ -193,7 +200,7 @@ async fn real_provider_begin_discoverable_authentication() {
         .with_clock(clock.clone())
         .with_fido2(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
     let result = service.begin_discoverable_login(&session).await;
@@ -233,7 +240,7 @@ async fn finish_registration_without_begin_returns_error() {
         .with_clock(clock.clone())
         .with_fido2(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = session_for(&test_user("u1", "alice")).await;
 

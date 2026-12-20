@@ -62,7 +62,6 @@ async fn refresh_compromise_to_device_revocation_full_cascade() {
             user_id: &fixture_user(),
             tenant_id: &tenant,
             device_info: None,
-            family_id: None,
             device_id: Some(device_id),
         },
         &config,
@@ -75,7 +74,7 @@ async fn refresh_compromise_to_device_revocation_full_cascade() {
 
     // Rotate v1 → v2; v2 must inherit the device link.
     let (session, new_token) = Refresh::any_tenant(&plaintext_v1, |_| async { true })
-        .without_device_check()
+        .without_device_or_key_check()
         .run(&refresh_store, &config, &rng, ts)
         .await
         .unwrap();
@@ -96,7 +95,7 @@ async fn refresh_compromise_to_device_revocation_full_cascade() {
     // step a production override would perform by collecting
     // family targets and driving the primitive directly.
     let err = Refresh::any_tenant(&plaintext_v1, |_| async { true })
-        .without_device_check()
+        .without_device_or_key_check()
         .run(&refresh_store, &config, &rng, ts)
         .await;
     assert!(matches!(err, Err(RefreshError::Revoked)));
@@ -144,7 +143,6 @@ async fn collect_family_targets_deduplicates_same_device_across_family() {
             user_id: &fixture_user(),
             tenant_id: &tenant,
             device_info: None,
-            family_id: None,
             device_id: Some(device_id),
         },
         &config,
@@ -155,7 +153,7 @@ async fn collect_family_targets_deduplicates_same_device_across_family() {
     .await
     .unwrap();
     let (_, _) = Refresh::any_tenant(&plaintext_v1, |_| async { true })
-        .without_device_check()
+        .without_device_or_key_check()
         .run(&store, &config, &rng, ts)
         .await
         .unwrap();
@@ -211,7 +209,6 @@ async fn collect_family_targets_excludes_other_families_for_same_user() {
             user_id: &fixture_user(),
             tenant_id: &tenant,
             device_info: None,
-            family_id: None,
             device_id: Some(device_a),
         },
         &config,
@@ -222,14 +219,13 @@ async fn collect_family_targets_excludes_other_families_for_same_user() {
     .await
     .unwrap();
 
-    // Issue token in family B bound to device B (`family_id: None`
-    // mints a fresh family per `issue_refresh_token`'s contract).
+    // Issue token in family B bound to device B (every token
+    // `issue_refresh_token` issues starts a family of its own).
     issue_refresh_token(
         IssueRequest {
             user_id: &fixture_user(),
             tenant_id: &tenant,
             device_info: None,
-            family_id: None,
             device_id: Some(device_b),
         },
         &config,

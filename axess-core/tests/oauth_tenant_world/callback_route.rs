@@ -15,6 +15,7 @@
 
 use super::world::*;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{AuthnService, OAuthCallbackRoute, ScopedOAuth};
 use axess_core::federation::oauth_tenant::{
@@ -98,6 +99,7 @@ impl Routes {
 }
 
 async fn routes() -> Routes {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = frozen_clock();
     let acme = Idp::start("acme", "client-acme").await;
     let beta = Idp::start("beta", "client-beta").await;
@@ -108,7 +110,7 @@ async fn routes() -> Routes {
             MemoryTenantOAuthProviderStore::new(),
             axess_core::testing::oauth_tenant::ownership_assumed(),
         )
-        .with_egress_policy(loopback)
+        .with_egress_policy(loopback.clone())
         .with_clock(Arc::new(clock.clone())),
     );
     for (label, idp) in [("acme", &acme), ("beta", &beta)] {
@@ -136,7 +138,7 @@ async fn routes() -> Routes {
         .with_tenant_oauth_providers(directory)
         .with_oauth_provider(provider)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Routes {
         acme,
         beta,
@@ -424,7 +426,7 @@ async fn the_logout_url_is_the_scopes_own_registrations() {
 #[tokio::test]
 async fn a_dpop_proof_is_signed_for_the_scopes_own_registration_or_refused() {
     let w = routes().await;
-    let key = w.authn.new_dpop_key();
+    let key = axess_factors::oauth::DpopKey::from_seed([1; 32]);
     for (own, scope) in w.scopes().iter().enumerate() {
         scope
             .generate_dpop_proof("sso", &key, "GET", "https://rs.example/x", None)

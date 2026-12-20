@@ -31,9 +31,12 @@ impl IpPolicy {
     /// An empty policy permits every address, so a request whose address is
     /// unknown is no less compliant with it than one whose address is
     /// known. A non-empty one cannot be evaluated without an address, which
-    /// is why [`AuthnService::with_audit_context`](crate::authn::AuthnService::with_audit_context)
-    /// is the only way to reach a login: the answer has to come from
-    /// somewhere the caller cannot choose.
+    /// is why a login is reached through
+    /// [`AuthnService::with_audit_context`](crate::authn::AuthnService::with_audit_context),
+    /// which takes the address the stack's edge resolved: the answer has to
+    /// come from somewhere the caller cannot choose. A login through
+    /// [`AuthnService::without_client`](crate::authn::AuthnService::without_client)
+    /// has none, and the policy refuses it.
     pub fn restricts(&self) -> bool {
         !self.allow.is_empty() || !self.deny.is_empty()
     }

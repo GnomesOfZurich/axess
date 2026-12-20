@@ -68,7 +68,10 @@ async fn login(
 ) -> (UserId, SessionKey) {
     let user = axess_identity::testing::user("alice");
     let session = SessionKey::of(&SessionId::new(&MockRng::new(31)));
-    registry.register(&user, &session).await.unwrap();
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
     store
         .register_subject_session(ISS, "idp-sub", None, user, session)
         .await
@@ -177,7 +180,17 @@ impl SidStore for DownStore {
         &self,
         _: SidKey,
         _: crate::federation::sid_map::DisplacedSid,
-    ) -> SidFuture<'_, bool> {
+    ) -> SidFuture<'_, crate::federation::sid_map::RestoreOutcome> {
+        Box::pin(async { Err(SidStoreError("down".into())) })
+    }
+    fn owed_ends_before(
+        &self,
+        _: axess_clock::Timestamp,
+        _: usize,
+    ) -> SidFuture<'_, Vec<(String, UserId, SessionKey)>> {
+        Box::pin(async { Err(SidStoreError("down".into())) })
+    }
+    fn settle_owed_end<'a>(&'a self, _: &'a SessionKey) -> SidFuture<'a, bool> {
         Box::pin(async { Err(SidStoreError("down".into())) })
     }
     fn get<'a>(

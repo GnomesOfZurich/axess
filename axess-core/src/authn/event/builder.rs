@@ -36,10 +36,10 @@ pub struct AuthEventBuilder {
     tenant_id: Option<TenantId>,
     event_type: AuthEventType,
     event_status: AuthEventStatus,
-    session_id: Option<SessionKey>,
+    session_key: Option<SessionKey>,
     factor_kind: Option<FactorKind>,
     ip_address: Option<IpAddr>,
-    ip_source: crate::client_ip::Source,
+    ip_source: super::IpSource,
     trace_id: Option<String>,
     user_agent: Option<String>,
     request_id: Option<String>,
@@ -69,10 +69,10 @@ impl AuthEventBuilder {
             tenant_id,
             event_type,
             event_status,
-            session_id: None,
+            session_key: None,
             factor_kind: None,
             ip_address: None,
-            ip_source: crate::client_ip::Source::default(),
+            ip_source: super::IpSource::Unknown,
             trace_id: None,
             user_agent: None,
             request_id: None,
@@ -195,9 +195,9 @@ impl AuthEventBuilder {
     }
 
     /// Name the event's session by its key
-    /// ([`AuthSession::session_key`](crate::session::extractor::AuthSession::session_key)).
+    /// ([`ReadOnlySession::session_key`](crate::session::extractor::ReadOnlySession::session_key)).
     pub fn with_session(mut self, session: SessionKey) -> Self {
-        self.session_id = Some(session);
+        self.session_key = Some(session);
         self
     }
 
@@ -212,14 +212,16 @@ impl AuthEventBuilder {
     /// Takes an [`IpAddr`] rather than a string: this field is offered as
     /// SOC 2 and PCI-DSS evidence, and an evidence field that accepts
     /// arbitrary text accepts a forged one. Resolve the address with
-    /// [`TrustedProxies::client_ip`](crate::client_ip::TrustedProxies::client_ip)
+    /// [`TrustedProxies::resolve`](crate::client_address::TrustedProxies::resolve)
     /// against the peer your server accepted, and pass `None` by simply
-    /// not calling this where you have nothing trustworthy.
+    /// not calling this where you have nothing trustworthy. The row's
+    /// source is [`IpSource::Supplied`](super::IpSource::Supplied).
     pub fn with_ip(mut self, ip: IpAddr) -> Self {
         self.ip_address = Some(ip);
         // Whatever the caller resolved, by means the library cannot see.
-        // `with_audit_context` records the provenance it was given instead.
-        self.ip_source = crate::client_ip::Source::Supplied;
+        // `with_request_audit` records the provenance the edge resolved
+        // instead.
+        self.ip_source = super::IpSource::Supplied;
         self
     }
 
@@ -292,16 +294,30 @@ impl AuthEventBuilder {
         self
     }
 
-    /// Stamp the builder with all fields from an [`AuditContext`].
+    /// Stamp the builder with the audit record of the request it records:
+    /// the client address the edge resolved and how, the user agent, the
+    /// request and trace ids, the session, and the administrator
+    /// impersonating its user.
     ///
-    /// This is the preferred way to enrich events: call
-    /// [`AuditContext`](super::AuditContext) (or the
-    /// async variant) once per request, then pass the result here.
-    ///
-    /// A context carrying an impersonator names them as the actor of an
+    /// This is the way to enrich an event a request writes: take the
+    /// request's [`RequestAudit`](super::RequestAudit) once and pass it
+    /// here. A record carrying an impersonator names them as the actor of an
     /// event that set none itself, so an action taken under impersonation
     /// is never recorded as the user's own.
-    pub fn with_audit_context(mut self, ctx: &AuditContext) -> Self {
+    pub fn with_request_audit(self, audit: &super::RequestAudit) -> Self {
+        self.with_recorded_context(audit.record())
+    }
+
+    /// Stamp the builder with a stored [`AuditContext`], as it was: to
+    /// replay a record kept from an earlier request, or one read back from
+    /// storage. Its address and its source are taken together, so a record
+    /// with no address leaves the event's own (none, `unknown`, or what
+    /// [`with_ip`](Self::with_ip) set) in place.
+    ///
+    /// A context carrying an impersonator names them as the actor of an
+    /// event that set none itself, as
+    /// [`with_request_audit`](Self::with_request_audit) does.
+    pub fn with_recorded_context(mut self, ctx: &AuditContext) -> Self {
         if self.actor_id.is_none() {
             self.actor_id = ctx.impersonator;
         }
@@ -324,8 +340,8 @@ impl AuthEventBuilder {
         // A session the caller attached with `with_session` stands; the
         // context's fills the field otherwise. Both are keys, so nothing is
         // parsed and nothing can be dropped on the way.
-        if self.session_id.is_none() {
-            self.session_id = ctx.session_id;
+        if self.session_key.is_none() {
+            self.session_key = ctx.session_key;
         }
         self
     }
@@ -352,7 +368,7 @@ impl AuthEventBuilder {
         AuthEvent {
             user_id: self.user_id,
             tenant_id: self.tenant_id,
-            session_id: self.session_id,
+            session_key: self.session_key,
             event_type: self.event_type,
             event_status: self.event_status,
             event_time: event_time.unix_micros(),

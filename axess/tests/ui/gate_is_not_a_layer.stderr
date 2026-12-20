@@ -1,0 +1,322 @@
+error[E0433]: cannot find `sealed` in `stack`
+  --> tests/ui/gate_is_not_a_layer.rs:32:27
+   |
+32 |     let _ = axess::stack::sealed::Token(());
+   |                           ^^^^^^ could not find `sealed` in `stack`
+
+error[E0277]: the trait bound `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:22:57
+   |
+22 |     let _ = Router::<Stacked<Sessionless>>::new().layer(gate_fn(pass));
+   |                                                   ----- ^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                                   |
+   |                                                   required by a bound introduced by this call
+   |
+   = help: the trait `tower_layer::Layer<Route>` is not implemented for `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>`
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+note: required by a bound in `Router::<S>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | impl<S> Router<S>
+...
+   |     pub fn layer<L>(self, layer: L) -> Router<S>
+   |     where
+   |         L: Layer<Route> + Clone + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:22:13
+   |
+22 |     let _ = Router::<Stacked<Sessionless>>::new().layer(gate_fn(pass));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `tower_layer::Layer<Route>` is not implemented for `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>`
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+
+error[E0277]: the trait bound `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:24:50
+   |
+24 |         Router::new().route("/", get(page).layer(gate_fn(pass)));
+   |                                            ----- ^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                            |
+   |                                            required by a bound introduced by this call
+   |
+   = help: the trait `tower_layer::Layer<Route>` is not implemented for `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>`
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+note: required by a bound in `MethodRouter::<S, E>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   | impl<S, E> MethodRouter<S, E>
+...
+   |     pub fn layer<L, NewError>(self, layer: L) -> MethodRouter<S, NewError>
+   |     where
+   |         L: Layer<Route<E>> + Clone + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^^^^ required by this bound in `MethodRouter::<S, E>::layer`
+
+error[E0277]: the trait bound `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:24:34
+   |
+24 |         Router::new().route("/", get(page).layer(gate_fn(pass)));
+   |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `tower_layer::Layer<Route>` is not implemented for `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>`
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+
+error[E0277]: the trait bound `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>: tower_layer::Layer<HandlerService<fn() -> impl Future<Output = &'static str> {page}, ((),), _>>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:26:49
+   |
+26 |         Router::new().route("/", get(page.layer(gate_fn(pass))));
+   |                                           ----- ^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                           |
+   |                                           required by a bound introduced by this call
+   |
+   = help: the trait `tower_layer::Layer<HandlerService<fn() -> impl Future<Output = &'static str> {page}, ((),), _>>` is not implemented for `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>`
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+note: required by a bound in `layer`
+  --> $CARGO/axum-$VERSION/src/handler/mod.rs
+   |
+   | pub trait Handler<T, S>: Clone + Send + Sync + Sized + 'static {
+...
+   |     fn layer<L>(self, layer: L) -> Layered<L, Self, T, S>
+   |     where
+   |         L: Layer<HandlerService<Self, T, S>> + Clone,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Handler::layer`
+
+error[E0277]: the trait bound `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>: tower_layer::Layer<HandlerService<fn() -> impl Future<Output = &'static str> {page}, ((),), _>>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:26:38
+   |
+26 |         Router::new().route("/", get(page.layer(gate_fn(pass))));
+   |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `tower_layer::Layer<HandlerService<fn() -> impl Future<Output = &'static str> {page}, ((),), _>>` is not implemented for `GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>`
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+
+error[E0277]: the trait bound `Layered<GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>, fn() -> impl Future<Output = &'static str> {page}, ((),), _>: Handler<_, _>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:26:38
+   |
+26 |         Router::new().route("/", get(page.layer(gate_fn(pass))));
+   |                                  --- ^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = help: the trait `Handler<_, _>` is not implemented for `Layered<GateFn<fn(axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {pass}, ()>, fn() -> impl Future<Output = &'static str> {page}, ((),), _>`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `AuthGate: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:27:57
+   |
+27 |     let _ = Router::<Stacked<SessionOnly>>::new().layer(AuthGate::authenticated());
+   |                                                   ----- ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `AuthGate`
+   |                                                   |
+   |                                                   required by a bound introduced by this call
+   |
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+note: required by a bound in `Router::<S>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | impl<S> Router<S>
+...
+   |     pub fn layer<L>(self, layer: L) -> Router<S>
+   |     where
+   |         L: Layer<Route> + Clone + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `AuthGate: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:27:13
+   |
+27 |     let _ = Router::<Stacked<SessionOnly>>::new().layer(AuthGate::authenticated());
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `AuthGate`
+   |
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+
+error[E0277]: the trait bound `AuthGate: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:29:50
+   |
+29 |         Router::new().route("/", get(page).layer(AuthGate::authenticated()));
+   |                                            ----- ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `AuthGate`
+   |                                            |
+   |                                            required by a bound introduced by this call
+   |
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+note: required by a bound in `MethodRouter::<S, E>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   | impl<S, E> MethodRouter<S, E>
+...
+   |     pub fn layer<L, NewError>(self, layer: L) -> MethodRouter<S, NewError>
+   |     where
+   |         L: Layer<Route<E>> + Clone + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^^^^ required by this bound in `MethodRouter::<S, E>::layer`
+
+error[E0277]: the trait bound `AuthGate: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:29:34
+   |
+29 |         Router::new().route("/", get(page).layer(AuthGate::authenticated()));
+   |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `AuthGate`
+   |
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+
+error[E0277]: the trait bound `AuthGate: tower_layer::Layer<HandlerService<fn() -> impl Future<Output = &'static str> {page}, ((),), _>>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:31:49
+   |
+31 |         Router::new().route("/", get(page.layer(AuthGate::authenticated())));
+   |                                           ----- ^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |                                           |
+   |                                           required by a bound introduced by this call
+   |
+   = help: the trait `tower_layer::Layer<HandlerService<fn() -> impl Future<Output = &'static str> {page}, ((),), _>>` is not implemented for `AuthGate`
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+note: required by a bound in `layer`
+  --> $CARGO/axum-$VERSION/src/handler/mod.rs
+   |
+   | pub trait Handler<T, S>: Clone + Send + Sync + Sized + 'static {
+...
+   |     fn layer<L>(self, layer: L) -> Layered<L, Self, T, S>
+   |     where
+   |         L: Layer<HandlerService<Self, T, S>> + Clone,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Handler::layer`
+
+error[E0277]: the trait bound `AuthGate: tower_layer::Layer<HandlerService<fn() -> impl Future<Output = &'static str> {page}, ((),), _>>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:31:38
+   |
+31 |         Router::new().route("/", get(page.layer(AuthGate::authenticated())));
+   |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `tower_layer::Layer<HandlerService<fn() -> impl Future<Output = &'static str> {page}, ((),), _>>` is not implemented for `AuthGate`
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+
+error[E0277]: the trait bound `Layered<AuthGate, fn() -> impl Future<Output = &'static str> {page}, ((),), _>: Handler<_, _>` is not satisfied
+  --> tests/ui/gate_is_not_a_layer.rs:31:38
+   |
+31 |         Router::new().route("/", get(page.layer(AuthGate::authenticated())));
+   |                                  --- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `Handler<_, _>` is not implemented for `Layered<AuthGate, fn() -> impl Future<Output = &'static str> {page}, ((),), _>`
+   |                                  |
+   |                                  required by a bound introduced by this call
+   |
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)

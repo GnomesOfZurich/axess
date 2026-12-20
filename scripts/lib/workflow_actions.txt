@@ -25,6 +25,5 @@ actions/attest-build-provenance | any job | Sign a provenance statement for the 
 actions/configure-pages | any job | Read and enable the Pages settings of the repository. It installs no tool, restores no cache and runs no script.
 actions/upload-pages-artifact | any job | Pack a directory the job names into the Pages artifact. It installs no tool, restores no cache and runs none of the files.
 actions/deploy-pages | any job | Deploy the Pages artifact of the run, with the job's OIDC token. It installs no tool, restores no cache and runs no script.
-softprops/action-gh-release | any job | Create a GitHub release with the files the job names, with the job's token. It installs no tool, restores no cache and runs none of the files.
-dtolnay/rust-toolchain | any job | Install the Rust toolchain its `toolchain` input names, through rustup, and nothing else. The check holds that input to an exact release in a workflow with a job beside a secret.
+dtolnay/rust-toolchain | any job | Install the Rust toolchain its `toolchain` input names, through rustup, and nothing else. The check holds that input to an exact release, or the output of a job it needs, in a job beside a secret or an OIDC permission.
 Swatinem/rust-cache | no secret | Restore and save a cache of cargo's registry, its installed programs and the target directory. The files it restores are ones an earlier run made, so it runs in no job beside a secret.

@@ -5,6 +5,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::factor::LdapBindFactorConfig;
 use axess_core::authn::factor::{FactorConfig, FactorCredential, FactorKind, ZeroizedString};
@@ -61,7 +62,7 @@ async fn a_directory_outage_is_audited_and_does_not_log_the_bind_dn() {
         .with_clock(clock.clone())
         .with_ldap(Down)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
     let cred = FactorCredential::Password(ZeroizedString::new("whatever"));
@@ -133,7 +134,7 @@ async fn a_directory_that_cannot_bind_counts_no_failed_attempt() {
         .with_clock(clock.clone())
         .with_ldap(Unavailable)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
     let cred = FactorCredential::Password(ZeroizedString::new("whatever"));
@@ -205,7 +206,7 @@ async fn an_empty_ldap_password_is_refused_even_when_the_directory_would_bind() 
         .with_clock(clock.clone())
         .with_ldap(AcceptsAnyBind)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
 
@@ -251,7 +252,7 @@ async fn a_store_outage_during_an_ldap_login_never_leaves_the_session_authentica
             .with_clock(clock.clone())
             .with_ldap(AcceptsAnyBind)
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let session = test_session();
         svc.begin_login("alice", "default", &session).await.unwrap();
         factors.arm_resolve_failures_after(skip, 1);
@@ -300,7 +301,7 @@ async fn a_method_with_an_empty_any_of_step_is_skipped_not_shortened() {
         .with_clock(clock.clone())
         .with_ldap(AcceptsAnyBind)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let begun = svc.begin_login("alice", "default", &session).await;
     assert!(
@@ -373,7 +374,7 @@ async fn the_ldap_rows_name_their_session() {
             builder.with_ldap(Down)
         }
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let session = test_session();
         svc.begin_login("alice", "default", &session).await.unwrap();
         // The id the row is written under, before a finished login may rotate it.
@@ -391,7 +392,7 @@ async fn the_ldap_rows_name_their_session() {
             .collect();
         assert_eq!(rows.len(), 1, "accepts={accepts}");
         assert_eq!(
-            rows[0].session_id,
+            rows[0].session_key,
             Some(before),
             "accepts={accepts}: the row has no session id"
         );

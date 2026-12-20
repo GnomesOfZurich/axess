@@ -73,7 +73,11 @@ async fn load_with_registry(
     let id = SessionId::new(&MockRng::new(9));
     assert!(
         registry
-            .register(&ids::user("u"), &SessionKey::of(&id))
+            .register(
+                &ids::user("u"),
+                &SessionKey::of(&id),
+                crate::Admission::immediate()
+            )
             .await
     );
     if revoked {
@@ -93,7 +97,8 @@ async fn load_with_registry(
         ))
         .unwrap(),
     );
-    let audit: Arc<dyn SessionEndAudit> = Arc::new(crate::session::UnrecordedSessionEnds);
+    let audit: Arc<dyn SessionEndAudit> =
+        std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet());
     let outcome = load_session(
         &store,
         &keys,

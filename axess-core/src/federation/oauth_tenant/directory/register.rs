@@ -174,7 +174,7 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
             credential: &credential,
             purpose,
             attestation,
-            egress: self.egress,
+            egress: self.egress.clone(),
             clock: self.clock.clone(),
             rng: self.rng.clone(),
         };

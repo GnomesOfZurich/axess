@@ -1,8 +1,6 @@
-//! The RSA constructors of `LocalIdpSigningKey`, and the `rand_core` 0.6
-//! half of the RNG bridge they generate keys through.
+//! The RSA constructors of `LocalIdpSigningKey`.
 
 use super::*;
-use rsa::rand_core::RngCore;
 
 /// An imported RSA key under 2048 bits is refused.
 #[test]
@@ -51,62 +49,44 @@ fn unsupported_algorithm_is_an_error_not_a_panic() {
     );
 }
 
-/// `SecureRngAdapter` must forward every RngCore call to its
-/// underlying [`axess_rng::SecureRng`]. Kills `next_u32 -> 0/1`,
-/// `next_u64 -> 0/1`, `try_fill_bytes -> Ok(())` body replacements
-/// by comparing the adapter's output against a separately-seeded
-/// reference `MockRng` driven through the same byte counts.
+/// The algorithm a PKCS#8 key is marked with when its holder restricted it
+/// to RSASSA-PSS (RFC 4055, sections 1.2 and 3.1).
+const ID_RSASSA_PSS: rsa::pkcs8::ObjectIdentifier =
+    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+
+/// A generated key in a PKCS#8 document marked RSASSA-PSS with no
+/// parameters, the form `openssl genpkey -algorithm RSA-PSS` writes.
+fn pkcs8_marked_pss() -> rsa::pkcs8::SecretDocument {
+    use rsa::pkcs8::der::asn1::OctetStringRef;
+    use rsa::pkcs8::{AlgorithmIdentifierRef, PrivateKeyInfoRef};
+    let mut adapter = SecureRngAdapter(&axess_rng::SystemRng);
+    let key = RsaPrivateKey::new(&mut adapter, RSA_KEY_BITS).expect("keygen");
+    let pkcs1 = key.to_pkcs1_der().expect("encode");
+    let algorithm = AlgorithmIdentifierRef {
+        oid: ID_RSASSA_PSS,
+        parameters: None,
+    };
+    PrivateKeyInfoRef::new(
+        algorithm,
+        OctetStringRef::new(pkcs1.as_bytes()).expect("an octet string"),
+    )
+    .try_into()
+    .expect("PKCS#8 encode")
+}
+
+/// A PKCS#8 key marked RSASSA-PSS may sign only RSASSA-PSS, and the local
+/// IdP signs RSASSA-PKCS1-v1_5 (`RS256`, `RS384`, `RS512`): neither the DER
+/// nor the PEM constructor takes it.
 #[test]
-fn secure_rng_adapter_forwards_to_inner_rng() {
-    use axess_rng::SecureRng;
-    use axess_rng::testing::MockRng;
-
-    const SEED: u64 = 0xA110_CA7E_5EED_F00Du64;
-
-    // Reference: feed bytes through MockRng the same way the adapter
-    // does and compute expected outputs.
-    let reference = MockRng::new(SEED);
-    let mut buf = [0u8; 4];
-    reference.fill_bytes(&mut buf);
-    let expected_u32 = u32::from_le_bytes(buf);
-    let mut buf = [0u8; 8];
-    reference.fill_bytes(&mut buf);
-    let expected_u64 = u64::from_le_bytes(buf);
-    let mut expected_fill = [0u8; 32];
-    reference.fill_bytes(&mut expected_fill);
-    let mut expected_try = [0u8; 32];
-    reference.fill_bytes(&mut expected_try);
-
-    // Adapter under test: driven in the same byte order against an
-    // identically-seeded MockRng.
-    let inner = MockRng::new(SEED);
-    let mut adapter = SecureRngAdapter(&inner as &dyn SecureRng);
-
-    let got_u32 = adapter.next_u32();
-    assert_eq!(
-        got_u32, expected_u32,
-        "next_u32 must forward to inner SecureRng (kills `-> 0` and `-> 1`)",
-    );
-
-    let got_u64 = adapter.next_u64();
-    assert_eq!(
-        got_u64, expected_u64,
-        "next_u64 must forward to inner SecureRng (kills `-> 0` and `-> 1`)",
-    );
-
-    let mut fill = [0u8; 32];
-    adapter.fill_bytes(&mut fill);
-    assert_eq!(
-        fill, expected_fill,
-        "fill_bytes must forward to inner SecureRng",
-    );
-
-    let mut tried = [0u8; 32];
-    adapter
-        .try_fill_bytes(&mut tried)
-        .expect("try_fill_bytes is infallible against MockRng");
-    assert_eq!(
-        tried, expected_try,
-        "try_fill_bytes must forward to inner SecureRng (kills `-> Ok(())`)",
-    );
+fn pkcs8_key_restricted_to_pss_is_refused() {
+    let doc = pkcs8_marked_pss();
+    let err = LocalIdpSigningKey::from_rsa_pkcs8_der(doc.as_bytes(), "k", Algorithm::RS256)
+        .expect_err("a PKCS#8 DER key restricted to PSS must be refused");
+    assert!(matches!(err, LocalIdpKeyError::DerParse(_)), "{err:?}");
+    let pem = doc
+        .to_pem("PRIVATE KEY", rsa::pkcs8::LineEnding::LF)
+        .expect("PEM encode");
+    let err = LocalIdpSigningKey::from_rsa_pem(&pem, "k", Algorithm::RS256)
+        .expect_err("a PKCS#8 PEM key restricted to PSS must be refused");
+    assert!(matches!(err, LocalIdpKeyError::PemParse(_)), "{err:?}");
 }

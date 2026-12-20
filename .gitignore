@@ -1,8 +1,7 @@
 # Rust compiled files and executables
 **/debug/
 **/target/
-# Per-agent CARGO_TARGET_DIR overrides: concurrent-agent build isolation
-# (see multi-agent workflow notes).
+# Extra CARGO_TARGET_DIR folders (target-*) for builds run side by side.
 **/target-*/
 
 # System Files

@@ -4,9 +4,8 @@ This folder is the source for the axess book, rendered to HTML by
 [mdBook](https://rust-lang.github.io/mdBook/) and published at
 <https://gnomesofzurich.github.io/axess/>.
 
-If you landed here on GitHub: the rendered book has search and
-sidebar navigation; this folder is the writable source. The table
-of contents lives in [`SUMMARY.md`](SUMMARY.md).
+The rendered book has search and sidebar navigation. The table of
+contents is [`SUMMARY.md`](SUMMARY.md).
 
 ## Working on the docs
 
@@ -25,30 +24,24 @@ touches `docs/**`.
 
 ## Layout
 
-- [`SUMMARY.md`](SUMMARY.md): book table of contents (the canonical
-  index)
+- [`SUMMARY.md`](SUMMARY.md): the table of contents
 - [`book.toml`](book.toml): mdBook configuration
 - `intro/`, `authentication/`, `authorization/`, `sessions/`,
   `identity/`, `workload-identity/`, `production/`, `project/`,
   `factors/`: chapter source directories grouped by subsystem
 
-The book is organized by subsystem, not by crate. Keep the chapter
-taxonomy aligned with the public surface: `authn`, `authz`, session,
-identity/device, workload, delegated, production. When code moves, the
-book should usually mirror the subsystem boundary rather than the exact
-crate path.
+The book is organized by subsystem, not by crate: `authn`, `authz`,
+session, identity and device, workload, delegated, production. When code
+moves between crates, the chapter stays with its subsystem.
 
-Three chapters pull from canonical files at the repo root via
-mdBook's `{{#include}}` directive: [`SECURITY.md`](https://github.com/GnomesOfZurich/axess/blob/main/SECURITY.md),
+Three chapters include files from the repository root with mdBook's
+`{{#include}}` directive: [`SECURITY.md`](https://github.com/GnomesOfZurich/axess/blob/main/SECURITY.md),
 [`OPERATIONS.md`](https://github.com/GnomesOfZurich/axess/blob/main/OPERATIONS.md),
 and [`CONTRIBUTING.md`](https://github.com/GnomesOfZurich/axess/blob/main/CONTRIBUTING.md).
-Edit those at the repo root; the book picks the changes up on next
-build.
+Edit those files at the root; the next build picks up the change.
 
 ## Contributing to the docs
 
-Same workflow as code: branch, edit, open a PR. See
+Same workflow as code: branch, edit, open a pull request, as
 [`CONTRIBUTING.md`](https://github.com/GnomesOfZurich/axess/blob/main/CONTRIBUTING.md)
-for the review process. For substantive structural changes, open
-an issue first; the book layout is opinionated and PRs that fight
-it tend to bounce.
+describes. Open an issue first for a change to the book's structure.

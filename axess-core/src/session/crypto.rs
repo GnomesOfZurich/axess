@@ -5,6 +5,10 @@
 //! a random 16-byte salt and is sealed under a key derived for that one
 //! record (see "Usage bound" below); only the direct
 //! [`SessionCrypto::encrypt_with_aad`] form prefixes a random 12-byte nonce.
+//! Neither runs under the configured key itself: each runs under a key of
+//! its own, expanded from the configured key with HKDF under a label of its
+//! own (see "Key separation" in the `keys` module), so no key is used both
+//! as an AES key and as an HMAC key.
 //!
 //! # Key rotation
 //!
@@ -22,15 +26,15 @@
 //! are sealed under a key derived for each record from the configured key, a
 //! fresh 16-byte salt and the record's row identity, so each derived key
 //! encrypts exactly one message and AES-GCM's random-nonce limit (about 2^32
-//! seals per key) does not apply to them. The master key still wants rotating
-//! on the usual schedule; it has no write budget. A device blob in
-//! the earlier layout (the key used directly, a random nonce per seal) is a
-//! legacy blob: read only while [`LegacyBlobs`] reads them, and then re-sealed
-//! in the new layout by the same paths that re-seal any other stale blob. A
-//! session blob in that layout is not read at all (see "Sessions are read in
-//! the current form only" below). [`SessionCrypto::encrypt_with_aad`] keeps the
-//! direct layout for callers that use it themselves, and
-//! [`SessionCrypto::seals`] meters those calls.
+//! seals per key) does not apply to them. Rotate the configured key on the
+//! usual schedule all the same; it has no write budget. A device blob in
+//! the earlier direct layout (the configured key used directly, a random
+//! nonce per seal) is a legacy blob: read only while [`LegacyBlobs`] reads
+//! legacy blobs, and then re-sealed in the current layout by the same paths
+//! that re-seal any other stale blob. A session blob in that layout is not
+//! read at all (see "Sessions are read in the current form only" below).
+//! [`SessionCrypto::encrypt_with_aad`] keeps the direct layout for callers
+//! that use it themselves, and [`SessionCrypto::seals`] meters those calls.
 //!
 //! # Sessions are read in the current form only
 //!
@@ -38,11 +42,16 @@
 //! its session's key: the additional authenticated data is the label, a zero
 //! byte and the 32 bytes of the key. The session stores open a blob through
 //! `SessionCrypto::open_current`, which reads that form (under the current
-//! key, then the previous one) and nothing else. No [`LegacyBlobs`] policy
-//! changes that: a blob without a binding opens under any row, and reading
-//! one as a session would let whoever can write the store move a session
-//! from one row to another. Sessions stored by an earlier release are not
-//! carried over; their users sign in again.
+//! key, then the previous one) and nothing else. The one exception is the
+//! same form as an earlier release sealed it, with its subkeys derived under
+//! the configured key itself: it is bound to its row exactly as the current
+//! form is, so it is read, flagged stale, and re-sealed by the store that
+//! reads it. A session the previous release stored is in that form, so it
+//! is carried over. No [`LegacyBlobs`] policy changes what else is read: a
+//! blob without a binding opens under any row, and reading one as a
+//! session would let whoever can write the store move a session from one
+//! row to another. A session stored in any other form, by an older
+//! release, is not carried over; its user signs in again.
 //!
 //! # Device blobs from before row binding
 //!
@@ -86,10 +95,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aead::TAG_LEN;
 
-/// The per-record subkey seal of the bound formats, compiled exactly where
-/// [`BoundFormat`] and the bound seal and open are: with a store, and in a
-/// test build of this module (which `delegated-stored-encrypted` compiles
-/// without a store).
 #[cfg(any(
     test,
     feature = "sqlite",
@@ -104,12 +109,13 @@ const NONCE_LEN: usize = 12;
 
 mod keys;
 pub use keys::EncryptionKey;
+use keys::RingKey;
 
 /// AES-256-GCM encryption configuration with optional key rotation.
 #[derive(Clone)]
 pub struct SessionCrypto {
-    current: Arc<EncryptionKey>,
-    previous: Option<Arc<EncryptionKey>>,
+    current: Arc<RingKey>,
+    previous: Option<Arc<RingKey>>,
     rng: Arc<dyn SecureRng>,
     clock: Arc<dyn Clock>,
     legacy: LegacyBlobs,
@@ -118,6 +124,33 @@ pub struct SessionCrypto {
 }
 
 pub use super::weak_key::{WeakKeyError, is_constant_key};
+
+/// The keys of a ring a blob in the direct layout is tried under.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectKeys {
+    /// The public seal's: its own key, then the configured key itself,
+    /// under which the public seal of an earlier release ran.
+    Public,
+    /// A blob only an earlier release wrote (a device blob in the direct
+    /// layout, of an earlier bound format or without a binding): the
+    /// configured key itself. The public seal's key is not tried, so what
+    /// an application seals with [`SessionCrypto::encrypt_with_aad`] never
+    /// opens as a row.
+    #[cfg(any(
+        test,
+        all(
+            feature = "device",
+            any(
+                feature = "sqlite",
+                feature = "sqlite-unbundled",
+                feature = "postgres",
+                feature = "mysql",
+                feature = "valkey"
+            )
+        )
+    ))]
+    Earlier,
+}
 
 /// Error from encrypt/decrypt operations.
 #[derive(Debug, thiserror::Error)]
@@ -191,17 +224,33 @@ impl SessionCrypto {
         self
     }
 
-    /// Seal with an empty AAD. Kept for writing pre-binding fixtures; a blob
+    /// Seal with an empty AAD under the configured key itself, as a release
+    /// before row binding did. Kept for writing pre-binding fixtures; a blob
     /// sealed this way is not bound to its row.
     #[cfg(test)]
     pub(crate) fn encrypt_unbound(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        self.seal_direct(&[], plaintext)
+        self.seal_as_earlier_release(&[], plaintext)
+    }
+
+    /// `nonce || ciphertext` under the configured key itself: the direct
+    /// layout as an earlier release sealed it. For tests that plant what
+    /// such a release wrote.
+    #[cfg(test)]
+    pub(crate) fn seal_as_earlier_release(
+        &self,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        seal_under(&self.current.configured.0, &*self.rng, aad, plaintext)
     }
 
     /// Encrypt plaintext with AES-256-GCM, authenticating `aad` alongside it.
     /// Returns `nonce || ciphertext`. The same `aad` must be supplied to
     /// [`decrypt_with_aad`](Self::decrypt_with_aad); the AAD itself is not
     /// stored in the output.
+    ///
+    /// The seal runs under a key expanded from the configured key for this
+    /// layout alone, never under the configured key itself.
     ///
     /// Each call draws a random 96-bit nonce under the one session key. NIST
     /// SP 800-38D (section 8.3) caps random-nonce AES-GCM at 2^32
@@ -231,30 +280,12 @@ impl SessionCrypto {
     /// pre-binding blobs.
     pub(crate) fn seal_direct(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         self.seals.fetch_add(1, Ordering::Relaxed);
-        let cipher = Aes256Gcm::new_from_slice(&self.current.0[..]).map_err(|_| CryptoError)?;
-
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        self.rng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::try_from(&nonce_bytes[..]).map_err(|_| CryptoError)?;
-
-        let ciphertext = cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            .map_err(|_| CryptoError)?;
-
-        let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
+        seal_under(&self.current.direct, &*self.rng, aad, plaintext)
     }
 
-    /// Open a pre-binding blob (empty AAD). Used only for the legacy read
-    /// path of the device formats.
+    /// Open a pre-binding blob (empty AAD) under the configured key itself,
+    /// the only key a release before row binding sealed one under. Used only
+    /// for the legacy read path of the device formats.
     #[cfg(any(
         test,
         all(
@@ -269,7 +300,8 @@ impl SessionCrypto {
         )
     ))]
     pub(crate) fn decrypt_unbound(&self, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        self.decrypt_with_aad(&[], data)
+        self.decrypt_with_aad_reporting(&[], data, DirectKeys::Earlier)
+            .map(|(plaintext, _)| plaintext)
     }
 
     /// Decrypt `nonce || ciphertext` that was sealed with the same `aad`.
@@ -277,21 +309,29 @@ impl SessionCrypto {
     /// `aad` fails authentication exactly like a wrong key. A blob shorter
     /// than a nonce and a tag (28 bytes, what an empty plaintext seals to)
     /// is refused before either key is tried.
+    ///
+    /// Under each key the blob is tried under the seal's own key, then under
+    /// the configured key itself, which is what
+    /// [`encrypt_with_aad`](Self::encrypt_with_aad) sealed under in an
+    /// earlier release. Data sealed that way stays readable; seal it again
+    /// to move it to the seal's own key.
     pub fn decrypt_with_aad(&self, aad: &[u8], data: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        self.decrypt_with_aad_reporting(aad, data)
+        self.decrypt_with_aad_reporting(aad, data, DirectKeys::Public)
             .map(|(plaintext, _)| plaintext)
     }
 
-    /// [`decrypt_with_aad`](Self::decrypt_with_aad), and whether the plaintext
-    /// was opened with the previous key rather than the current one.
+    /// Decrypt a blob in the direct layout under the `keys` of each ring
+    /// key, and say whether the plaintext was opened with the previous key
+    /// rather than the current one.
     ///
     /// A blob that needed the previous key is not at rest under the current
     /// one; the caller re-seals it, so the previous key can be dropped once
     /// every blob has been read or written.
-    pub(crate) fn decrypt_with_aad_reporting(
+    fn decrypt_with_aad_reporting(
         &self,
         aad: &[u8],
         data: &[u8],
+        keys: DirectKeys,
     ) -> Result<(Vec<u8>, bool), CryptoError> {
         // The shortest blob a seal produces is a nonce and the tag of an
         // empty plaintext. Anything shorter was never sealed, so it is
@@ -300,18 +340,29 @@ impl SessionCrypto {
             return Err(CryptoError);
         }
 
-        let (nonce_bytes, ciphertext) = data.split_at(NONCE_LEN);
-        let nonce = Nonce::try_from(nonce_bytes).map_err(|_| CryptoError)?;
+        let (nonce, ciphertext) = data.split_at(NONCE_LEN);
+        let open = |ring: &RingKey| {
+            let own = match keys {
+                DirectKeys::Public => open_under(&ring.direct, nonce, aad, ciphertext),
+                #[cfg(any(
+                    test,
+                    all(
+                        feature = "device",
+                        any(
+                            feature = "sqlite",
+                            feature = "sqlite-unbundled",
+                            feature = "postgres",
+                            feature = "mysql",
+                            feature = "valkey"
+                        )
+                    )
+                ))]
+                DirectKeys::Earlier => None,
+            };
+            own.or_else(|| open_under(&ring.configured.0, nonce, aad, ciphertext))
+        };
 
-        let cipher = Aes256Gcm::new_from_slice(&self.current.0[..]).map_err(|_| CryptoError)?;
-
-        if let Ok(plaintext) = cipher.decrypt(
-            &nonce,
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
-        ) {
+        if let Some(plaintext) = open(&self.current) {
             return Ok((plaintext, false));
         }
 
@@ -319,15 +370,7 @@ impl SessionCrypto {
             tracing::warn!(
                 "session decryption failed with current key; trying previous key (rotation fallback)"
             );
-            let old_cipher = Aes256Gcm::new_from_slice(&prev.0[..]).map_err(|_| CryptoError)?;
-
-            if let Ok(plaintext) = old_cipher.decrypt(
-                &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            ) {
+            if let Some(plaintext) = open(prev) {
                 tracing::debug!("session decrypted with previous (rotated) key");
                 self.metrics.encryption_key_fallback();
                 return Ok((plaintext, true));
@@ -345,6 +388,47 @@ impl SessionCrypto {
     }
 }
 
+/// `nonce || ciphertext`: AES-256-GCM under `key` with a random nonce.
+fn seal_under(
+    key: &[u8; 32],
+    rng: &dyn SecureRng,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| CryptoError)?;
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::try_from(&nonce_bytes[..]).map_err(|_| CryptoError)?;
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError)?;
+    let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// The AES-256-GCM open of `ciphertext` under `key` and `nonce`, or `None`.
+fn open_under(key: &[u8; 32], nonce: &[u8], aad: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(&key[..]).ok()?;
+    let nonce = Nonce::try_from(nonce).ok()?;
+    cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .ok()
+}
+
 #[cfg(any(
     test,
     feature = "sqlite",
@@ -357,10 +441,13 @@ impl SessionCrypto {
 ///
 /// A sealed blob is `magic' || salt || ciphertext`, under a key derived for
 /// the record (see `subkey`), where `magic'` is the format's marker with the
-/// top bit of its last byte set and the AES-GCM
-/// additional authenticated data is `label || 0x00 || row_id`. The earlier
-/// layout, `magic || nonce || ciphertext` under the key itself, is a legacy
-/// blob. The row id is
+/// top two bits of its last byte set and the AES-GCM
+/// additional authenticated data is `label || 0x00 || row_id`. The same
+/// layout with the top bit alone set is the earlier per-record-subkey
+/// layout, whose subkeys were derived under the configured key itself: it
+/// is read, and re-sealed in the current one. The earlier direct layout,
+/// `magic || nonce || ciphertext` under the configured key itself, is a
+/// legacy blob. The row id is
 /// not stored in the blob; it is supplied again on open, so a blob copied into
 /// a row with a different id fails authentication. A row id made of several
 /// parts is length-prefixed (see `device_row_id`) so two different part
@@ -368,7 +455,8 @@ impl SessionCrypto {
 #[derive(Clone, Copy)]
 pub(crate) struct BoundFormat {
     /// Four-byte format marker. A sealed blob starts with it, with the top
-    /// bit of the last byte set for the per-record-subkey layout.
+    /// two bits of the last byte set for the per-record-subkey layout and
+    /// the top bit alone for that layout as an earlier release wrote it.
     magic: [u8; 4],
     /// Domain-separation label authenticated as part of the AAD.
     label: &'static [u8],
@@ -459,17 +547,28 @@ impl BoundFormat {
     };
 
     /// The marker of the per-record-subkey layout: this format's marker with
-    /// the top bit of its last byte set.
+    /// the top two bits of its last byte set.
     fn subkeyed_magic(&self) -> [u8; 4] {
+        let mut magic = self.magic;
+        magic[3] |= 0xC0;
+        magic
+    }
+
+    /// The marker of the per-record-subkey layout as an earlier release
+    /// wrote it, its subkeys derived under the configured key itself: this
+    /// format's marker with the top bit of its last byte set.
+    fn earlier_subkeyed_magic(&self) -> [u8; 4] {
         let mut magic = self.magic;
         magic[3] |= 0x80;
         magic
     }
 
-    /// True when `data` starts with this format's marker, in either layout.
+    /// True when `data` starts with this format's marker, in any layout.
     #[cfg(test)]
     pub(crate) fn marks(&self, data: &[u8]) -> bool {
-        data.starts_with(&self.magic) || data.starts_with(&self.subkeyed_magic())
+        data.starts_with(&self.magic)
+            || data.starts_with(&self.subkeyed_magic())
+            || data.starts_with(&self.earlier_subkeyed_magic())
     }
 
     /// AAD bytes: `label || 0x00 || row_id`.
@@ -543,9 +642,11 @@ pub(crate) struct Opened {
     /// The decrypted plaintext.
     pub(crate) plaintext: Vec<u8>,
     /// True when the blob is not at rest in the current form: a
-    /// current-format blob that only the previous key opened, and for
-    /// `open_bound` also an earlier bound format or no marker and no binding
-    /// at all. The caller re-seals it, unless its `binding` is
+    /// current-format blob that only the previous key opened, a blob in that
+    /// format as the previous release sealed it (its record key derived under
+    /// the configured key itself), and for `open_bound` also the earlier
+    /// direct layout, an earlier bound format or no marker and no binding at
+    /// all. The caller re-seals it, unless its `binding` is
     /// [`Binding::Unbound`].
     pub(crate) stale: bool,
     /// How the blob was bound to its row when it was sealed. Read by the
@@ -598,8 +699,6 @@ pub(crate) enum Binding {
     Unbound,
 }
 
-/// The seal and the opens of the bound formats, compiled where
-/// [`BoundFormat`] is.
 #[cfg(any(
     test,
     feature = "sqlite",
@@ -611,141 +710,7 @@ pub(crate) enum Binding {
 mod bound;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mixed_key() -> [u8; 32] {
-        let mut key = [0u8; 32];
-        for (i, byte) in key.iter_mut().enumerate() {
-            *byte = u8::try_from(i * 7 % 251).unwrap_or(0);
-        }
-        key
-    }
-
-    #[test]
-    fn try_new_refuses_a_key_of_one_repeated_byte() {
-        assert!(SessionCrypto::try_new([0u8; 32]).is_err());
-        assert!(SessionCrypto::try_new([0x42u8; 32]).is_err());
-        assert!(SessionCrypto::try_new(mixed_key()).is_ok());
-        assert!(is_constant_key(&[9u8; 32]) && !is_constant_key(&mixed_key()));
-    }
-
-    #[test]
-    #[should_panic(expected = "session encryption key is a single repeated byte")]
-    fn new_refuses_a_constant_key() {
-        let _ = SessionCrypto::new([0u8; 32]);
-    }
-
-    #[test]
-    #[should_panic(expected = "previous session encryption key is a single repeated byte")]
-    fn with_previous_key_refuses_a_constant_key() {
-        let _ = SessionCrypto::new(mixed_key()).with_previous_key([0u8; 32]);
-    }
-
-    #[test]
-    #[should_panic(expected = "equals the current key")]
-    fn with_previous_key_refuses_the_current_key() {
-        let _ = SessionCrypto::new(mixed_key()).with_previous_key(mixed_key());
-    }
-
-    #[test]
-    fn new_unchecked_accepts_a_constant_key_and_new_a_mixed_one() {
-        let _ = SessionCrypto::new_unchecked([0u8; 32]);
-        let _ = SessionCrypto::new(mixed_key());
-    }
-
-    #[test]
-    fn encrypt_decrypt_roundtrip() {
-        let crypto = SessionCrypto::new(crate::testing::test_key(42));
-        let plaintext = b"hello session data";
-        let encrypted = crypto.encrypt_unbound(plaintext).unwrap();
-        let decrypted = crypto.decrypt_unbound(&encrypted).unwrap();
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
-    fn decrypt_wrong_key_fails() {
-        let crypto1 = SessionCrypto::new(crate::testing::test_key(1));
-        let crypto2 = SessionCrypto::new(crate::testing::test_key(2));
-        let encrypted = crypto1.encrypt_unbound(b"secret").unwrap();
-        assert!(crypto2.decrypt_unbound(&encrypted).is_err());
-    }
-
-    #[test]
-    fn key_rotation_decrypt_with_previous() {
-        let old_key = crate::testing::test_key(1);
-        let new_key = crate::testing::test_key(2);
-
-        let old_crypto = SessionCrypto::new(old_key);
-        let encrypted = old_crypto.encrypt_unbound(b"rotated data").unwrap();
-
-        // New config with rotation: current = new_key, previous = old_key.
-        let new_crypto = SessionCrypto::new(new_key).with_previous_key(old_key);
-        let decrypted = new_crypto.decrypt_unbound(&encrypted).unwrap();
-        assert_eq!(decrypted, b"rotated data");
-    }
-
-    #[test]
-    fn short_data_fails() {
-        let crypto = SessionCrypto::new(crate::testing::test_key(42));
-        assert!(crypto.decrypt_unbound(&[0u8; 5]).is_err());
-    }
-
-    /// `decrypt` with a configured previous key still uses the current
-    /// key first when current succeeds. Pins against an "always fall
-    /// through to previous" mutation that would silently re-encrypt
-    /// everything under the old key on the next write.
-    #[test]
-    fn key_rotation_current_key_wins_when_valid() {
-        let current = crate::testing::test_key(9);
-        let prev = crate::testing::test_key(1);
-        let crypto = SessionCrypto::new(current).with_previous_key(prev);
-        let encrypted = crypto.encrypt_unbound(b"current-key data").unwrap();
-        let decrypted = crypto.decrypt_unbound(&encrypted).unwrap();
-        assert_eq!(decrypted, b"current-key data");
-    }
-
-    /// A blob shorter than a nonce and a tag is refused, and one shorter
-    /// than the nonce alone is refused rather than split at a nonce it does
-    /// not have (which would panic). Where between those lengths the bound
-    /// sits, and that the shortest sealed blob opens, is pinned by
-    /// `tests/session_crypto_short_blob.rs`.
-    #[test]
-    fn a_blob_shorter_than_a_nonce_and_a_tag_is_refused_without_a_panic() {
-        let crypto = SessionCrypto::new(crate::testing::test_key(7));
-        for length in [0, NONCE_LEN - 1, NONCE_LEN, NONCE_LEN + TAG_LEN - 1] {
-            assert!(
-                crypto.decrypt_unbound(&vec![0u8; length]).is_err(),
-                "{length} bytes"
-            );
-        }
-    }
-
-    /// `with_previous_key` must store the supplied key in `previous`,
-    /// not overwrite `current`. Pins the assignment direction.
-    #[test]
-    fn with_previous_key_does_not_replace_current_key() {
-        let current = crate::testing::test_key(3);
-        let prev = crate::testing::test_key(4);
-        // Configure with prev, then encrypt; encryption uses CURRENT.
-        let crypto = SessionCrypto::new(current).with_previous_key(prev);
-        let encrypted = crypto.encrypt_unbound(b"under-current").unwrap();
-
-        // A standalone instance keyed by `current` (no rotation) must
-        // decrypt the ciphertext, proving encryption used `current`.
-        let just_current = SessionCrypto::new(current);
-        assert_eq!(
-            just_current.decrypt_unbound(&encrypted).unwrap(),
-            b"under-current"
-        );
-
-        // And an instance keyed only by `prev` must FAIL to decrypt;
-        // confirming `with_previous_key` did not move `prev` into the
-        // current slot.
-        let just_prev = SessionCrypto::new(prev);
-        assert!(just_prev.decrypt_unbound(&encrypted).is_err());
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod bound_tests;
@@ -761,3 +726,6 @@ mod key_tests;
 
 #[cfg(test)]
 mod short_body_tests;
+
+#[cfg(test)]
+mod separation_tests;

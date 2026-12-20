@@ -112,7 +112,9 @@ impl Harness {
             .await;
         let req = self
             .svc
-            .with_audit_context(crate::authn::event::AuditContext::default());
+            .with_audit_context(crate::authn::RequestAudit::for_test(
+                crate::authn::event::AuditContext::default(),
+            ));
         req.complete_oauth_login(&self.user, &claims, &session)
             .await
             .expect("login");

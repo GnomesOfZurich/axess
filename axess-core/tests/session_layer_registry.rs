@@ -8,7 +8,7 @@ use axess_core::testing::fixtures as common;
 use axess_core::authn::ids::testing;
 use axess_core::session::{
     extractor::AuthSession,
-    layer::SessionLayer,
+    layer::Sessions,
     store::{
         MemorySessionRegistry, MemorySessionStore, SessionRegistryAdapter, SessionRegistryHandle,
     },
@@ -29,32 +29,39 @@ const KEY: [u8; 32] = [
     31, 30, 17, 16, 19, 18,
 ];
 
-fn app(layer: SessionLayer<MemorySessionStore>, reg: Arc<dyn SessionRegistryHandle>) -> Router {
-    Router::new()
-        .route(
-            "/login",
-            get(move |s: AuthSession| {
-                let reg = reg.clone();
-                async move {
-                    let u = testing::user("u1");
-                    s.set_authenticated(u, testing::tenant("t1"), common::start())
+fn app(layer: Sessions<MemorySessionStore>, reg: Arc<dyn SessionRegistryHandle>) -> Router {
+    axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route(
+                "/login",
+                get(move |s: AuthSession| {
+                    let reg = reg.clone();
+                    async move {
+                        let u = testing::user("u1");
+                        s.set_authenticated(u, testing::tenant("t1"), common::start())
+                            .await;
+                        reg.register(
+                            &u,
+                            &s.session_key().await,
+                            axess_core::Admission::immediate(),
+                        )
                         .await;
-                    reg.register(&u, &s.session_key().await).await;
-                    "in"
-                }
-            }),
-        )
-        .route(
-            "/whoami",
-            get(|s: AuthSession| async move {
-                if s.is_authenticated().await {
-                    "user"
-                } else {
-                    "guest"
-                }
-            }),
-        )
-        .layer(layer)
+                        "in"
+                    }
+                }),
+            )
+            .route(
+                "/whoami",
+                get(|s: AuthSession| async move {
+                    if s.is_authenticated().await {
+                        "user"
+                    } else {
+                        "guest"
+                    }
+                }),
+            ),
+        layer,
+    )
 }
 
 async fn call(app: &Router, jar: &mut Option<String>, path: &str) -> String {
@@ -80,11 +87,11 @@ async fn a_layer_built_with_a_registry_ends_a_revoked_session_on_any_route() {
     let reg: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(
         MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone())),
     ));
-    let layer = SessionLayer::new(
+    let layer = Sessions::new(
         MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-        KEY,
+        axess_core::session::SigningKey::try_from(KEY).unwrap(),
         reg.clone(),
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_secure(false);
@@ -103,10 +110,10 @@ async fn the_insecure_opt_out_keeps_the_stored_row_valid_and_logs_an_error_once(
     let reg: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(
         MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone())),
     ));
-    let layer = SessionLayer::without_registry_insecure(
+    let layer = Sessions::without_registry_insecure(
         MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone())),
-        KEY,
-        std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds),
+        axess_core::session::SigningKey::try_from(KEY).unwrap(),
+        axess_core::session::UnrecordedSessionEnds::insecure(),
     )
     .with_clock(clock.clone())
     .with_secure(false);

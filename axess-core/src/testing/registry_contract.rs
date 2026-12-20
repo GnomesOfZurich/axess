@@ -1,6 +1,8 @@
 //! Conformance checks for a [`SessionRegistry`]: the one-step move of a
 //! session to a new key, the key a session is under now, an ending by a key
-//! the session held before, and the cut-off of a user's other sessions. They
+//! the session held before, the cut-off of a user's other sessions, and the
+//! refusal of a session admitted before all of a user's sessions were
+//! ended. They
 //! hold the registries the crate ships and a registry of your own to the
 //! contract the session layer and the authentication service rely on.
 //!
@@ -12,7 +14,7 @@
 
 use crate::authn::ids::UserId;
 use crate::session::id::{SessionId, SessionKey};
-use crate::session::store::{CutOff, MoveOutcome, SessionRegistry};
+use crate::session::store::{Admission, CutOff, MoveOutcome, RegisterOutcome, SessionRegistry};
 use axess_rng::SystemRng;
 
 /// A user of the check's own.
@@ -35,8 +37,14 @@ fn sorted(keys: &[SessionKey]) -> Vec<SessionKey> {
 /// A cut-off's answer with its keys in a fixed order.
 fn sorted_cut(cut: CutOff) -> CutOff {
     match cut {
-        CutOff::KeptOne(keys) => CutOff::KeptOne(sorted(&keys)),
-        CutOff::KeptNone(keys) => CutOff::KeptNone(sorted(&keys)),
+        CutOff::KeptOne { ended, missed } => CutOff::KeptOne {
+            ended: sorted(&ended),
+            missed,
+        },
+        CutOff::KeptNone { ended, missed } => CutOff::KeptNone {
+            ended: sorted(&ended),
+            missed,
+        },
         CutOff::NotHeld => CutOff::NotHeld,
     }
 }
@@ -48,7 +56,12 @@ fn answer<T, E: std::fmt::Display>(result: Result<T, E>, call: &str) -> T {
 
 async fn register<R: SessionRegistry>(registry: &R, user: &UserId) -> SessionKey {
     let session = key();
-    answer(registry.register(user, &session).await, "register");
+    answer(
+        registry
+            .register(user, &session, Admission::immediate())
+            .await,
+        "register",
+    );
     session
 }
 
@@ -95,7 +108,8 @@ async fn cut<R: SessionRegistry>(registry: &R, user: &UserId, keep: &SessionKey)
 /// the service: run it against a fresh registry.
 ///
 /// It runs [`assert_move_contract`], [`assert_current_key_contract`],
-/// [`assert_ending_by_key_contract`] and [`assert_cut_off_contract`].
+/// [`assert_ending_by_key_contract`], [`assert_cut_off_contract`] and
+/// [`assert_ended_user_contract`].
 ///
 /// # Panics
 ///
@@ -105,6 +119,58 @@ pub async fn assert_registry_contract<R: SessionRegistry>(registry: &R) {
     assert_current_key_contract(registry).await;
     assert_ending_by_key_contract(registry).await;
     assert_cut_off_contract(registry).await;
+    assert_ended_user_contract(registry).await;
+}
+
+/// [`SessionRegistry::invalidate_user`] and the time it keeps:
+///
+/// - every session of the user is ended;
+/// - a session admitted an hour before the ending, registered after it, is
+///   refused with [`RegisterOutcome::EndedSince`], is not valid and is not
+///   listed;
+/// - another user's sessions are untouched.
+///
+/// The hour is an age the check states, so it reads no clock.
+///
+/// # Panics
+///
+/// On the first rule the registry breaks, or on a registry error.
+pub async fn assert_ended_user_contract<R: SessionRegistry>(registry: &R) {
+    let (alice, bob) = (user(), user());
+    let before = register(registry, &alice).await;
+    let other = register(registry, &bob).await;
+    answer(registry.invalidate_user(&alice).await, "invalidate_user");
+    assert!(
+        !valid(registry, &alice, &before).await,
+        "a session of the user outlived the ending of all of them"
+    );
+
+    let late = key();
+    let an_hour_old = Admission::since(
+        axess_clock::Timestamp::from_unix_seconds(0).expect("in range"),
+        axess_clock::Timestamp::from_unix_seconds(3600).expect("in range"),
+    );
+    let outcome = answer(
+        registry.register(&alice, &late, an_hour_old).await,
+        "register",
+    );
+    assert_eq!(
+        outcome,
+        RegisterOutcome::EndedSince,
+        "a session admitted before the ending registered after it"
+    );
+    assert!(
+        !valid(registry, &alice, &late).await,
+        "a refused session is valid"
+    );
+    assert!(
+        listed(registry, &alice).await.is_empty(),
+        "a refused session is listed"
+    );
+    assert!(
+        valid(registry, &bob, &other).await,
+        "another user's session was ended"
+    );
 }
 
 /// [`SessionRegistry::move_session`]:
@@ -333,7 +399,12 @@ pub async fn assert_ending_by_key_contract<R: SessionRegistry>(registry: &R) {
         "the ended session is listed no more, and the other one is"
     );
     assert_eq!(current(registry, &alice, &a).await, None);
-    answer(registry.register(&alice, &b).await, "register");
+    answer(
+        registry
+            .register(&alice, &b, crate::Admission::immediate())
+            .await,
+        "register",
+    );
     assert_eq!(
         current(registry, &alice, &a).await,
         None,
@@ -352,7 +423,12 @@ pub async fn assert_ending_by_key_contract<R: SessionRegistry>(registry: &R) {
         MoveOutcome::Moved
     );
     ended(registry, &bob, &third).await;
-    answer(registry.register(&bob, &third).await, "register");
+    answer(
+        registry
+            .register(&bob, &third, crate::Admission::immediate())
+            .await,
+        "register",
+    );
     for former in [first, second] {
         assert_eq!(
             current(registry, &bob, &former).await,
@@ -386,14 +462,22 @@ pub async fn assert_cut_off_contract<R: SessionRegistry>(registry: &R) {
     assert_eq!(moved(registry, &alice, &x0, &x).await, MoveOutcome::Moved);
     assert_eq!(
         cut(registry, &alice, &keep).await,
-        CutOff::KeptOne(sorted(&[x, y])),
+        CutOff::KeptOne {
+            ended: sorted(&[x, y]),
+            missed: None,
+        },
         "a cut-off ends exactly the other sessions"
     );
     assert!(valid(registry, &alice, &keep).await);
     for other in [x, y, x0] {
         assert!(!valid(registry, &alice, &other).await);
     }
-    answer(registry.register(&alice, &x).await, "register");
+    answer(
+        registry
+            .register(&alice, &x, crate::Admission::immediate())
+            .await,
+        "register",
+    );
     assert_eq!(
         current(registry, &alice, &x0).await,
         None,
@@ -409,7 +493,10 @@ pub async fn assert_cut_off_contract<R: SessionRegistry>(registry: &R) {
     assert_eq!(moved(registry, &bob, &a, &b).await, MoveOutcome::Moved);
     assert_eq!(
         cut(registry, &bob, &a).await,
-        CutOff::KeptNone(sorted(&[b, x, y])),
+        CutOff::KeptNone {
+            ended: sorted(&[b, x, y]),
+            missed: None,
+        },
         "a cut-off whose session to keep was moved ends every session, that one included"
     );
     for session in [a, b, x, y] {
@@ -427,7 +514,10 @@ pub async fn assert_cut_off_contract<R: SessionRegistry>(registry: &R) {
     assert_eq!(moved(registry, &carol, &a, &b).await, MoveOutcome::Moved);
     assert_eq!(
         cut(registry, &carol, &b).await,
-        CutOff::KeptOne(sorted(&[x, y])),
+        CutOff::KeptOne {
+            ended: sorted(&[x, y]),
+            missed: None,
+        },
         "a cut-off that names the present key keeps the caller"
     );
     assert!(valid(registry, &carol, &b).await);

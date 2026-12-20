@@ -35,7 +35,7 @@ impl ClientCert {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["client.example".to_string()])
             .unwrap()
             .self_signed(&key)
@@ -67,6 +67,8 @@ async fn idp_with_mtls_token_alias(token_alias: &str) -> MockServer {
     let mut doc = oauth_discovery_document(&issuer);
     doc["pushed_authorization_request_endpoint"] = serde_json::json!(format!("{issuer}/par"));
     doc["mtls_endpoint_aliases"] = serde_json::json!({ "token_endpoint": token_alias });
+    // The profile's ID tokens are signed `PS256`, `ES256` or `EdDSA`.
+    doc["id_token_signing_alg_values_supported"] = serde_json::json!(["PS256"]);
     Mock::given(method("GET"))
         .and(path("/.well-known/openid-configuration"))
         .respond_with(ResponseTemplate::new(200).set_body_json(doc))
@@ -85,6 +87,7 @@ async fn fapi_mtls_provider(
     issuer: &str,
     cert: &ClientCert,
 ) -> Result<OAuthProviderConfig, axess_factors::oauth::OAuthError> {
+    install_provider();
     let clock = axess_clock::testing::MockClock::at_reference();
     OAuthProviderConfig::discover_screened(
         "bank",
@@ -232,4 +235,10 @@ async fn a_screened_fapi_mtls_provider_refuses_a_token_alias_on_a_private_addres
         "{err}"
     );
     assert!(!err.contains("secret-path"), "{err}");
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

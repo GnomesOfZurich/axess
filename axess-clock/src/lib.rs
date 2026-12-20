@@ -2,18 +2,19 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Injectable [`Clock`] trait for deterministic simulation testing (DST).
+//! Injectable [`Clock`] and the base time types of the axess workspace.
 //!
-//! Production code depends on the trait, not on a read of the system clock,
-//! so tests can swap in a [`testing::MockClock`] and advance time
-//! deterministically. [`SystemClock`] is the one place the system clock is
-//! read. This crate is a foundational primitive used by
-//! [`axess`](https://crates.io/crates/axess) and other crates that want their
-//! time-dependent behaviour to be reproducible.
+//! Code that takes a [`Clock`] instead of reading the system clock lets a
+//! test pass a
+#![cfg_attr(feature = "testing", doc = "[`testing::MockClock`]")]
+#![cfg_attr(not(feature = "testing"), doc = "`testing::MockClock`")]
+//! and move time by hand. [`SystemClock`] is the one place the system
+//! clock is read, and [`axess`](https://crates.io/crates/axess) reads time
+//! only through this crate.
 //!
 //! # Time types
 //!
-//! The crate also holds the base time types, on the standard library alone:
+//! Built on the standard library alone:
 //!
 //! - [`Timestamp`], a reading of the UTC wall clock to the nanosecond, with
 //!   its RFC 3339 text;
@@ -69,19 +70,65 @@ compile_error!(
      `allow-testing-in-release` to keep it on purpose."
 );
 
-use std::time::SystemTime;
-
+// The modules below hold the library's code, so none of them may panic: an
+// `unwrap`, an `expect` or a `panic!` outside their tests is refused when
+// the code is linted. `serde_impl` and `strict_serde` are among them and are
+// compiled only with the `serde` feature. `testing` is not among them; its
+// fixtures panic by contract, as their docs say.
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+mod clock;
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 mod date;
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 mod duration;
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 mod error;
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 mod rfc3339;
 #[cfg(test)]
 mod sample;
 #[cfg(feature = "serde")]
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 mod serde_impl;
+#[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+pub mod strict_serde;
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 mod timestamp;
+#[cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 mod until;
 
+pub use clock::{
+    Clock, SystemClock, epoch_to_rfc3339, now_epoch, now_rfc3339, parse_datetime_flexible,
+};
 pub use date::UtcDate;
 pub use duration::SignedDuration;
 pub use error::TimeError;
@@ -105,69 +152,6 @@ pub use testing::MockClock as DeterministicClock;
 #[cfg(all(doctest, feature = "testing"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeExamples;
-
-/// Clock trait to enable deterministic simulation/testing.
-pub trait Clock: Send + Sync + 'static {
-    /// Return the current reading of the wall clock in UTC.
-    fn now(&self) -> Timestamp;
-}
-
-/// A shared clock is a clock, so an `Arc<dyn Clock>` can be handed to any
-/// API that takes `impl Clock`.
-impl<C: Clock + ?Sized> Clock for std::sync::Arc<C> {
-    fn now(&self) -> Timestamp {
-        (**self).now()
-    }
-}
-
-/// Production [`Clock`] backed by [`std::time::SystemTime::now`], the one
-/// read of the system clock in the crate.
-///
-/// A host whose clock is set outside the range of a [`Timestamp`] (before
-/// the year -262143 or after 262142) reads as the nearer end of the range,
-/// [`Timestamp::MIN`] or [`Timestamp::MAX`]: the read does not fail and
-/// does not panic ([`Timestamp::from_system_time`]).
-#[derive(Debug, Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_system_time(SystemTime::now())
-    }
-}
-
-/// Return the current time as RFC 3339 text in UTC with the numeric offset
-/// `+00:00` ([`Timestamp::to_rfc3339_numeric_offset`]).
-pub fn now_rfc3339<C: Clock>(clock: &C) -> String {
-    clock.now().to_rfc3339_numeric_offset()
-}
-
-/// Return current time as unix epoch seconds (i64).
-pub fn now_epoch<C: Clock>(clock: &C) -> i64 {
-    clock.now().unix_seconds()
-}
-
-/// Parse a flexible datetime representation:
-/// - If `txt` is Some and text [`Timestamp::parse_rfc3339`] reads -> the
-///   reading it names
-/// - Else if `secs` is Some -> treat as unix epoch seconds
-/// - Else -> None
-///
-/// A count of seconds outside the range of a [`Timestamp`] is `None`.
-pub fn parse_datetime_flexible(txt: Option<&str>, secs: Option<i64>) -> Option<Timestamp> {
-    if let Some(s) = txt
-        && let Ok(at) = Timestamp::parse_rfc3339(s)
-    {
-        return Some(at);
-    }
-    secs.and_then(Timestamp::from_unix_seconds)
-}
-
-/// Convert epoch seconds -> RFC 3339 text in UTC with the numeric offset
-/// `+00:00`, or `None` outside the range of a [`Timestamp`].
-pub fn epoch_to_rfc3339(secs: i64) -> Option<String> {
-    Timestamp::from_unix_seconds(secs).map(|at| at.to_rfc3339_numeric_offset())
-}
 
 #[cfg(test)]
 mod clock_tests;

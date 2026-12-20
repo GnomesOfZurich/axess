@@ -8,6 +8,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::{FactorCredential, ZeroizedString};
 use axess_core::authn::service::{AuthnService, FactorOutcome, LoginOutcome, RequestAuthnService};
 use axess_core::authn::types::LockoutPolicy;
@@ -43,7 +44,7 @@ fn service(clock: &MockClock) -> Service {
     AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 fn pw(password: &str) -> FactorCredential {

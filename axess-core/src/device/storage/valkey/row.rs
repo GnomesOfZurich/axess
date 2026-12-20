@@ -107,7 +107,7 @@ impl ValkeyDeviceStore {
     /// seal it with AES-256-GCM bound to the row's tenant and device id.
     /// Valkey's binary-safe values store the bytes directly; no base64 hop.
     ///
-    /// A sealed row is `AXR 0x82 || salt(16) || ciphertext+tag`, under a
+    /// A sealed row is `AXR 0xC2 || salt(16) || ciphertext+tag`, under a
     /// key derived for the record with a fixed nonce (the earlier layout,
     /// `AXR 0x02 || nonce(12) || ciphertext+tag`, is a legacy blob), with AAD
     /// `"axess.device-row.v2" || 0x00 || len(tenant_id) || tenant_id ||

@@ -2,7 +2,7 @@
 //! What a FIDO2 assertion may look like on the wire, and which stored key a
 //! discoverable login is verified against.
 //!
-//! webauthn-rs 0.6.2 reads every binary field of an assertion as URL-safe
+//! webauthn-rs 0.6.3 reads every binary field of an assertion as URL-safe
 //! base64, with or without padding, and nothing else: the standard alphabet
 //! (`+`, `/`) no longer parses, so `FactorCredential::as_public_key_credential`
 //! answers `None` for it and the login is refused.

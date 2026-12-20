@@ -86,6 +86,16 @@ pub enum ProviderChangeError {
         /// The identity store's error.
         reason: String,
     },
+    /// The record to be attested carries its credential sealed. An
+    /// attestation covers the credential the write carries, and the service
+    /// holds no cipher to open a sealed one: attest the record as the write
+    /// hands it to the directory, its credential in clear text.
+    #[cfg(feature = "oauth")]
+    #[error(
+        "the record's credential is sealed; attest the record as the write carries it, with its \
+         credential in clear text"
+    )]
+    SealedCredential,
     /// The directory refused an operator's hand-over of a pair; nothing was
     /// removed or written.
     #[cfg(feature = "oauth")]
@@ -361,7 +371,11 @@ where
     /// [`TimedOut`](ProviderReloadError::TimedOut) or
     /// [`Unreachable`](ProviderReloadError::Unreachable), or
     /// [`ProviderChangeError::Audit`] as for
-    /// [`reload_oauth_provider_as`](Self::reload_oauth_provider_as).
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "[`reload_oauth_provider_as`](Self::reload_oauth_provider_as)."
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "`reload_oauth_provider_as`.")]
     #[cfg(feature = "ldap")]
     pub async fn reload_ldap_as<P, E>(
         &self,
@@ -388,7 +402,11 @@ where
     /// [`ProviderChangeError::Refused`] with
     /// [`ProviderReloadError::NotFound`] when no LDAP provider is attached,
     /// or [`ProviderChangeError::Audit`] as for
-    /// [`reload_oauth_provider_as`](Self::reload_oauth_provider_as).
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "[`reload_oauth_provider_as`](Self::reload_oauth_provider_as)."
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "`reload_oauth_provider_as`.")]
     #[cfg(feature = "ldap")]
     pub async fn remove_ldap_as(
         &self,

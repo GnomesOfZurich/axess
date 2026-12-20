@@ -1,12 +1,14 @@
 #![cfg(feature = "testing")]
 //! Signup and password reset hardening: a taken signup identifier can be
-//! answered like a free one, a resumed signup is audited, a refusal names its
-//! reason, and a password reset request has a per-identifier cooldown.
+//! answered like a free one, a resubmitted signup begins afresh, a refusal
+//! names its reason, and a password reset request has a per-identifier
+//! cooldown.
 
 use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{AuthnService, RequestAuthnService, SignupOutcome};
 use axess_core::authn::store::IdentityLookup;
@@ -38,7 +40,9 @@ fn signup_service(
     if reveal {
         builder = builder.with_signup_conflicts_revealed();
     }
-    let svc = builder.build().with_audit_context(AuditContext::default());
+    let svc = builder
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (svc, identity)
 }
 
@@ -53,7 +57,7 @@ async fn a_taken_identifier_answers_as_a_free_one_by_default() {
     let (svc, identity) = signup_service(false);
     let taken = test_session();
     let outcome = svc
-        .begin_signup(newcomer(), "default", &taken)
+        .begin_signup(newcomer(), None, "default", &taken)
         .await
         .unwrap();
     assert!(
@@ -85,14 +89,17 @@ async fn a_taken_identifier_answers_as_a_free_one_by_default() {
     let mut free = newcomer();
     free.identifier = "bob@example.com".into();
     let fresh = test_session();
-    let outcome = svc.begin_signup(free, "default", &fresh).await.unwrap();
+    let outcome = svc
+        .begin_signup(free, None, "default", &fresh)
+        .await
+        .unwrap();
     assert!(
         matches!(outcome, SignupOutcome::Started(Some(_))),
         "{outcome:?}"
     );
     assert!(
         fresh.pending_user_id().await.is_some(),
-        "a free identifier is created and the signup is pending for it"
+        "the signup of a free identifier is pending"
     );
 }
 
@@ -100,7 +107,7 @@ async fn a_taken_identifier_answers_as_a_free_one_by_default() {
 async fn a_taken_identifier_is_reported_only_when_revealed() {
     let (svc, _) = signup_service(true);
     let outcome = svc
-        .begin_signup(newcomer(), "default", &test_session())
+        .begin_signup(newcomer(), None, "default", &test_session())
         .await
         .unwrap();
     assert!(
@@ -109,10 +116,11 @@ async fn a_taken_identifier_is_reported_only_when_revealed() {
     );
 }
 
-/// The session already pending signup for a user may submit again; the
-/// resumption leaves a row saying so.
+/// The session already pending a signup may submit it again: the signup
+/// begins afresh, with a row like the first and a new secret that replaces
+/// the earlier one.
 #[tokio::test]
-async fn resuming_ones_own_signup_is_audited() {
+async fn submitting_ones_own_signup_again_begins_it_afresh() {
     let clock = common::test_clock();
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
@@ -121,37 +129,39 @@ async fn resuming_ones_own_signup_is_audited() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     let mut user = newcomer();
     user.identifier = "dave@example.com".into();
-    let first = svc
-        .begin_signup(user.clone(), "default", &session)
+    let SignupOutcome::Started(Some(first)) = svc
+        .begin_signup(user.clone(), None, "default", &session)
         .await
-        .unwrap();
-    assert!(matches!(first, SignupOutcome::Started(_)), "{first:?}");
-    let again = svc.begin_signup(user, "default", &session).await.unwrap();
-    assert!(matches!(again, SignupOutcome::Started(_)), "{again:?}");
+        .unwrap()
+    else {
+        panic!("a free identifier carries its secret");
+    };
+    let SignupOutcome::Started(Some(again)) = svc
+        .begin_signup(user, None, "default", &session)
+        .await
+        .unwrap()
+    else {
+        panic!("a resubmission carries a new secret");
+    };
+    assert_ne!(first.secret(), again.secret());
 
     let rows: Vec<_> = identity
         .events()
         .into_iter()
-        .filter(|e| {
-            matches!(
-                e.event_type,
-                AuthEventType::SignupStarted | AuthEventType::SignupResumed
-            )
-        })
+        .filter(|e| e.event_type == AuthEventType::SignupStarted)
         .collect();
     assert_eq!(rows.len(), 2, "one row per submit: {rows:?}");
-    assert_eq!(rows[0].event_type, AuthEventType::SignupStarted);
-    assert_eq!(rows[1].event_type, AuthEventType::SignupResumed);
-    assert_eq!(rows[1].event_status, AuthEventStatus::Success);
-    assert_eq!(rows[1].user_id, Some(uid("u2")));
-    assert_eq!(
-        rows[1].error, None,
-        "a success row carries no failure reason"
+    assert!(
+        rows.iter()
+            .all(|row| row.event_status == AuthEventStatus::Success && row.error.is_none()),
+        "{rows:?}"
     );
+    assert!(svc.complete_signup(&session, first.secret()).await.is_err());
+    svc.complete_signup(&session, again.secret()).await.unwrap();
 }
 
 // ── Password reset cooldown ──────────────────────────────────────────────────
@@ -173,7 +183,9 @@ fn reset_service(
         None => builder.without_password_reset_cooldown(),
     };
     (
-        builder.build().with_audit_context(AuditContext::default()),
+        builder
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default())),
         clock,
     )
 }
@@ -252,7 +264,7 @@ async fn the_cooldown_keys_on_the_normalised_identifier() {
         .with_password_reset_cooldown(Duration::from_secs(60))
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     assert!(
         svc.begin_password_reset("alice@x.com", "default", TTL)
@@ -280,6 +292,87 @@ async fn the_cooldown_keys_on_the_normalised_identifier() {
     );
 }
 
+/// The login form of a store that ignores the dots of an address's local
+/// part: its fold is the one the cooldown applies.
+struct EmailLogin;
+
+impl axess_core::LoginIdentified for EmailLogin {
+    fn login_identifier(&self) -> Option<std::borrow::Cow<'_, str>> {
+        None
+    }
+    fn fold(normalised: String) -> String {
+        match normalised.rsplit_once('@') {
+            Some((local, domain)) if local.contains('.') => {
+                format!("{}@{domain}", local.replace('.', ""))
+            }
+            _ => normalised,
+        }
+    }
+}
+
+/// A store that ignores the dots of an address's local part holds
+/// `j.doe@example.com` and `jdoe@example.com` as one account, so under the
+/// login form's fold the cooldown keys them as one identifier: the second
+/// spelling inside the cooldown earns no token.
+#[tokio::test]
+async fn the_cooldown_keys_the_identifier_the_login_fold_folds() {
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant())
+        .with_user(test_user("u1", "j.doe@example.com"))
+        .with_user(test_user("u2", "jdoe@example.com"));
+    let svc = AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(clock.clone())
+        .with_password_reset_cooldown(Duration::from_secs(60))
+        .with_identifier_fold::<EmailLogin>()
+        .allow_plaintext_factor_secrets()
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+
+    assert!(
+        svc.begin_password_reset("j.doe@example.com", "default", TTL)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        svc.begin_password_reset("jdoe@example.com", "default", TTL)
+            .await
+            .unwrap()
+            .is_none(),
+        "the folded spelling is the same identifier inside the cooldown"
+    );
+}
+
+/// Without a fold the cooldown keys the normalised identifier alone, as it
+/// did before the fold existed: two spellings a folding store holds as one
+/// account are two cooldowns.
+#[tokio::test]
+async fn without_a_fold_the_cooldown_keys_the_normalised_identifier() {
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant())
+        .with_user(test_user("u1", "j.doe@example.com"))
+        .with_user(test_user("u2", "jdoe@example.com"));
+    let svc = AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(clock.clone())
+        .with_password_reset_cooldown(Duration::from_secs(60))
+        .allow_plaintext_factor_secrets()
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    for spelling in ["j.doe@example.com", "jdoe@example.com"] {
+        assert!(
+            svc.begin_password_reset(spelling, "default", TTL)
+                .await
+                .unwrap()
+                .is_some(),
+            "{spelling}"
+        );
+    }
+}
+
 /// A builder nobody configured holds a minute's cooldown.
 #[tokio::test]
 async fn a_new_builder_has_a_minute_of_cooldown() {
@@ -292,7 +385,7 @@ async fn a_new_builder_has_a_minute_of_cooldown() {
         .with_clock(clock.clone())
         .allow_plaintext_factor_secrets()
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert!(
         svc.begin_password_reset("alice", "default", TTL)
             .await
@@ -335,7 +428,7 @@ async fn without_a_cooldown_repeated_requests_each_get_a_token() {
 async fn a_signup_into_an_unknown_tenant_is_audited_as_the_named_reason() {
     let (svc, identity) = signup_service(false);
     let session = test_session();
-    svc.begin_signup(newcomer(), "no-such-tenant", &session)
+    svc.begin_signup(newcomer(), None, "no-such-tenant", &session)
         .await
         .unwrap();
     let reasons: Vec<_> = identity

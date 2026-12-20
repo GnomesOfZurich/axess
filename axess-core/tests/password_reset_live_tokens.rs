@@ -5,6 +5,7 @@
 
 use axess_core::testing::fixtures as common;
 
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::DEFAULT_MAX_LIVE_RESET_TOKENS;
 use axess_core::authn::{AuditContext, RequestAuthnService};
@@ -32,7 +33,9 @@ fn world(max: Option<usize>) -> (Svc, MockIdentityStore) {
         builder = builder.with_max_live_reset_tokens(max);
     }
     (
-        builder.build().with_audit_context(AuditContext::default()),
+        builder
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default())),
         identity,
     )
 }
@@ -134,7 +137,7 @@ async fn an_expired_token_frees_its_slot() {
         .without_password_reset_cooldown()
         .with_max_live_reset_tokens(1)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert!(ask(&svc).await.is_some());
     assert!(ask(&svc).await.is_none());
 

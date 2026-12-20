@@ -1,8 +1,9 @@
 //! Per-request session handle injected into request extensions.
 //!
-//! `SessionHandle` wraps the mutable `SessionInner` in an `Arc<RwLock>`
-//! so the inner service and the outer middleware share a single source
-//! of truth. The handle is the only thing extractors take by reference;
+//! `SessionHandle` wraps the mutable `SessionInner` in an `Arc` holding its
+//! `RwLock`, so the inner service and the outer middleware share a single
+//! source of truth, and beside the lock the answer the workload steps gave
+//! the request. The handle is the only thing extractors take by reference;
 //! `SessionInner` itself stays `pub(crate)` so external code can only
 //! reach it through the typed `AuthSession` extractor surface.
 
@@ -11,10 +12,12 @@ use super::lifecycle::ended_record;
 use super::signing::CookieSession;
 use super::swap::{Swap, SwapStore, Swapped, swap_merging};
 use crate::authn::ids::{DeviceId, UserId};
+use crate::principal::{PrincipalSteps, WorkloadAnswer};
 use crate::session::data::{SessionData, merge_rotating};
 use crate::session::id::SessionKey;
 use axess_rng::SecureRng;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -24,7 +27,70 @@ use tokio::sync::RwLock;
 ///
 /// [`AuthSession`]: crate::session::extractor::AuthSession
 #[derive(Clone)]
-pub(crate) struct SessionHandle(pub(crate) Arc<RwLock<SessionInner>>);
+pub(crate) struct SessionHandle(pub(crate) Arc<HandleState>);
+
+/// The per-request allocation a [`SessionHandle`] shares: the session behind
+/// its lock, and beside it the answer the workload steps gave for this
+/// request, kept so each credential is presented once however many readers
+/// ask, and whether the request's write of the session is required and
+/// was made. The steps' `.await` never holds the session lock. It
+/// dereferences to the lock, so `handle.0.read()` reads the session.
+pub(crate) struct HandleState {
+    session: RwLock<SessionInner>,
+    workloads: tokio::sync::OnceCell<WorkloadAnswer>,
+    /// The handler required the session to be stored as the request leaves
+    /// it ([`AuthSession::must_persist`]).
+    ///
+    /// [`AuthSession::must_persist`]: crate::session::extractor::AuthSession::must_persist
+    must_persist: AtomicBool,
+    /// The finish stored the session as the request left it, or found
+    /// nothing of the request's to store. Set by the finish alone, so a
+    /// finish that never ran leaves it unset.
+    persisted: AtomicBool,
+}
+
+impl std::ops::Deref for HandleState {
+    type Target = RwLock<SessionInner>;
+
+    fn deref(&self) -> &RwLock<SessionInner> {
+        &self.session
+    }
+}
+
+/// What every handle of one session layer shares, held by `Arc` so a
+/// request clones one pointer: the RNG ids are minted from, the principal
+/// steps, and the runtime the sessions were built in.
+pub(crate) struct HandleShared {
+    pub(crate) rng: Arc<dyn SecureRng>,
+    pub(crate) principals: PrincipalSteps,
+    /// The runtime the sessions were built in, if any: where a request
+    /// future dropped outside every runtime still finishes its session.
+    /// Read only on that drop, so a request pays nothing for it.
+    pub(crate) runtime: Option<tokio::runtime::Handle>,
+}
+
+impl HandleShared {
+    /// The RNG, the principal steps and the runtime a layer's handles
+    /// share.
+    pub(crate) fn new(
+        rng: Arc<dyn SecureRng>,
+        principals: PrincipalSteps,
+        runtime: Option<tokio::runtime::Handle>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            rng,
+            principals,
+            runtime,
+        })
+    }
+
+    /// The RNG alone, with the session step alone and no runtime: a
+    /// detached handle's.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn of_rng(rng: Arc<dyn SecureRng>) -> Arc<Self> {
+        Self::new(rng, PrincipalSteps::session_only(), None)
+    }
+}
 
 /// Mutable inner state of a session for a single request.
 pub(crate) struct SessionInner {
@@ -70,9 +136,10 @@ pub(crate) struct SessionInner {
     /// Maximum custom data size (bytes). Mirrors `SessionConfig::max_custom_bytes`
     /// so `set_custom` can enforce the limit eagerly.
     pub(crate) max_custom_bytes: usize,
-    /// Source of the ids minted by [`rotate_id`](Self::rotate_id); the
-    /// layer shares its own RNG here so a seeded RNG drives every id.
-    pub(crate) rng: Arc<dyn SecureRng>,
+    /// What the layer's handles share: the RNG of the ids minted by
+    /// [`rotate_id`](Self::rotate_id) (the layer's own, so a seeded RNG
+    /// drives every id) and the principal steps.
+    pub(crate) shared: Arc<HandleShared>,
     /// Where the session is stored, for the compare-and-swap that makes a
     /// consumed value single-use across requests. `None` for a handle built
     /// without a layer, whose values live in memory only.
@@ -110,10 +177,68 @@ pub(crate) struct ConsumeTarget {
 }
 
 impl SessionHandle {
+    /// A handle over `inner`, with no workload answer kept yet.
+    pub(crate) fn new(inner: SessionInner) -> Self {
+        Self(Arc::new(HandleState {
+            session: RwLock::new(inner),
+            workloads: tokio::sync::OnceCell::new(),
+            must_persist: AtomicBool::new(false),
+            persisted: AtomicBool::new(false),
+        }))
+    }
+
+    /// What the layer this session runs under shares with its handles.
+    pub(crate) async fn shared(&self) -> Arc<HandleShared> {
+        self.0.read().await.shared.clone()
+    }
+
+    /// The answer the workload steps give for this request: `resolve`'s,
+    /// run by the first reader and kept for the later ones.
+    pub(crate) async fn workload_answer<F, Fut>(&self, resolve: F) -> WorkloadAnswer
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = WorkloadAnswer>,
+    {
+        self.0.workloads.get_or_init(resolve).await.clone()
+    }
+
     /// Record that this session must outlive the request: see
     /// [`SessionInner::needs_persist`].
     pub(crate) async fn mark_needs_persist(&self) {
         self.0.write().await.needs_persist = true;
+    }
+
+    /// Require that the session be stored as this request leaves it: see
+    /// [`AuthSession::must_persist`](crate::session::extractor::AuthSession::must_persist).
+    /// A session the request would not store otherwise (a fresh guest it
+    /// did not change) is stored.
+    pub(crate) async fn require_persisted(&self) {
+        self.0.must_persist.store(true, Ordering::SeqCst);
+        self.mark_needs_persist().await;
+    }
+
+    /// Record that the finish stored the session as the request left it.
+    pub(crate) fn note_persisted(&self) {
+        self.0.persisted.store(true, Ordering::SeqCst);
+    }
+
+    /// The response that takes the handler's place when the handler
+    /// required the session to be stored and the finish did not store it
+    /// as the request left it (or never ran): an empty 500, logged at
+    /// `error`. `None` when no write was required, or the required one was
+    /// made.
+    pub(crate) fn lost_required_write<B: Default>(&self) -> Option<axum::http::Response<B>> {
+        if !self.0.must_persist.load(Ordering::SeqCst) || self.0.persisted.load(Ordering::SeqCst) {
+            return None;
+        }
+        tracing::error!(
+            target: "axess::session",
+            "the handler required its session to be stored as the request left it, and the \
+             session layer could not store it; answering 500 in place of the handler's response"
+        );
+        let mut response = axum::http::Response::new(B::default());
+        *response.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+        Some(response)
     }
 }
 
@@ -227,7 +352,7 @@ impl SessionInner {
             pre_cycle: None,
             pending_fingerprint: None,
             max_custom_bytes: 64 * 1024,
-            rng,
+            shared: HandleShared::of_rng(rng),
             consume: None,
             registered: None,
             layer_moves_registry: false,
@@ -313,7 +438,7 @@ impl SessionInner {
     /// Sets `regenerate = true` so the layer knows to call `store.cycle` on
     /// the way out instead of `store.save`.
     pub(crate) fn rotate_id(&mut self) {
-        let new = CookieSession::mint(&*self.rng);
+        let new = CookieSession::mint(&*self.shared.rng);
         if self.pre_cycle.is_none() {
             self.pre_cycle = Some(*self.session.key());
         }

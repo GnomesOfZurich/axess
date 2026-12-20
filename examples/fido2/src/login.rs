@@ -1,13 +1,16 @@
 //! Signing in three ways, finishing any open factor step, and signing out.
 
+use std::borrow::Cow;
+
+use axess::App;
 use axess::AuthSession;
 use axess::authn::{
-    AuditContext, FactorCredential, FactorKind, FactorOutcome, IdentityLookup, LoginOutcome,
-    PrepareOutcome,
+    FactorCredential, FactorKind, FactorOutcome, IdentityLookup, LoginOutcome, PrepareOutcome,
+    RequestAudit,
 };
 use axess::federation::fido2::{AuthenticatorAttachment, DiscoverableLogin, DiscoverablePrompt};
+use axess::{LimitedLogin, LoginIdentified};
 use axum::Json;
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -22,6 +25,19 @@ pub(crate) struct PasswordLogin {
     password: String,
 }
 
+/// The identifier the per-account login limit counts: the username the
+/// handler signs in.
+impl LoginIdentified for PasswordLogin {
+    fn login_identifier(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(&self.username))
+    }
+
+    // The store folds nothing beyond axess's own normalisation.
+    fn fold(normalised: String) -> String {
+        normalised
+    }
+}
+
 /// Sign in with a username and a password, in one request.
 ///
 /// `login_with_password` answers an unknown user, a locked account and a
@@ -31,10 +47,10 @@ pub(crate) struct PasswordLogin {
 /// so neither the answer, the cookie nor the session says which usernames
 /// exist.
 pub(crate) async fn password(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
-    Json(form): Json<PasswordLogin>,
+    audit: RequestAudit,
+    LimitedLogin(Json(form)): LimitedLogin<Json<PasswordLogin>>,
 ) -> Response {
     let service = state.authn.with_audit_context(audit);
     match service
@@ -83,9 +99,9 @@ pub(crate) struct Username {
 /// has a security key, because the challenge has to list the key ids. The
 /// passwordless sign-in does not have that property.
 pub(crate) async fn security_key_begin(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Json(form): Json<Username>,
 ) -> Response {
     let service = state.authn.with_audit_context(audit);
@@ -121,9 +137,9 @@ pub(crate) struct SecurityKeyAssertion {
 /// Finish a security-key sign-in. A refused assertion ends the login, so
 /// the next attempt begins again from the username.
 pub(crate) async fn security_key_finish(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Json(body): Json<SecurityKeyAssertion>,
 ) -> Response {
     let Ok(credential) = FactorCredential::fido2_assertion(&body.credential) else {
@@ -163,7 +179,7 @@ pub(crate) struct PasskeyLogin {
 /// The ceremony is bound to the tenant of this login page, because a
 /// passkey names a user and says nothing of tenants.
 pub(crate) async fn passkey_begin(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
     Json(form): Json<PasskeyLogin>,
 ) -> Response {
@@ -193,9 +209,9 @@ pub(crate) async fn passkey_begin(
 /// the session here, so the same challenge cannot be tried again with
 /// another credential.
 pub(crate) async fn passkey_finish(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     // Read before the typed parse below, which keeps only what is verified.
@@ -288,9 +304,9 @@ pub(crate) async fn cancel(session: AuthSession) -> Response {
 
 /// Sign out: the session ends in the store and in the registry.
 pub(crate) async fn logout(
-    State(state): State<AppState>,
+    App(state): App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
 ) -> Response {
     let service = state.authn.with_audit_context(audit);
     if let Err(error) = service.logout(&session).await {

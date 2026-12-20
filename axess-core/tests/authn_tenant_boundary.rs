@@ -6,6 +6,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::Actor;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{AuditContext, RequestAuthnService};
 use axess_core::authn::{error::AuthnError, service::AuthnService, types::StatusDetail};
 use axess_core::testing::AuthSessionTestExt;
@@ -29,7 +30,7 @@ fn make_service_with_user_in(
     AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 #[tokio::test]
@@ -76,7 +77,7 @@ async fn begin_impersonation_in_tenant_rejects_cross_tenant() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(admin.id, admin.tenant_id, common::start())
@@ -100,7 +101,7 @@ async fn begin_impersonation_in_tenant_accepts_same_tenant() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(admin.id, admin.tenant_id, common::start())

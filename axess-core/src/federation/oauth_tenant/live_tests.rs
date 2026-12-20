@@ -160,6 +160,34 @@ fn a_providers_pair_is_its_issuer_and_client_id() {
     assert_eq!(pair_of(&*named), Some(("https://one.example", "client-1")));
 }
 
+/// An entry's provider and kind are read together; a name with no entry
+/// reads as none.
+#[tokio::test]
+async fn an_entrys_provider_and_kind_are_read_together() {
+    let live = LiveTenantOAuthProviders::new();
+    live.set(
+        tenant("acme"),
+        "sso".into(),
+        provider("sso", "https://one.example", "client-1"),
+        FederatedProvider::Microsoft,
+    )
+    .expect("the pair is free");
+
+    let (held, kind) = live
+        .provider_with_kind(&tenant("acme"), "sso")
+        .await
+        .expect("a live registry does not fail")
+        .expect("held");
+    assert_eq!(issuer_of(&held).as_deref(), Some("https://one.example"));
+    assert_eq!(kind, FederatedProvider::Microsoft);
+    assert!(
+        live.provider_with_kind(&tenant("beta"), "sso")
+            .await
+            .expect("a live registry does not fail")
+            .is_none()
+    );
+}
+
 /// An entry's kind is the one its set named; a set again names it anew, a
 /// name with no entry is `Custom(name)`, and a remove answers the kind with
 /// the provider.

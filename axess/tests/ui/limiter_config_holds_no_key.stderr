@@ -1,0 +1,147 @@
+error[E0599]: no method named `key` found for struct `RateLimitConfigBuilder` in the current scope
+  --> tests/ui/limiter_config_holds_no_key.rs:10:61
+   |
+10 |     let _ = RateLimitConfig::builder().clock(clock.clone()).key(());
+   |                                                             ^^^ method not found in `RateLimitConfigBuilder`
+
+error[E0599]: no method named `allow_shared_bucket` found for struct `RateLimitConfigBuilder` in the current scope
+  --> tests/ui/limiter_config_holds_no_key.rs:11:61
+   |
+11 |     let _ = RateLimitConfig::builder().clock(clock.clone()).allow_shared_bucket();
+   |                                                             ^^^^^^^^^^^^^^^^^^^ method not found in `RateLimitConfigBuilder`
+
+error[E0609]: no field `key_extractor` on type `RateLimitConfig`
+  --> tests/ui/limiter_config_holds_no_key.rs:13:17
+   |
+13 |     let _ = cfg.key_extractor;
+   |                 ^^^^^^^^^^^^^ unknown field
+
+error[E0609]: no field `allow_shared_bucket` on type `RateLimitConfig`
+  --> tests/ui/limiter_config_holds_no_key.rs:14:17
+   |
+14 |     let _ = cfg.allow_shared_bucket;
+   |                 ^^^^^^^^^^^^^^^^^^^ unknown field
+
+error[E0616]: field `max_requests` of struct `RateLimitConfig` is private
+  --> tests/ui/limiter_config_holds_no_key.rs:15:17
+   |
+15 |     let _ = cfg.max_requests;
+   |                 ^^^^^^^^^^^^ private field
+   |
+help: a method `max_requests` also exists, call it with parentheses
+   |
+15 |     let _ = cfg.max_requests();
+   |                             ++
+
+error: cannot construct `RateLimitConfig` with struct literal syntax due to private fields
+  --> tests/ui/limiter_config_holds_no_key.rs:16:13
+   |
+16 |     let _ = RateLimitConfig {
+   |             ^^^^^^^^^^^^^^^
+17 |         max_requests: 10,
+   |         ---------------- private field
+   |
+   = note: ...and other private fields `window`, `retry_after`, `clock`, `rng` and `metrics` that were not provided
+
+error[E0599]: no associated function or constant named `new` found for struct `RateLimiter<K>` in the current scope
+  --> tests/ui/limiter_config_holds_no_key.rs:19:26
+   |
+19 |     let _ = RateLimiter::new(cfg.clone());
+   |                          ^^^ associated function or constant not found in `RateLimiter<_>`
+   |
+note: if you're trying to build a new `RateLimiter<_>` consider using one of the following associated functions:
+      RateLimiter::<axess::limit_key::ClientAddress>::by_client_address
+      RateLimiter::<axess::limit_key::Peer>::by_peer
+      RateLimiter::<axess::limit_key::User>::by_user
+      RateLimiter::<axess::limit_key::Tenant>::by_tenant
+      and $N others
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/limiter.rs
+   |
+   |     pub fn by_client_address(config: RateLimitConfig) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn by_peer(config: RateLimitConfig) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn by_user(config: RateLimitConfig) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn by_tenant(config: RateLimitConfig) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no associated function or constant named `default` found for struct `RateLimiter<K>` in the current scope
+  --> tests/ui/limiter_config_holds_no_key.rs:20:63
+   |
+20 |     let _: RateLimiter<axess::limit_key::Peer> = RateLimiter::default();
+   |                                                               ^^^^^^^ associated function or constant not found in `RateLimiter<_>`
+   |
+note: if you're trying to build a new `RateLimiter<_>` consider using one of the following associated functions:
+      RateLimiter::<axess::limit_key::ClientAddress>::by_client_address
+      RateLimiter::<axess::limit_key::Peer>::by_peer
+      RateLimiter::<axess::limit_key::User>::by_user
+      RateLimiter::<axess::limit_key::Tenant>::by_tenant
+      and $N others
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/limiter.rs
+   |
+   |     pub fn by_client_address(config: RateLimitConfig) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn by_peer(config: RateLimitConfig) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn by_user(config: RateLimitConfig) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+   |     pub fn by_tenant(config: RateLimitConfig) -> Self {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0599]: no method named `with_metrics` found for struct `RateLimiter<K>` in the current scope
+  --> tests/ui/limiter_config_holds_no_key.rs:21:47
+   |
+21 |     let _ = RateLimiter::by_peer(cfg.clone()).with_metrics(MetricSinks::noop());
+   |                                               ^^^^^^^^^^^^ method not found in `RateLimiter<axess::limit_key::Peer>`
+
+error[E0277]: the trait bound `RateLimiter<axess::limit_key::Peer>: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/limiter_config_holds_no_key.rs:22:63
+   |
+22 |     let _: Router<Stacked<Sessionless>> = Router::new().layer(RateLimiter::by_peer(cfg));
+   |                                                         ----- ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `RateLimiter<axess::limit_key::Peer>`
+   |                                                         |
+   |                                                         required by a bound introduced by this call
+   |
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others
+note: required by a bound in `Router::<S>::layer`
+  --> $CARGO/axum-$VERSION/src/routing/mod.rs
+   |
+   | impl<S> Router<S>
+...
+   |     pub fn layer<L>(self, layer: L) -> Router<S>
+   |     where
+   |         L: Layer<Route> + Clone + Send + Sync + 'static,
+   |            ^^^^^^^^^^^^ required by this bound in `Router::<S>::layer`
+
+error[E0277]: the trait bound `RateLimiter<axess::limit_key::Peer>: tower_layer::Layer<Route>` is not satisfied
+  --> tests/ui/limiter_config_holds_no_key.rs:22:43
+   |
+22 |     let _: Router<Stacked<Sessionless>> = Router::new().layer(RateLimiter::by_peer(cfg));
+   |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `tower_layer::Layer<Route>` is not implemented for `RateLimiter<axess::limit_key::Peer>`
+   |
+   = help: the following other types implement trait `tower_layer::Layer<S>`:
+             `&'a T` implements `tower_layer::Layer<S>`
+             `()` implements `tower_layer::Layer<S>`
+             `(L1,)` implements `tower_layer::Layer<S>`
+             `(L1, L2)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5)` implements `tower_layer::Layer<S>`
+             `(L1, L2, L3, L4, L5, L6)` implements `tower_layer::Layer<S>`
+           and $N others

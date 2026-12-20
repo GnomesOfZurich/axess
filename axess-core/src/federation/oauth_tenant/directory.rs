@@ -8,7 +8,8 @@ pub use register::Reproved;
 
 use super::ownership::OwnershipProofs;
 use super::{
-    BrokenTenantProvider, IssuerFuture, IssuerProviders, KindFuture, ProviderFuture, TenantProvider,
+    BrokenTenantProvider, IssuerFuture, IssuerProviders, KindFuture, ProviderFuture,
+    ProviderWithKindFuture, TenantProvider,
 };
 use super::{
     TenantClientCredential, TenantDpop, TenantOAuthProviderRecord, TenantOAuthProviderStore,
@@ -273,7 +274,7 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
         &self,
         tenant: &TenantId,
         name: &str,
-    ) -> Result<Option<Arc<dyn OAuthProvider>>, OAuthError> {
+    ) -> Result<Option<(Arc<dyn OAuthProvider>, FederatedProvider)>, OAuthError> {
         self.pass_once().await?;
         let Some(record) = self.store.get(tenant, name).await.map_err(store_error)? else {
             self.invalidate(tenant, name);
@@ -282,15 +283,15 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
         self.provider_of(&record).await
     }
 
-    /// The provider held for `record`'s revision, built when none is. When
-    /// the directory holds a later revision than `record`, the record is read
-    /// again and the answer follows the store: a store error is the error,
-    /// and a record that is gone is `None`, never the older record served
-    /// once more.
+    /// The provider held for `record`'s revision, built when none is, and
+    /// the kind of the record it was built from. When the directory holds a
+    /// later revision than `record`, the record is read again and the answer
+    /// follows the store: a store error is the error, and a record that is
+    /// gone is `None`, never the older record served once more.
     async fn provider_of(
         &self,
         record: &TenantOAuthProviderRecord,
-    ) -> Result<Option<Arc<dyn OAuthProvider>>, OAuthError> {
+    ) -> Result<Option<(Arc<dyn OAuthProvider>, FederatedProvider)>, OAuthError> {
         let reread;
         let record = if self.holds_newer_than(record) {
             match self
@@ -318,7 +319,7 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
                 Ok::<_, OAuthError>(built)
             })
             .await?;
-        Ok(Some(provider.clone()))
+        Ok(Some((provider.clone(), record.federated_kind())))
     }
 
     /// Whether the held provider of `record`'s name is for a later revision
@@ -455,7 +456,7 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
                     &record.client_id,
                     &opened,
                     &record.redirect_url,
-                    self.egress,
+                    self.egress.clone(),
                 )
                 .await?
             }
@@ -467,7 +468,7 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
                     &record.issuer,
                     signer,
                     &record.redirect_url,
-                    self.egress,
+                    self.egress.clone(),
                 )
                 .await?
             }
@@ -481,6 +482,19 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
             TenantDpop::Advertised => config,
             TenantDpop::Off => config.without_dpop(),
             TenantDpop::Required => config.with_dpop(),
+        };
+        let config = match record.dpop_algorithm {
+            Some(algorithm) => config.with_dpop_algorithm(algorithm),
+            None => config,
+        };
+        let config = match record.id_tokens.policy {
+            Some(policy) => config.with_id_token_policy(policy),
+            None => config,
+        };
+        let config = if record.id_tokens.client_secret {
+            config.with_client_secret_id_tokens()
+        } else {
+            config
         };
         config
             .with_clock(self.clock.clone())
@@ -521,6 +535,21 @@ impl<S: TenantOAuthProviderStore> TenantOAuthProviders for StoredTenantOAuthProv
     }
 
     fn provider<'a>(&'a self, tenant: &'a TenantId, name: &'a str) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            Ok(self
+                .resolve(tenant, name)
+                .await?
+                .map(|(provider, _)| provider))
+        })
+    }
+
+    /// The provider and the kind of the record it was built from: one read
+    /// of the store answers both.
+    fn provider_with_kind<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        name: &'a str,
+    ) -> ProviderWithKindFuture<'a> {
         Box::pin(self.resolve(tenant, name))
     }
 
@@ -562,7 +591,7 @@ impl<S: TenantOAuthProviderStore> TenantOAuthProviders for StoredTenantOAuthProv
             let mut found = IssuerProviders::default();
             for record in &records {
                 match self.provider_of(record).await {
-                    Ok(Some(provider)) => found.providers.push(TenantProvider {
+                    Ok(Some((provider, _))) => found.providers.push(TenantProvider {
                         tenant: record.tenant_id,
                         name: record.name.as_str().into(),
                         provider,

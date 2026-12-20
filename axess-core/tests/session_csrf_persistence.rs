@@ -9,11 +9,11 @@
 use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
-use axess_core::middleware::csrf::{CsrfConfig, CsrfLayer, CsrfToken};
+use axess_core::middleware::csrf::{CsrfConfig, CsrfFormToken};
 use axess_core::session::{
     data::SessionData,
     id::SessionKey,
-    layer::SessionLayer,
+    layer::Sessions,
     store::{CycleOutcome, MemorySessionStore, SessionStore},
 };
 use axum::{
@@ -82,22 +82,26 @@ impl SessionStore for ForgetfulStore {
 }
 
 fn router<S: SessionStore>(clock: &MockClock, store: S) -> Router {
-    Router::new()
-        .route(
+    axess_core::testing::fixtures::serve_guarded(
+        Router::new().route(
             "/form",
             // The form embeds the token, which is what asks for the session
             // to be stored.
-            get(|axum::Extension(t): axum::Extension<CsrfToken>| async move {
-                t.as_str().to_owned()
-            })
-            .post(|| async { "posted" }),
+            get(|t: CsrfFormToken| async move { t.into_string() }).post(|| async { "posted" }),
+        ),
+        CsrfConfig::new([42u8; 32]),
+        Sessions::new(
+            store,
+            axess_core::testing::test_signing_key(42),
+            axess_core::MemorySessionRegistry::new()
+                .with_clock(std::sync::Arc::new(clock.clone()))
+                .handle(),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
         )
-        .layer(CsrfLayer::new(CsrfConfig::new([42u8; 32])))
-        .layer(
-            SessionLayer::new(store, axess_core::testing::test_key(42), axess_core::MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone())).handle(), std::sync::Arc::new(axess_core::session::UnrecordedSessionEnds)).with_clock(clock.clone())
-                .with_ttl(Duration::from_secs(3600))
-                .with_secure(false),
-        )
+        .with_clock(clock.clone())
+        .with_ttl(Duration::from_secs(3600))
+        .with_secure(false),
+    )
 }
 
 /// GET the form, then POST it back with the cookies and the token, the way a

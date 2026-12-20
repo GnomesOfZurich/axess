@@ -1,12 +1,20 @@
 //! The bucket table: sliding-window counters per key, with a hard cap, a
 //! per-address-group budget and expiry sweeps.
+//!
+//! The table is split into shards by a keyed hash of the bucket key, each
+//! behind its own lock, so requests for different keys rarely wait for one
+//! another and a sweep holds one shard at a time. The hard cap is counted
+//! across every shard in one atomic, and the per-group counts are touched
+//! only when a bucket is created or swept, never on a request whose bucket
+//! exists.
 
-use super::keys::{GROUP_BUCKET_CAP, Target};
+use super::keys::{AddressGroup, GROUP_BUCKET_CAP, Target};
 use crate::locked::lock;
 use axess_clock::Clock;
 use axess_clock::Timestamp;
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry, hash_map::RandomState},
+    hash::BuildHasher,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -22,6 +30,24 @@ pub(super) const HARD_BUCKET_CAP: usize = 256 * 1024;
 
 /// Smallest gap between two expiry sweeps.
 const MIN_SWEEP_INTERVAL_MS: u64 = 1_000;
+
+/// The fewest shards a table is split into.
+const MIN_SHARDS: usize = 16;
+
+/// The most shards a table is split into.
+const MAX_SHARDS: usize = 64;
+
+/// One shard of the table: the buckets whose keys hash to it.
+type Shard = Mutex<HashMap<Box<str>, TokenBucket>>;
+
+/// The number of shards: four per core the process may use, from
+/// [`MIN_SHARDS`] to [`MAX_SHARDS`], a power of two.
+fn shard_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(MIN_SHARDS, |cores| cores.get().saturating_mul(4))
+        .clamp(MIN_SHARDS, MAX_SHARDS)
+        .next_power_of_two()
+}
 
 /// Milliseconds since the Unix epoch, floored at zero.
 fn epoch_millis(now: Timestamp) -> u64 {
@@ -46,11 +72,11 @@ pub(super) struct TokenBucket {
     /// injected clock.
     window_start_ms: u64,
     /// The address group this bucket is counted against, if any.
-    group: Option<String>,
+    group: Option<AddressGroup>,
 }
 
 impl TokenBucket {
-    fn new(now_ms: u64, group: Option<String>) -> Self {
+    fn new(now_ms: u64, group: Option<AddressGroup>) -> Self {
         Self {
             curr: 0,
             prev: 0,
@@ -60,25 +86,41 @@ impl TokenBucket {
     }
 }
 
-/// Shared bucket store: one `Mutex` over the bucket table.
+/// Shared bucket store: the bucket table, split into shards.
 #[derive(Clone)]
 pub(super) struct BucketStore {
-    pub(super) buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
+    /// The table's shards; a key's shard is picked by `shard_hasher`.
+    shards: Arc<[Shard]>,
+    /// The keyed hash a key's shard is picked by, drawn per store so a
+    /// caller cannot choose keys that all land in one shard of every
+    /// deployment.
+    shard_hasher: RandomState,
     max_requests: u32,
     window_ms: u64,
     clock: Arc<dyn Clock>,
-    /// Live buckets per address group (see [`GROUP_BUCKET_CAP`]).
-    group_counts: Arc<Mutex<HashMap<String, usize>>>,
+    /// Live buckets per address group (see [`GROUP_BUCKET_CAP`]), touched
+    /// when a bucket is created or swept, never when one is found.
+    group_counts: Arc<Mutex<HashMap<AddressGroup, usize>>>,
     /// Table size at which a request for a key with no bucket is refused.
     hard_cap: usize,
     /// Per-group bucket budget.
     group_cap: usize,
-    /// Number of entries in `buckets`, kept beside the map so the per-request
-    /// cap check does not take the table lock.
+    /// Number of buckets in every shard together, kept beside them so the
+    /// per-request cap check takes no lock.
     pub(super) bucket_count: Arc<AtomicUsize>,
     /// Clock time (epoch milliseconds) of the last expiry sweep. The caller
     /// that wins the compare-exchange on it runs the sweep; the rest carry on.
     last_sweep_ms: Arc<AtomicU64>,
+}
+
+/// A shard named by its place in a sweep, for a test that picks keys by it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ShardPosition {
+    /// The shard a sweep takes first.
+    First,
+    /// The shard a sweep takes last.
+    Last,
 }
 
 /// Whether an acquire created the bucket it drew from.
@@ -108,7 +150,8 @@ impl BucketStore {
     pub(super) fn new(max_requests: u32, window: Duration, clock: Arc<dyn Clock>) -> Self {
         let now_ms = epoch_millis(clock.now());
         Self {
-            buckets: Arc::default(),
+            shards: (0..shard_count()).map(|_| Shard::default()).collect(),
+            shard_hasher: RandomState::new(),
             max_requests,
             // A window under a millisecond is a millisecond: the counter works in
             // whole milliseconds and divides by the window.
@@ -142,6 +185,77 @@ impl BucketStore {
         self.bucket_count.load(Ordering::Acquire)
     }
 
+    /// The position of `key`'s shard, which is also its place in a sweep.
+    fn shard_index(&self, key: &str) -> usize {
+        let hash = self.shard_hasher.hash_one(key);
+        // The count is a power of two at most 64, so the low bits pick one.
+        usize::try_from(hash % self.shards.len() as u64).unwrap_or(0)
+    }
+
+    /// The shard `key`'s bucket is in.
+    fn shard(&self, key: &str) -> &Shard {
+        &self.shards[self.shard_index(key)]
+    }
+
+    /// The first of `candidates` whose bucket would be in the shard at
+    /// `position` in a sweep.
+    #[cfg(test)]
+    pub(super) fn key_in_shard(
+        &self,
+        candidates: impl IntoIterator<Item = String>,
+        position: ShardPosition,
+    ) -> Option<String> {
+        let index = match position {
+            ShardPosition::First => 0,
+            ShardPosition::Last => self.shards.len().saturating_sub(1),
+        };
+        candidates
+            .into_iter()
+            .find(|candidate| self.shard_index(candidate) == index)
+    }
+
+    /// The lock that guards `key`'s bucket, held.
+    #[cfg(test)]
+    pub(super) fn lock_of(
+        &self,
+        key: &str,
+    ) -> std::sync::MutexGuard<'_, HashMap<Box<str>, TokenBucket>> {
+        lock(self.shard(key))
+    }
+
+    /// Whether one lock guards the buckets of `a` and `b`.
+    #[cfg(test)]
+    pub(super) fn shares_lock(&self, a: &str, b: &str) -> bool {
+        std::ptr::eq(self.shard(a), self.shard(b))
+    }
+
+    /// Whether `key` has a bucket.
+    #[cfg(test)]
+    pub(super) fn contains(&self, key: &str) -> bool {
+        lock(self.shard(key)).contains_key(key)
+    }
+
+    /// The buckets in every shard, counted one by one rather than read from
+    /// the count kept beside them.
+    #[cfg(test)]
+    pub(super) fn entries(&self) -> usize {
+        self.shards.iter().map(|shard| lock(shard).len()).sum()
+    }
+
+    /// The keys of every bucket.
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> Vec<String> {
+        self.shards
+            .iter()
+            .flat_map(|shard| {
+                lock(shard)
+                    .keys()
+                    .map(|key| key.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     /// The injected clock's current time.
     pub(super) fn now(&self) -> Timestamp {
         self.clock.now()
@@ -155,34 +269,39 @@ impl BucketStore {
     /// Take a token for the plain key `key` at an explicit `now`.
     #[cfg(test)]
     pub(super) fn try_acquire_at(&self, key: &str, now: Timestamp) -> Acquire {
+        let key = super::bucket_key::BucketKey::of(format_args!("{key}"));
         self.try_acquire_target(&Target::plain(key), now)
     }
 
     /// Take a token for `target` at `now`.
     ///
-    /// A key that already has a bucket uses it. A new key gets a bucket of its
-    /// own unless its address group already holds its budget, or (for a key
-    /// that asks for it) the table is three quarters full; it then folds into
-    /// the target's shared overflow bucket, which limits the whole overflow
+    /// A key that already has a bucket uses it, under its shard's lock alone
+    /// and with nothing allocated. A new key gets a bucket of its own unless
+    /// its address group already holds its budget, or (for a key that asks
+    /// for it) the table is three quarters full; it then folds into the
+    /// target's shared overflow bucket, which limits the whole overflow
     /// together instead of letting it grow the table.
     pub(super) fn try_acquire_target(&self, target: &Target, now: Timestamp) -> Acquire {
         let now_ms = epoch_millis(now);
         self.sweep_if_due(now_ms);
 
         // A key that already has a bucket is never refused for capacity.
-        if let Some(bucket) = lock(&self.buckets).get_mut(target.key.as_str()) {
+        if let Some(bucket) = lock(self.shard(&target.key)).get_mut(target.key.as_str()) {
             return self.take(bucket, now_ms);
         }
 
         let near_cap = target.fold_near_cap
             && self.bucket_count.load(Ordering::Acquire) >= self.hard_cap / 4 * 3;
-        let reserved_group = match &target.group {
-            Some(group) if !near_cap => self.reserve_group(group).then_some(group.as_str()),
+        let reserved_group = match target.group {
+            Some(group) if !near_cap => self.reserve_group(group).then_some(group),
             _ => None,
         };
         let own_bucket = !near_cap && (target.group.is_none() || reserved_group.is_some());
-        if !own_bucket && let Some(overflow) = &target.fold_into {
-            return match self.acquire_new_or_existing(overflow, None, now_ms).0 {
+        if !own_bucket && let Some(overflow) = target.fold_into {
+            return match self
+                .acquire_new_or_existing(&overflow.key(), None, now_ms)
+                .0
+            {
                 Acquire::Allowed { remaining, .. } => Acquire::Allowed {
                     remaining,
                     shared: true,
@@ -204,10 +323,10 @@ impl BucketStore {
     fn acquire_new_or_existing(
         &self,
         key: &str,
-        group: Option<&str>,
+        group: Option<AddressGroup>,
         now_ms: u64,
     ) -> (Acquire, Created) {
-        let mut buckets = lock(&self.buckets);
+        let mut buckets = lock(self.shard(key));
         if let Some(bucket) = buckets.get_mut(key) {
             return (self.take(bucket, now_ms), Created::No);
         }
@@ -222,22 +341,22 @@ impl BucketStore {
                 Created::No,
             );
         }
-        match buckets.entry(key.to_owned()) {
+        match buckets.entry(Box::from(key)) {
             Entry::Occupied(mut occupied) => {
                 self.bucket_count.fetch_sub(1, Ordering::AcqRel);
                 (self.take(occupied.get_mut(), now_ms), Created::No)
             }
             Entry::Vacant(vacant) => {
-                let bucket = vacant.insert(TokenBucket::new(now_ms, group.map(str::to_owned)));
+                let bucket = vacant.insert(TokenBucket::new(now_ms, group));
                 (self.take(bucket, now_ms), Created::Yes)
             }
         }
     }
 
     /// Count one more bucket against `group`; false when it is at its budget.
-    pub(super) fn reserve_group(&self, group: &str) -> bool {
+    pub(super) fn reserve_group(&self, group: AddressGroup) -> bool {
         let mut counts = lock(&self.group_counts);
-        let count = counts.entry(group.to_owned()).or_insert(0);
+        let count = counts.entry(group).or_insert(0);
         if *count >= self.group_cap {
             return false;
         }
@@ -245,8 +364,8 @@ impl BucketStore {
         true
     }
 
-    pub(super) fn release_group(&self, group: &str) {
-        if let Some(count) = lock(&self.group_counts).get_mut(group) {
+    pub(super) fn release_group(&self, group: AddressGroup) {
+        if let Some(count) = lock(&self.group_counts).get_mut(&group) {
             *count = count.saturating_sub(1);
         }
     }
@@ -371,30 +490,36 @@ impl BucketStore {
         self.evict_expired_ms(epoch_millis(now));
     }
 
+    /// Remove buckets that no longer weigh on the estimate at `now_ms`, one
+    /// shard at a time: a shard's lock is held only while that shard is
+    /// swept, so a request for a key of any other shard goes on meanwhile.
     pub(super) fn evict_expired_ms(&self, now_ms: u64) {
-        let mut removed = 0usize;
-        let mut freed_groups: Vec<String> = Vec::new();
-        lock(&self.buckets).retain(|_, bucket| {
-            // A bucket dated in the future (the clock stepped back after it
-            // was written) would otherwise outlive every sweep until the
-            // clock caught up, holding table slots. Re-anchor it at `now`:
-            // its counts stay, and it ages out two windows from here.
-            if bucket.window_start_ms > now_ms {
-                bucket.window_start_ms = now_ms;
-            }
-            // A bucket still weighs on the estimate for one window past the
-            // one it was last rolled into, so it lives for two.
-            let live = now_ms - bucket.window_start_ms < self.window_ms.saturating_mul(2);
-            if !live {
-                removed += 1;
-                if let Some(group) = bucket.group.take() {
-                    freed_groups.push(group);
+        let mut freed_groups: Vec<AddressGroup> = Vec::new();
+        for shard in self.shards.iter() {
+            let mut removed = 0usize;
+            lock(shard).retain(|_, bucket| {
+                // A bucket dated in the future (the clock stepped back after
+                // it was written) would otherwise outlive every sweep until
+                // the clock caught up, holding table slots. Re-anchor it at
+                // `now`: its counts stay, and it ages out two windows from
+                // here.
+                if bucket.window_start_ms > now_ms {
+                    bucket.window_start_ms = now_ms;
                 }
-            }
-            live
-        });
-        self.bucket_count.fetch_sub(removed, Ordering::AcqRel);
-        for group in &freed_groups {
+                // A bucket still weighs on the estimate for one window past
+                // the one it was last rolled into, so it lives for two.
+                let live = now_ms - bucket.window_start_ms < self.window_ms.saturating_mul(2);
+                if !live {
+                    removed += 1;
+                    if let Some(group) = bucket.group.take() {
+                        freed_groups.push(group);
+                    }
+                }
+                live
+            });
+            self.bucket_count.fetch_sub(removed, Ordering::AcqRel);
+        }
+        for group in freed_groups.iter().copied() {
             self.release_group(group);
         }
         if !freed_groups.is_empty() {

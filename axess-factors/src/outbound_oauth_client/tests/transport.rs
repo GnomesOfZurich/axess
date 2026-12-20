@@ -8,6 +8,7 @@ use super::*;
 /// name, a public one is taken.
 #[test]
 fn new_screens_its_token_url_by_default() {
+    install_provider();
     for (url, range) in [
         ("https://127.0.0.1:8443/token", "loopback"),
         ("https://10.0.0.5/token", "private"),
@@ -190,4 +191,10 @@ async fn a_transport_error_names_no_url() {
         !shown.contains("tenant-7f3a9c") && !shown.contains(&port.to_string()),
         "the error names the URL: {message}"
     );
+}
+
+/// Install the process's rustls crypto provider, as an application does at
+/// start: every client the egress policy builds runs on it.
+fn install_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

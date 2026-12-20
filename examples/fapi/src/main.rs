@@ -1,30 +1,28 @@
 //! # axess-example-fapi
 //!
-//! FAPI 2.0 (Financial-grade API) example for the Axess library.
+//! The FAPI 2.0 Baseline Security Profile on the relying-party side:
 //!
-//! Demonstrates the FAPI 2.0 Baseline Security Profile:
-//! - `private_key_jwt` client authentication; the client signs an assertion,
-//!   no shared secret (FAPI 2.0 allows this or mTLS, never a secret)
-//! - Pushed Authorization Requests (PAR); auth params sent server-to-server
-//! - DPoP sender-constrained tokens; tokens bound to ephemeral key pair
-//! - Form Post response mode; authorization code via POST, not URL query
-//! - A DPoP-bound refresh with the login's key
-//! - RP-Initiated Logout with id_token_hint
-//! - Token revocation on logout
+//! - `private_key_jwt` client authentication (FAPI 2.0 allows it or mTLS,
+//!   never a client secret);
+//! - Pushed Authorization Requests (PAR);
+//! - DPoP sender-constrained tokens, bound to a per-login key pair;
+//! - the `form_post` response mode, so the code never appears in a URL;
+//! - a DPoP-bound refresh with the login's key;
+//! - RP-Initiated Logout with `id_token_hint`, and token revocation on
+//!   logout.
 //!
-//! ## Dual-mode operation
+//! ## Modes
 //!
-//! **Mock mode (opt-in):** `FAPI_MOCK=1` runs an in-process mock OIDC server
-//! that accepts any code and signs in as a seeded user. Zero setup, no
-//! external dependencies, never for a deployment. Without `FAPI_ISSUER` and
-//! without `FAPI_MOCK=1` the example refuses to start.
+//! **Mock:** `FAPI_MOCK=1` runs an in-process mock provider that accepts any
+//! code and signs in as a seeded user. It has no PAR endpoint. Local use
+//! only. Without `FAPI_ISSUER` and without `FAPI_MOCK=1` the example refuses
+//! to start.
 //!
 //! ```sh
 //! FAPI_MOCK=1 cargo run -p axess-example-fapi
 //! ```
 //!
-//! **Live mode:** Set environment variables to connect to a real FAPI-compliant IdP.
-//! See README.md for the Keycloak-in-podman setup (one command, pre-configured realm).
+//! **Live:** point it at a FAPI 2.0 IdP. README.md has the Keycloak setup.
 //!
 //! ```sh
 //! export FAPI_ISSUER=https://keycloak.local/realms/fapi
@@ -33,39 +31,39 @@
 //! cargo run -p axess-example-fapi
 //! ```
 //!
-//! `FAPI_PRIVATE_KEY_FILE` names the PEM private key the client signs its
-//! assertions with (`FAPI_PRIVATE_KEY_ALG`, default `ES256`;
-//! `FAPI_PRIVATE_KEY_KID` sets the assertion's `kid`). Without it, and only
-//! for an issuer on `localhost` or `127.0.0.1`, the example signs with the
-//! development key in `keycloak/dev-client-key.pem`, which the bundled
-//! Keycloak realm registers and nothing else accepts. Any other issuer
-//! requires `FAPI_PRIVATE_KEY_FILE`.
+//! `FAPI_PRIVATE_KEY_FILE` names the client's PEM private key
+//! (`FAPI_PRIVATE_KEY_ALG`, default `ES256`; `FAPI_PRIVATE_KEY_KID` sets the
+//! assertion's `kid`). Without it, and only for an issuer on `localhost` or
+//! `127.0.0.1`, the example signs with `keycloak/dev-client-key.pem`, which
+//! only the bundled realm registers.
 //!
 //! ## Endpoints
 //!
-//! - `GET  /`; home page with login link
-//! - `GET  /auth/login`; initiates FAPI login (PAR → redirect to IdP)
-//! - `POST /auth/callback`; handles IdP callback (form_post mode only; there
-//!   is no query-mode `GET` callback)
-//! - `GET  /profile`; the signed-in user and the key the tokens are bound to
-//! - `POST /auth/refresh`; refreshes the tokens with a DPoP proof
-//! - `POST /auth/logout`; RP-Initiated Logout (revoke tokens, redirect to IdP)
+//! - `GET /`: home page with a login link.
+//! - `GET /auth/login`: starts the login (PAR, then redirect to the IdP).
+//! - `POST /auth/callback`: the IdP's `form_post` answer; there is no `GET`
+//!   callback.
+//! - `GET /profile`: the signed-in user and the key the tokens are bound to.
+//! - `POST /auth/refresh`: refreshes the tokens with a DPoP proof.
+//! - `POST /auth/logout`: revokes the refresh token, then RP-Initiated
+//!   Logout.
 
 use axess::authn::{
-    AuditContext, AuthnService, EntityState, IdentityAdmin, IdentityLookup, Tenant, TenantId, User,
-    UserId,
+    AuthnService, EntityState, IdentityAdmin, IdentityLookup, LockoutPolicy, RequestAudit, Tenant,
+    TenantId, User, UserId,
 };
 use axess::federation::oauth::OAuthCallbackRoute;
 use axess::federation::oauth::{
     ClientAssertionSigner, DpopKey, EgressPolicy, FapiConfig, OAuthClaims, OAuthLoginOptions,
     OAuthProviderConfig, ResponseMode, SenderConstraint,
 };
+use axess::prelude::*;
 use axess::profile::SecurityProfile;
 use axess::testing::{MockFactorStore, MockIdentityStore};
 use axess::{
-    AuthSession, Clock, KeyExtractor, MemorySessionRegistry, MemorySessionStore, RateLimitConfig,
-    RateLimitLayer, SecureRng, SessionLayer, SessionRegistryAdapter, SessionStore, SystemClock,
-    SystemRng,
+    AuthSession, AuthStack, Clock, MemorySessionRegistry, MemorySessionStore, RateLimitConfig,
+    RateLimiter, SecureRng, SessionOnly, SessionStore, SigningKey, Stacked, SystemClock, SystemRng,
+    limit_key,
 };
 use axum::{
     Form, Router,
@@ -75,14 +73,8 @@ use axum::{
 use jsonwebtoken::Algorithm;
 use serde::Deserialize;
 use std::sync::Arc;
-use std::time::Duration;
 use tracing::info;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
-
-/// Session limits tighter than the library's defaults (24 hours idle, 7 days
-/// in all), as a bank would set them; the README says why.
-const STRICT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
-const STRICT_MAX_SESSION_AGE: Duration = Duration::from_secs(10 * 60 * 60);
 
 type Service = AuthnService<MockIdentityStore, MockFactorStore>;
 
@@ -130,6 +122,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .try_init()?;
 
+    // Every HTTP client axess builds runs on the process's rustls crypto
+    // provider and is refused while there is none: install aws-lc-rs at
+    // start, before discovery builds the first one, and stop if the process
+    // runs on another provider already.
+    axess::tls::install_default_provider()?;
+
     let mode = run_mode(
         std::env::var("FAPI_ISSUER").ok().as_deref(),
         std::env::var("FAPI_MOCK").ok().as_deref(),
@@ -140,24 +138,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // from its tenant table; the in-memory store is seeded here.
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let tenant = TenantId::new(&SystemRng);
-    let identity = MockIdentityStore::new().with_tenant(Tenant::new(
-        tenant.to_string(),
-        "fapi-example",
-        "FAPI example tenant",
-        EntityState::Active,
-        UserId::system(),
-        clock.now(),
-    )?);
-    let registry = MemorySessionRegistry::new();
     // Financial-grade: the strict profile's values for the authentication
-    // service, applied before the example's own settings so those stay.
-    let builder = SecurityProfile::Strict
-        .values()
+    // service, the store's lockout policy and the sessions.
+    let strict = SecurityProfile::Strict.values();
+    // The store's lockout policy is the strict profile's, so the service
+    // built under that profile serves it as it stands and logs no fault.
+    let identity = MockIdentityStore::new()
+        .with_lockout_policy(strict.lockout_policy(LockoutPolicy::default()))
+        .with_tenant(Tenant::new(
+            tenant.to_string(),
+            "fapi-example",
+            "FAPI example tenant",
+            EntityState::Active,
+            UserId::system(),
+            clock.now(),
+        )?);
+    // The profile's values for the authentication service, applied before
+    // the example's own settings so those stay.
+    let builder = strict
         .authn_service_builder(AuthnService::builder(
             identity.clone(),
             MockFactorStore::new(),
         ))
-        .with_registry(registry.clone());
+        .with_registry(MemorySessionRegistry::new());
 
     let (authn, provider_name) = if is_live {
         let (provider, name) = build_live_provider().await?;
@@ -170,8 +173,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session_store = MemorySessionStore::new();
     // Logins that were started and never finished, and sessions that ran out,
     // stay in the store until it is pruned. A persistent store is pruned the
-    // same way.
-    {
+    // same way. The handle is kept: the loop is served beside the server.
+    let prune = {
         let store = session_store.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
@@ -183,8 +186,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => tracing::warn!(error = %e, "session prune failed"),
                 }
             }
-        });
-    }
+        })
+    };
     // `axess::SystemRng` routes through the foundation crate's RNG
     // abstraction (same path the library uses internally), so the example
     // models the pattern adopters should copy instead of teaching `rand::*`.
@@ -198,18 +201,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // accept only together with `Secure` (so keep cookies `Secure`). That
     // switch also lets a cross-site page send the cookie with a forged `POST`;
     // refresh and logout stay safe only through `same_origin_only`, so keep it.
-    // A session the registry no longer holds (a logout, a forced logout) is
-    // refused on its next request, and the service's sink writes the audit
-    // row of each session the layer ends that way or at the age cap.
-    let session_layer = SessionLayer::new(
-        session_store,
-        signing_key,
-        Arc::new(SessionRegistryAdapter(registry)),
-        authn.session_end_audit(),
-    )
-    .with_ttl(STRICT_IDLE_TTL)
-    .with_max_session_age(Some(STRICT_MAX_SESSION_AGE))
-    .with_secure(secure_cookies());
+    // The sessions are built from the service: a session its registry no
+    // longer holds (a logout, a forced logout) is refused on its next
+    // request, and the service's sink writes the audit row of each session
+    // they end that way or at the age cap.
+    let session_layer = authn
+        .sessions(session_store, SigningKey::try_from(signing_key)?)?
+        // The profile's lifetimes: 15 minutes idle and 8 hours from the
+        // login, where the library's defaults are 24 hours and 7 days.
+        .with_config(strict.session_config_builder().build())
+        // `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` in a debug build.
+        .with_secure(axess_example_dev_env::secure_cookies());
 
     let allowed_email_domains = if is_live {
         parse_domains(&std::env::var("FAPI_ALLOWED_EMAIL_DOMAINS").map_err(|_| {
@@ -229,13 +231,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         clock: clock.clone(),
     };
 
-    let app = routes(clock).with_state(state).layer(session_layer);
-
-    // Resolve the client address once, outside everything that reads one.
-    // A FAPI deployment sits behind a TLS terminator, so name that
-    // terminator's ranges with `TrustedProxies::from_cidrs` rather than
-    // trusting loopback as this local example does.
-    let app = axess::client_ip::layer(app, axess::client_ip::TrustedProxies::loopback_only());
+    // The stack: the application's state, and the edge, which resolves the
+    // client address once, outside everything that reads one. A FAPI
+    // deployment sits behind a TLS terminator, so name that terminator's
+    // ranges with `TrustedProxies::from_cidrs` rather than trusting loopback
+    // as this local example does.
+    let stack = AuthStack::new(
+        state,
+        axess::Edge::new(axess::client_address::TrustedProxies::loopback_only()),
+    );
+    // The callback is a cross-site `POST` from the provider (`form_post`),
+    // which carries no CSRF token, and refresh and logout are held to the
+    // application's own origin (`same_origin_only`): the routes stand
+    // without a CSRF step, as their assembly's name says.
+    let app = stack
+        .session_without_csrf(routes(clock))
+        .sessions(session_layer, axess::SessionPrincipals::session())?;
+    let served = stack.edge(app).serve();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     info!("Listening on 127.0.0.1:3000; open {APP_ORIGIN}");
@@ -245,11 +257,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              where others can reach it; set FAPI_ISSUER to use a real IdP"
         );
     }
-    // `with_connect_info` is what puts the peer address where the
-    // client-IP layer can read it.
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    // The served stack's make service hands the edge the peer address of
+    // every connection. Served beside the prune loop: a loop that ends (a
+    // panic) stops the process, with the reason.
+    axess_example_dev_env::serve_beside(
+        axum::serve(listener, served.into_make_service()),
+        "session prune",
+        prune,
     )
     .await?;
 
@@ -262,18 +276,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 const LOGIN_LIMIT: u32 = 10;
 const LOGIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// A per-client-address limit for `/auth/login`. It keys on the address
-/// `axess::client_ip::layer` resolves (installed outside everything in
-/// `main`); without that layer every request shares one bucket, which limits
-/// harder, not less. A deployment behind several replicas needs a limit at
+/// A per-client-address limit for `/auth/login`. It keys on the address the
+/// stack's edge resolves (outside everything, in `main`), which every served
+/// request carries. A deployment behind several replicas needs a limit at
 /// the edge as well, since this one counts per process. Its window runs on
 /// `clock`.
-fn login_limiter(clock: Arc<dyn Clock>) -> RateLimitLayer {
-    RateLimitLayer::new(
+fn login_limiter(clock: Arc<dyn Clock>) -> RateLimiter<limit_key::ClientAddress> {
+    RateLimiter::by_client_address(
         RateLimitConfig::builder()
             .max_requests(LOGIN_LIMIT)
             .window(LOGIN_WINDOW)
-            .key(KeyExtractor::ClientIp)
             .clock(clock)
             .build(),
     )
@@ -282,10 +294,10 @@ fn login_limiter(clock: Arc<dyn Clock>) -> RateLimitLayer {
 /// The example's routes. The callback is `POST` only: the login asks for
 /// `form_post`, so a code in a URL query is never expected and never accepted.
 /// The login limit counts its window on `clock`.
-fn routes(clock: Arc<dyn Clock>) -> Router<AppState> {
+fn routes(clock: Arc<dyn Clock>) -> Router<Stacked<SessionOnly, AppState>> {
     Router::new()
         .route("/", get(home))
-        .route("/auth/login", get(login).route_layer(login_limiter(clock)))
+        .route("/auth/login", get(login).gate_routes(login_limiter(clock)))
         .route("/auth/callback", post(callback_post))
         .route("/profile", get(profile))
         .merge(
@@ -510,7 +522,7 @@ async fn build_live_provider() -> Result<(OAuthProviderConfig, String), Box<dyn 
     .with_allowed_post_logout_redirect_uris([format!("{APP_ORIGIN}/")])
     // The token request carries a DPoP proof, and the key it is signed with
     // comes back in the claims. ID tokens must be signed with PS256, ES256
-    // or EdDSA: widen `allowed_id_token_algs` only for an IdP that cannot.
+    // or EdDSA: widen `FapiConfig::jws_policy` only for an IdP that cannot.
     .with_fapi(FapiConfig {
         sender_constraint: SenderConstraint::DPoP,
         ..FapiConfig::default()
@@ -547,10 +559,7 @@ async fn home() -> Html<&'static str> {
 /// We also request `response_mode=form_post` so the authorization code comes
 /// back via POST body, not URL query params, and `offline_access` so the IdP
 /// issues a refresh token.
-async fn login(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    session: AuthSession,
-) -> impl IntoResponse {
+async fn login(axess::App(state): axess::App<AppState>, session: AuthSession) -> impl IntoResponse {
     let options = OAuthLoginOptions::new()
         .response_mode(ResponseMode::FormPost)
         .extra_scope("offline_access");
@@ -590,9 +599,9 @@ struct CallbackParams {
 /// Code and state are in the POST body, not the URL; no leakage in browser
 /// history, Referer headers, or server access logs.
 async fn callback_post(
-    axum::extract::State(state): axum::extract::State<AppState>,
+    axess::App(state): axess::App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
     Form(params): Form<CallbackParams>,
 ) -> impl IntoResponse {
     info!("Received callback via form_post (code not in URL)");
@@ -607,7 +616,7 @@ async fn handle_callback(
     state: &AppState,
     params: &CallbackParams,
     session: &AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
 ) -> axum::response::Response {
     let authn = state.authn.with_audit_context(audit.clone());
     let claims = match authn
@@ -780,23 +789,23 @@ async fn keep_for_refresh_and_logout(session: &AuthSession, claims: &OAuthClaims
     }
 }
 
-/// The DPoP key's scalar as the session stores it.
+/// The DPoP key as the session stores it: its curve and its scalar, as
+/// `DpopKey::to_bytes` writes them, so a P-384 key keeps its curve.
 fn dpop_key_to_json(key: &DpopKey) -> serde_json::Value {
-    serde_json::Value::from(key.to_seed_bytes().to_vec())
+    serde_json::Value::from(key.to_bytes().to_vec())
 }
 
 /// The DPoP key back from the session.
 fn dpop_key_from_json(value: serde_json::Value) -> Option<DpopKey> {
-    serde_json::from_value::<[u8; 32]>(value)
-        .ok()
-        .map(DpopKey::from_seed)
+    let bytes = serde_json::from_value::<Vec<u8>>(value).ok()?;
+    DpopKey::from_bytes(&bytes)
 }
 
 /// A DPoP proof for a call to a resource server with `access_token`, signed
 /// by `key`, the key the token is bound to.
 async fn dpop_demo(
     state: &AppState,
-    audit: AuditContext,
+    audit: RequestAudit,
     key: &DpopKey,
     access_token: Option<&str>,
 ) -> String {
@@ -853,7 +862,7 @@ fn failure_page(title: &str, message: &str) -> axum::response::Response {
 
 /// Protected profile page.
 async fn profile(
-    axum::extract::State(state): axum::extract::State<AppState>,
+    axess::App(state): axess::App<AppState>,
     session: AuthSession,
 ) -> impl IntoResponse {
     let Some((user_id, tenant_id)) = session.authenticated_ids().await else {
@@ -893,9 +902,9 @@ async fn profile(
 /// key; a refresh ID token is held to the same checks as the login's. Keep
 /// the refresh token the IdP rotated to.
 async fn refresh(
-    axum::extract::State(state): axum::extract::State<AppState>,
+    axess::App(state): axess::App<AppState>,
     session: AuthSession,
-    audit: AuditContext,
+    audit: RequestAudit,
 ) -> axum::response::Response {
     if session.authenticated_ids().await.is_none() {
         return Redirect::to("/").into_response();
@@ -1003,8 +1012,8 @@ async fn refresh(
 /// must not be able to point token revocation and the logout redirect at a
 /// provider of its choosing.
 async fn logout(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    audit: AuditContext,
+    axess::App(state): axess::App<AppState>,
+    audit: RequestAudit,
     session: AuthSession,
 ) -> axum::response::Response {
     let provider = state.provider_name.as_str();
@@ -1078,16 +1087,6 @@ fn html_escape(input: &str) -> String {
         }
     }
     out
-}
-
-/// Cookies are `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` is set, for a
-/// browser that refuses `Secure` cookies over plain HTTP. Local use only.
-fn secure_cookies() -> bool {
-    let insecure = std::env::var("AXESS_DEV_INSECURE_COOKIES").is_ok_and(|v| v == "1");
-    if insecure {
-        eprintln!("WARNING: AXESS_DEV_INSECURE_COOKIES=1, cookies are sent without Secure");
-    }
-    !insecure
 }
 
 #[cfg(test)]

@@ -96,8 +96,14 @@ async fn record_failed_attempt_increments_and_reset_zeroes_count() {
     // reset side effect; verified via the inner mock's
     // `failed_attempts_for`).
     let backend = populated_backend();
-    let first = backend.record_failed_attempt(&u()).await.unwrap();
-    let second = backend.record_failed_attempt(&u()).await.unwrap();
+    let first = backend
+        .record_failed_attempt(&u(), &crate::authn::types::LockoutPolicy::default())
+        .await
+        .unwrap();
+    let second = backend
+        .record_failed_attempt(&u(), &crate::authn::types::LockoutPolicy::default())
+        .await
+        .unwrap();
     assert!(
         second > first,
         "record_failed_attempt must increment (got {first} -> {second})"
@@ -334,7 +340,10 @@ async fn identity_store_and_factor_store_accessors_return_inner() {
     // inner store; verify by inspecting failed_attempts_for "alice"
     // after recording an attempt (drives both delegation and the
     // accessor).
-    backend.record_failed_attempt(&u()).await.unwrap();
+    backend
+        .record_failed_attempt(&u(), &crate::authn::types::LockoutPolicy::default())
+        .await
+        .unwrap();
     assert_eq!(
         backend.identity_store().failed_attempts_for("alice"),
         1,
@@ -500,8 +509,14 @@ async fn delete_user_erases_every_trace_and_the_session() {
     let rng = axess_rng::SystemRng;
     let session = SessionKey::of(&SessionId::new(&rng));
     let bobs_session = SessionKey::of(&SessionId::new(&rng));
-    registry.register(&u(), &session).await.unwrap();
-    registry.register(&bob, &bobs_session).await.unwrap();
+    registry
+        .register(&u(), &session, crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry
+        .register(&bob, &bobs_session, crate::Admission::immediate())
+        .await
+        .unwrap();
     backend
         .record_password_hash(&u(), "old-hash")
         .await
@@ -586,8 +601,17 @@ async fn the_backends_clock_stamps_failed_attempts() {
         .with_clock(axess_clock::testing::MockClock::at(at))
         .with_default_tenant("default", "Default Tenant")
         .with_user_password("alice", "default", "Sample2+");
-    backend.record_failed_attempt(&u()).await.unwrap();
-    assert_eq!(backend.failed_attempts(&u()).await.unwrap(), (1, Some(at)));
+    backend
+        .record_failed_attempt(&u(), &crate::authn::types::LockoutPolicy::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .failed_attempts(&u(), &crate::authn::types::LockoutPolicy::default())
+            .await
+            .unwrap(),
+        (1, Some(at))
+    );
 }
 
 /// One username in two tenants is two users: each tenant finds its own row,
@@ -722,7 +746,11 @@ async fn candidates_created_before_the_cut_off_are_deleted_with_their_sessions()
         5,
     )));
     registry
-        .register(&id("old-candidate"), &session)
+        .register(
+            &id("old-candidate"),
+            &session,
+            crate::Admission::immediate(),
+        )
         .await
         .unwrap();
 
@@ -754,5 +782,26 @@ async fn candidates_created_before_the_cut_off_are_deleted_with_their_sessions()
             .await
             .unwrap(),
         "the deleted candidate's session ended"
+    );
+}
+
+/// The lockout policy given to the backend is the one it serves for its
+/// tenants, so a service under a profile can be handed the profile's own.
+#[test]
+fn with_lockout_policy_is_the_policy_served_for_a_tenant() {
+    let policy = crate::authn::LockoutPolicy {
+        max_attempts: 3,
+        ..crate::authn::LockoutPolicy::default()
+    };
+
+    let backend = populated_backend().with_lockout_policy(policy);
+
+    assert_eq!(backend.lockout_policy_for_tenant(&t()).max_attempts, 3);
+    assert_eq!(
+        populated_backend()
+            .lockout_policy_for_tenant(&t())
+            .max_attempts,
+        crate::authn::LockoutPolicy::default().max_attempts,
+        "without the call the default policy is served"
     );
 }

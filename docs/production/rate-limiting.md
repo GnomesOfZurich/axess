@@ -1,482 +1,629 @@
 # Rate limiting
 
-A rate limiter caps how many requests an identified caller may make per unit
-time. On an authentication surface it is a central layer of defence in depth:
-the lockout policy catches failed credentials against one account, and the
-rate limiter catches brute force and credential stuffing spread across many
-accounts. This chapter covers the `RateLimitLayer` Tower
-middleware, the key-extraction strategies that determine what is
-rate-limited, the tuning patterns for different endpoints, and the
-SLI signal the layer produces.
+A rate limiter caps how many requests a caller may make per unit of time.
+The lockout policy catches failed credentials against one account; the
+rate limiter catches volume spread across many accounts. This chapter
+covers `RateLimiter`, whose constructor fixes what it counts against and
+so where it may attach, the per-account login limit, tuning per endpoint,
+and the metrics it reports.
 
-## Why rate limiting matters
+## What it stops
 
-The lockout policy in *Multi-tenancy* catches one specific
-pattern: many failures against one identifier. A rate limiter
-catches a wider pattern: a high volume of requests against an
-endpoint, regardless of identifier, regardless of success.
-
-The rate limiter catches these attacks:
-
-Credential stuffing. An attacker with a list of credentials tries
-each one against the login endpoint. Each individual attempt fails
-on its own credentials (no lockout against any single user), but
-the aggregate rate is far above legitimate traffic. The rate
-limiter on the login endpoint, keyed by source IP, drops the
-attack to a trickle.
-
-Account-existence enumeration. An attacker probes the signup
-endpoint to find which usernames are taken. Each request might
-succeed (the username is unique) or fail (the username is taken),
-and the response leaks the information. The rate limiter caps the
-enumeration rate; combined with response-shaping (return the same
-shape for both cases), the attack becomes impractical.
-
-Token-replay forwarding. An attacker who has captured a valid
-session cookie forwards it through many connections to evade
-fingerprint detection. Each request looks legitimate on its own;
-the aggregate volume is the giveaway. A rate limiter keyed by
-user (`UserId`) catches the pattern.
-
-Workload misbehaviour. A workload caught in a tight loop calls the API over
-and over. Authentication validates its token on every request, and the rate
-limiter stops the loop before it overwhelms the service.
+- **Credential stuffing.** Each attempt fails on its own credentials, so
+  no single account locks, but the aggregate rate is far above normal. A
+  limit on the login route keyed on the client address cuts it to a
+  trickle.
+- **Account enumeration.** Probing signup for taken names. The limit caps
+  the rate; answering both cases with the same shape makes it
+  impractical.
+- **Forwarded stolen cookies.** A captured session cookie sent through
+  many connections to evade fingerprint checks. A limiter keyed on the
+  user (`by_user`) sees the volume.
+- **Runaway workloads.** A workload in a tight loop is stopped before it
+  overwhelms the service.
 
 ## Configuring the limiter
 
-What to install, what it counts requests against, and how to size it.
+### The limiter
 
-### The layer
-
-`RateLimitLayer` is a Tower layer with a small configuration:
+A limiter is built from a `RateLimitConfig` by the constructor that names its
+key, and attached as a gate:
 
 ```rust,ignore
-use axess::{RateLimitLayer, RateLimitConfig, KeyExtractor};
+use axess::prelude::*;
+use axess::{RateLimitConfig, RateLimiter};
 use std::time::Duration;
 
-let layer = RateLimitLayer::new(
+let per_client = RateLimiter::by_client_address(
     RateLimitConfig::builder()
         .max_requests(10)
         .window(Duration::from_secs(60))
-        .key(KeyExtractor::PeerIp)
         .build(),
 );
+let routes = Router::new()
+    .route("/signup", post(signup))
+    .gate_routes(per_client);
 ```
 
-The configuration says "no more than ten requests per minute,
-keyed by the peer IP." The layer counts requests against each
-distinct peer IP; when a key has hit the limit within the window,
-subsequent requests get a 429 (`Too Many Requests`) with a
-`Retry-After` header.
+The configuration says "ten requests per minute"; the constructor says
+per what, here the client address the edge resolved. Past the limit,
+requests get 429 (`Too Many Requests`) with `Retry-After`. The
+configuration holds the limit, the window, `Retry-After`, the clock, the
+random source of the log fingerprints and, through `with_metrics`, the
+metric sinks; `max_requests()` and `window()` read the two numbers back.
 
-The window is a sliding-window counter. Each key keeps the number of
-requests admitted in the current fixed window and in the one before it. A
-request is admitted when the previous count, weighted by how much of it still
-overlaps the trailing window, plus the current count leaves room under
-`max_requests`. A burst that straddles a window boundary therefore gets no second allowance: with a limit of five per minute, five requests at the end of one minute
-are followed by a refusal, not by five more at the start of the next, and the
-allowance comes back gradually as the old requests age out. `Retry-After` is
-the number of whole seconds until the request would be admitted.
+**Window.** A sliding-window counter. Each key keeps its admitted count
+for the current fixed window and the one before. A request is admitted
+when the previous count, weighted by how much of it still overlaps the
+trailing window, plus the current count is under `max_requests`. A burst
+across a window boundary gets no second allowance: at five per minute,
+five requests at the end of one minute are followed by a refusal, not
+five more. `Retry-After` is the whole seconds until a request would be
+admitted.
 
-Keys are bounded so no one caller controls how many buckets exist. Every
-key starts with its kind (`ip:`, `user:`, `login:`), so a value a caller
-chooses, such as a login name, can never equal a sentinel or another kind's
-key. A key longer than 187 bytes is cut to a fixed 256 bytes ending in a
-digest of the whole, so long identifiers that share a prefix keep separate
-buckets and no uncut key can be crafted to equal a cut one. An IPv6 client is
-keyed by its /64 prefix. An address that carries an IPv4 client (NAT64
-`64:ff9b::/96`, IPv4-translated, IPv4-compatible, 6to4 or Teredo) is keyed and
-grouped as that IPv4 client, as the login throttle keys it, so each client
-behind one translator or relay has its own bucket. An address under the locally
-used NAT64 prefix (`64:ff9b:1::/48`) is keyed whole. `KeyExtractor::Header` maps a user's header
-values onto 16 sub-buckets, so one authenticated user cannot fill the table by
-sending distinct values. An authenticated user who sends no header, or one that
-is not text, holds one further fixed slot of their own; a request with no
-authenticated user is keyed on its peer address.
+**Keys.** Keys are bounded so no caller controls how many buckets exist.
+Every key starts with its kind (`ip:`, `user:`, `login:`), so a value a caller chooses,
+such as a login name, can never equal a sentinel or another kind's key. A key
+longer than 187 bytes is cut to a fixed 256 bytes ending in a digest of the
+whole, so long identifiers that share a prefix keep separate buckets and no
+uncut key can be crafted to equal a cut one. An IPv6 client is keyed by its
+prefix under the stack's IPv6 grouping: a /64 unless the edge sets another. An
+address that carries an IPv4 client (NAT64 `64:ff9b::/96`, IPv4-translated,
+IPv4-compatible, 6to4 or Teredo) is keyed and grouped as that IPv4 client, as
+the login throttle keys it, so each client behind one translator or relay has
+its own bucket. An address under the locally used NAT64 prefix
+(`64:ff9b:1::/48`) is keyed whole. `by_header` maps a user's header values
+onto 16 sub-buckets, so one authenticated user cannot fill the table by
+sending distinct values. An authenticated user who sends no header, or one
+that is not text, holds one further fixed slot of their own; a request with no
+authenticated user is keyed on its client address, as `by_user` keys one.
 
-A request that lacks the identity a `UserId`, `TenantId` or `LoginIdentifier`
-limiter reads (the layer that inserts it is missing or runs after the limiter)
-is answered 500, and the limiter logs an error at most once a minute per worker
-thread. A limiter that cannot read a peer address (`PeerIp` without
-`into_make_service_with_connect_info`) answers 500 too, and logs an error at
-most once a second per worker thread. Both are wiring mistakes, and a limiter
-that guessed a bucket for them would either charge everyone to one budget or
-quietly stop limiting. `allow_shared_bucket()` on the config builder is the
-named opt-out: a request without the identity is keyed on its own peer address
-under an `anon:` prefix, and a request without a peer address goes to one
-`ip:unknown` bucket (so one client can exhaust the limit for all). `ClientIp`
-without `client_ip::layer` still shares one bucket and logs a warning.
+**IPv6 grouping.** One value, set on the edge with `Edge::ipv6_grouping`
+and built with `Ipv6Grouping::new`, which refuses a prefix outside 32 to
+64 bits. The login throttle and the default device fingerprint read the
+same value, so the limiter, the throttle and the fingerprint agree on
+who one client is. Where clients get shorter prefixes (a /56 on home
+broadband, a /48 for a site), a grouping of that length stops one client
+spreading over every /64 it holds; everyone behind the prefix then
+shares one budget.
 
-A /64 per client still leaves one IPv6 allocation able to mint 65,536 buckets
-in a /48. Each IPv4 /24 and IPv6 /48 therefore holds at most 1,024 live
-buckets; a further client of that prefix shares the prefix's overflow bucket
-and is limited together with the other overflow clients. The prefix budget is
-a fixed constant. A very large site (a university behind one /48) can be
-squeezed into the overflow bucket by its own scale; where that matters, key on
-something the site controls (`UserId`) instead of its address. The budget does
-not stop an attacker who holds many separate /48s (an IPv6 /40 holds 256 of
-them, and 256 full budgets of 1,024 buckets are exactly the hard cap of
-262,144 buckets), so once the table is
-three quarters full a new address folds into its prefix's overflow bucket
-instead of taking a slot, and a client in an unrelated prefix is still
+**Unreadable keys.** A served request always carries the resolved client
+address and its connection's peer, so no limiter answers 500 for a
+missing address. A key the limiter cannot read
+from the request (a user- or header-keyed limiter attached where a guest may
+reach it, a login whose body names no identifier) falls into a per-address
+bucket, keyed on the resolved client address under an `anon:` prefix: behind
+a proxy, one bucket per client, never one per proxy.
+
+**Prefix budget.** A /64 per client still lets one IPv6 allocation mint
+65,536 buckets in a /48. Each IPv4 /24, and each IPv6 prefix 16 bits
+shorter than the grouping (a /48 under the default), therefore holds at most
+1,024 live buckets; a further client of that prefix shares the prefix's
+overflow bucket and is limited together with the other overflow clients. The
+prefix budget is a fixed constant. A very large site (a university behind one
+/48) can be squeezed into the overflow bucket by its own scale; where that
+matters, key on something the site controls (`by_user`) instead of its
+address. The budget does not stop an attacker who holds many separate groups
+(under the default grouping, an IPv6 /40 holds 256 /48s, and 256 full budgets
+of 1,024 buckets are exactly the hard cap of 262,144 buckets), so once the
+table is three quarters full a new address folds into its prefix's overflow
+bucket instead of taking a slot, and a client in an unrelated prefix is still
 admitted. The hard cap stays as the last bound.
 
-Login identifiers are minted by unauthenticated callers, so once the table is
+**Login identifiers** are chosen by unauthenticated callers, so once the table is
 three quarters full a new identifier folds into one of 1,024 overflow
 buckets, picked by a digest of the identifier, instead of taking a slot.
 The bucket depends on the identifier alone, never on where the request came
 from, so every origin that names one account draws on the same budget and
-the limiter works the same with or without `client_ip::layer`. Identifiers
+the limiter works the same whatever address the edge resolved. Identifiers
 that already have a bucket keep it.
 The overflow buckets are shared by every origin, so an attacker who fills the
 table and then drains them limits new identifiers for everyone: that is the
 cap's own alarm, and the signal to raise the cap or find the source.
 
-The debug log for a refused request carries a short fingerprint of the key,
-not the key. It is an HMAC under a random key drawn when the layer is built
+**Logs.** The debug log for a refused request carries a short fingerprint of the key,
+not the key. It is an HMAC under a random key drawn when the limiter is built
 (from the `SecureRng` given to the builder, the system generator by default),
 so a log line cannot be matched against a dictionary of email addresses, and
-two layer instances fingerprint the same key differently.
+two limiters fingerprint the same key differently.
 
-The remaining-requests header (`x-ratelimit-remaining`) is sent only when the
+**`x-ratelimit-remaining`** is sent only when the
 bucket belongs to the caller (an address, a user, a header slot). A
 login-identifier, tenant or shared bucket is drawn on by other people, and its
 remaining count would tell the caller how many attempts other people made, so it is
 left out; so is the count of a group's overflow bucket, which an address draws
-on once its /24 or /48 holds its budget of buckets.
+on once its /24 or IPv6 group holds its budget of buckets.
 
-A clock that steps backwards does not strand buckets: a bucket whose window
+**Clock steps.** A clock that steps backwards does not strand buckets: a bucket whose window
 starts in the future is re-anchored at the next sweep and ages out two windows
 later.
 
-The buckets live in this process, in a `Mutex<HashMap>`, and there is no
-option to put them anywhere else. That is a deliberate scope
-line rather than a missing backend: with N instances behind a load
-balancer, each one enforces the configured limit independently, so a caller that
-spreads its requests across them gets N times the configured budget.
+**Storage.** The buckets live in this process, in a table split into 16 to 64 shards by
+a keyed hash of the bucket key, each behind its own lock: requests for
+different keys rarely wait for each other, and an expiry sweep holds one shard
+at a time. A key is written into a fixed buffer, so writing the key of a
+request whose bucket exists and finding the bucket allocate nothing; the
+login-identifier limiter still normalises the identifier it reads into a new
+string first.
 
-Distributed rate limiting belongs at the gateway, against a shared
-store (Valkey, Redis, or whatever your ingress already offers). Use
-this layer for the per-process defence: the burst that would exhaust a
-connection pool, the per-username budget that keeps a lockout attack
-from succeeding. Set the volumetric limit upstream.
+The buckets cannot live anywhere else. With N instances, each enforces
+the limit on its own, so a caller spread across them gets N times the
+budget. Put the distributed limit at the gateway, on a shared store
+(Valkey, Redis or the ingress's own). Use this limiter for the
+per-process defence: the burst that would exhaust a connection pool, the
+per-username budget that stops a lockout attack.
 
-### Key extraction
+### What a limiter keys on
 
-The key is what the rate limiter counts against. The
-`KeyExtractor` enum carries the choices:
+The key is what the rate limiter counts against, and the constructor names
+it. There is no `new`: each key is its own constructor, and its type says
+where it may attach, so a limiter that could not read its key at a level does
+not compile there.
+
+| Constructor | Keys on | Attaches |
+|---|---|---|
+| `RateLimiter::by_client_address(cfg)` | the client address the edge resolved | at any level, under any edge |
+| `RateLimiter::by_peer(cfg)` | the IP address of the connection's peer | at any level, under an edge whose peer has one |
+| `RateLimiter::by_user(cfg)`, `by_tenant(cfg)` | the signed-in user, or its tenant | inside an authenticating gate with `.then(..)`, or directly at a level inside the session |
+| `RateLimiter::by_header(cfg, name)` | the signed-in user and a slot the header selects | as `by_user` |
+| `RateLimiter::by_key(cfg, f)` | what `f` answers for the request | at the level `f` names |
+| `RateLimiter::by_login_identifier(cfg, body_limit)` | the identifier the login handler's own value names | a login handler, with `limit_logins` |
+| `RateLimiter::by_service_caller(cfg)` | the name the caller's secret was configured under | the routes of `stack.service_secrets(..)` |
+| `RateLimiter::by_bearer_workload(cfg)` | the bearer token's issuer and subject | the routes of `stack.bearer_tokens(..)` |
+| `RateLimiter::by_workload(cfg)` | the resolved workload's tenant and id | the routes of `stack.workloads(..)` |
+
+`by_client_address` is the one to use behind a proxy: it reads the address
+the stack's edge resolved and consults no header, so a caller cannot pick its
+own bucket. `by_peer` keys on the connection's peer, which behind a proxy is
+the proxy: one bucket for all its clients.
+
+The edge needs the trusted proxies named. Managed front ends publish
+their ranges and a sidecar is loopback, but a rotating range must be kept
+in sync, and a stale one resolves every request to the proxy. The
+alternative, `TrustedProxies::private_transport()`, asserts that nothing
+reaches the process except through the deployment's own infrastructure.
+It does not go stale but is weaker: a direct caller has its headers
+believed in full, so check the listener is unreachable. No limiter
+believes `X-Real-IP` or the leftmost `X-Forwarded-For` entry on its own;
+rotating either would mint a fresh bucket per request.
+
+`by_user` catches a per-user runaway loop, `by_tenant` a per-tenant one,
+which is as often a noisy neighbour as an attack. Both key on the principal,
+so each attaches where one is known:
 
 ```rust,ignore
-pub enum KeyExtractor {
-    ClientIp,          // what client_ip::layer resolved. Behind a proxy.
-    PeerIp,            // SocketAddr from ConnectInfo. The default.
-    UserId,            // RateLimitUserId request extension
-    TenantId,          // RateLimitTenantId request extension
-    LoginIdentifier,   // RateLimitLoginIdentifier request extension
-    Header(String),    // an arbitrary header, e.g. an API key
-}
+// Strict: inside the gate that admitted a signed-in session, keyed on the
+// session it admitted. A guest never reaches the limiter.
+let api = Router::new()
+    .route("/data", get(get_data))
+    .gate_routes(AuthGate::authenticated().then(RateLimiter::by_user(cfg)));
+
+// Direct: where the type cannot say every caller is signed in. A guest is
+// limited per client address, and an error is logged once per route.
+let page = post(update_profile.gate(RateLimiter::by_user(cfg)));
 ```
 
-The three extension-backed variants read a value you put
-into the request extensions, which is what makes them composable with
-any authentication scheme: axess does not need to know how you
-established the user, only that you named it. Set the extension in a
-layer that runs before the rate limiter.
+`then` exists only on a gate that proves a signed-in principal:
+`authenticated()`, `live(v)` and the authorization gate. One limit sits on
+one key; layering two concerns means two limiters, which keeps each budget
+legible on its own.
 
-There is no custom-closure variant and no composite. One limiter keys
-on one thing; layering two concerns means stacking two
-`RateLimitLayer`s, which is also what makes each one's configured
-budget legible on its own.
+#### The login limit
 
-The choice of key determines which attack the limiter catches.
-`PeerIp` catches single-source volumetric attacks and is right where
-nothing sits in front of you. `ClientIp` is the one to use behind a
-proxy: it reads the address `client_ip::layer` resolved and consults no
-header, so a caller cannot pick its own bucket.
+Per-address limits alone do not defend a login route: an attacker spread
+across many addresses stays under each budget while hammering one
+username, which under a lockout policy locks that account out. Keying on
+the submitted identifier bounds attempts per account, wherever they come
+from.
 
-Configuring that layer means naming the proxies you trust, and usually
-you can: managed front ends publish their ranges, and a sidecar is
-loopback. The list can be the weak link: a rotating range has to be kept in sync, and a
-stale one quietly resolves every request to the proxy. In that case,
-`TrustedProxies::private_transport()` asserts a different fact: nothing
-reaches this process except through your own infrastructure. That assertion does not go stale. It is the
-weaker of the two, and a direct caller reaching a process configured that
-way has its headers believed in full, so check that the listener is not
-reachable rather than assuming it. No extractor reads `X-Real-IP` or the
-leftmost `X-Forwarded-For` entry and believes it: rotating either would
-mint a fresh bucket per request.
-
-`UserId` catches a per-user runaway loop, `TenantId` a
-per-tenant one, which is as often a noisy neighbour as an attack.
-
-`LoginIdentifier` needs the most care. Per-IP limiting alone does
-not defend a login route: an attacker spreading attempts across many
-IPs stays under every per-IP budget while hammering one username, and
-with a lockout policy in place that is a denial of service against that
-account rather than a break-in attempt. Keying on the submitted
-identifier bounds the attempts per account, wherever they come from. The
-identifier is normalised (Unicode NFKC, lowercase, zero-width and other
-invisible format characters removed), so `Alice`, `alice` and a spelling with a
-hidden character share a bucket. A store may fold more than that (a case-insensitive
-collation, a dotted local part), so where it does, add a second limiter on the
-resolved user id.
-
-In a multi-tenant application build the extension with
-`RateLimitLoginIdentifier::new_in_tenant`: the same address in two tenants is
-then two buckets, and repeated logins naming `ceo@victim.com` against another
-tenant cannot exhaust the victim tenant's budget. `new` keys on the identifier
-alone and is for single-tenant applications. Put a `LoginIdentifier` limiter on every login-class route, and
-layer a `PeerIp` one beside it for the volumetric case.
-
-The extension has to be on the request when the limiter reads it, and a
-handler runs after every layer around it, so a login handler that "injects the
-identifier" sets it too late: every login would fall into the one shared
-anonymous bucket. Put the injector in a layer outside the limiter.
-`inject_login_identifier` buffers the body (up to a limit you give, `413`
-beyond it), calls your parser on it, inserts the `RateLimitLoginIdentifier` and
-returns a request with the same body. Layers added later wrap earlier ones, so
-it goes last:
+The identifier is the one the login handler's own body value names. The
+handler takes its body as `LimitedLogin<Json<T>>` or `LimitedLogin<Form<T>>`,
+`T` naming its identifier through `LoginIdentified`, and is routed with
+`limit_logins`. The body is read once, by the handler's own extractor, so the
+limit counts exactly the name the handler logs in:
 
 ```rust,ignore
-// ignore: the book compiles no crate; the same wiring is a doc test on
-// `inject_login_identifier`.
-use axess_core::middleware::ratelimit::{
-    KeyExtractor, RateLimitConfig, RateLimitLayer, RateLimitLoginIdentifier,
-    inject_login_identifier,
-};
-use axum::{
-    body::Body, http::Request, middleware::{from_fn, Next}, response::IntoResponse,
-    routing::post,
-};
-use std::time::Duration;
+use axess::prelude::*;
+use axess::{LimitedLogin, LoginIdentified, RateLimitConfig, RateLimiter};
+use std::borrow::Cow;
 
-fn username_of_form(body: &[u8]) -> Option<RateLimitLoginIdentifier> {
-    let (_, name) = url::form_urlencoded::parse(body).find(|(key, _)| key == "username")?;
-    RateLimitLoginIdentifier::new(name)
+#[derive(serde::Deserialize)]
+struct LoginForm {
+    username: String,
+    password: String,
 }
 
-# async fn login_handler() {}
-let per_username = RateLimitLayer::new(
-    RateLimitConfig::builder()
-        .max_requests(10)
-        .window(Duration::from_secs(60))
-        .key(KeyExtractor::LoginIdentifier)
-        .build(),
-);
-let login_route: axum::Router = axum::Router::new()
-    .route("/login", post(login_handler))
-    .layer(per_username)
-    .layer(from_fn(|request: Request<Body>, next: Next| async move {
-        match inject_login_identifier(request, 16 * 1024, username_of_form).await {
-            Ok(request) => next.run(request).await,
-            Err(status) => status.into_response(),
+impl LoginIdentified for LoginForm {
+    // What the handler logs in, as it passes it to its login call.
+    fn login_identifier(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(&self.username))
+    }
+    // The store folds nothing beyond axess's own normalisation.
+    fn fold(normalised: String) -> String {
+        normalised
+    }
+}
+
+async fn login_handler(
+    session: AuthSession,
+    audit: RequestAudit,
+    App(authn): App<Authn>,
+    LimitedLogin(Json(form)): LimitedLogin<Json<LoginForm>>,
+) -> Response {
+    // ..
+}
+
+// The body is held to 16 KiB.
+let per_login = RateLimiter::by_login_identifier(cfg, 16 * 1024);
+let login = post(login_handler.limit_logins(per_login))
+    .gate_routes(RateLimiter::by_client_address(cfg_per_address));
+```
+
+Past the account's limit the request is answered 429 and the handler does
+not run. Call `limit_logins` before any `.gate(..)` on the handler, so every
+gate stands outside the limit.
+
+The identifier is normalised first (Unicode NFKC, lower case, zero-width and
+other invisible format characters removed), so `Alice`, `alice` and a
+spelling with a hidden character share a bucket. A store that folds more
+than that (the dots of an address's local part, say) folds in `fold`, which
+receives the normalised identifier and never the raw text. A compatibility
+dot or at sign is a plain one by then, so every spelling the store folds is
+one bucket:
+
+```rust,ignore
+#[derive(serde::Deserialize)]
+struct EmailLogin {
+    email: String,
+    password: String,
+}
+
+impl LoginIdentified for EmailLogin {
+    fn login_identifier(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(&self.email))
+    }
+    fn fold(normalised: String) -> String {
+        match normalised.rsplit_once('@') {
+            Some((local, domain)) if local.contains('.') => {
+                let mut folded = String::with_capacity(normalised.len());
+                folded.extend(local.split('.'));
+                folded.push('@');
+                folded.push_str(domain);
+                folded
+            }
+            _ => normalised,
         }
-    }));
+    }
+}
 ```
+
+Both items are required, so leaving the fold out does not compile. A body
+extractor of your own that wraps one of these (a newtype that maps a
+rejection) forwards both: `self.0.login_identifier()` and
+`T::fold(normalised)`.
+
+The password reset cooldown keys the normalised identifier as well, and
+folds it only when told which login form folds it. Name the form with
+`AuthnServiceBuilder::with_identifier_fold::<EmailLogin>()` and the cooldown
+applies the same `fold`, so two spellings the store folds together earn no
+second reset token inside the cooldown.
+
+A form that is a serde map has no impl: axess cannot know which key is the
+identifier. Wrap the map in a type of your own with `#[serde(transparent)]`,
+which deserialises as the map does, and read the field from it:
+
+```rust,ignore
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct LoginFields(HashMap<String, String>);
+
+impl LoginIdentified for LoginFields {
+    fn login_identifier(&self) -> Option<Cow<'_, str>> {
+        self.0.get("username").map(|name| Cow::Borrowed(name.as_str()))
+    }
+    fn fold(normalised: String) -> String {
+        normalised
+    }
+}
+```
+
+A request the limit cannot count on an account is limited per client
+address, with one warning per route for each cause:
+
+- the handler's extractor refuses the body (a media type it does not take, a
+  body it cannot read, a field named twice in a derived form): the request
+  then gets that extractor's own answer;
+- a length limit trips while the body is read: the body is held to the
+  constructor's `body_limit`, beneath any smaller `DefaultBodyLimit` the
+  route sets, and a body over any length limit beneath the wrapper, its own
+  or an outer one, is answered 413 with axum's text, whatever wraps the body;
+- the value names no identifier: the handler then refuses it on its own
+  terms.
+
+A body whose `Content-Length` states more than `body_limit` is answered 413
+before the extractor runs, as a length limit layer answers it, and draws on
+no bucket: refusing it reads nothing.
+
+The extractor reads in `from_request` all of the body it reads, as `Form` and
+`Json` do. A chunked body the extractor refuses on its head alone gets the
+extractor's answer as well: 415 for a media type `Json` or `Form` does not
+take, 400 for a multipart body without a boundary, and a `Form` on a `GET`
+reads the query alone.
+
+The 429 and the 413 are the wrapper's own answers, given whatever your
+extractor's rejection would have been, so a newtype that maps its rejection to
+a page of its own does not see them. Shape them outside the handler with
+axum's `map_response` on the route, which sees them though the handler did
+not run.
+
+In a multi-tenant application scope the identifier to the login's tenant, so
+the same address in two tenants is two buckets, and repeated logins naming
+one account against another tenant cannot exhaust that account's budget in
+its own. The tenant comes from the route or the host, never the body: the
+function receives the request head and the route's parameters, the values the
+handler's `Path` gets, and no body.
+
+```rust,ignore
+// One tenant per host, from a map the application holds and refreshes.
+type Tenants = Arc<ArcSwap<HashMap<Box<str>, TenantId>>>;
+let tenants: Tenants = load_tenants(&db).await?;
+let per_login = RateLimiter::by_login_identifier_in_tenant(cfg, 16 * 1024, {
+    let tenants = Arc::clone(&tenants);
+    move |req: &LoginKeyRequest<'_>| {
+        req.host().and_then(|host| tenants.load().get(host.name()).copied())
+    }
+});
+// A slug in the path, `/t/{tenant}/login` or `/org-{tenant}/login`:
+//     move |req| req.path_param("tenant").and_then(|slug| tenants.load().get(slug).copied())
+```
+
+A login whose tenant the function cannot name keys on the identifier alone,
+one bucket across tenants, never per address: rotating addresses or hosts
+does not buy a fresh budget. An application that refuses an unknown host
+does it in a gate on the login handler after `limit_logins`, reading the host
+through `Option<RequestHost>`, the same normalisation the function reads.
+`path_param` answers `None` outside a matched route, and in a nested router's
+own fallback it answers the prefix's parameters, as `Path` reads them. It
+answers `None` for a name the route holds twice, as `/t/{tenant}` nested over
+`/u/{tenant}` does, since your handler may read either value.
+
+A function that reads the path itself, not a parameter, reads it as the
+nested router sees it: `nest` strips a prefix of whole segments (`/acme`,
+`/t/{tenant}`) from the URI its routes and layers see, and leaves the URI
+whole under a prefix such as `/org-{tenant}`. Such a function reads the full
+path from axum's `OriginalUri`, which the outermost router keeps on the
+request before any nest strips it, or the login is routed at its full
+template outside the nest:
+
+```rust,ignore
+// Under `nest("/acme", ..)` the head's URI is `/login`; the path asked for
+// is `/acme/login`.
+move |req: &LoginKeyRequest<'_>| {
+    let head = req.head();
+    let path = head.extensions.get::<OriginalUri>().map_or(head.uri.path(), |o| o.path());
+    tenant_of_path(path)
+}
+```
+
+`ArcSwap` is the `arc_swap` crate's: a task of yours stores a fresh map when
+the tenant table changes, and the function reads it with one lock-free load.
+
+#### Callers that are not a session
+
+A route that a service, a bearer token or a workload credential calls stands
+under a check of its own, which the stack applies to its routes and which
+proves the caller: `stack.service_secrets(check, routes)`,
+`stack.bearer_tokens(check, routes)` and `stack.workloads(steps, routes)`.
+Each of those levels has the limiter keyed on the caller its check proves,
+and it attaches there and nowhere else. Where an authentication layer of your
+own named a service or a workload as the user a limiter keyed on, run that
+authentication as the level's check and key on its caller:
+
+```rust,ignore
+let machine = Router::new()
+    .route("/webhooks/bounce", post(bounce))
+    .gate(RateLimiter::by_service_caller(cfg));
+let machine = stack.service_secrets(ServiceSecretCheck::signed(secrets, signed)?, machine);
+
+let api = Router::new()
+    .route("/jobs", post(submit))
+    .gate(RateLimiter::by_bearer_workload(cfg));
+let api = stack.bearer_tokens(BearerTokenCheck::new(bearer_config), api);
+
+let services = Router::new()
+    .route("/reports", get(reports))
+    .gate(RateLimiter::by_workload(cfg));
+let services = stack
+    .workloads(WorkloadSteps::new(|p: &Presented<'_>| jwt_svid(p.headers())), services)
+    .gate(RateLimiter::by_client_address(cfg_per_address));
+```
+
+- **Service callers.** The check refuses every request without a valid
+  secret before any route runs, so the limiter always has its key; the
+  buckets are bounded by the configured secrets.
+- **Bearer workloads.** Each token issuer and subject is a budget of its own,
+  so one subject named by two issuers is two budgets. A token the check
+  refuses is answered 401 before the limiter counts it. A request with no
+  token passes the check, for routes that take `Option<BearerWorkload>`; the
+  limiter counts it per client address and logs one warning per route, and a
+  handler taking `BearerWorkload` answers it 401.
+- **Workloads.** The limiter resolves the workload before it counts, so the
+  steps run for every request it covers, a refused one included: a signature
+  check, a key-set fetch, a replay-store write. Put a `by_client_address`
+  limiter on the router `stack.workloads(..)` returns, as above: it stands
+  outside the check, so a flood from one address is cut before any step
+  runs. The steps run only when a reader asks, and once per request: the
+  limiter, a gate and the handler take one answer, so a credential the steps
+  record (a JWT-SVID's `jti` in a replay store) is presented once. A request
+  that resolves no workload is counted per client address, with one warning
+  per route, and the handler's extractor then answers it 401.
+- **Paths no route matches.** A router-wide `.gate(..)` wraps the router's
+  fallback as well as its routes, and where neither router of a merge sets a
+  fallback of its own, axum keeps the fallback of the router merged in. So in
+  `public.merge(services)` a request for a path no route matches meets the
+  workload routes' gates before its `404`: the address limiter above charges
+  it, and a router-wide `by_workload` runs the steps for it, recording a
+  JWT-SVID's `jti`. Merge the application's other routes into the sealed
+  router (`services.merge(public)`), give them a fallback of their own,
+  which a merge keeps whichever side it is on, or attach such a gate with
+  `.gate_routes(..)`, which leaves the fallback out.
+
+#### Keys of your own
+
+`by_key` keys on what its function answers for a `KeyRequest` at its level:
+the method, the URI, the headers, the client address, the host and the
+route's parameters; inside the session the session, read only; outside it the
+request's extensions. A request the function answers `None` for is limited
+per client address. An authentication scheme of your own (an API key looked
+up in your store) keys on the caller its gate validated, with the limiter
+inside that gate:
+
+```rust,ignore
+let per_user = RateLimiter::by_key(cfg, |req: &KeyRequest<'_, level::Sessionless>| {
+    req.extensions().get::<ApiKeyUser>().map(|user| user.id().to_string())
+});
+let orders = post(create_order).gate(per_user).gate(axess::gate_fn_with_state(keys, api_key_gate));
+```
+
+That read is dynamic: a gate left out, or placed inside the limiter,
+compiles, the function answers `None`, and the request is limited per client
+address. `extensions()` is offered only outside the session: at the
+sessionless level and at the three levels above, where no session names the
+caller; inside the session `session()` does.
+
+One budget per user across several credentials of a scheme of your own is
+the limit no type holds: the scheme is none of the levels' checks, so no
+constructor keys on its user. The form above, with the limiter inside the
+gate that validated the credential, is the way to write it.
 
 ### Per-endpoint rate limits
 
-Different endpoints have different sensitivities. A login
-endpoint needs only a few requests per minute per IP, because
-real users do not log in often; a search endpoint accepts hundreds
-per second because real users browse. Limits are therefore usually set per endpoint:
+A login route needs only a few requests per minute per address; a search
+route takes hundreds per second. Set limits per endpoint:
 
 ```rust,ignore
 let auth_routes = Router::new()
-    .route("/login", post(login))
     .route("/signup", post(signup))
     .route("/reset-password", post(reset_password))
-    .layer(RateLimitLayer::new(
+    .gate_routes(RateLimiter::by_client_address(
         RateLimitConfig::builder()
             .max_requests(10)
             .window(Duration::from_secs(60))
-            .key(KeyExtractor::PeerIp)
             .build(),
     ));
 
 let api_routes = Router::new()
     .route("/data", get(get_data))
-    .layer(RateLimitLayer::new(
+    .gate_routes(AuthGate::authenticated().then(RateLimiter::by_user(
         RateLimitConfig::builder()
             .max_requests(300)
             .window(Duration::from_secs(60))
-            .key(KeyExtractor::UserId) // reads RateLimitUserId, set by your auth layer
             .build(),
-    ));
-
-let app = Router::new()
-    .merge(auth_routes)
-    .merge(api_routes)
-    .layer(session_layer);
+    )));
 ```
 
-Layer each limit on the routes it applies to, with the tightest limits on the
-most sensitive endpoints: a tight per-IP limit on login, a per-user limit on
-token refresh.
-
-The trusted-proxy configuration covered in *Cookies, fingerprinting,
-hijack detection* applies to the `ClientIp` extractor here as well.
-`client_ip::layer` reads the IP from the forwarded header only when the
-immediate peer is a trusted proxy; otherwise the rate limiter could be
-spoofed.
+The tightest limits go on the most sensitive routes: a tight per-address
+limit on login, a per-user limit on token refresh. The edge reads the
+address from the forwarded header only when the immediate peer is a
+trusted proxy ([Cookies, fingerprinting, hijack
+detection](../sessions/security.md)).
 
 #### The IdP logout routes
 
-The back-channel logout route is unauthenticated: it reads the issuer out of
-the token before any signature is checked, and with tenant providers each
-request that names a configured issuer costs a read of the tenant source and
-may rebuild or revalidate the providers it returns. Put a `PeerIp` limit in
-front of it, as in front of the front-channel route, and keep it low: an IdP
-sends a few tokens a minute, from a few addresses. The handler remembers, for 30 seconds, an
-issuer that no provider is configured for
-(`BackChannelLogoutHandler::with_unknown_issuer_memory`), which bounds a loop
-of made-up issuers; only the limit bounds a loop that names a real one.
+The back-channel logout route is unauthenticated: it reads the issuer
+from the token before any signature check, and with tenant providers
+each request naming a configured issuer reads the tenant source and may
+rebuild or revalidate its providers. Put a low `by_client_address` limit
+in front of it and of the front-channel route; an IdP sends a few tokens
+a minute from a few addresses. The handler remembers an issuer with no
+provider for 30 seconds by default
+(`BackChannelLogoutHandler::with_unknown_issuer_memory`), which bounds a
+loop of made-up issuers; only the limit bounds a loop naming a real one.
 
 ### Per-tenant rate limits
 
-For multi-tenant deployments, the rate limit configuration can
-be per-tenant. A tenant with a higher SLA gets a higher rate
-limit; a tenant with a lower SLA gets a tighter one. There is
-no composite key, so the mechanism is stacking: a `TenantId`
-limiter (it reads the `RateLimitTenantId` extension) caps each
-tenant beside the per-address `PeerIp` or `ClientIp` limiter.
-One layer has one `RateLimitConfig`, so each tenant tier needs its
-own `TenantId` layer, on routes that serve only that tier.
-
-The pattern is operationally complex (one configuration per
-tenant tier), so most deployments use a single shared limit and
-calibrate to the deployment-wide envelope. The per-tenant shape
-is for deployments where the SLA differences are explicit and
-the operational overhead is justified.
+There is no composite key. To cap each tenant, put a `by_tenant` limiter
+inside the authenticating gate beside the per-address limiter. One
+limiter has one `RateLimitConfig`, so each tenant tier needs its own
+`by_tenant` limiter, on routes that serve only that tier. Most
+deployments use one shared limit.
 
 ### Tuning the windows
 
-No single setting fits every deployment; these are starting points.
+Starting points:
 
-For login endpoints: 10 requests per minute per IP is the
-conservative starting point. Real users log in at most a few
-times a day from any one IP. Credential-stuffing attacks need
-hundreds per minute to be efficient; 10 is well below that.
-Tune up only if the reject rate is too high on legitimate traffic
-(many users behind a corporate NAT, for instance).
+| Route | Limit | Why |
+|---|---|---|
+| Login | 10 per minute per address | Real users log in a few times a day; stuffing needs hundreds per minute. Raise only for many users behind one NAT. |
+| Signup | 5 per minute per address | Rarer than login; enumeration needs a tight limit. |
+| Password reset | 3 per hour per address | Rare; the limit stops inbox flooding. |
+| Token refresh | a few per session TTL per user (`by_user`) | A stolen session gains nothing from rapid refresh. |
+| Data | by use: a few per minute per user for dashboards, hundreds per second per workload for programmatic clients | |
 
-For signup endpoints: 5 requests per minute per IP. Signup is
-even less frequent for legitimate users than login, and account enumeration
-calls for a tight limit.
-
-For password reset: 3 requests per hour per IP. A reset is a
-once-in-a-while operation. Attackers spam reset to exhaust the
-victim's inbox; the tight limit is the defence.
-
-For token refresh: matched to the session TTL. A session that
-refreshes every hour should have a rate limit of a few refreshes
-per hour per user (`UserId`); an attacker who steals a session cannot
-extract value through rapid refresh.
-
-For data endpoints: matched to your expected use
-pattern. An API for human-driven dashboards sees a few requests
-per minute per user; an API for programmatic clients sees
-hundreds per second per workload.
-
-Measure first. `RequestGuardMetrics::rate_limit_rejected` (covered below)
-gives the real reject rate; then set the limit just above the
-legitimate-traffic envelope.
+Measure first: `RequestGuardMetrics::rate_limit_rejected` gives the real
+reject rate. Set the limit just above legitimate traffic.
 
 ## Behaviour at the limit
 
-What a rejected caller sees, and how to read a spike.
-
 ### What happens at the limit
 
-A request that hits the rate limit gets:
-
-A 429 status code. The standard HTTP response for "Too Many
-Requests."
-
-A `Retry-After` header. The value is the number of seconds the
-client should wait before retrying. The header is read by
-browsers and well-behaved clients; attackers ignore it.
-
-An empty body, and no `x-ratelimit-remaining` header. That header
-goes only on admitted responses, and only from a bucket the caller
-owns (see *The layer* above).
-
-The rejection is recorded through `RequestGuardMetrics::rate_limit_rejected`,
-which the application wires to its Prometheus or OpenTelemetry counter.
+A refused request gets 429, a `Retry-After` header in seconds, an empty
+body and no `x-ratelimit-remaining` header (that goes only on admitted
+responses from a bucket the caller owns). The refusal is counted through
+`RequestGuardMetrics::rate_limit_rejected`.
 
 ### Distinguishing attack from misconfiguration
 
-A high rate of 429s has one of two causes: an attack being throttled, or a
-limit set too low for legitimate traffic.
+- 429s concentrated on few source addresses that do not look like users
+  (data centres, VPN exits, regions the application does not serve)
+  suggest an attack.
+- 429s spread across many addresses that look like users (residential
+  and mobile networks in served regions) suggest a limit set too low.
 
-The signals that distinguish them:
-
-A rate of 429s heavily concentrated on a small set of source IPs,
-with the IPs not matching legitimate user patterns (datacenter
-IPs, VPN exit nodes, residential ASNs from countries the
-application does not typically serve) suggests attack.
-
-A rate of 429s spread across many IPs, matching legitimate user
-patterns (residential ASNs from served countries, mixed mobile
-and home connections), suggests misconfiguration.
-
-The rate limiter emits no audit event. It rejects the request and
-returns, and nothing reaches the audit trail, so distinguishing these
-patterns means logging the rejection yourself with the source IP and
-the endpoint at the point you install the middleware.
+The limiter writes no audit event. To tell the two apart, log refusals
+with the source address and route from a layer outside the limiter.
 
 ### Composing with the lockout policy
 
-The rate limiter and the lockout policy compose: the rate limiter catches
-volume, and the lockout policy catches repeated failures against one account.
-
-Against credential stuffing, the rate limiter is the first line of defence. It drops the attack to a
-trickle before any individual user's lockout policy can fire.
-The lockout policy then catches the few attempts that get
-through, marking the targeted user accounts as locked.
-
-A deployment that has rate limiting but no lockout policy is
-vulnerable to slow attacks that stay below the rate limit. A
-deployment that has lockout but no rate limiting is vulnerable
-to high-volume attacks that distribute across many users. Together they cover both attack shapes.
+The limiter catches volume; the lockout catches repeated failures against
+one account. Without lockout, a slow attack under the limit succeeds;
+without the limiter, a fast attack spread across many accounts does.
 
 ## Operating it
 
-What to watch, and where the limiter sits relative to everything else.
-
 ### Metrics
 
-The layer emits two metrics through `RequestGuardMetrics`, attached
-with `RateLimitLayer::with_metrics(MetricSinks)`:
+Through `RequestGuardMetrics`, attached with
+`RateLimitConfig::with_metrics(MetricSinks)`:
 
-`rate_limit_rejected` is incremented on each 429. The metric is
-the primary signal for tuning and for attack detection.
+- `rate_limit_rejected`, on each 429: the main signal for tuning and
+  attack detection;
+- `rate_limit_allowed`, on each admitted request.
 
-`rate_limit_allowed` is incremented on every request the layer lets
-through. The ratio of rejected to the sum of both is the reject
-rate; below 0.1% typically means the limit is set well, above 1%
-suggests either attack or misconfiguration.
-
-The metric implementation is yours (see
-[Observability and metrics](observability.md)); it
-typically routes to Prometheus, OpenTelemetry, or whatever
-metrics system the deployment uses. The
+Rejected over the sum of both is the reject rate. Below 0.1% usually
+means the limit is right; above 1% suggests an attack or a limit too
+low. See [Observability and metrics](observability.md);
 [`examples/sqlite/`](https://github.com/GnomesOfZurich/axess/tree/main/examples/sqlite)
-reference application shows a simple `AtomicU64`-based
-implementation suitable for adapting to a real metrics system.
+has an `AtomicU64` implementation.
 
 ### Where the limiter sits in the stack
 
-The rate limiter runs before the authentication logic. Without it, a
-deployment is exposed to volume-based attacks that the authentication logic
-alone cannot prevent; with it, that volume defence complements lockout.
+A limiter is a gate: it stands where `.gate(..)` attaches it, and its key
+says at which levels it may (*What a limiter keys on*). In the edge slot
+(`stack.edge(app).gate(limiter)`) it stands outside the sessions and every
+route, after the client address is resolved, so a flood is cut before any
+session is read. On the routes or in a session assembly's slot it runs after
+the session is loaded and before the handler. A gate attached after it is
+outside it: in `.gate(limiter).gate(auth)` the limiter counts only the
+callers `auth` admitted, and `AuthGate::authenticated().then(limiter)` says
+the same in one value.
+
+Wherever it stands, it runs before the handler's authentication logic.
+[The stack](../intro/stack.md) has the whole order.
 
 ## Further reading
 
-*Multi-tenancy* covers the lockout policy that pairs with the
-rate limit. *Audit events* covers the trail the rate limiter does not
-write to. *Cookies, fingerprinting, hijack
-detection* covers the trusted-proxy configuration that
-determines how `ClientIp` reads the source IP. *Operations
-runbook* covers the metrics dashboards and the SIEM rules that
-turn the rate-limit signal into alerts.
+- [Multi-tenancy](../identity/tenancy.md): the lockout policy.
+- [Cookies, fingerprinting, hijack detection](../sessions/security.md):
+  the trusted proxies that decide the resolved address.
+- [Operations runbook](operations.md): dashboards and alerts.

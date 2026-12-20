@@ -1,7 +1,8 @@
-//! On a cluster whose prefix has no hash tag the cache stores nothing and
-//! sends no command: a load goes to the provider, the cache says so once,
-//! and an invalidation has nothing to look for. The client is clustered and
-//! never connected, so a command sent to it fails the test.
+//! On a cluster, a cache whose keys have no hash tag (its prefix is empty,
+//! so the braces it is put in hold nothing) stores nothing and sends no
+//! command: a load goes to the provider, the cache says so once, and an
+//! invalidation has nothing to look for. The client is clustered and never
+//! connected, so a command sent to it fails the test.
 
 use super::*;
 use crate::authz::cache::test_support::{CountingProvider, guest_session, uid};
@@ -21,7 +22,7 @@ fn untagged_on_a_cluster() -> (ValkeyEntityCache<CountingProvider>, Arc<AtomicUs
             calls: builds.clone(),
         },
         client,
-        "axess",
+        "",
         Duration::from_secs(60),
     );
     (cache, builds)

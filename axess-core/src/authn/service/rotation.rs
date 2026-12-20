@@ -30,7 +30,7 @@ where
     ///   session the registry no longer holds, with its audit record.
     /// - Otherwise (a layer built without a registry, or a session no layer
     ///   stands behind): the key rotates and the registry moves the entry
-    ///   from [`AuthSession::registered_key`] to the new key in one call. A
+    ///   from [`ReadOnlySession::registered_key`](crate::session::ReadOnlySession::registered_key) to the new key in one call. A
     ///   session the registry no longer holds was revoked while the request
     ///   ran, and a registry that cannot move it (full, or erring) cannot
     ///   track it: either way the session is ended through the session
@@ -40,7 +40,7 @@ where
     ///
     /// The registry holds the key it held before until the response is
     /// written: a registry call later in the same handler names the session
-    /// by [`AuthSession::registered_key`].
+    /// by [`ReadOnlySession::registered_key`](crate::session::ReadOnlySession::registered_key).
     #[tracing::instrument(skip(self, session))]
     pub async fn rotate_session(&self, session: &AuthSession) -> Result<(), AuthnError<I::Error>> {
         let user = if session.is_authenticated().await {
@@ -140,7 +140,7 @@ where
         let Some(mut record) = session.end_through_layer(reason).await else {
             return;
         };
-        record.session_id = *held;
+        record.session_key = *held;
         if let Err(e) = self.session_end_audit().session_ended(&record).await {
             tracing::error!(
                 user_id = %record.user_id,

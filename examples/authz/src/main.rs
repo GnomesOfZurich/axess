@@ -1,20 +1,16 @@
 //! # axess-example-authz
 //!
-//! Standalone Cedar Policy authorization example; no database, no sessions,
-//! no authentication. Demonstrates RBAC, ReBAC (ownership), and ABAC (MFA)
-//! patterns using the Axess authorization layer.
+//! Cedar authorization on its own, with no database, sessions or
+//! authentication: RBAC, ReBAC (ownership) and ABAC (MFA).
 //!
 //! ## Not a pattern to copy for identity
 //!
 //! The acting user (`/users/{user_id}/...`) and the MFA flag (`?mfa=true`)
-//! come from the URL so that `curl` can drive the policies. Both are chosen
-//! by the caller, so as written anyone can act as `alice` with MFA. In a
-//! service the principal is the authenticated session's user and the MFA
-//! fact is read from that session, never from the request:
-//! `AuthzStore::for_session` for the first (it refuses a session that is not
-//! fully authenticated), the session's factor history for the second. Only
-//! the policy and entity-provider parts of this example are meant to be
-//! copied.
+//! come from the URL so that `curl` can drive the policies; as written,
+//! anyone can act as `alice` with MFA. In a service the principal is the
+//! authenticated session's user (`AuthzStore::for_session`, which refuses a
+//! session that is not fully authenticated) and the MFA fact comes from that
+//! session's factors. Copy only the policies and the entity provider.
 //!
 //! ## Running
 //!
@@ -26,9 +22,9 @@
 //!
 //! | User  | Role   | Notes |
 //! |-------|--------|-------|
-//! | alice | admin  | Can do everything |
-//! | bob   | viewer | Can only view documents |
-//! | carol | editor | Can view + edit; also owns doc-1 |
+//! | alice | admin  | Everything; delete needs MFA |
+//! | bob   | viewer | Views every document; owns and edits doc-3 |
+//! | carol | editor | Views and edits every document; owns doc-1 |
 //!
 //! ## Test documents
 //!
@@ -51,8 +47,7 @@
 //! # Carol can edit doc-1 (she owns it):
 //! curl -X POST http://localhost:3000/users/carol/documents/doc-1/edit
 //!
-//! # Carol cannot edit doc-2 (not owner, editor role doesn't apply here...
-//! # wait; editor CAN edit any doc):
+//! # Carol can edit doc-2 too (editor role):
 //! curl -X POST http://localhost:3000/users/carol/documents/doc-2/edit
 //!
 //! # Alice can delete, but only with MFA:

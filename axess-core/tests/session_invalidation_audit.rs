@@ -7,6 +7,7 @@ use axess_core::session::SessionKey;
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{Actor, AuthnService};
 use axess_core::session::store::{MemorySessionRegistry, SessionRegistry};
@@ -29,13 +30,16 @@ async fn kicking_one_session_writes_one_row_naming_the_actor() {
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(uid("u1"), tid("default"), common::start())
         .await;
     let sid = session.session_key().await;
-    registry.register(&uid("u1"), &sid).await.unwrap();
+    registry
+        .register(&uid("u1"), &sid, axess_core::Admission::immediate())
+        .await
+        .unwrap();
 
     svc.invalidate_session(&uid("u1"), &sid, Actor::Admin(&uid("admin")))
         .await
@@ -57,7 +61,7 @@ async fn kicking_one_session_writes_one_row_naming_the_actor() {
     assert_eq!(rows[0].event_status, AuthEventStatus::Success);
     assert_eq!(rows[0].user_id, Some(uid("u1")));
     assert_eq!(rows[0].actor_id, Some(uid("admin")));
-    assert_eq!(rows[0].session_id, Some(sid));
+    assert_eq!(rows[0].session_key, Some(sid));
 }
 
 #[tokio::test]
@@ -72,7 +76,7 @@ async fn kicking_every_session_is_audited_without_a_session_id() {
         .with_clock(clock.clone())
         .with_registry(registry)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     svc.invalidate_user_sessions(&uid("u1"), Actor::System)
         .await
         .unwrap();
@@ -82,7 +86,7 @@ async fn kicking_every_session_is_audited_without_a_session_id() {
         .filter(|e| e.event_type == AuthEventType::SessionInvalidated)
         .collect();
     assert_eq!(rows.len(), 1);
-    assert!(rows[0].actor_id.is_none() && rows[0].session_id.is_none());
+    assert!(rows[0].actor_id.is_none() && rows[0].session_key.is_none());
 }
 
 #[tokio::test]
@@ -94,7 +98,7 @@ async fn without_a_registry_nothing_is_audited() {
     let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     assert!(
         svc.invalidate_user_sessions(&uid("u1"), Actor::System)
             .await
@@ -163,7 +167,7 @@ mod ownership {
             .with_registry(registry.clone())
             .with_session_store(store.clone())
             .build()
-            .with_audit_context(AuditContext::default());
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let mut ids = Vec::new();
         for who in ["alice", "bob"] {
             let session = test_session();
@@ -171,7 +175,10 @@ mod ownership {
                 .set_authenticated(uid(who), tid("default"), common::start())
                 .await;
             let sid = session.session_key().await;
-            registry.register(&uid(who), &sid).await.unwrap();
+            registry
+                .register(&uid(who), &sid, axess_core::Admission::immediate())
+                .await
+                .unwrap();
             store
                 .save(&sid, &SessionData::default(), Duration::from_secs(600))
                 .await

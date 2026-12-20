@@ -1,13 +1,10 @@
-//! Optional axum/tower middleware that sits outside the core auth flow:
-//! request ID, W3C trace context, rate limiting, CSRF, shared-secret
-//! service callers.
-//!
-//! Each middleware is independently useful; adopters mix and match.
+//! Optional axum and tower middleware outside the authentication flow:
+//! request ids, W3C trace context, rate limiting, CSRF, shared-secret
+//! callers and WebSockets. Each one works alone.
 
 #[cfg(feature = "request-id")]
 pub mod request_id;
 
-/// W3C Trace Context (`traceparent`) middleware (`trace-context` feature).
 #[cfg(feature = "trace-context")]
 pub mod trace_context;
 

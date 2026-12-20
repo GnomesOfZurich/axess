@@ -9,6 +9,7 @@ use crate::authn::event::{AuthEventBuilder, AuthEventType, AuthFailureReason};
 use crate::authn::factor::FactorKind;
 use crate::authn::ids::{TenantId, UserId};
 use crate::authn::service::RequestAuthnService;
+use crate::authn::service::oauth_service::audit_ids;
 use crate::authn::store::{FactorStore, IdentityStore};
 use crate::federation::oauth_tenant::{
     OwnershipAttestation, OwnershipPurpose, ReassignedPair, StoredTenantOAuthProviders,
@@ -19,8 +20,8 @@ const TARGET: &str = "axess::authn::provider_reload";
 
 /// The tag that opens the reason on the audit row of an operator's
 /// attestation that a tenant owns an OAuth client; the write it is for, the
-/// issuer and the client id follow it:
-/// `client_ownership_attested purpose=register issuer="https://idp.example" client_id="app"`.
+/// issuer, the client id and the redirect URL follow it:
+/// `client_ownership_attested purpose=register issuer="https://idp.example" client_id="app" redirect_url="https://app.example/callback"`.
 pub const CLIENT_OWNERSHIP_ATTESTED_REASON: &str = "client_ownership_attested";
 
 /// The tag that opens the reason on the row an operator's hand-over of an
@@ -33,7 +34,9 @@ pub const CLIENT_OWNERSHIP_ATTESTED_REASON: &str = "client_ownership_attested";
 /// [`OAUTH_REVOCATION_REQUESTED_REASON`](crate::authn::service::OAUTH_REVOCATION_REQUESTED_REASON),
 /// a request whose outcome was never recorded (a crash in between, or an
 /// outcome row the store refused) never reads as a provider enabled. The
-/// outcome follows under the same `request_id`: a `Success` row with
+/// outcome follows under the same `request_id` (the audit context's, or one
+/// the hand-over draws when the context has none, `client-pair-hand-over-`
+/// and 32 hex digits): a `Success` row with
 /// [`CLIENT_PAIR_HANDED_OVER_REASON`] when the pair moved, or a `Failure`
 /// row with the refusal. Count hand-overs by the outcome rows, never by
 /// this one.
@@ -85,10 +88,17 @@ where
     /// as the other `_as` provider changes, never on a tenant's word. The
     /// attestation is a `MethodEnabled` audit row naming the operator as the
     /// actor, the tenant, the provider as the factor (the kind the record
-    /// is configured with), and the purpose, the issuer and the client id in
-    /// its reason
+    /// is configured with), and the purpose, the issuer, the client id and
+    /// the redirect URL in its reason
     /// ([`CLIENT_OWNERSHIP_ATTESTED_REASON`]), written before the
     /// attestation is returned; a refusal writes a failure row.
+    ///
+    /// The attestation covers the record's redirect URL and its credential
+    /// as well as its names, so the write must carry the record as it was
+    /// attested: `record` holds its credential in clear text, as a
+    /// registration hands it to the directory, and the attestation keeps the
+    /// SHA-256 of that text in memory, never on the row. It holds for fifteen
+    /// minutes from the moment the row is stamped, by the service's clock.
     ///
     /// # Errors
     ///
@@ -99,6 +109,8 @@ where
     /// [`ProviderChangeError::OperatorUnknown`] or
     /// [`ProviderChangeError::OperatorLookup`] when the actor is not a
     /// deployment operator, or cannot be shown to be one.
+    /// [`ProviderChangeError::SealedCredential`] when `record`'s credential
+    /// is sealed, with a failure row.
     /// [`ProviderChangeError::Audit`] when the row cannot be written: there
     /// is then no attestation, since one nobody can account for proves
     /// nothing.
@@ -109,28 +121,44 @@ where
         purpose: OwnershipPurpose,
     ) -> Result<OwnershipAttestation, ProviderChangeError> {
         let tenant = &record.tenant_id;
-        let (name, issuer, client_id) = (&record.name, &record.issuer, &record.client_id);
+        let (issuer, client_id) = (&record.issuer, &record.client_id);
+        let redirect_url = &record.redirect_url;
         let reason = format!(
             "{CLIENT_OWNERSHIP_ATTESTED_REASON} purpose={purpose} issuer={issuer:?} \
-             client_id={client_id:?}"
+             client_id={client_id:?} redirect_url={redirect_url:?}"
         );
-        self.require_a_deployment_operator(actor, record, &reason)
+        self.require_a_deployment_operator(actor, record, &reason, None)
             .await?;
+        // Only a credential in clear text is what the write will carry: the
+        // directory seals it after the proof has read it.
+        let Ok(credential) = record.open_secret(None) else {
+            return Err(self
+                .refuse_operator_act(
+                    actor,
+                    record,
+                    &reason,
+                    None,
+                    ProviderChangeError::SealedCredential,
+                )
+                .await);
+        };
         let row = AuthEventBuilder::success(AuthEventType::MethodEnabled)
             .with_error(AuthFailureReason::Other(reason))
             .with_actor(*actor)
             .maybe_attributed_to(None, Some(tenant))
             .with_factor(factor(record));
-        self.emit_audit(row)
+        let made_at = self.inner.clock.now();
+        self.emit_audit_at(row, made_at)
             .await
             .map_err(|e| ProviderChangeError::Audit {
                 reason: e.to_string(),
             })?;
         Ok(OwnershipAttestation::recorded(
             *actor,
-            *tenant,
-            (name, issuer, client_id),
+            record,
+            &credential,
             purpose,
+            made_at,
         ))
     }
 
@@ -162,7 +190,10 @@ where
     /// removed ([`CLIENT_PAIR_HANDED_OVER_REASON`], attributed to the removed
     /// record's tenant), or a failure row with the refusal. A row after the
     /// store write that cannot be written is logged as an error: the
-    /// hand-over has happened, and the request row accounts for it.
+    /// hand-over has happened, and the request row accounts for it. Every
+    /// row carries one `request_id`: the audit context's, or one the
+    /// hand-over draws (`client-pair-hand-over-` and 32 hex digits) when the
+    /// context has none, so its rows pair up either way.
     ///
     /// # Errors
     ///
@@ -189,11 +220,13 @@ where
             record.issuer, record.client_id
         );
         let requested = format!("{CLIENT_PAIR_HAND_OVER_REQUESTED_REASON} {pair}");
-        self.require_a_deployment_operator(actor, &record, &requested)
+        let request_id = audit_ids::drawn_request_id(&*self.inner.rng, audit_ids::PAIR_HAND_OVER);
+        self.require_a_deployment_operator(actor, &record, &requested, Some(&request_id))
             .await?;
         let row = AuthEventBuilder::failure(AuthEventType::MethodEnabled)
             .with_error(AuthFailureReason::Other(requested))
             .with_actor(*actor)
+            .with_request_id(request_id.clone())
             .maybe_attributed_to(None, Some(&tenant))
             .with_factor(factor_of_record.clone());
         self.emit_audit(row)
@@ -231,7 +264,8 @@ where
             ],
         };
         for row in rows {
-            if let Err(error) = self.emit_audit(row.with_actor(*actor)).await {
+            let row = row.with_actor(*actor).with_request_id(request_id.clone());
+            if let Err(error) = self.emit_audit(row).await {
                 tracing::error!(
                     target: TARGET,
                     %tenant,
@@ -249,22 +283,47 @@ where
     /// operator tenant, [`TenantId::SYSTEM`], whose account is active as of
     /// the service's clock, when the record's tenant is not that tenant, and
     /// never the reserved [`UserId::SYSTEM`]. A refusal writes a failure row
-    /// with `reason` and the refusal.
+    /// with `reason` and the refusal, under `request_id` when the act has
+    /// one.
     async fn require_a_deployment_operator(
         &self,
         actor: &UserId,
         record: &TenantOAuthProviderRecord,
         reason: &str,
+        request_id: Option<&str>,
     ) -> Result<(), ProviderChangeError> {
+        match self
+            .deployment_operator_refusal(actor, &record.tenant_id)
+            .await
+        {
+            None => Ok(()),
+            Some(refused) => Err(self
+                .refuse_operator_act(actor, record, reason, request_id, refused)
+                .await),
+        }
+    }
+
+    /// Write the failure row of an operator's act on `record` that
+    /// `refused` stops, with `reason` and the refusal, under `request_id`
+    /// when the act has one, and give the refusal back. A row that cannot be
+    /// written is logged: the act is refused either way.
+    async fn refuse_operator_act(
+        &self,
+        actor: &UserId,
+        record: &TenantOAuthProviderRecord,
+        reason: &str,
+        request_id: Option<&str>,
+        refused: ProviderChangeError,
+    ) -> ProviderChangeError {
         let tenant = &record.tenant_id;
-        let Some(refused) = self.deployment_operator_refusal(actor, tenant).await else {
-            return Ok(());
-        };
-        let row = AuthEventBuilder::failure(AuthEventType::MethodEnabled)
+        let mut row = AuthEventBuilder::failure(AuthEventType::MethodEnabled)
             .with_error(AuthFailureReason::Other(format!("{reason}: {refused}")))
             .with_actor(*actor)
             .maybe_attributed_to(None, Some(tenant))
             .with_factor(factor(record));
+        if let Some(id) = request_id {
+            row = row.with_request_id(id);
+        }
         if let Err(error) = self.emit_audit(row).await {
             tracing::error!(
                 target: TARGET,
@@ -274,7 +333,7 @@ where
                 "the refusal of an operator's act on a client's ownership could not be recorded"
             );
         }
-        Err(refused)
+        refused
     }
 
     /// Why `actor` may not act as a deployment operator for `tenant`, or

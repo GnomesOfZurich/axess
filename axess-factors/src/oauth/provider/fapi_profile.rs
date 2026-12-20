@@ -1,5 +1,5 @@
-//! Switching the FAPI 2.0 profile on: the sender constraint, the ID-token
-//! algorithm allow-list, and the JARM response check.
+//! Switching the FAPI 2.0 profile on: the sender constraint, the JWS policy
+//! of the ID token and the client assertion, and the JARM response check.
 //!
 //! DPoP under the profile is the provider's one DPoP switch (see
 //! [`dpop`](super::dpop)) turned on; the profile adds its own rules on top:
@@ -14,7 +14,11 @@
 //! naming what is missing; there is no half-enabled state.
 
 use super::OAuthProviderConfig;
+use super::fresh_keys::ID_TOKEN_MAX_RSA_BITS;
+use crate::client_assertion::ClientAssertionSigner;
+use crate::jwt::policy::JwsPolicy;
 use crate::oauth::types::*;
+use jsonwebtoken::Algorithm;
 use openidconnect::core::CoreJwsSigningAlgorithm;
 
 /// The `mtls_endpoint_aliases` of the discovery document (RFC 8705 §5): the
@@ -46,103 +50,182 @@ impl MtlsAliases {
     }
 }
 
-/// The ID-token signature algorithms a provider accepts when it is pinned to
-/// a list (by the FAPI profile, by
-/// [`with_id_token_signing_algs`](super::OAuthProviderBuilder::with_id_token_signing_algs),
-/// or by both), in the two
-/// vocabularies the verifiers speak.
-#[derive(Debug, Clone)]
-pub(crate) struct IdTokenAlgs {
-    pub(super) openid: Vec<CoreJwsSigningAlgorithm>,
-    pub(super) jwt: Vec<jsonwebtoken::Algorithm>,
+/// The JOSE algorithm of an algorithm the ID-token verifier names, for those
+/// a [`JwsPolicy`] can hold.
+fn jose(algorithm: &CoreJwsSigningAlgorithm) -> Option<Algorithm> {
+    use CoreJwsSigningAlgorithm as O;
+    Some(match algorithm {
+        O::RsaSsaPkcs1V15Sha256 => Algorithm::RS256,
+        O::RsaSsaPkcs1V15Sha384 => Algorithm::RS384,
+        O::RsaSsaPkcs1V15Sha512 => Algorithm::RS512,
+        O::RsaSsaPssSha256 => Algorithm::PS256,
+        O::RsaSsaPssSha384 => Algorithm::PS384,
+        O::RsaSsaPssSha512 => Algorithm::PS512,
+        O::EcdsaP256Sha256 => Algorithm::ES256,
+        O::EcdsaP384Sha384 => Algorithm::ES384,
+        O::EdDsa => Algorithm::EdDSA,
+        _ => return None,
+    })
 }
 
-impl IdTokenAlgs {
-    /// Parse JOSE algorithm names. Symmetric algorithms and `none` are never
-    /// acceptable for an ID token verified against a public key set, and an
-    /// empty list would accept nothing, so both are refused here rather than
-    /// at the first login.
-    pub(super) fn parse(names: &[String], what: &str) -> Result<Self, OAuthError> {
-        use jsonwebtoken::Algorithm as J;
-        if names.is_empty() {
-            return Err(OAuthError::Config(format!(
-                "{what} is empty: no ID token could verify"
-            )));
-        }
-        let mut openid = Vec::with_capacity(names.len());
-        let mut jwt = Vec::with_capacity(names.len());
-        for name in names {
-            let (o, j) = match name.as_str() {
-                "RS256" => (CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256, J::RS256),
-                "RS384" => (CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384, J::RS384),
-                "RS512" => (CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512, J::RS512),
-                "PS256" => (CoreJwsSigningAlgorithm::RsaSsaPssSha256, J::PS256),
-                "PS384" => (CoreJwsSigningAlgorithm::RsaSsaPssSha384, J::PS384),
-                "PS512" => (CoreJwsSigningAlgorithm::RsaSsaPssSha512, J::PS512),
-                "ES256" => (CoreJwsSigningAlgorithm::EcdsaP256Sha256, J::ES256),
-                "ES384" => (CoreJwsSigningAlgorithm::EcdsaP384Sha384, J::ES384),
-                "EdDSA" => (CoreJwsSigningAlgorithm::EdDsa, J::EdDSA),
-                other => {
-                    return Err(OAuthError::Config(format!(
-                        "{what}: `{other}` is not an asymmetric \
-                         signature algorithm this provider verifies"
-                    )));
-                }
-            };
-            openid.push(o);
-            jwt.push(j);
-        }
-        Ok(Self { openid, jwt })
-    }
+/// The algorithm the ID-token verifier names for a JOSE algorithm a
+/// [`JwsPolicy`] holds.
+fn openid(algorithm: Algorithm) -> Option<CoreJwsSigningAlgorithm> {
+    use CoreJwsSigningAlgorithm as O;
+    Some(match algorithm {
+        Algorithm::RS256 => O::RsaSsaPkcs1V15Sha256,
+        Algorithm::RS384 => O::RsaSsaPkcs1V15Sha384,
+        Algorithm::RS512 => O::RsaSsaPkcs1V15Sha512,
+        Algorithm::PS256 => O::RsaSsaPssSha256,
+        Algorithm::PS384 => O::RsaSsaPssSha384,
+        Algorithm::PS512 => O::RsaSsaPssSha512,
+        Algorithm::ES256 => O::EcdsaP256Sha256,
+        Algorithm::ES384 => O::EcdsaP384Sha384,
+        Algorithm::EdDSA => O::EdDsa,
+        _ => return None,
+    })
+}
 
-    /// The algorithms both lists name, in this list's order.
-    pub(super) fn intersect(&self, other: &Self) -> Self {
-        let (openid, jwt) = self
-            .openid
-            .iter()
-            .zip(&self.jwt)
-            .filter(|(_, j)| other.jwt.contains(j))
-            .map(|(o, j)| (o.clone(), *j))
-            .unzip();
-        Self { openid, jwt }
+/// The JOSE names of `advertised`, for an error message: each as the
+/// discovery document spells it.
+fn names(advertised: &[CoreJwsSigningAlgorithm]) -> String {
+    if advertised.is_empty() {
+        return "none".to_string();
     }
+    advertised
+        .iter()
+        .map(|a| match serde_json::to_value(a) {
+            Ok(serde_json::Value::String(name)) => name,
+            _ => format!("{a:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether `algorithm` is an RSA one: `RS256`, `RS384`, `RS512`, `PS256`,
+/// `PS384` or `PS512`.
+fn is_rsa(algorithm: &CoreJwsSigningAlgorithm) -> bool {
+    use CoreJwsSigningAlgorithm as O;
+    matches!(
+        algorithm,
+        O::RsaSsaPkcs1V15Sha256
+            | O::RsaSsaPkcs1V15Sha384
+            | O::RsaSsaPkcs1V15Sha512
+            | O::RsaSsaPssSha256
+            | O::RsaSsaPssSha384
+            | O::RsaSsaPssSha512
+    )
+}
+
+/// Whether the ID-token verifier checks `algorithm` with the client secret:
+/// `HS256`, `HS384` and `HS512`.
+fn keyed_by_the_client_secret(algorithm: &CoreJwsSigningAlgorithm) -> bool {
+    use CoreJwsSigningAlgorithm as O;
+    matches!(algorithm, O::HmacSha256 | O::HmacSha384 | O::HmacSha512)
+}
+
+/// What an ID token verifies under: the algorithms of `policy` that the IdP
+/// advertises for ID tokens (`id_token_signing_alg_values_supported`), so a
+/// token verifies only under an algorithm both name, never under the
+/// advertised list alone; then, when `client_secret` is set, the `HS256`,
+/// `HS384` and `HS512` it advertises, which the verifier keys by the client
+/// secret.
+///
+/// # Errors
+///
+/// [`OAuthError::Config`] naming both lists when that leaves no algorithm:
+/// every ID token would be refused at the first login. Also when an RSA
+/// algorithm is left and the policy's RSA floor is above
+/// [`ID_TOKEN_MAX_RSA_BITS`]: the verifier reads no key that large, so every
+/// RSA-signed ID token would be refused.
+pub(super) fn id_token_algorithms(
+    policy: &JwsPolicy,
+    advertised: &[CoreJwsSigningAlgorithm],
+    client_secret: bool,
+) -> Result<Vec<CoreJwsSigningAlgorithm>, OAuthError> {
+    let mut algorithms: Vec<CoreJwsSigningAlgorithm> = policy
+        .restrict_to(advertised.iter().filter_map(jose))
+        .map(|narrowed| narrowed.algorithms().filter_map(openid).collect())
+        .unwrap_or_default();
+    if client_secret {
+        algorithms.extend(
+            advertised
+                .iter()
+                .filter(|a| keyed_by_the_client_secret(a))
+                .cloned(),
+        );
+    }
+    let rsa: Vec<CoreJwsSigningAlgorithm> =
+        algorithms.iter().filter(|a| is_rsa(a)).cloned().collect();
+    if policy.min_rsa_bits() > ID_TOKEN_MAX_RSA_BITS && !rsa.is_empty() {
+        return Err(OAuthError::Config(format!(
+            "the provider's JWS policy ({policy}) admits ID tokens signed with {}, and the \
+             ID-token verifier reads no RSA key over {ID_TOKEN_MAX_RSA_BITS} bits: no such ID \
+             token could verify. Lower the policy's RSA floor to {ID_TOKEN_MAX_RSA_BITS} bits or \
+             leave the RSA algorithms out of it",
+            names(&rsa)
+        )));
+    }
+    if !algorithms.is_empty() {
+        return Ok(algorithms);
+    }
+    let symmetric = if client_secret {
+        ", nor any of HS256, HS384 and HS512"
+    } else {
+        ""
+    };
+    Err(OAuthError::Config(format!(
+        "the IdP advertises the ID token algorithms {}, and the provider's JWS policy \
+         ({policy}) accepts none of them{symmetric}: no ID token could verify",
+        names(advertised)
+    )))
 }
 
 /// An HTTP client that presents the client certificate on every TLS
-/// handshake, built by the egress policy discovery ran under, like the one
-/// discovery built: no redirects, a 30 second timeout, and under a screened
-/// policy no connection to a reserved address and no proxy from the
-/// environment.
+/// handshake, built by the egress policy discovery ran under as a client
+/// that carries credentials: no redirects, a 30 second timeout and a
+/// connect timeout of at most thirty seconds, and under a screened policy
+/// no connection to a reserved address and no proxy from the environment.
 pub(super) fn mtls_client(
-    policy: crate::egress::EgressPolicy,
+    policy: &crate::egress::EgressPolicy,
     cert_path: &str,
     key_path: &str,
-) -> Result<openidconnect::reqwest::Client, OAuthError> {
-    let mut pem = std::fs::read(cert_path)
+) -> Result<reqwest::Client, OAuthError> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let invalid = |e: &dyn std::fmt::Display| {
+        OAuthError::Config(format!("mTLS client certificate or key invalid: {e}"))
+    };
+    let cert_pem = std::fs::read(cert_path)
         .map_err(|e| OAuthError::Config(format!("mTLS client certificate unreadable: {e}")))?;
-    pem.push(b'\n');
-    pem.extend_from_slice(
-        &std::fs::read(key_path)
+    let key_pem = zeroize::Zeroizing::new(
+        std::fs::read(key_path)
             .map_err(|e| OAuthError::Config(format!("mTLS client key unreadable: {e}")))?,
     );
-    let identity = openidconnect::reqwest::Identity::from_pem(&pem)
-        .map_err(|e| OAuthError::Config(format!("mTLS client certificate or key invalid: {e}")))?;
+    let chain = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| invalid(&e))?;
+    if chain.is_empty() {
+        return Err(invalid(&"the certificate file holds no certificate"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| invalid(&e))?;
     policy
-        .build_client(|settings| {
+        .build_credential_client(|settings| {
             settings
                 .timeout(std::time::Duration::from_secs(30))
-                .client_certificate(identity)
+                .client_certificate(chain, key)
         })
-        .map(crate::egress::ScreenedClient::into_inner)
+        .map(crate::egress::EgressClient::into_inner)
         .map_err(|e| OAuthError::Config(format!("mTLS HTTP client build failed: {e}")))
 }
 
 /// The FAPI profile's demands on the client (FAPI 2.0 section 5.3.1.1): it
 /// authenticates by an assertion or by its certificate (RFC 8705 section
-/// 2.1), never by a shared secret, and its authorization requests are pushed.
+/// 2.1), never by a shared secret, its authorization requests are pushed,
+/// and an assertion is signed under the profile's JWS policy.
 pub(super) fn check_client_and_par(
     config: &FapiConfig,
-    has_signer: bool,
+    signer: Option<&ClientAssertionSigner>,
     has_par_endpoint: bool,
 ) -> Result<(), OAuthError> {
     if !has_par_endpoint {
@@ -153,7 +236,7 @@ pub(super) fn check_client_and_par(
         ));
     }
     let mtls = matches!(config.sender_constraint, SenderConstraint::Mtls { .. });
-    if !has_signer && !mtls {
+    if signer.is_none() && !mtls {
         return Err(OAuthError::Config(
             "FAPI 2.0 does not allow a client secret: authenticate the client by \
              private_key_jwt (with_private_key_jwt or discover_with_private_key_jwt) \
@@ -161,7 +244,36 @@ pub(super) fn check_client_and_par(
                 .to_string(),
         ));
     }
-    Ok(())
+    match signer {
+        Some(signer) => check_assertion_signer(&config.jws_policy, signer),
+        None => Ok(()),
+    }
+}
+
+/// A client assertion under the FAPI profile (FAPI 2.0 section 5.4): signed
+/// with an algorithm of `policy`, by an RSA key of at least its floor.
+///
+/// The size is [`ClientAssertionSigner::rsa_bits`]: exact for a key read
+/// from PEM, in whole bytes for one given as an `EncodingKey`.
+fn check_assertion_signer(
+    policy: &JwsPolicy,
+    signer: &ClientAssertionSigner,
+) -> Result<(), OAuthError> {
+    let algorithm = signer.algorithm();
+    if !policy.allows(algorithm) {
+        return Err(OAuthError::Config(format!(
+            "the FAPI profile's JWS policy is {policy}: a client assertion signed with \
+             {algorithm:?} is outside it"
+        )));
+    }
+    match signer.rsa_bits() {
+        Some(bits) if bits < policy.min_rsa_bits() => Err(OAuthError::Config(format!(
+            "the client assertion's RSA key is {bits} bits, under the FAPI profile's \
+             {}-bit minimum",
+            policy.min_rsa_bits()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 impl OAuthProviderConfig {
@@ -178,7 +290,7 @@ impl OAuthProviderConfig {
         let aliases = self.mtls_aliases.clone();
         let invalid =
             |what: &str| OAuthError::Config(format!("mtls_endpoint_aliases {what} is not a URL"));
-        let policy = self.egress;
+        let policy = self.egress.clone();
         let screened = |url: &str, what: &str| -> Result<(), OAuthError> {
             super::endpoint::require_secure(Some(url), what)?;
             policy
@@ -206,18 +318,18 @@ impl OAuthProviderConfig {
         Ok(())
     }
 
-    /// The verifier for an ID token: the client's, with the clock and, under
-    /// FAPI, the profile's algorithm allow-list in place of whatever the IdP
-    /// advertised.
+    /// The verifier for an ID token: the client's, with the clock and the
+    /// algorithms of [`id_token_algs`](Self::id_token_algs), in place of the
+    /// list the IdP advertised. The client holds the client secret the
+    /// `HS*` among them are checked with.
     pub(super) fn id_token_verifier<'a>(
         &self,
         client: &'a super::OidcClient,
     ) -> openidconnect::core::CoreIdTokenVerifier<'a> {
-        let verifier = client.id_token_verifier().set_time_fn(self.time_fn());
-        match &self.id_token_algs {
-            Some(algs) => verifier.set_allowed_algs(algs.openid.iter().cloned()),
-            None => verifier,
-        }
+        client
+            .id_token_verifier()
+            .set_time_fn(self.time_fn())
+            .set_allowed_algs(self.id_token_algs.iter().cloned())
     }
 
     /// Verify a JARM authorization response (see

@@ -1,6 +1,18 @@
 //! Shared error type for the delegated (OBO) module.
 //!
-//! Both [the stored module](crate::delegated::stored) and [the exchange module](crate::delegated::exchange) surface failures
+//! Both
+#![cfg_attr(
+    feature = "delegated-stored",
+    doc = "[the stored module](crate::delegated::stored)"
+)]
+#![cfg_attr(not(feature = "delegated-stored"), doc = "the stored module")]
+//! and
+#![cfg_attr(
+    feature = "delegated-exchange",
+    doc = "[the exchange module](crate::delegated::exchange)"
+)]
+#![cfg_attr(not(feature = "delegated-exchange"), doc = "the exchange module")]
+//! surface failures
 //! through the same `DelegatedError` so adopter code consuming both
 //! shapes can match on one enum.
 
@@ -37,7 +49,12 @@ pub enum DelegatedError {
     #[error("OAuth state mismatch; possible CSRF")]
     StateMismatch,
     /// The grant flow's `code_verifier` was missing or malformed when
-    /// passed back through the [`GrantContext`](super::stored::GrantContext).
+    /// passed back through the
+    #[cfg_attr(
+        feature = "delegated-stored",
+        doc = "[`GrantContext`](super::stored::GrantContext)."
+    )]
+    #[cfg_attr(not(feature = "delegated-stored"), doc = "`GrantContext`.")]
     #[error("PKCE code verifier missing or malformed")]
     PkceVerifier,
 
@@ -47,7 +64,12 @@ pub enum DelegatedError {
     /// than the stored credential was granted through, or the credential was
     /// stored with no registration (by a release before 0.20.0). "Another"
     /// includes one of the same name with another client id or endpoint
-    /// (see [`GrantRegistration`](super::stored::GrantRegistration)).
+    /// (see
+    #[cfg_attr(
+        feature = "delegated-stored",
+        doc = "[`GrantRegistration`](super::stored::GrantRegistration))."
+    )]
+    #[cfg_attr(not(feature = "delegated-stored"), doc = "`GrantRegistration`).")]
     /// Nothing is sent; for a stored credential the user grants again.
     /// `provider` is the name of the provider the call was given, the
     /// application's own configuration.

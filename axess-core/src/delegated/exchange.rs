@@ -1,10 +1,16 @@
-//! RFC 8693 OAuth 2.0 Token Exchange. On-demand on-behalf-of: take a
+//! RFC 8693 OAuth 2.0 Token Exchange (`delegated-exchange` feature).
+//! On-demand on-behalf-of: take a
 //! subject token proving the user's identity (typically the user's
 //! current axess session JWT or an inbound JWT-SVID) and exchange it at
 //! a configured token endpoint for a fresh token scoped to a downstream
 //! service. No persistent storage; the input is the user's
 //! authorization. See [`docs/identity/delegated-obo.md`](../../../../docs/identity/delegated-obo.md)
-//! for the use-case taxonomy and the comparison with [the stored module](crate::delegated::stored).
+//! for the use-case taxonomy and the comparison with
+#![cfg_attr(
+    feature = "delegated-stored",
+    doc = "[the stored module](crate::delegated::stored)."
+)]
+#![cfg_attr(not(feature = "delegated-stored"), doc = "the stored module.")]
 
 use std::sync::Arc;
 
@@ -15,6 +21,7 @@ use url::Url;
 use crate::delegated::body::{read_error_body, read_success_body};
 use crate::delegated::error::DelegatedError;
 use axess_factors::ZeroizedString;
+use axess_factors::egress::TrustAnchors;
 
 /// Standard RFC 8693 `token_type` URIs. Use as
 /// [`TokenExchangeRequest::subject_token_type`] /
@@ -49,16 +56,18 @@ const GRANT_TYPE_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-
 #[derive(Clone)]
 pub struct TokenExchangeRequest {
     /// The user's current token; proves who the exchange is "on
-    /// behalf of". Required.
-    pub subject_token: String,
+    /// behalf of". Required. Held as a [`ZeroizedString`], so its bytes
+    /// are zeroed when the request drops.
+    pub subject_token: ZeroizedString,
     /// `urn:ietf:params:oauth:token-type:*` describing
     /// `subject_token`. See [`token_types`] for the standard values.
     pub subject_token_type: String,
     /// Optional `actor_token`; proves who is *acting on the user's
     /// behalf*. Used by Azure AD's OBO flow and by RFC 8693 to
     /// preserve the actor chain across hops. Typically axess's own
-    /// workload-identity JWT.
-    pub actor_token: Option<String>,
+    /// workload-identity JWT. Held as a [`ZeroizedString`], as
+    /// `subject_token` is.
+    pub actor_token: Option<ZeroizedString>,
     /// Token-type URI for `actor_token`.
     pub actor_token_type: Option<String>,
     /// `audience`: the downstream service's logical identifier.
@@ -100,8 +109,13 @@ impl std::fmt::Debug for TokenExchangeRequest {
 
 impl TokenExchangeRequest {
     /// Build a request with the subject token + type. All other
-    /// fields default to `None` / empty.
-    pub fn new(subject_token: impl Into<String>, subject_token_type: impl Into<String>) -> Self {
+    /// fields default to `None` / empty. The token is taken as a
+    /// [`ZeroizedString`]: a `String` moves in without a copy, and a `&str`
+    /// is copied once into it.
+    pub fn new(
+        subject_token: impl Into<ZeroizedString>,
+        subject_token_type: impl Into<String>,
+    ) -> Self {
         Self {
             subject_token: subject_token.into(),
             subject_token_type: subject_token_type.into(),
@@ -115,10 +129,11 @@ impl TokenExchangeRequest {
     }
 
     /// Attach an actor token + type; used for RFC 8693 actor-chain
-    /// preservation and Azure AD's OBO grant.
+    /// preservation and Azure AD's OBO grant. The token is taken as a
+    /// [`ZeroizedString`], as in [`new`](Self::new).
     pub fn with_actor_token(
         mut self,
-        actor_token: impl Into<String>,
+        actor_token: impl Into<ZeroizedString>,
         actor_token_type: impl Into<String>,
     ) -> Self {
         self.actor_token = Some(actor_token.into());
@@ -190,6 +205,7 @@ pub struct TokenExchangeClient {
     client_id: String,
     client_secret: Option<Arc<ZeroizedString>>,
     http: reqwest::Client,
+    trust_anchors: TrustAnchors,
 }
 
 impl TokenExchangeClient {
@@ -204,22 +220,57 @@ impl TokenExchangeClient {
     /// request is sent. The default client follows no redirects and has a
     /// connect timeout of 10 seconds and a request timeout of 30 seconds.
     ///
+    /// The trust anchors are the operating system's store
+    /// ([`TrustAnchors::platform`](axess_factors::egress::TrustAnchors::platform));
+    /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names others.
+    ///
     /// # Errors
     ///
     /// [`DelegatedError::ClientBuild`] when the default HTTP client cannot be
-    /// built (the TLS backend failed to initialise). No client with the
-    /// protections missing is built in its place.
+    /// built: the process installed no rustls crypto provider, or the
+    /// operating system's trust store holds no certificate (a Linux host or
+    /// container with no CA bundle;
+    /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names other
+    /// anchors). No client with the protections missing is built in its
+    /// place.
     pub fn new(
         token_endpoint: Url,
         client_id: impl Into<String>,
         client_secret: Option<ZeroizedString>,
     ) -> Result<Self, DelegatedError> {
-        let http = crate::outbound_http::hardened_client(|settings| settings)?;
+        Self::new_with_trust_anchors(
+            token_endpoint,
+            client_id,
+            client_secret,
+            TrustAnchors::platform(),
+        )
+    }
+
+    /// As [`new`](Self::new), the HTTP client believing `trust_anchors` in
+    /// place of the operating system's store: the bundled web roots
+    /// (`bundled-roots` feature) on a host or in a container with no CA
+    /// bundle, or the deployment's own set. The anchors stay when
+    /// [`with_client_settings`](Self::with_client_settings) builds the client
+    /// again, unless its settings name others.
+    ///
+    /// # Errors
+    ///
+    /// [`DelegatedError::ClientBuild`] when the HTTP client cannot be built:
+    /// the process installed no rustls crypto provider, or `trust_anchors`
+    /// are the operating system's and its store holds no certificate.
+    pub fn new_with_trust_anchors(
+        token_endpoint: Url,
+        client_id: impl Into<String>,
+        client_secret: Option<ZeroizedString>,
+        trust_anchors: TrustAnchors,
+    ) -> Result<Self, DelegatedError> {
+        let http = crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?;
         Ok(Self {
             token_endpoint,
             client_id: client_id.into(),
             client_secret: client_secret.map(Arc::new),
             http,
+            trust_anchors,
         })
     }
 
@@ -246,13 +297,18 @@ impl TokenExchangeClient {
             axess_factors::egress::ClientSettings,
         ) -> axess_factors::egress::ClientSettings,
     ) -> Result<Self, DelegatedError> {
-        self.http = crate::outbound_http::hardened_client(configure)?;
+        self.http = crate::outbound_http::hardened_client(&self.trust_anchors, configure)?;
         Ok(self)
     }
 
     /// Perform one token exchange. The returned `access_token` is
     /// the downstream-scoped token the caller passes to the target
     /// service.
+    ///
+    /// The form is built from borrows of the request, so neither token is
+    /// copied into it. reqwest then encodes the form into the request body,
+    /// and that body, with the buffers that send it, is not zeroed by this
+    /// library.
     pub async fn exchange(
         &self,
         request: &TokenExchangeRequest,
@@ -261,30 +317,8 @@ impl TokenExchangeClient {
         // in this POST.
         crate::outbound_http::require_https_or_loopback(&self.token_endpoint)
             .map_err(|reason| DelegatedError::Transport(reason.to_string()))?;
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", GRANT_TYPE_TOKEN_EXCHANGE.to_string()),
-            ("subject_token", request.subject_token.clone()),
-            ("subject_token_type", request.subject_token_type.clone()),
-            ("client_id", self.client_id.clone()),
-        ];
-        if let Some(actor_token) = &request.actor_token {
-            form.push(("actor_token", actor_token.clone()));
-        }
-        if let Some(actor_token_type) = &request.actor_token_type {
-            form.push(("actor_token_type", actor_token_type.clone()));
-        }
-        if let Some(audience) = &request.audience {
-            form.push(("audience", audience.clone()));
-        }
-        if let Some(resource) = &request.resource {
-            form.push(("resource", resource.to_string()));
-        }
-        if !request.scopes.is_empty() {
-            form.push(("scope", request.scopes.join(" ")));
-        }
-        if let Some(t) = &request.requested_token_type {
-            form.push(("requested_token_type", t.clone()));
-        }
+        let scope = request.scopes.join(" ");
+        let form = exchange_form(&self.client_id, request, &scope);
 
         let mut req = self.http.post(self.token_endpoint.clone());
         if let Some(secret) = &self.client_secret {
@@ -334,6 +368,42 @@ impl TokenExchangeClient {
             refresh_token: parsed.refresh_token,
         })
     }
+}
+
+/// The RFC 8693 §2.1 form of one exchange. Every value borrows: the tokens
+/// and the other parameters from `request`, the client id from the client,
+/// and `scope`, the requested scopes joined by spaces, from the caller. A
+/// request with no scopes sends no `scope`.
+fn exchange_form<'a>(
+    client_id: &'a str,
+    request: &'a TokenExchangeRequest,
+    scope: &'a str,
+) -> Vec<(&'static str, &'a str)> {
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", GRANT_TYPE_TOKEN_EXCHANGE),
+        ("subject_token", &request.subject_token),
+        ("subject_token_type", &request.subject_token_type),
+        ("client_id", client_id),
+    ];
+    if let Some(actor_token) = request.actor_token.as_deref() {
+        form.push(("actor_token", actor_token));
+    }
+    if let Some(actor_token_type) = request.actor_token_type.as_deref() {
+        form.push(("actor_token_type", actor_token_type));
+    }
+    if let Some(audience) = request.audience.as_deref() {
+        form.push(("audience", audience));
+    }
+    if let Some(resource) = &request.resource {
+        form.push(("resource", resource.as_str()));
+    }
+    if !request.scopes.is_empty() {
+        form.push(("scope", scope));
+    }
+    if let Some(t) = request.requested_token_type.as_deref() {
+        form.push(("requested_token_type", t));
+    }
+    form
 }
 
 /// RFC 8693 §2.2.1 token-exchange response body.

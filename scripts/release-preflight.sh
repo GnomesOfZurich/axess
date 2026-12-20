@@ -37,6 +37,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# The compiler the results come from, at their head: rust-toolchain.toml
+# names the stable channel, which moves, so a failure that a new release
+# causes reads as one.
+echo "Toolchain: $(rustc --version 2>&1); $(cargo --version 2>&1)"
+
 PACKAGE_ARGS=()
 if [ "$ALLOW_DIRTY" = true ]; then
   PACKAGE_ARGS+=(--allow-dirty)
@@ -86,7 +91,7 @@ step "Crafted cases for the migrating-page check" "$AXESS_DIR/scripts/check-migr
 
 # Sub-second as well: the changelog's sections from 0.20.0 on keep their
 # form (the known headings once each, one sentence an entry, no tracker row,
-# seat or author named), so the section being released reads as the ones
+# internal label or author named), so the section being released reads as the ones
 # before it.
 step "Crafted cases for the changelog check" "$AXESS_DIR/scripts/check-changelog-tests.sh"
 step "Changelog form" "$AXESS_DIR/scripts/check-changelog.sh"
@@ -98,10 +103,12 @@ step "Changelog form" "$AXESS_DIR/scripts/check-changelog.sh"
 # and the release workflow runs it on the tag.
 step "Release version and dated changelog" "$AXESS_DIR/scripts/check-release-version.sh"
 
-# Also sub-second, and the only gate that reads the book. 108 of its 112
-# Rust blocks are ```rust,ignore, so a chapter can name a type that does
-# not exist and every other check stays green; one sweep found 59 such
-# names, including an import in the getting-started tutorial.
+# Also sub-second, and the only gate that reads the book's names. Every
+# Rust block in the book is ```rust,ignore, so "Book code compiles" below
+# compiles none of them and a chapter can name a type that does not exist
+# with every other check green; one sweep found 59 such names, including
+# an import in the getting-started tutorial.
+step "Crafted cases for the documented-identifier check" "$AXESS_DIR/scripts/check-doc-identifiers-tests.sh"
 step "Documented identifiers" "$AXESS_DIR/scripts/check-doc-identifiers.sh"
 
 # The same failure one level down, in the doc comments rather than the book.
@@ -143,7 +150,7 @@ step "Crafted cases for the check of keys left by the live tests" "$AXESS_DIR/sc
 # its reason in scripts/live-sweep-exemptions.txt.
 step "Crafted cases for the live-sweep check" "$AXESS_DIR/scripts/check-live-sweeps-tests.sh"
 step "Every live Valkey test holds a sweep" "$AXESS_DIR/scripts/check-live-sweeps.sh"
-step "Crafted cases for the supply-chain waiver and geiger step" "$AXESS_DIR/scripts/supply-chain-tests.sh"
+step "Crafted cases for the supply-chain cargo-deny checks, geiger step and advisory database age" "$AXESS_DIR/scripts/supply-chain-tests.sh"
 
 # The conformance runner's own cases, with no suite and no network: the
 # conformance page's results section, its provenance included, is what the
@@ -181,9 +188,19 @@ step "Fuzz lock agrees with the workspace's" "$AXESS_DIR/scripts/check-fuzz-lock
 
 # Every crates.io entry added to a lockfile since the last release was
 # published at least the cooldown of .cargo/config.toml ago, or is admitted
-# by a Cooldown-Exempt trailer naming an advisory. Reads index.crates.io.
+# by a Cooldown-Exempt trailer naming an advisory, or naming a series the
+# index shows yanked from the release the lockfile held on. Reads
+# index.crates.io.
 step "Crafted cases for the lock-age check" "$AXESS_DIR/scripts/check-lock-age-tests.sh"
-step "No lockfile entry younger than the cooldown without an advisory trailer" "$AXESS_DIR/scripts/check-lock-age.sh"
+step "No lockfile entry younger than the cooldown without an advisory or a verified yanked trailer" "$AXESS_DIR/scripts/check-lock-age.sh"
+
+# A crate packaged alone, as the release workflow publishes it, reads the
+# workspace crates it depends on from crates.io, published minutes before:
+# every such command carries the exemption and --locked, nothing else sets
+# it, and each crate of the last release packages with it and is refused
+# without it. Reads index.crates.io.
+step "Crafted cases for the publish-age check" "$AXESS_DIR/scripts/check-publish-age-tests.sh"
+step "Each crate's publish takes the workspace crates published before it, and nothing else" "$AXESS_DIR/scripts/check-publish-age.sh"
 
 # hardening.yml and mutants.yml run beside CI. The release workflow holds
 # publish to a green Hardening run on the release commit and reports the
@@ -193,9 +210,16 @@ step "No lockfile entry younger than the cooldown without an advisory trailer" "
 # its date, the jobs that did not pass and its address. It exits 0 whatever
 # it reads, and says when gh could not read.
 step "Crafted cases for the scheduled-run check" "$AXESS_DIR/scripts/check-scheduled-runs-tests.sh"
-# The sweep a push to a release branch starts, the one on the release
-# commit, runs at the width mutants.yml names for it.
+# The release workflow's verify job admits a tag only on main or on a
+# release/X.Y.x line, through scripts/check-release-branch.sh.
+step "Crafted cases for the release-branch check" "$AXESS_DIR/scripts/check-release-branch-tests.sh"
+# The full sweep on the release commit, which a dispatch with full_sweep
+# or a push to a release/X.Y.x line starts, runs at the width mutants.yml
+# names for it.
 step "Crafted cases for the width of the mutation sweep" "$AXESS_DIR/scripts/check-mutants-width-tests.sh"
+# Its scope: the whole workspace, or a pull request's lines against the
+# base branch read by its full name.
+step "Crafted cases for the scope of the mutation sweep" "$AXESS_DIR/scripts/mutants-scope-tests.sh"
 step "Newest Hardening and Mutants runs on main (a report)" bash -c 'cd "$0" && scripts/check-scheduled-runs.sh --report' "$AXESS_DIR"
 
 # An ignored test is run only by the live-store step below, and its reason is
@@ -226,17 +250,45 @@ step "No underscore-prefixed name in the Rust sources" "$AXESS_DIR/scripts/check
 step "Crafted cases for the pipe-reader check" "$AXESS_DIR/scripts/check-pipe-readers-tests.sh"
 step "No pipe has a reader that may stop before its writer is done" "$AXESS_DIR/scripts/check-pipe-readers.sh"
 
+# git reads origin/main as a tag or a local branch of that name before the
+# remote-tracking branch, and a checkout holds every tag: every git command
+# of every script and workflow step names a branch of origin in full.
+step "Crafted cases for the remote-branch name check" "$AXESS_DIR/scripts/check-remote-refs-tests.sh"
+step "No git command names a branch of origin by its short name" "$AXESS_DIR/scripts/check-remote-refs.sh"
+
 # A public repository: tests, examples, doc examples, the book and scripts
 # use neutral sample data, and the publisher is named only where the text
 # names the publisher (scripts/owner-name-exemptions.txt says where and why).
 step "Crafted cases for the owner-name check" "$AXESS_DIR/scripts/check-owner-names-tests.sh"
 step "No name of the publisher outside its exemption list" "$AXESS_DIR/scripts/check-owner-names.sh"
 
+# zizmor.yml waives cache-poisoning for ci.yml, mutants.yml and hardening.yml
+# because they hold no secret, a token that reads and no publish step, and
+# release.yml restores no cache; the waiver holds only while all of that does.
+step "Crafted cases for the cache-poisoning waiver check" "$AXESS_DIR/scripts/check-cache-poisoning-waiver-tests.sh"
+step "zizmor's cache-poisoning waiver holds only while its reason does" "$AXESS_DIR/scripts/check-cache-poisoning-waiver.sh"
+
 # The release workflow publishes with a token crates.io issues in exchange
 # for the job's OIDC token. The exchange cannot run here, so the publish step
 # is run out of the workflow against a recorded curl and cargo: every way it
 # can fail ends by name, and no token reaches the log.
 step "Crafted cases for the publish step of the release workflow" "$AXESS_DIR/scripts/release-publish-tests.sh"
+# The release the run resolves from the stable channel, and the publish
+# job's check of it, run out of the workflow against a recorded rustc and
+# cargo.
+step "Crafted cases for the toolchain of the release workflow" "$AXESS_DIR/scripts/release-toolchain-tests.sh"
+
+# The tag workflow creates the release tag with the workflow token, on main
+# alone, and fails by name when the version is tagged at another commit; it
+# then starts the release workflow from the tag by its full name. Both steps
+# are run out of the workflow against a bare origin and a recorded gh.
+step "Crafted cases for the steps that tag a release" "$AXESS_DIR/scripts/tag-release-tests.sh"
+
+# The maintainer's check that every crate trusts only the release job on
+# crates.io needs a crates.io token an owner holds, so it is not a step here
+# (docs/project/publishing.md, Release preparation, step 5); its cases run
+# against a server on this host.
+step "Crafted cases for the trusted-publishing check" "$AXESS_DIR/scripts/check-trusted-publishing-tests.sh"
 
 # The weekly watches that say when an accepted advisory can be fixed read
 # crates.io; here their reading of an answer is held to its cases.
@@ -266,19 +318,30 @@ step "Workflow actions pinned to commits" "$AXESS_DIR/scripts/check-workflow-pin
 step "Crafted cases for the shell-script check" "$AXESS_DIR/scripts/check-shellcheck-tests.sh"
 step "Every shell script passes ShellCheck" "$AXESS_DIR/scripts/check-shellcheck.sh"
 
+# A few seconds, with the actionlint scripts/install-actionlint.sh pins.
+# zizmor.yml disables the self-repository audit while that actionlint refuses
+# the `$/` local-action form the audit asks for; the check fails once it
+# reads it, as the Hardening workflow's actionlint job does.
+step "Crafted cases for the self-repository waiver check" "$AXESS_DIR/scripts/check-self-repository-waiver-tests.sh"
+step "zizmor's self-repository waiver ends when the pinned actionlint reads the \$/ form" "$AXESS_DIR/scripts/check-self-repository-waiver.sh"
+
 
 # Mirrors the `Ban #[non_exhaustive]` CI job: see the docstring on that job
 # in .github/workflows/ci.yml for the policy rationale (trade one breakage
 # class for another; project prefers loud call-site breaks on variant add).
+# It searches every Rust source git tracks, so a crate added later is
+# covered; git grep exits 1 on no match and above 1 when it cannot search.
 step "Ban #[non_exhaustive]" bash -c '
   set -eu
   cd "$0"
-  if grep -RIn --include="*.rs" \
-      -e "#\[non_exhaustive\]" \
-      -e "#\[ *non_exhaustive *\]" \
-      axess axess-core axess-factors axess-macros examples; then
+  status=0
+  git grep -n -I -e "#\[ *non_exhaustive *\]" -- "*.rs" || status=$?
+  if [ "$status" -eq 0 ]; then
     echo "ERROR: #[non_exhaustive] is forbidden in first-party crates." >&2
     echo "See CONTRIBUTING.md, \"No #[non_exhaustive] on first-party enums\"." >&2
+    exit 1
+  elif [ "$status" -ne 1 ]; then
+    echo "ERROR: git grep could not search the sources (exit $status)." >&2
     exit 1
   fi
   echo "OK: no #[non_exhaustive] occurrences."
@@ -289,19 +352,34 @@ step "Ban #[non_exhaustive]" bash -c '
 # such a reference after the push.
 step "Feature matrix (mirrors ci.yml)" "$AXESS_DIR/scripts/check-feature-matrix.sh"
 
+# CI's validation_no_dev_deps job, with its `RUSTFLAGS=-D warnings`: every
+# validation helper in a build of axess-core with no feature on and no
+# dev-dependency beside it, which no other step builds. Its own target
+# dir, as the MSRV step's: other flags would rebuild the shared one.
+step "Validation helpers without dev-dependencies (mirrors ci.yml)" bash -c '
+  cd "$0" &&
+  CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$0/target}/validation-no-dev-deps" \
+  RUSTFLAGS="-D warnings" \
+  cargo run --locked -p axess-check-validation-no-dev-deps
+' "$AXESS_DIR"
+
 # The book is built only by the docs workflow, so a book.toml the pinned
 # mdBook rejects fails nowhere local. Building it here catches content and
 # config errors; it cannot catch a version skew, which is what this step
 # warns about, because a newer local mdBook accepts config the pinned one
 # refuses. That is how `edition = "2024"` reached CI.
+#
+# A missing mdbook fails both book steps, as a missing cargo-fuzz fails the
+# fuzz step: a preflight that skipped the book would end OK over a book it
+# never built.
 step "Book builds" bash -c '
-  set -eu
+  set -euo pipefail
   cd "$0"
-  if ! command -v mdbook >/dev/null 2>&1; then
-    echo "SKIP: mdbook not installed (cargo install mdbook)."
-    exit 0
-  fi
   pinned=$(sed -n "s/^MDBOOK_VERSION=//p" scripts/install-mdbook.sh)
+  if ! command -v mdbook >/dev/null 2>&1; then
+    echo "ERROR: mdbook not installed. Run: cargo install mdbook --version $pinned --locked" >&2
+    exit 1
+  fi
   local_v=$(mdbook --version | sed "s/^mdbook v\{0,1\}//")
   if [ "$pinned" != "$local_v" ]; then
     echo "WARNING: local mdbook $local_v, scripts/install-mdbook.sh pins $pinned."
@@ -331,10 +409,11 @@ step "Book builds" bash -c '
 # (scripts/book-test.sh says how it finds the libraries and counts the
 # blocks, so a pass over none of them cannot read as coverage).
 step "Book code compiles" bash -c '
-  set -eu
+  set -euo pipefail
   if ! command -v mdbook >/dev/null 2>&1; then
-    echo "SKIP: mdbook not installed (cargo install mdbook)."
-    exit 0
+    pinned=$(sed -n "s/^MDBOOK_VERSION=//p" "$0/scripts/install-mdbook.sh")
+    echo "ERROR: mdbook not installed. Run: cargo install mdbook --version $pinned --locked" >&2
+    exit 1
   fi
   "$0/scripts/book-test.sh"
 ' "$AXESS_DIR"
@@ -347,9 +426,9 @@ step "The unused-dependency lint fires" "$AXESS_DIR/scripts/check-unused-depende
 step "Workspace tests" cargo test --manifest-path "$AXESS_DIR/Cargo.toml" --workspace --all-features
 # The stores that need a server. CI runs them in its "Test Suite" job, and a
 # preflight without them lets a release be tagged with a live-store test
-# red. The script refuses without the three URLs; it never passes over an
+# red. The script refuses without its five URLs; it never passes over an
 # empty run.
-step "Live-store tests (Valkey, PostgreSQL, MySQL)" "$AXESS_DIR/scripts/check-live-stores.sh"
+step "Live-store tests (Valkey, Valkey cluster, PostgreSQL, MySQL, Keycloak)" "$AXESS_DIR/scripts/check-live-stores.sh"
 # `cargo doc -p axess -p axess-core` with warnings allowed documents two
 # crates of the workspace and treats an unresolved intra-doc link as
 # advice. The script covers the whole workspace under -D warnings and
@@ -357,9 +436,10 @@ step "Live-store tests (Valkey, PostgreSQL, MySQL)" "$AXESS_DIR/scripts/check-li
 step "Crafted cases for the documentation report" "$AXESS_DIR/scripts/check-doc-links-tests.sh"
 step "Public docs build (rustdoc links)" "$AXESS_DIR/scripts/check-doc-links.sh"
 # The same documentation as docs.rs builds it, crate by crate: the pinned
-# nightly, each crate's docs.rs features and `--cfg docsrs`. A crate whose
-# `doc(cfg(..))` needs the nightly feature it does not switch on fails here,
-# not on docs.rs after the release.
+# nightly, each crate's docs.rs features and `--cfg docsrs`, warnings
+# denied. A crate whose `doc(cfg(..))` needs the nightly feature it does not
+# switch on, or whose links only the nightly cannot resolve, fails here, not
+# on docs.rs after the release.
 step "Crafted cases for the docs.rs build" "$AXESS_DIR/scripts/check-docsrs-build-tests.sh"
 step "Docs build as docs.rs builds them (the pinned nightly)" "$AXESS_DIR/scripts/check-docsrs-build.sh"
 
@@ -369,23 +449,26 @@ step "Docs build as docs.rs builds them (the pinned nightly)" "$AXESS_DIR/script
 # check a promise is before publishing it.
 step "MSRV build + lib tests" "$AXESS_DIR/scripts/check-msrv.sh"
 
-# One script for the supply chain: `cargo audit` over the lockfile (warnings
-# denied), `cargo deny` for licenses, sources, bans and advisories (the
-# advisory ignore lists in deny.toml and .cargo/audit.toml must name the same
-# ids, because the two tools read different files), the unsafe report, the
-# duplicate crypto crates, and the guard that a default-feature release build
-# links no `testing`, `memory`, wiremock or tracing-subscriber. A deny hit,
-# an unpatched advisory or a test feature in a release tree blocks the tag.
-# Needs cargo-audit and cargo-deny >= 0.19; cargo-geiger reports when
-# installed (STRICT=1 makes it fatal). scripts/supply-chain.sh says what
-# each step reads.
+# One script for the supply chain: `cargo audit` over Cargo.lock and
+# fuzz/Cargo.lock (warnings denied), `cargo deny` for licenses, sources,
+# bans and advisories (the advisory ignore lists in deny.toml and
+# .cargo/audit.toml must name the same ids, because the two tools read
+# different files), the age of the advisory
+# databases the two tools read, the unsafe report, the duplicate crypto
+# crates, and the guard that a default-feature release build links no
+# `testing`, `memory`, wiremock or tracing-subscriber. A deny hit, an
+# unpatched advisory, an advisory database not fetched within the day or a
+# test feature in a release tree blocks the tag; the log names the advisory
+# commit each tool read. Needs network access, cargo-audit and cargo-deny
+# >= 0.21; cargo-geiger reports when installed (STRICT=1 makes it fatal).
+# scripts/supply-chain.sh says what each step reads.
 step "Crafted cases for the testing-gate check" "$AXESS_DIR/scripts/check-testing-gates-tests.sh"
 step "Every crate with a testing feature carries the release-build gate" "$AXESS_DIR/scripts/check-testing-gates.sh"
 step "Crafted cases for the docs.rs feature check" "$AXESS_DIR/scripts/check-docsrs-features-tests.sh"
 step "docs.rs builds every feature but the named exclusions" "$AXESS_DIR/scripts/check-docsrs-features.sh"
 step "Crafted cases for the release-build check" "$AXESS_DIR/scripts/check-release-build-tests.sh"
 step "Release build carries no testing feature; every mock example refuses one" "$AXESS_DIR/scripts/check-release-build.sh"
-step "Supply chain (audit, deny, duplicates, release-build features)" "$AXESS_DIR/scripts/supply-chain.sh"
+step "Supply chain (audit, deny, advisory database age, duplicates, release-build features)" "$AXESS_DIR/scripts/supply-chain.sh"
 
 # The test-only crate and wiremock may reach a production graph from no normal or
 # build edge; deny-production.toml bans them and the edge script reads cargo metadata.
@@ -393,9 +476,16 @@ step "Test-only crates stay out of production graphs" bash -c 'cd "$0" && cargo 
 
 # chrono is a direct dependency where an upstream crate hands its values and
 # of the agreement test alone, no public item names it, and no published
-# crate's tree holds it with no feature chosen but through cedar-policy-core.
+# crate's tree holds it with no feature chosen.
 step "Crafted cases for the chrono-edges check" "$AXESS_DIR/scripts/check-chrono-edges-tests.sh"
 step "chrono is named only where an upstream crate hands it" "$AXESS_DIR/scripts/check-chrono-edges.sh"
+
+# The facade with no feature chosen turns on no feature of a crate beneath
+# it that one of its own features turns on, and holds none of the optional
+# dependencies they name: an adopter's `default-features = false` compiles
+# no Cedar and no device module.
+step "Crafted cases for the facade-features check" "$AXESS_DIR/scripts/check-facade-features-tests.sh"
+step "The facade with no feature chosen turns on none of its features" "$AXESS_DIR/scripts/check-facade-features.sh"
 
 # `axess::testing` must not exist without the feature. The compile-fail test
 # is compiled out under `--all-features`, which the workspace test step uses,
@@ -426,7 +516,7 @@ step "Non-leaf package preflight" bash -c '
   cd "$0"
   shift
   package_args=("$@")
-  for c in axess-identity axess-events axess-cache axess-factors axess-core axess-macros axess; do
+  for c in axess-identity axess-events axess-cache axess-factors axess-core axess; do
     cargo package --list -p "$c" ${package_args[@]+"${package_args[@]}"} >/dev/null
   done
 ' "$AXESS_DIR" bash ${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}

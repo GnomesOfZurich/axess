@@ -47,6 +47,7 @@ async fn token_server(requests: u64) -> MockServer {
 /// and none of the others is sent anything.
 #[tokio::test]
 async fn a_grant_completes_only_against_the_registration_it_began_with() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let own = token_server(1).await;
     let other_tenant = token_server(0).await;
     let shared = token_server(0).await;
@@ -84,6 +85,7 @@ async fn a_grant_completes_only_against_the_registration_it_began_with() {
 /// followed there: the other host receives nothing.
 #[tokio::test]
 async fn a_redirecting_token_endpoint_sends_the_code_exchange_nowhere_else() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let elsewhere = token_server(0).await;
     let location = format!("{}/token", elsewhere.uri());
     let first = MockServer::start().await;
@@ -194,6 +196,7 @@ async fn token_for(
 /// the grant went through refreshes it.
 #[tokio::test]
 async fn a_stored_credential_is_used_only_with_the_registration_it_was_granted_through() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let acme = expiring_token_server().await;
     let other_tenant = expiring_token_server().await;
     let shared = expiring_token_server().await;

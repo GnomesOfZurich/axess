@@ -17,8 +17,8 @@ fn one_hour_from_now() -> Timestamp {
 /// adopter-supplied-PEM tests.
 fn fresh_rsa_pkcs1_pem() -> String {
     use rsa::pkcs1::EncodeRsaPrivateKey;
-    let mut rng = rsa::rand_core::OsRng;
-    let key = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("RSA gen");
+    let mut rng = getrandom::SysRng;
+    let key = rsa::PrivateKey::new(&mut rng, 2048).expect("RSA gen");
     key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
         .expect("PKCS#1 PEM encode")
         .to_string()
@@ -26,8 +26,8 @@ fn fresh_rsa_pkcs1_pem() -> String {
 
 fn fresh_rsa_pkcs8_pem() -> String {
     use rsa::pkcs8::EncodePrivateKey;
-    let mut rng = rsa::rand_core::OsRng;
-    let key = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("RSA gen");
+    let mut rng = getrandom::SysRng;
+    let key = rsa::PrivateKey::new(&mut rng, 2048).expect("RSA gen");
     key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
         .expect("PKCS#8 PEM encode")
         .to_string()
@@ -94,8 +94,8 @@ fn from_rsa_pem_malformed_returns_error() {
 async fn from_rsa_pkcs1_der_round_trips() {
     let clock = MockClock::at_reference();
     use rsa::pkcs1::EncodeRsaPrivateKey;
-    let mut rng = rsa::rand_core::OsRng;
-    let key = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("gen");
+    let mut rng = getrandom::SysRng;
+    let key = rsa::PrivateKey::new(&mut rng, 2048).expect("gen");
     let der = key.to_pkcs1_der().expect("DER").as_bytes().to_vec();
     let signing_key = LocalIdpSigningKey::from_rsa_pkcs1_der(&der, "der-kid", Algorithm::RS256)
         .expect("DER parse");

@@ -12,7 +12,7 @@ use super::EntityCache;
 use super::test_support::{guest_session, uid};
 use crate::authz::error::AuthzError;
 use crate::authz::provider::RequestEntityProvider;
-use crate::session::AuthSession;
+use crate::session::ReadOnlySession;
 
 /// Builds a two-entity set after a short delay, counting its calls.
 struct SlowProvider {
@@ -22,7 +22,7 @@ struct SlowProvider {
 impl RequestEntityProvider for SlowProvider {
     fn entities_for<'a>(
         &'a self,
-        _: &'a AuthSession,
+        _: &'a ReadOnlySession,
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         _: &'a EntityUid,

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::RequestChallengeResponse;
+use webauthn_rs_proto::{Mediation, PublicKeyCredentialHints};
 
 /// How the browser presents a discoverable (passwordless) login.
 ///
@@ -48,17 +49,22 @@ impl DiscoverablePrompt {
     /// Write this prompt into `challenge`, whatever the provider that began
     /// the ceremony put there: conditional mediation for
     /// [`Autofill`](Self::Autofill) and none for the two dialogs, and the
-    /// `hybrid` hint for [`CrossDevice`](Self::CrossDevice). Hints the
-    /// provider set are otherwise left as they are.
+    /// `hybrid` hint first for [`CrossDevice`](Self::CrossDevice). Hints the
+    /// provider set are left as they are, after `hybrid` when it leads.
     pub fn apply(self, challenge: &mut RequestChallengeResponse) {
-        // `webauthn-rs` exports neither the mediation nor the hint type;
-        // each is read from its wire name, the one the browser reads.
         challenge.mediation = match self {
-            Self::Autofill => serde_json::from_value(serde_json::json!("conditional")).ok(),
+            Self::Autofill => Some(Mediation::Conditional),
             Self::Modal | Self::CrossDevice => None,
         };
         if self == Self::CrossDevice {
-            challenge.public_key.hints = serde_json::from_value(serde_json::json!(["hybrid"])).ok();
+            let provider = challenge.public_key.hints.take().unwrap_or_default();
+            let mut hints = vec![PublicKeyCredentialHints::Hybrid];
+            hints.extend(
+                provider
+                    .into_iter()
+                    .filter(|hint| *hint != PublicKeyCredentialHints::Hybrid),
+            );
+            challenge.public_key.hints = Some(hints);
         }
     }
 }
@@ -122,6 +128,51 @@ mod tests {
             prompted["publicKey"]["hints"],
             serde_json::json!(["hybrid"])
         );
+    }
+
+    #[test]
+    fn a_cross_device_prompt_keeps_the_provider_hints_after_hybrid() {
+        let mut hinted = challenge();
+        hinted.public_key.hints =
+            Some(serde_json::from_value(serde_json::json!(["security-key"])).unwrap());
+        let prompted = render(DiscoverablePrompt::CrossDevice, hinted);
+        assert_eq!(
+            prompted["publicKey"]["hints"],
+            serde_json::json!(["hybrid", "security-key"])
+        );
+    }
+
+    #[test]
+    fn a_cross_device_prompt_names_hybrid_once_and_first() {
+        let mut hinted = challenge();
+        hinted.public_key.hints = Some(
+            serde_json::from_value(serde_json::json!([
+                "client-device",
+                "hybrid",
+                "security-key"
+            ]))
+            .unwrap(),
+        );
+        let prompted = render(DiscoverablePrompt::CrossDevice, hinted);
+        assert_eq!(
+            prompted["publicKey"]["hints"],
+            serde_json::json!(["hybrid", "client-device", "security-key"])
+        );
+    }
+
+    #[test]
+    fn the_other_prompts_leave_the_provider_hints_as_they_are() {
+        for prompt in [DiscoverablePrompt::Autofill, DiscoverablePrompt::Modal] {
+            let mut hinted = challenge();
+            hinted.public_key.hints =
+                Some(serde_json::from_value(serde_json::json!(["security-key"])).unwrap());
+            let prompted = render(prompt, hinted);
+            assert_eq!(
+                prompted["publicKey"]["hints"],
+                serde_json::json!(["security-key"]),
+                "{prompt:?}"
+            );
+        }
     }
 
     #[test]

@@ -3,15 +3,24 @@ name: CI
 # Work lands on release/next; main changes only by the release pull request
 # from a release branch, and a patch line lives on release/X.Y.x (see
 # docs/project/publishing.md). Every job below runs on a pull request into
-# any of them. Into main, the "Release Version" job also requires the dated
-# CHANGELOG.md section, and the main branch ruleset requires "Release Gate"
-# and the named jobs to pass. The job `name:` values are those required
-# check names: renaming one is a ruleset edit in the same release.
+# any of them, and on a push to a patch line, whose tag is cut from the
+# pushed commit. A push to release/next or main starts no run: release/next
+# receives the release commit, which its pull request into main runs, and
+# main receives that pull request's squash merge, which release.yml runs
+# through this workflow at its tag. Into main, the "Release Version" job
+# also requires the dated CHANGELOG.md section, and the main branch ruleset
+# requires "Release Gate" and the named jobs to pass. The job `name:`
+# values are those required check names: renaming one is a ruleset edit in
+# the same release.
 #
-# release.yml calls this workflow on a release tag before it publishes.
+# release.yml calls this workflow on a release tag before it publishes. In
+# that run no cache is restored: every cache step is skipped when the run
+# is for a tag, so a cache another run wrote cannot decide which tool
+# binaries the release's gates run (scripts/check-cache-poisoning-waiver.sh
+# refuses a cache step without that condition).
 on:
   push:
-    branches: [main, release/next, 'release/*.x']
+    branches: ['release/*.x']
   pull_request:
     branches: [main, release/next, 'release/*.x']
   workflow_call:
@@ -25,16 +34,21 @@ env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
 
+# Every job sets timeout-minutes, at least twice its longest run so
+# far (Test Suite and Coverage took up to 38 minutes on a cold cache), so
+# that a hung step frees its runner and fails by name instead of holding
+# Release Gate for GitHub's default of six hours.
 jobs:
   # Format check
   fmt:
     name: Format Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
         with:
           components: rustfmt
       - name: Check formatting
@@ -53,6 +67,7 @@ jobs:
   ban_non_exhaustive:
     name: "Ban #[non_exhaustive]"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,14 +75,19 @@ jobs:
       - name: Reject any non_exhaustive in first-party crates
         run: |
           set -eu
-          # `--include` keeps the search to Rust sources; the explicit
-          # crate roots avoid scanning `target/` or vendored deps.
-          if grep -RIn --include='*.rs' \
-              -e '#\[non_exhaustive\]' \
-              -e '#\[ *non_exhaustive *\]' \
-              axess axess-core axess-factors axess-macros examples; then
+          # Every Rust source git tracks: each crate of the workspace, the
+          # examples, the check crates and the fuzz crate, and any crate
+          # added later, but never `target/` or a vendored dependency.
+          # git grep exits 0 on a match, 1 on none and above 1 when it
+          # cannot search, which fails the step too.
+          status=0
+          git grep -n -I -e '#\[ *non_exhaustive *\]' -- '*.rs' || status=$?
+          if [ "$status" -eq 0 ]; then
             echo "::error::#[non_exhaustive] is forbidden in first-party crates."
             echo "See CONTRIBUTING.md, 'No #[non_exhaustive] on first-party enums'."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "::error::git grep could not search the sources (exit $status)."
             exit 1
           fi
           echo "OK: no #[non_exhaustive] occurrences."
@@ -77,12 +97,14 @@ jobs:
   # that crashed mid-flight) leaves `/* ~ changed by cargo-mutants ~ */`
   # markers in the source tree; if the developer subsequently `git add`s
   # without inspecting the diff, the mutation lands as a stub body that
-  # silently breaks the affected function. This guard runs on every push
-  # and PR: catches the marker before review, regardless of whether
-  # the developer's local pre-commit setup is configured to reject it.
+  # silently breaks the affected function. This guard runs on every pull
+  # request and every push to a patch line: it catches the marker before
+  # review, whether or not the developer's local pre-commit setup is
+  # configured to reject it.
   ban_cargo_mutants_markers:
     name: Ban cargo-mutants markers
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,7 +122,7 @@ jobs:
           # cargo-mutants injects it (lowercase, tilde-bracketed).
           if grep -RIn --include='*.rs' \
               -e '~ changed by cargo-mutants ~' \
-              axess axess-core axess-factors axess-macros axess-cache axess-clock axess-rng axess-events axess-identity axess-strings axess-testing examples; then
+              axess axess-core axess-factors axess-cache axess-clock axess-rng axess-events axess-identity axess-strings axess-testing examples; then
             echo "::error::cargo-mutants mutation marker found in committed source."
             echo "A local cargo-mutants run left a stub body (e.g. \`() /* ~ changed by cargo-mutants ~ */\`)"
             echo "in the source. Revert the file to its real implementation before merging."
@@ -121,16 +143,18 @@ jobs:
   lockfile_drift:
     name: Lockfile Drift
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # The whole history and its tags: the lock-age check below judges the
       # lockfiles against the last release tag and reads the trailers of the
-      # commits since.
+      # commits since, and the publish-age check packages that release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Verify Cargo.lock is up-to-date and unchanged
         run: |
           set -eu
@@ -163,6 +187,17 @@ jobs:
         run: ./scripts/check-lock-age-tests.sh
       - name: No lockfile entry younger than the cooldown without an advisory trailer
         run: ./scripts/check-lock-age.sh
+      # A crate packaged alone, as the release workflow publishes it, reads
+      # the workspace crates it depends on from crates.io, where the run put
+      # them minutes before, and the cooldown above refuses them unless the
+      # command carries CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow. The
+      # check holds the release workflow and the runbooks to that and to
+      # nothing more, and packages each crate of the last release against
+      # crates.io with and without it.
+      - name: Crafted cases for the publish-age check
+        run: ./scripts/check-publish-age-tests.sh
+      - name: Each crate's publish takes the workspace crates published before it, and nothing else
+        run: ./scripts/check-publish-age.sh
 
   # Detect orphan source files: any `.rs` under `src/` (other than the
   # crate entry points) must be reachable from its parent module file
@@ -177,6 +212,7 @@ jobs:
   unreachable_sources:
     name: Detect orphan .rs files
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,7 +221,7 @@ jobs:
         run: |
           set -eu
           errors=0
-          crates="axess axess-core axess-factors axess-macros axess-cache axess-clock axess-rng axess-events axess-identity axess-strings axess-testing"
+          crates="axess axess-core axess-factors axess-cache axess-clock axess-rng axess-events axess-identity axess-strings axess-testing"
           for crate_root in $crates; do
             src="$crate_root/src"
             [ -d "$src" ] || continue
@@ -223,6 +259,7 @@ jobs:
   clippy:
     name: Clippy Lints
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -230,12 +267,19 @@ jobs:
       # libclang and the system SQLite header: every feature on switches
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run Clippy
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      # Every feature on never builds axess-core without `mtls`, so a type
+      # parameter only an `mtls` path uses never reads as unused there. These
+      # examples leave it off, as an adopter's application does. Keep in step
+      # with the clippy sets of scripts/check-feature-matrix.sh.
+      - name: Run Clippy without mtls
+        run: cargo clippy -p axess-example-oauth -p axess-example-fido2 -p axess-example-minimal --all-targets -- -D warnings
       # The step above refuses an unused dependency only because the
       # workspace's lint table denies cargo's `unused_dependencies` lint;
       # this runs the lint on a probe crate to prove it fires there, after
@@ -253,6 +297,7 @@ jobs:
   rustdoc:
     name: Rustdoc (-D warnings)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -260,8 +305,9 @@ jobs:
       # libclang and the system SQLite header: every feature on switches
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Every member of the workspace, not the facade and the core alone: an
       # unresolved intra-doc link in a crate that is not built here is found
       # by no one. The script proves it rendered each member, since
@@ -282,6 +328,8 @@ jobs:
       - name: Prose style
         run: ./scripts/check-prose-style.sh
 
+      - name: Crafted cases for the documented-identifier check
+        run: ./scripts/check-doc-identifiers-tests.sh
       - name: Documented identifiers exist
         run: ./scripts/check-doc-identifiers.sh
 
@@ -312,8 +360,8 @@ jobs:
         run: ./scripts/check-migrating-pages-tests.sh
 
       # The changelog's sections from 0.20.0 on keep their form: the known
-      # headings once each, one sentence an entry, no tracker row, seat or
-      # author named.
+      # headings once each, one sentence an entry, no tracker row, internal
+      # label or author named.
       - name: Crafted cases for the changelog check
         run: ./scripts/check-changelog-tests.sh
       - name: Changelog form
@@ -321,18 +369,22 @@ jobs:
 
   # The documentation of every published crate, built as docs.rs builds it:
   # on a nightly, with the features each crate's `[package.metadata.docs.rs]`
-  # names and `--cfg docsrs` handed to rustdoc. A crate that marks items
-  # with `doc(cfg(..))` and does not switch `doc_cfg` on in its root passes
-  # the Rustdoc job above and fails on docs.rs alone; it fails here.
+  # names and `--cfg docsrs` handed to rustdoc, with warnings denied, which
+  # docs.rs only renders. A crate that marks items with `doc(cfg(..))` and
+  # does not switch `doc_cfg` on in its root, or whose links only the
+  # nightly cannot resolve, passes the Rustdoc job above and fails on
+  # docs.rs alone; it fails here.
   docsrs_build:
     name: Docs.rs Build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/pinned-nightly
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Crafted cases for the docs.rs build
         run: ./scripts/check-docsrs-build-tests.sh
       - name: Every published crate's documentation builds as docs.rs builds it
@@ -344,6 +396,7 @@ jobs:
   source_rules:
     name: Source Rules
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -382,7 +435,7 @@ jobs:
         run: ./scripts/check-docsrs-features-tests.sh
       - name: docs.rs builds every feature but the named exclusions
         run: ./scripts/check-docsrs-features.sh
-      - name: Crafted cases for the supply-chain waiver and geiger step
+      - name: Crafted cases for the supply-chain cargo-deny checks, geiger step and advisory database age
         run: ./scripts/supply-chain-tests.sh
       # The conformance runner's own cases, with no suite and no network:
       # the conformance page's results section is what it writes from
@@ -425,18 +478,38 @@ jobs:
         run: ./scripts/check-pipe-readers-tests.sh
       - name: No pipe has a reader that may stop before its writer is done
         run: ./scripts/check-pipe-readers.sh
+      - name: Crafted cases for the remote-branch name check
+        run: ./scripts/check-remote-refs-tests.sh
+      - name: No git command names a branch of origin by its short name
+        run: ./scripts/check-remote-refs.sh
       - name: Crafted cases for the owner-name check
         run: ./scripts/check-owner-names-tests.sh
       - name: No name of the publisher outside its exemption list
         run: ./scripts/check-owner-names.sh
+      - name: Crafted cases for the cache-poisoning waiver check
+        run: ./scripts/check-cache-poisoning-waiver-tests.sh
+      - name: zizmor's cache-poisoning waiver holds only while its reason does
+        run: ./scripts/check-cache-poisoning-waiver.sh
       - name: Crafted cases for the publish step of the release workflow
         run: ./scripts/release-publish-tests.sh
+      - name: Crafted cases for the toolchain of the release workflow
+        run: ./scripts/release-toolchain-tests.sh
+      - name: Crafted cases for the steps that tag a release
+        run: ./scripts/tag-release-tests.sh
+      # The maintainer's check of each crate's trusted publishers needs a
+      # token CI does not hold; its cases run against a server on the runner.
+      - name: Crafted cases for the trusted-publishing check
+        run: ./scripts/check-trusted-publishing-tests.sh
       - name: Crafted cases for the advisory-fix watch
         run: ./scripts/watch-advisory-fixes-tests.sh
       - name: Crafted cases for the scheduled-run check
         run: ./scripts/check-scheduled-runs-tests.sh
+      - name: Crafted cases for the release-branch check
+        run: ./scripts/check-release-branch-tests.sh
       - name: Crafted cases for the width of the mutation sweep
         run: ./scripts/check-mutants-width-tests.sh
+      - name: Crafted cases for the scope of the mutation sweep
+        run: ./scripts/mutants-scope-tests.sh
 
   # Every shell script of the repository, read by the ShellCheck that
   # scripts/install-shellcheck.sh pins, as the release preflight's step
@@ -445,6 +518,7 @@ jobs:
   shell_scripts:
     name: Shell Scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -464,6 +538,7 @@ jobs:
   book:
     name: Book
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -471,8 +546,9 @@ jobs:
       # libclang and the system SQLite header: every feature on switches
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install mdBook + mdbook-mermaid
         run: ./scripts/install-mdbook.sh
       - name: Install mermaid assets
@@ -488,6 +564,7 @@ jobs:
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     # Line tables only: a backtrace keeps its files and lines, and each test
     # binary leaves out the rest of the debug info, the largest part of it.
     # .github/actions/disk-headroom says why this job needs the room.
@@ -545,9 +622,10 @@ jobs:
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
 
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Keycloak with the FAPI example's realm, for the private_key_jwt login
       # test (axess-core/tests/oauth_keycloak_live.rs). Started as a step, not
@@ -597,7 +675,8 @@ jobs:
       # would leave the non-ignored tests under each crate's tests/ to the
       # Coverage job alone.
       - name: Run workspace tests
-        run: cargo test --workspace --all-features
+        # --no-fail-fast: one failing test binary must not hide the others.
+        run: cargo test --workspace --all-features --no-fail-fast
         env:
           VALKEY_URL: redis://localhost:6379
           POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
@@ -650,30 +729,38 @@ jobs:
         if: always() && steps.live.outcome != 'skipped'
         run: ./scripts/check-disk-floor.sh "Test Suite, after the live-store tests" 2
 
-  # CockroachDB wire-protocol compatibility. Cockroach speaks the Postgres
-  # wire protocol, so the existing `postgres` backend (sqlx::PgPool) should
-  # work unmodified. This job runs the postgres integration suite against
-  # a Cockroach single-node instance to catch divergence early:
-  # transaction-retry semantics, `ON CONFLICT DO UPDATE` quirks, and
-  # `DATEADD`-equivalent edge cases that Cockroach handles slightly
-  # differently from real Postgres.
+  # The PostgreSQL stores against CockroachDB, which speaks PostgreSQL's
+  # wire protocol. The step runs every test of axess-core marked ignored and
+  # built with the postgres and testing features, with POSTGRES_URL naming
+  # the CockroachDB node: the live tests of the PostgreSQL session store
+  # (session::storage::postgres and tests/postgres_store.rs) and of the
+  # PostgreSQL device store (device::storage::postgres), and the crate's doc
+  # examples marked ignore, which reach no server. It leaves out the live
+  # tests of the serialization retries
+  # (session::storage::sql_helpers::serialization::live_tests), which hold
+  # PostgreSQL's session advisory locks, which CockroachDB does not have.
+  # scripts/check-test-log.sh then refuses a run in which no test of the
+  # postgres suite passed. The step after it switches READ COMMITTED off on
+  # the node and runs the isolation and create tests of both stores again.
   #
-  # Caveats are documented in `docs/sessions/backends.md`. If a test fails here
-  # but passes against Postgres, the divergence is either a Cockroach
-  # bug (file upstream) or one we'll document and work around.
+  # docs/sessions/backends.md says what the stores need of CockroachDB. A
+  # test that fails here and passes on PostgreSQL is a divergence to fix in
+  # the store or to state in that chapter.
   cockroach_compat:
     name: CockroachDB Compatibility
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       cockroach:
-        image: cockroachdb/cockroach:latest@sha256:9f9172a9c03771263bd8af89dbb76d490d5cd6d8c6029a23de5b3456f01cb9ff
+        image: cockroachdb/cockroach:v26.3.5@sha256:9f9172a9c03771263bd8af89dbb76d490d5cd6d8c6029a23de5b3456f01cb9ff
         ports:
           - 26257:26257
           - 8080:8080
-        # `start-single-node --insecure` is the standard CI shape: no
-        # TLS, in-memory store ok for the duration of the job. The
-        # health-cmd polls Cockroach's HTTP admin endpoint which is
-        # available only after the node has fully started.
+        # A service takes no command, so the image's entrypoint reads its
+        # command line from COCKROACH_ARGS: `start-single-node --insecure`
+        # starts one node without TLS, its store on the container's disk for
+        # the length of the job. The health-cmd waits until the node's
+        # readiness endpoint answers.
         options: >-
           --health-cmd "curl -fs http://localhost:8080/health?ready=1 || exit 1"
           --health-interval 10s
@@ -686,20 +773,43 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Cockroach defaults to user `root` with no password on `--insecure`
-      # mode. We point the existing postgres integration suite at port
-      # 26257: same `POSTGRES_URL` env var consumed by the tests, just
-      # against a different backend speaking the same wire protocol.
-      # The same guard as scripts/check-live-stores.sh: a run in which no
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # An insecure node lets `root` sign in without a password. The tests
+      # read the server from POSTGRES_URL, as they do against PostgreSQL. The
+      # same guard as scripts/check-live-stores.sh: a run in which no
       # postgres test passed is a refusal, not a green job.
       - name: Run postgres integration tests against CockroachDB
         run: |
           set -u
-          cargo test -p axess-core --features postgres,testing -- --ignored 2>&1 | tee cockroach.log
+          cargo test -p axess-core --features postgres,testing -- --ignored --skip session::storage::sql_helpers::serialization::live_tests 2>&1 | tee cockroach.log
           ./scripts/check-test-log.sh "${PIPESTATUS[0]}" cockroach.log postgres
         env:
+          POSTGRES_URL: postgres://root@localhost:26257/defaultdb?sslmode=disable
+      # A cluster may switch READ COMMITTED off
+      # (sql.txn.read_committed_isolation.enabled = false), and then runs
+      # each transaction the stores begin at READ COMMITTED at SERIALIZABLE.
+      # The step switches it off on the node through the image's own client,
+      # waits until a transaction begun at READ COMMITTED reports
+      # SERIALIZABLE, and runs the isolation and create tests of both stores
+      # again, under the same guard.
+      - name: Run the isolation tests against CockroachDB with READ COMMITTED off
+        run: |
+          set -u
+          sql() { docker exec "$COCKROACH_CONTAINER" ./cockroach sql --insecure --format=csv -e "$1"; }
+          sql "SET CLUSTER SETTING sql.txn.read_committed_isolation.enabled = false"
+          probe="BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED; SHOW transaction_isolation; COMMIT"
+          for _ in $(seq 30); do
+            isolation="$(sql "$probe")"
+            if grep -qx serializable <<<"$isolation"; then break; fi
+            sleep 1
+          done
+          grep -qx serializable <<<"$isolation"
+          cargo test -p axess-core --features postgres,testing -- --ignored session::storage::postgres::isolation_tests device::storage::postgres::tests::isolation device::storage::postgres::tests::create_lock 2>&1 | tee cockroach-serializable.log
+          ./scripts/check-test-log.sh "${PIPESTATUS[0]}" cockroach-serializable.log postgres
+        env:
+          COCKROACH_CONTAINER: ${{ job.services.cockroach.id }}
           POSTGRES_URL: postgres://root@localhost:26257/defaultdb?sslmode=disable
 
   # The SPIRE Workload API client against a real agent. The agent attests a
@@ -725,8 +835,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Fetch the SPIRE release and check its digest
         run: |
           set -euo pipefail
@@ -749,6 +860,7 @@ jobs:
     # already false and nothing said so.
     name: MSRV
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -766,7 +878,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Same script maintainers run locally, so the two cannot drift.
       - name: Build and test on the declared MSRV
         run: ./scripts/check-msrv.sh
@@ -775,9 +888,11 @@ jobs:
   build:
     name: Build Check
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     # Every test binary of the workspace, as the Test Suite job builds them,
     # with line tables only for the same reason.
     env:
@@ -790,9 +905,10 @@ jobs:
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
 
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build all targets
         run: cargo build --workspace --all-features --all-targets
@@ -817,6 +933,7 @@ jobs:
   feature_isolation:
     name: Feature Isolation (${{ matrix.profile }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # A warning here is an item gated wider than its users: dead code in the
     # profiles between the two gates, which only this matrix compiles.
     env:
@@ -899,8 +1016,9 @@ jobs:
       # builds `sqlite-unbundled`.
       - uses: ./.github/actions/build-prerequisites
         if: matrix.profile == 'sqlite-unbundled-only'
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # `cargo check --lib` rather than `cargo build`: faster (skips
       # link), and matches what catches the missing-cfg-gate class of
       # bugs locally. `--lib` keeps the check scoped to library targets
@@ -908,28 +1026,52 @@ jobs:
       # integration-test target pulling extra deps.
       # $FLAGS is several words, so it stands unquoted.
       - name: Check axess-core (${{ matrix.profile }})
-        run: cargo check -p axess-core --lib $FLAGS
+        run: |
+          # shellcheck disable=SC2086
+          cargo check -p axess-core --lib $FLAGS
       - name: Check axess facade (${{ matrix.profile }})
-        run: cargo check -p axess --lib $FLAGS
+        run: |
+          # shellcheck disable=SC2086
+          cargo check -p axess --lib $FLAGS
       # Every target: the unit tests, where `#[cfg(test)]` widens gates,
       # the integration tests, examples and benches, which compile code and
       # use dependencies the library alone does not. A test gated on a store
       # alone that reaches a `testing` fixture, or a dependency no target of
       # a profile uses, shows only here.
       - name: Check every target of axess-core (${{ matrix.profile }})
-        run: cargo check -p axess-core --all-targets $FLAGS
+        run: |
+          # shellcheck disable=SC2086
+          cargo check -p axess-core --all-targets $FLAGS
       - name: Check every target of the axess facade (${{ matrix.profile }})
-        run: cargo check -p axess --all-targets $FLAGS
+        run: |
+          # shellcheck disable=SC2086
+          cargo check -p axess --all-targets $FLAGS
       # A doc example compiles only in a test run, and the workspace's test
       # run has every feature on: one that names an item of a feature it is
       # not gated on breaks only in a profile without that feature.
       - name: Doctests of axess-core (${{ matrix.profile }})
-        run: cargo test -p axess-core --doc $FLAGS
+        run: |
+          # shellcheck disable=SC2086
+          cargo test -p axess-core --doc $FLAGS
       - name: Doctests of the axess facade (${{ matrix.profile }})
-        run: cargo test -p axess --doc $FLAGS
+        run: |
+          # shellcheck disable=SC2086
+          cargo test -p axess --doc $FLAGS
+      # A doc link to an item of another feature resolves in the Rustdoc
+      # job, which has every feature on, and is broken in a profile without
+      # that feature.
+      - name: Rustdoc of axess-core (${{ matrix.profile }})
+        run: |
+          # shellcheck disable=SC2086
+          cargo rustdoc -p axess-core --lib $FLAGS -- -D warnings
+      - name: Rustdoc of the axess facade (${{ matrix.profile }})
+        run: |
+          # shellcheck disable=SC2086
+          cargo rustdoc -p axess --lib $FLAGS -- -D warnings
       # The other library crates, without default features, with them and
-      # with each feature alone, in one row of the matrix.
-      - name: Doctests of the other library crates under each of their features
+      # with each feature alone, in one row of the matrix: their doctests
+      # and their documentation.
+      - name: Doctests and rustdoc of the other library crates under each of their features
         if: matrix.profile == 'no-default-features'
         run: ./scripts/doctest-crates.sh
       # The one profile without `local-idp-rsa`: the local IdP refuses
@@ -937,15 +1079,19 @@ jobs:
       # has every feature on, so it runs here only.
       - name: Local IdP refuses RSA (${{ matrix.profile }})
         if: matrix.profile == 'local-idp-only'
-        run: cargo test -p axess-core --lib $FLAGS testing::local_idp::rsa_refused
+        run: |
+          # shellcheck disable=SC2086
+          cargo test -p axess-core --lib $FLAGS testing::local_idp::rsa_refused
 
   # Each factor or protocol feature of axess-factors alone, so a dependency a
   # feature uses without naming (`totp` taking `axess-clock` from `hotp`)
-  # fails here instead of in an adopter's build. Mirrored by
+  # fails here instead of in an adopter's build. `testing` comes in beside
+  # each feature whose module it widens with a test double. Mirrored by
   # scripts/check-feature-matrix.sh.
   factor_isolation:
     name: Factor Isolation (${{ matrix.features }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -D warnings
       FEATURES: ${{ matrix.features }}
@@ -969,31 +1115,37 @@ jobs:
           - oauth,jwt-rust-crypto
           - outbound-oauth,jwt-rust-crypto
           - key-proof,jwt-rust-crypto
-          # The client assertion signs with an RSA key only where a build
-          # chose it: with `client-assertion-rsa` on the pure-Rust backend,
-          # and on the aws-lc backend without it.
-          - outbound-oauth,jwt-rust-crypto,client-assertion-rsa
+          - jwt-svid,jwt-rust-crypto
+          - egress
+          - password,testing
+          - fido2,testing
+          - ldap,testing
+          - oauth,testing,jwt-rust-crypto
+          - key-proof,testing,jwt-rust-crypto
+          # The client assertion's RSA signature on each backend alone.
           - outbound-oauth,jwt-aws-lc
-          # Both backends compiled: the provider in place decides, so the
-          # test binary that installs RustCrypto's provider before axess
-          # installs aws-lc runs here, with and without the choice.
+          # Both backends compiled: the provider in place signs, so the
+          # test binary that installs one before axess does runs here.
           - outbound-oauth,jwt-aws-lc,jwt-rust-crypto
-          - outbound-oauth,jwt-aws-lc,jwt-rust-crypto,client-assertion-rsa
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check axess-factors (${{ matrix.features }} alone)
         run: cargo check -p axess-factors --lib --no-default-features --features "$FEATURES"
       - name: Check every target of axess-factors (${{ matrix.features }} alone)
         run: cargo check -p axess-factors --all-targets --no-default-features --features "$FEATURES"
       - name: Doctests of axess-factors (${{ matrix.features }} alone)
         run: cargo test -p axess-factors --doc --no-default-features --features "$FEATURES"
-      # The workspace's test run has both backends on, so the refusal of an
-      # RSA signer on the pure-Rust backend, and each backend's RSA
-      # signature, are run only here.
+      # A doc link to an item of another feature resolves in the Rustdoc
+      # job, which has every feature on, and is broken here.
+      - name: Rustdoc of axess-factors (${{ matrix.features }} alone)
+        run: cargo rustdoc -p axess-factors --lib --no-default-features --features "$FEATURES" -- -D warnings
+      # The workspace's test run has both backends on, so each backend's
+      # RSA signature alone is run only here.
       # The rows with both backends run the test binary below instead, as
       # scripts/check-feature-matrix.sh does.
       - name: Client assertion tests (${{ matrix.features }})
@@ -1006,11 +1158,13 @@ jobs:
         run: cargo test -p axess-factors --no-default-features --features "$FEATURES" --test client_assertion_installed_provider
 
   # Feature sets a user can name for one crate that the matrices above do
-  # not hold, each of which failed once: every target of the crate under
-  # the set, warnings denied. Mirrored by scripts/check-feature-matrix.sh.
+  # not hold, each of which failed once: every target of the crate and its
+  # documentation under the set, warnings denied. Mirrored by
+  # scripts/check-feature-matrix.sh.
   crate_feature_sets:
     name: Crate Feature Sets (${{ matrix.crate }} ${{ matrix.flags }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -D warnings
       CRATE: ${{ matrix.crate }}
@@ -1040,30 +1194,64 @@ jobs:
           # LDAP with `testing` and without `fido2`.
           - crate: axess-core
             flags: --no-default-features --features ldap,testing
+          # `memory` and `sqlite` without `testing`: the features the
+          # `session_layer` bench requires, and no more.
+          - crate: axess-core
+            flags: --no-default-features --features memory,sqlite
           - crate: axess
             flags: --no-default-features --features testing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # $FLAGS is several words, so it stands unquoted.
       - name: Check every target of ${{ matrix.crate }} (${{ matrix.flags }})
-        run: cargo check -p "$CRATE" --all-targets $FLAGS
+        run: |
+          # shellcheck disable=SC2086
+          cargo check -p "$CRATE" --all-targets $FLAGS
+      - name: Rustdoc of ${{ matrix.crate }} (${{ matrix.flags }})
+        run: |
+          # shellcheck disable=SC2086
+          cargo rustdoc -p "$CRATE" --lib $FLAGS -- -D warnings
+
+  # Every helper of `axess_core::validation`, run in a build of axess-core
+  # with no feature on and no dev-dependency beside it. A test run cannot
+  # show that build: the dev-dependencies' features unify into the library,
+  # and they once turned on the regex features two of its patterns needed.
+  # Run alone, as its manifest says, so no other member adds a feature.
+  validation_no_dev_deps:
+    name: Validation Without Dev-Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run every validation helper in axess-core with no feature on
+        run: cargo run --locked -p axess-check-validation-no-dev-deps
 
   # Check that examples compile
   examples:
     name: Examples
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
       
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       
       - name: Build all examples
         run: |
@@ -1080,12 +1268,14 @@ jobs:
   fuzz:
     name: Fuzz Smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/pinned-nightly
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
       - name: Install cargo-fuzz
@@ -1128,6 +1318,7 @@ jobs:
   bench:
     name: Benchmarks
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1136,12 +1327,17 @@ jobs:
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
 
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # pipefail: the step's runner shell is `bash -e`, under which a pipe
+      # ends with tee's status, so a bench that fails would pass the step.
       - name: Run benchmarks
-        run: cargo bench -p axess-core --all-features -- --output-format bencher | tee bench-output.txt
+        run: |
+          set -euo pipefail
+          cargo bench -p axess-core --all-features --benches -- --output-format bencher | tee bench-output.txt
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1159,12 +1355,14 @@ jobs:
   publish_dryrun:
     name: Publish Dry-Run
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # `cargo publish --dry-run` for leaf crates: a true end-to-end check
       # including the registry-resolution step. Catches the long tail of
       # crates.io packaging issues that `cargo package` alone misses.
@@ -1181,11 +1379,12 @@ jobs:
       # registry, and the dependency versions only exist after the actual
       # publish steps begin. `--list` still validates the package manifest
       # and lets us inspect the shipped file set; the registry-resolution
-      # path is exercised for real by `release.yml`.
+      # path is exercised for real by `release.yml`, and against the last
+      # release by scripts/check-publish-age.sh in the Lockfile Drift job.
       - name: Package check for non-leaf crates
         run: |
           set -eu
-          for c in axess-identity axess-events axess-cache axess-factors axess-core axess-macros axess; do
+          for c in axess-identity axess-events axess-cache axess-factors axess-core axess; do
             echo "::group::package $c"
             cargo package --list -p "$c" >/dev/null
             echo "::endgroup::"
@@ -1194,6 +1393,7 @@ jobs:
   semver_checks:
     name: SemVer Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     # SemVer only matters for release-relevant triggers: pull requests
     # (where a break would land on main), workflow_dispatch (the release
     # workflow reuses this job via `uses:`, and its caller event
@@ -1214,22 +1414,24 @@ jobs:
       # libclang and the system SQLite header: every feature on switches
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
       # `cache-bin: "true"` (default in v2, pinned explicitly here) keeps
-      # ~/.cargo/bin/cargo-semver-checks across runs, so the install step
-      # below is a no-op on warm cache. The first run under `shared-key:
-      # semver` pays a full cold-cache tax; every run after is fast.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # ~/.cargo/bin/cargo-semver-checks across runs. rust-cache saves only
+      # when no cache matched its key in full, and the key reads Cargo.lock,
+      # the manifests and the toolchain but not this file: after a pin move,
+      # each run builds the new version from source until one of those
+      # changes the key and a run saves the cache again.
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: semver
           cache-bin: "true"
-      # Guard on `command -v` so we skip the cargo-install registry check
-      # entirely when the cached binary is already present. Saves ~15 s on
-      # every warm run.
+      # The install always runs: cargo keeps a cached binary of the pinned
+      # version and replaces one of any other version. A guard on the binary
+      # being present kept a restored older release, which
+      # scripts/check-semver.sh then refuses.
       - name: Install cargo-semver-checks
-        run: |
-          command -v cargo-semver-checks >/dev/null \
-            || cargo install cargo-semver-checks@0.51.0 --locked
+        run: cargo install cargo-semver-checks@0.52.0 --locked
       # Its crafted cases, against a stand-in cargo and canned reports. They
       # run here, in the job that installs the tool, because the workflow
       # pin check reads the script they run as one that runs the tool.
@@ -1246,25 +1448,29 @@ jobs:
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
       - name: Install audit tools
-        run: cargo install cargo-audit@0.22.2 cargo-deny@0.20.2 cargo-cyclonedx@0.5.10 --locked
+        run: cargo install cargo-audit@0.23.0 cargo-deny@0.22.3 cargo-cyclonedx@0.5.10 --locked
       # cargo-deny and cargo-audit read different ignore files; a drift
       # between them means one gate accepts an advisory the other fails.
       - name: Advisory ignore lists agree (deny.toml vs .cargo/audit.toml)
-        run: |
-          advisory_ids() { grep -oE '^[[:space:]]*"RUSTSEC-[0-9]{4}-[0-9]{4}"' "$1" | tr -d ' "' | sort -u; }
-          diff <(advisory_ids deny.toml) <(advisory_ids .cargo/audit.toml)
+        run: . scripts/lib/deny_checks.sh && ignore_lists_agree deny.toml .cargo/audit.toml
       - name: Run security audit
         run: cargo audit --deny warnings
-      # cargo-deny 0.20 reads the CVSS 4.0 entries in the RustSec database,
-      # which 0.18 stopped on, so advisories run here beside cargo audit.
+      # The fuzz crate's lock, for the packages it alone uses
+      # (scripts/check-fuzz-lock.sh holds the rest to Cargo.lock).
+      - name: Run security audit of the fuzz crate's lock
+        run: cargo audit --file fuzz/Cargo.lock --deny warnings
+      # cargo-deny 0.21 or later reads deny.toml's scoped ignores, so a new
+      # dependent of an ignored advisory's crate fails here, which cargo
+      # audit cannot see.
       - name: Run cargo-deny (advisories + bans + licenses + sources)
-        run: cargo deny check advisories bans licenses sources
+        run: cargo deny check advisories bans licenses sources --deny advisory-ignore-allowed-dependent-missing
       - name: Test-only crates stay out of production graphs
         run: |
           cargo deny --config deny-production.toml check bans
@@ -1273,6 +1479,10 @@ jobs:
         run: ./scripts/check-chrono-edges-tests.sh
       - name: chrono is named only where an upstream crate hands it
         run: ./scripts/check-chrono-edges.sh
+      - name: Crafted cases for the facade-features check
+        run: ./scripts/check-facade-features-tests.sh
+      - name: The facade with no feature chosen turns on none of its features
+        run: ./scripts/check-facade-features.sh
       - name: Generate SBOM (CycloneDX)
         run: cargo cyclonedx --all --format json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1284,6 +1494,7 @@ jobs:
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     # Line tables only, as in the Test Suite job. The coverage counts and
     # their source regions are in sections of their own that
     # `-C instrument-coverage` writes; llvm-cov reads no debug info.
@@ -1322,16 +1533,17 @@ jobs:
       # libclang and the system SQLite header: every feature on switches
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
-      - uses: ./.github/actions/pinned-toolchain
+      - uses: ./.github/actions/toolchain
         with:
           components: llvm-tools-preview
       # Instrumented builds use a different profile than the clippy/test
       # cache, so scope this cache separately: sharing the default key
       # thrashed both caches.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: coverage
-      - run: cargo install cargo-llvm-cov@0.9.1 --locked
+      - run: cargo install cargo-llvm-cov@0.9.4 --locked
       # The step below builds the instrumented tests and runs them in one
       # cargo-llvm-cov call, so the floor read before it covers the build as
       # well as the run: the instrumented test binaries, trybuild's target
@@ -1347,7 +1559,7 @@ jobs:
       # rebuilding and re-running the full workspace under instrumentation,
       # an easy ~50% wall-clock cut here.
       - name: Run instrumented tests
-        run: cargo llvm-cov --workspace --all-features --no-report
+        run: cargo llvm-cov --workspace --all-features --no-report --no-fail-fast
         env:
           VALKEY_URL: redis://localhost:6379
           POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
@@ -1360,7 +1572,9 @@ jobs:
         if: always()
         run: ./scripts/check-disk-floor.sh "Coverage, after the instrumented tests" 2
       - name: Render coverage summary
-        run: cargo llvm-cov report --summary-only 2>&1 | tee coverage-summary.txt
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --summary-only 2>&1 | tee coverage-summary.txt
       - name: Render coverage HTML
         run: cargo llvm-cov report --html --output-dir coverage-html
       - name: Extract coverage percentage
@@ -1410,6 +1624,7 @@ jobs:
   badges:
     name: Badges in sync
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1434,6 +1649,7 @@ jobs:
   release_version:
     name: Release Version
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1483,6 +1699,7 @@ jobs:
     name: Release Gate
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs:
       - fmt
       - ban_non_exhaustive
@@ -1503,6 +1720,7 @@ jobs:
       - feature_isolation
       - factor_isolation
       - crate_feature_sets
+      - validation_no_dev_deps
       - examples
       - fuzz
       - bench
@@ -1522,9 +1740,12 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          set -eu
+          # pipefail: a jq that cannot read the needs would otherwise leave
+          # results.txt empty under sort's status, and the gate open.
+          set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then allowed='success'; else allowed='success|skipped'; fi
           printf '%s' "$NEEDS" | jq -r 'to_entries[] | "\(.key) \(.value.result)"' | sort > results.txt
+          [ -s results.txt ] || { echo "::error::no need of this job was read; the release gate is closed."; exit 1; }
           cat results.txt
           if grep -vE " (${allowed})\$" results.txt; then
             echo "::error::the jobs above did not pass; the release gate is closed."

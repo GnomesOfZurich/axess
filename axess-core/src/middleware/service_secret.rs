@@ -13,13 +13,13 @@
 //! Reach for it only when the caller cannot do better. From weakest to
 //! strongest:
 //!
-//! 1. **A presented secret** ([`ServiceSecretLayer::bearer`](crate::middleware::service_secret::ServiceSecretLayer::bearer),
-//!    [`ServiceSecretLayer::header`](crate::middleware::service_secret::ServiceSecretLayer::header)). The secret itself travels with
+//! 1. **A presented secret** ([`ServiceSecretCheck::bearer`](crate::middleware::service_secret::ServiceSecretCheck::bearer),
+//!    [`ServiceSecretCheck::header`](crate::middleware::service_secret::ServiceSecretCheck::header)). The secret itself travels with
 //!    every request. Anyone who sees one request (a logging proxy, a
 //!    misrouted trace, a TLS-terminating load balancer you do not run)
 //!    holds the credential and can replay it, against any route that
 //!    accepts it, until it is rotated. It never expires on its own.
-//! 2. **A signed request** ([`ServiceSecretLayer::signed`](crate::middleware::service_secret::ServiceSecretLayer::signed)). The caller
+//! 2. **A signed request** ([`ServiceSecretCheck::signed`](crate::middleware::service_secret::ServiceSecretCheck::signed)). The caller
 //!    sends an HMAC-SHA256 signature over a timestamp, the method, the
 //!    path and the body, and the secret never leaves either end. A
 //!    captured request cannot be altered, cannot be aimed at another
@@ -47,7 +47,9 @@
 //!   compares in constant time against every configured secret on every
 //!   request, so neither a secret's length nor which caller matched shows
 //!   in timing.
-//! - Tells the handler which caller it was, through [`ServiceCaller`].
+//! - Tells the handler which caller it was, through [`ServiceSecretCaller`],
+//!   which a handler takes under the routes the check covers and nowhere
+//!   else.
 //! - Answers `404 Not Found` when no secret is configured, so a route that
 //!   has not been given a secret is indistinguishable from one that does
 //!   not exist, and `401 Unauthorized` when the credential is missing or
@@ -55,13 +57,20 @@
 //!
 //! ## Wiring
 //!
+//! The stack applies the check to the routes it covers, which stand at the
+//! [`ServiceSecret`](crate::stack::level::ServiceSecret) level, and gives
+//! back a sessionless router: machine posts meet no session and no CSRF
+//! check.
+//!
 //! ```rust,no_run
+//! use axess_core::client_address::TrustedProxies;
 //! use axess_core::middleware::service_secret::{
-//!     ServiceCaller, ServiceSecret, ServiceSecretLayer, ServiceSecrets, SignedRequests,
+//!     ServiceSecret, ServiceSecretCaller, ServiceSecretCheck, ServiceSecrets, SignedRequests,
 //! };
+//! use axess_core::stack::{AuthStack, Edge, Stacked, level};
 //! use axum::{Router, routing::post};
 //!
-//! async fn bounce(caller: ServiceCaller) -> String {
+//! async fn bounce(caller: ServiceSecretCaller) -> String {
 //!     format!("accepted from {}", caller.name())
 //! }
 //!
@@ -71,13 +80,15 @@
 //!     .into_iter()
 //!     .collect();
 //!
-//! let app: Router = Router::new()
-//!     .route("/webhooks/bounce", post(bounce))
-//!     .layer(ServiceSecretLayer::signed(
-//!         secrets,
-//!         SignedRequests::default().audience("intake"),
-//!     )?);
-//! # let _ = app;
+//! let stack = AuthStack::new((), Edge::new(TrustedProxies::loopback_only()));
+//! let machine: Router<Stacked<level::ServiceSecret>> =
+//!     Router::new().route("/webhooks/bounce", post(bounce));
+//! let machine = stack.service_secrets(
+//!     ServiceSecretCheck::signed(secrets, SignedRequests::default().audience("intake"))?,
+//!     machine,
+//! );
+//! let served = stack.edge(machine).serve();
+//! # let _ = served;
 //! # Ok(())
 //! # }
 //! ```
@@ -88,6 +99,8 @@
 //! not written in Rust.
 
 mod rejection;
+#[cfg(feature = "jwt")]
+mod shared_replay;
 mod signature;
 
 pub use signature::{SIGNATURE_HEADER, ServiceSigner, SignedRequests};
@@ -105,12 +118,16 @@ use axum::{
 use sha2::{Digest, Sha256};
 use signature::Verifier;
 use std::{
+    cell::Cell,
     future::Future,
+    marker::PhantomData,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
+
+use crate::stack::{HasServiceCaller, StackState};
 use subtle::{Choice, ConstantTimeEq};
 use tower::{Layer, Service};
 use zeroize::Zeroizing;
@@ -159,6 +176,12 @@ pub enum ServiceSecretError {
         "signed requests need an `audience` (the name this route is addressed as) or an `accept_unaddressed_until` window"
     )]
     MissingAudience,
+    /// A signed-request route was given a shared replay store that records
+    /// nothing, so every replica would accept a replay.
+    #[error(
+        "the replay store of signed requests records nothing; give it one that records what it is handed"
+    )]
+    ReplayStoreRecordsNothing,
 }
 
 /// One caller's secret, kept only as values derived from it.
@@ -279,7 +302,7 @@ impl ServiceSecret {
     }
 
     /// A signer for the calling side, to sign requests that a
-    /// [`ServiceSecretLayer::signed`] route verifies with this secret.
+    /// [`ServiceSecretCheck::signed`] route verifies with this secret.
     pub fn signer(&self) -> ServiceSigner {
         ServiceSigner::from_key(self.signing_key.clone())
     }
@@ -315,20 +338,26 @@ impl ServiceSecrets {
     ///
     /// Every configured secret is compared, whether or not an earlier one
     /// matched, so the time taken does not say which caller it was.
-    pub fn identify(&self, presented: &[u8]) -> Option<ServiceCaller> {
+    pub fn identify(&self, presented: &[u8]) -> Option<ServiceSecretCaller> {
+        self.caller_of(presented).map(ServiceSecretCaller::of)
+    }
+
+    /// [`identify`](Self::identify), as the check leaves the caller on the
+    /// request.
+    fn caller_of(&self, presented: &[u8]) -> Option<CallerName> {
         let presented: [u8; 32] = Sha256::digest(presented).into();
         self.first_match(|secret| secret.digest.ct_eq(&presented))
     }
 
     /// The first secret for which `hit` holds, having asked of every one.
-    fn first_match(&self, hit: impl Fn(&ServiceSecret) -> Choice) -> Option<ServiceCaller> {
+    fn first_match(&self, hit: impl Fn(&ServiceSecret) -> Choice) -> Option<CallerName> {
         let mut found: Option<&ServiceSecret> = None;
         for secret in &self.secrets {
             if bool::from(hit(secret)) && found.is_none() {
                 found = Some(secret);
             }
         }
-        found.map(|secret| ServiceCaller(Arc::clone(&secret.name)))
+        found.map(|secret| CallerName(Arc::clone(&secret.name)))
     }
 }
 
@@ -346,32 +375,69 @@ impl Extend<ServiceSecret> for ServiceSecrets {
     }
 }
 
-/// The internal caller a request was authenticated as.
-///
-/// Inserted into the request extensions by [`ServiceSecretLayer`], and
-/// extractable in a handler. Extracting it on a route the layer does not
-/// cover is a wiring mistake and answers `500`.
+/// The name of the caller the check matched, as the check leaves it on the
+/// request: the carrier [`ServiceSecretCaller`] and the limiter read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServiceCaller(Arc<str>);
+pub(crate) struct CallerName(Arc<str>);
 
-impl ServiceCaller {
+impl CallerName {
     /// The name the matching secret was configured under.
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.0
     }
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for ServiceCaller {
+/// The name of the caller the check matched on the request whose head is
+/// `parts`, or `None` for a request it never saw.
+pub(crate) fn caller_name(parts: &Parts) -> Option<&str> {
+    parts.extensions.get::<CallerName>().map(CallerName::name)
+}
+
+/// The internal caller a request was authenticated as: an extractor under
+/// the routes of `service_secrets(..)`, whose check proved it, and under no
+/// other level, where it does not compile.
+///
+/// It is not a value of the request's extensions (it is not `Sync`), so a
+/// read of it there does not compile. Hold it by value, across an `.await`
+/// included: [`name`](Self::name) hands out the name as a `String`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceSecretCaller {
+    name: Arc<str>,
+    not_sync: PhantomData<Cell<()>>,
+}
+
+impl ServiceSecretCaller {
+    fn of(caller: CallerName) -> Self {
+        Self {
+            name: caller.0,
+            not_sync: PhantomData,
+        }
+    }
+
+    /// The name the matching secret was configured under.
+    pub fn name(&self) -> String {
+        self.name.to_string()
+    }
+}
+
+impl<S> FromRequestParts<S> for ServiceSecretCaller
+where
+    S: StackState<Level: HasServiceCaller>,
+{
     type Rejection = StatusCode;
 
-    // The trait fixes the state parameter and this extractor reads none of
-    // it, so it is taken as `_`.
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<ServiceCaller>()
-            .cloned()
-            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+        match parts.extensions.get::<CallerName>() {
+            Some(caller) => Ok(Self::of(caller.clone())),
+            None => {
+                tracing::error!(
+                    target: rejection::TARGET,
+                    "a request reached a ServiceSecretCaller reader without the caller the check \
+                     names: a layer rebuilt it without its extensions; answering 500"
+                );
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
     }
 }
 
@@ -402,20 +468,22 @@ impl Mode {
     }
 }
 
-/// Tower [`Layer`] admitting only requests from a caller holding one of
-/// the configured secrets. See the [module docs](crate::middleware::service_secret) for how strong
-/// each mode is.
+/// The check admitting only requests from a caller holding one of the
+/// configured secrets, which the stack applies to the routes of
+/// `service_secrets(..)`. See the
+/// [module docs](crate::middleware::service_secret) for how strong each
+/// mode is.
 #[derive(Clone, Debug)]
-pub struct ServiceSecretLayer {
+pub struct ServiceSecretCheck {
     secrets: Arc<ServiceSecrets>,
     mode: Mode,
 }
 
-impl ServiceSecretLayer {
+impl ServiceSecretCheck {
     /// Accept a secret presented as `Authorization: Bearer <secret>`.
     ///
     /// The weakest mode: the secret travels with every request and a
-    /// captured one can be replayed. Prefer [`ServiceSecretLayer::signed`]
+    /// captured one can be replayed. Prefer [`ServiceSecretCheck::signed`]
     /// when you write the caller.
     pub fn bearer(secrets: ServiceSecrets) -> Self {
         Self::with_mode(secrets, Mode::Bearer)
@@ -423,7 +491,7 @@ impl ServiceSecretLayer {
 
     /// Accept a secret presented as the whole value of the header `name`.
     ///
-    /// As weak as [`ServiceSecretLayer::bearer`]; for callers that can
+    /// As weak as [`ServiceSecretCheck::bearer`]; for callers that can
     /// only be told to set a fixed header.
     pub fn header(secrets: ServiceSecrets, name: HeaderName) -> Self {
         Self::with_mode(secrets, Mode::Header(name))
@@ -442,12 +510,18 @@ impl ServiceSecretLayer {
     /// [`accept_unaddressed_until`](SignedRequests::accept_unaddressed_until)
     /// window: a route that is not addressed would accept nothing, or only a
     /// signature that can be replayed against any other recipient.
+    /// [`ServiceSecretError::ReplayStoreRecordsNothing`] when `config` was
+    /// given a [`replay store`](SignedRequests::with_replay_store) that
+    /// records nothing, which would let every replica accept a replay.
     pub fn signed(
         secrets: ServiceSecrets,
         config: SignedRequests,
     ) -> Result<Self, ServiceSecretError> {
         if !config.is_addressed() {
             return Err(ServiceSecretError::MissingAudience);
+        }
+        if !config.replay_store_records() {
+            return Err(ServiceSecretError::ReplayStoreRecordsNothing);
         }
         Ok(Self::with_mode(
             secrets,
@@ -461,23 +535,32 @@ impl ServiceSecretLayer {
             mode,
         }
     }
+
+    /// The check as the layer the stack applies to its routes.
+    pub(crate) fn into_layer(self) -> CheckLayer {
+        CheckLayer(self)
+    }
 }
 
-impl<S> Layer<S> for ServiceSecretLayer {
-    type Service = ServiceSecretService<S>;
+/// The check as the layer `service_secrets(..)` applies.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckLayer(ServiceSecretCheck);
+
+impl<S> Layer<S> for CheckLayer {
+    type Service = CheckService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        ServiceSecretService {
+        CheckService {
             inner,
-            secrets: Arc::clone(&self.secrets),
-            mode: self.mode.clone(),
+            secrets: Arc::clone(&self.0.secrets),
+            mode: self.0.mode.clone(),
         }
     }
 }
 
-/// Tower [`Service`] produced by [`ServiceSecretLayer`].
+/// The check around the routes of `service_secrets(..)`.
 #[derive(Clone, Debug)]
-pub struct ServiceSecretService<S> {
+pub(crate) struct CheckService<S> {
     inner: S,
     secrets: Arc<ServiceSecrets>,
     mode: Mode,
@@ -497,7 +580,7 @@ fn refusal(secrets: &ServiceSecrets, mode: &Mode) -> Response {
     response
 }
 
-impl<S> Service<Request<Body>> for ServiceSecretService<S>
+impl<S> Service<Request<Body>> for CheckService<S>
 where
     S: Service<Request<Body>, Response = Response> + Send + Clone + 'static,
     S::Future: Send + 'static,
@@ -535,7 +618,7 @@ where
         }
 
         let presented = self.mode.presented(req.headers());
-        let caller = presented.and_then(|presented| secrets.identify(presented));
+        let caller = presented.and_then(|presented| secrets.caller_of(presented));
         let Some(caller) = caller else {
             if secrets.is_configured() {
                 let why = if presented.is_some() {

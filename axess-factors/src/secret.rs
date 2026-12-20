@@ -1,5 +1,9 @@
-//! Secret-string primitive shared across factor configs and other
-//! credential-bearing types in the axess workspace.
+//! [`ZeroizedString`]: the secret-string primitive shared across factor
+//! configs and other credential-bearing types in the axess workspace.
+//!
+//! Always on (no feature gate): the orchestrator's OAuth token storage and
+//! delegated-credential storage hold it without the `password`, `totp` or
+//! `hotp` features.
 
 use serde::{Deserialize, Serialize};
 use std::{fmt, ops::Deref, sync::Arc};

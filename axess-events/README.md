@@ -6,15 +6,15 @@
 
 [crates.io](https://crates.io/crates/axess-events) · [docs.rs](https://docs.rs/axess-events) · [Book](https://gnomesofzurich.github.io/axess/) · [GitHub](https://github.com/GnomesOfZurich/axess)
 
-Shared event vocabulary for the [Axess](https://github.com/GnomesOfZurich/axess) workspace and adjacent domains.
+A typed event envelope, published with [Axess](https://github.com/GnomesOfZurich/axess) for an application's own domain events.
 
-The `Event<P>` envelope carries cross-cutting metadata (id, time, tenant, kind, subject, actor, trace context, status) while leaving the payload type-parameterised per domain. `EventSink<P>` is the trait every producer rides; concrete sinks include a no-op default and a `LogAndSwallow` wrapper for fail-soft dispatch.
+`Event<P>` carries the common fields (id, time, tenant, kind, subject, actor, trace context, status) and a payload `P` each domain defines, in the clear or encrypted. `EventSink<P>` is the producer's trait; `NoopEventSink` discards events and `LogAndSwallow` logs a sink's errors instead of returning them.
 
-The wire format is [rkyv](https://crates.io/crates/rkyv) for zero-copy deserialisation and schema-evolution-aware archival; designed for streaming pipelines (Apache Iggy / Kafka) feeding columnar analytical stores (ClickHouse / DuckDB / Snowflake).
+With the `rkyv` feature the envelope is [rkyv](https://crates.io/crates/rkyv)-serialisable, for zero-copy reads from streams (Apache Iggy, Kafka) and column stores (ClickHouse, DuckDB, Snowflake); `serde` is the default.
 
 ## Usage
 
-axess-events is consumed transparently by `axess-core` and by adopter analytics pipelines; see [`docs/production/audit-pipeline.md`](https://github.com/GnomesOfZurich/axess/blob/main/docs/production/audit-pipeline.md) for the integration shape.
+No other axess crate depends on it. [`docs/production/audit-pipeline.md`](https://github.com/GnomesOfZurich/axess/blob/main/docs/production/audit-pipeline.md) shows it beside axess's own audit and analytics sinks.
 
 ## Licence
 

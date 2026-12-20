@@ -39,10 +39,10 @@
 //!     ON devices (tenant_id, trust_level, last_seen_at);
 //! CREATE INDEX IF NOT EXISTS idx_devices_revoked_at
 //!     ON devices (tenant_id, revoked_at) WHERE trust_level = 'Revoked';
-//! CREATE INDEX IF NOT EXISTS idx_devices_user
-//!     ON devices (tenant_id, user_id, last_seen_at DESC);
-//! CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint
-//!     ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC);
+//! CREATE INDEX IF NOT EXISTS idx_devices_user_seen
+//!     ON devices (tenant_id, user_id, last_seen_at DESC, id);
+//! CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint_seen
+//!     ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC, id);
 //!
 //! -- Index table for fast `find_by_refresh_family`. One row per
 //! -- `DeviceBinding::Refresh` carried by a device.
@@ -77,13 +77,21 @@
 //! the first sweep after the upgrade revokes those idle for more than
 //! `seen_idle` (30 days by default), including ones demoted earlier.
 //!
-//! `find_by_fingerprint_for_user` is served by
-//! `idx_devices_user_fingerprint`. `init_schema` creates it on startup
-//! (`IF NOT EXISTS`); to add it without running `init_schema`, run:
+//! `find_for_user` is served by `idx_devices_user_seen`, and
+//! `find_by_fingerprint_for_user` by `idx_devices_user_fingerprint_seen`,
+//! each in the order the lookup returns, `id` included. `init_schema`
+//! creates them on startup (`IF NOT EXISTS`) and then drops
+//! `idx_devices_user` and `idx_devices_user_fingerprint`, the indexes of
+//! earlier releases they replace, which lack `id`. To do the same without
+//! running `init_schema`, run:
 //!
 //! ```sql
-//! CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint
-//!     ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC);
+//! CREATE INDEX IF NOT EXISTS idx_devices_user_seen
+//!     ON devices (tenant_id, user_id, last_seen_at DESC, id);
+//! CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint_seen
+//!     ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC, id);
+//! DROP INDEX IF EXISTS idx_devices_user;
+//! DROP INDEX IF EXISTS idx_devices_user_fingerprint;
 //! ```
 //!
 //! `init_schema` also creates `idx_devices_fingerprint_seen` (the lookup by
@@ -109,7 +117,6 @@
 //! table indexes the only field anybody queries by.
 
 use std::future::Future;
-use std::time::Duration;
 
 use axess_clock::Timestamp;
 use sqlx::SqlitePool;
@@ -517,23 +524,16 @@ impl DeviceStore for SqliteDeviceStore {
 // ── HealthCheck ──────────────────────────────────────────────────────
 
 use crate::health::{HealthCheck, HealthStatus};
+use crate::session::storage::sql_helpers::sql_health_probe;
 
 impl HealthCheck for SqliteDeviceStore {
     fn check(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HealthStatus> + Send + '_>> {
-        Box::pin(async {
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool),
-            )
-            .await
-            {
-                Ok(Ok(_)) => HealthStatus::Healthy,
-                Ok(Err(e)) => HealthStatus::Unhealthy(format!("sqlite SELECT 1 failed: {e}")),
-                Err(_) => HealthStatus::Unhealthy("sqlite SELECT 1 timeout (2s)".into()),
-            }
-        })
+        Box::pin(sql_health_probe(
+            "sqlite",
+            sqlx::query("SELECT 1").execute(&self.pool),
+        ))
     }
 }
 #[cfg(test)]

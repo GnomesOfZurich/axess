@@ -526,8 +526,8 @@ pub enum CounterUnavailable {
     /// Treat the attempt as an ordinary failure. Logins keep working and
     /// lockout is disabled for the duration of the outage, which is an
     /// unbounded brute-force window precisely when monitoring is degraded.
-    /// Choose this only with a compensating control, such as a
-    /// `KeyExtractor::LoginIdentifier` rate limiter in front of the route.
+    /// Choose this only with a compensating control, such as the per-account
+    /// login limit (`RateLimiter::by_login_identifier`) on the login handler.
     Allow,
 }
 
@@ -540,11 +540,25 @@ pub enum CounterUnavailable {
 /// The default (five failures in an hour, locked for fifteen minutes) counts
 /// failures against the account, so anyone who knows a username can keep that
 /// account locked. A service built with
-/// [`with_device_store`](crate::authn::service::AuthnServiceBuilder::with_device_store)
+#[cfg_attr(
+    feature = "device",
+    doc = "[`with_device_store`](crate::authn::service::AuthnServiceBuilder::with_device_store)"
+)]
+#[cfg_attr(not(feature = "device"), doc = "`with_device_store`")]
 /// narrows that: while the failure counter has an account locked, a login
 /// from a device the account has already used (the device store's
-/// [`Seen`](crate::device::DeviceTrustLevel::Seen) or
-/// [`Trusted`](crate::device::DeviceTrustLevel::Trusted) for that user) still
+#[cfg_attr(
+    feature = "device",
+    doc = "[`Seen`](crate::device::DeviceTrustLevel::Seen)"
+)]
+#[cfg_attr(not(feature = "device"), doc = "`Seen`")]
+/// or
+#[cfg_attr(
+    feature = "device",
+    doc = "[`Trusted`](crate::device::DeviceTrustLevel::Trusted)"
+)]
+#[cfg_attr(not(feature = "device"), doc = "`Trusted`")]
+/// for that user) still
 /// works, and the lock keeps every other origin out. The device is the one the
 /// session layer's device resolver bound to the session, so the guarantee is
 /// that of the device cookie and fingerprint; an administrator's suspension

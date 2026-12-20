@@ -42,9 +42,11 @@ impl OAuthProviderConfig {
     /// authorization, token, and userinfo endpoints automatically. Finish
     /// with [`OAuthProviderBuilder::build`], after any `with_*` settings.
     ///
-    /// When the document advertises DPoP (`ES256` among its
+    /// When the document advertises DPoP (`ES384` or `ES256` among its
     /// `dpop_signing_alg_values_supported`), the provider binds its tokens
-    /// to a DPoP key from the start: see
+    /// to a DPoP key from the start, signing its proofs `ES384` where the
+    /// document lists it and `ES256` otherwise, or `ES256` under the FAPI
+    /// profile: see
     /// [`with_dpop`](OAuthProviderBuilder::with_dpop) for what that asks of
     /// the caller, and [`without_dpop`](OAuthProviderBuilder::without_dpop)
     /// for deployments whose resource servers take only Bearer tokens.
@@ -195,9 +197,13 @@ impl OAuthProviderConfig {
         // HTTP client MUST NOT follow redirects (SSRF prevention).
         // 30-second timeout for individual HTTP operations (discovery, token
         // exchange, JWKS fetch). This is distinct from `ceremony_timeout` which
-        // bounds the entire OAuth redirect flow (default 10 min).
+        // bounds the entire OAuth redirect flow (default 10 min). The token
+        // exchange carries the client's credentials, so the client is built
+        // as one that does, which also bounds the connect.
         let http_client = policy
-            .build_client(|settings| settings.timeout(std::time::Duration::from_secs(30)))
+            .build_credential_client(|settings| {
+                settings.timeout(std::time::Duration::from_secs(30))
+            })
             .map_err(|e| OAuthError::Config(format!("HTTP client build failed: {e}")))?;
 
         // One fetch of the discovery document. The shared OIDC primitive
@@ -297,9 +303,10 @@ impl OAuthProviderConfig {
             iss_parameter_supported,
             mtls_aliases,
             fapi: None,
-            dpop: false,
+            dpop: None,
             dpop_advertised,
-            id_token_algs: None,
+            jws_policy: crate::jwt::policy::JwsPolicy::default(),
+            id_token_algs: Vec::new(),
             clock: std::sync::Arc::new(axess_clock::SystemClock),
             allowed_post_logout_redirect_uris: Vec::new(),
             require_logout_typ: false,
@@ -324,6 +331,9 @@ mod discovery_fetch_tests {
     /// answer that differs cannot feed the optional endpoints.
     #[tokio::test]
     async fn the_discovery_document_is_fetched_once() {
+        // The HTTP client discovery builds needs a process-wide rustls
+        // provider, which this test must not leave to another to install.
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = MockServer::start().await;
         let issuer = server.uri();
         Mock::given(method("GET"))

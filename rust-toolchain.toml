@@ -1,36 +1,37 @@
-# Pinned, not `stable`.
+# The stable channel: the newest stable release rustup has installed.
 #
-# `channel = "stable"` means any `rustup update` can change the compiler under
-# a checkout that did not change: a stable release that adds a lint (as one
-# added `clippy::chunks_exact_to_as_chunks`) fires on code nobody touched, and
-# because the clippy gate runs with `-D warnings` it turns the whole of
-# `scripts/test-all.sh` red on main with no commit responsible for it.
+# axess does not pin its compiler. A checkout builds with the stable release
+# of the machine it is on, as an adopter's project does, and `rustup update`
+# moves it. Cargo reads this file only in the workspace it sits in and never
+# in a dependency, so it reaches no adopter: what an adopter is promised is
+# the MSRV, `rust-version` in the workspace Cargo.toml.
 #
-# Pinning makes a toolchain change a deliberate edit to this file, arriving
-# with the lint fixes it requires, instead of arriving unannounced on whichever
-# machine updated rustup first.
+# CI covers three compilers:
+#   - stable, which every job that builds or checks the code installs
+#     through .github/actions/toolchain, reading the channel from this file,
+#     so a lint a new stable release adds shows the day it ships;
+#   - the MSRV, in the `msrv` job of .github/workflows/ci.yml
+#     (scripts/check-msrv.sh), which must pass: it sets RUSTUP_TOOLCHAIN to
+#     the release Cargo.toml declares, which rustup takes over this file;
+#   - beta, in .github/workflows/beta.yml, which may fail: the clippy gate
+#     on the next stable release, so a lint it adds can be fixed before it
+#     reaches the stable jobs.
 #
-# This is the *development* toolchain and is unrelated to the MSRV that
-# adopters get, which is `rust-version` in the workspace Cargo.toml
-# and is exercised by the `msrv` job in .github/workflows/ci.yml. That job
-# still works: it installs the version read from Cargo.toml and sets
-# `RUSTUP_TOOLCHAIN`, which takes precedence over this file, so it continues to
-# compile against the MSRV rather than against this pin.
-#
-# CI builds with this release too: the jobs that run on a push, a pull
-# request or a release install it through .github/actions/pinned-toolchain,
-# which reads it from this file. The release workflow writes it out in its
-# toolchain steps: one of its jobs may ask for an OIDC token, so the pin
-# check holds every toolchain there to a release written as X.Y.Z.
-# scripts/check-workflow-pins.sh refuses a workflow toolchain that is
-# another release than this one, and `stable` in a workflow that runs on a
-# change.
-#
-# To move: bump `channel` and the release workflow's toolchain steps, run
-# `./scripts/test-all.sh`, and fix whatever new lints the bump brings in the
-# same commit.
+# A release is packaged and published with one exact release.
+# .github/workflows/release.yml resolves this channel once per run, reads
+# the release from `rustc --version`, and its package, audit, hardening and
+# publish jobs install that release by number and select it with
+# RUSTUP_TOOLCHAIN; the CI it calls installs the channel in each job, as on
+# a pull request. scripts/check-workflow-pins.sh refuses a channel that
+# moves in a job that may ask for an OIDC token or names a secret, and in
+# every job such a job needs. The
+# gates print `rustc --version` and `cargo --version` at their head, so a
+# failure that a new release causes reads as one.
 [toolchain]
-channel = "1.100.0"
+channel = "stable"
 # Named explicitly so a fresh checkout or a CI runner using a minimal profile
 # still has the tools the gates need, rather than failing on a missing binary.
-components = ["clippy", "rustfmt"]
+# rust-src: a compile-fail case's expected rustc output quotes the line of
+# the standard library a const panic points into, which rustc shows only
+# when the source is installed.
+components = ["clippy", "rustfmt", "rust-src"]

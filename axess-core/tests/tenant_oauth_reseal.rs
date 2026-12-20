@@ -35,6 +35,8 @@ fn record(tenant_label: &str, client_id: &str) -> TenantOAuthProviderRecord {
         credential: TenantClientCredential::Secret(FactorSecret::Plain("s3cret".into())),
         dpop: TenantDpop::Advertised,
         kind: None,
+        id_tokens: Default::default(),
+        dpop_algorithm: None,
         revision: 0,
     }
 }

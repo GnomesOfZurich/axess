@@ -1,0 +1,7 @@
+error[E0308]: mismatched types
+ --> tests/ui/carried_key_proof_as_verified.rs:7:5
+  |
+6 | fn trusted(carried: CarriedKeyProof) -> VerifiedRequestProof {
+  |                                         -------------------- expected `VerifiedRequestProof` because of return type
+7 |     carried
+  |     ^^^^^^^ expected `VerifiedRequestProof`, found `CarriedKeyProof`

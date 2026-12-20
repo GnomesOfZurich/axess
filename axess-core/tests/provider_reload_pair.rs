@@ -12,6 +12,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::factor::FederatedProvider;
 use axess_core::authn::ids::TenantId;
 use axess_core::authn::service::{AuthnService, ProviderChangeError, ProviderReloadError};
@@ -59,7 +60,7 @@ async fn reload(
     client_id: &str,
 ) -> Result<(), ProviderChangeError> {
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_tenant_oauth_provider_as(
             &uid("admin-1"),
             tenant,
@@ -131,7 +132,7 @@ async fn a_tenants_second_name_over_its_own_pair_is_refused() {
         .unwrap();
 
     let refused = service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .reload_tenant_oauth_provider_as(
             &uid("admin-1"),
             &tid("acme"),
@@ -204,7 +205,7 @@ async fn a_providers_own_reload_and_other_pairs_go_through() {
         .await
         .expect("another client id at the same issuer");
     service
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
         .remove_tenant_oauth_provider_as(&uid("admin-1"), &tid("acme"), "sso")
         .await
         .unwrap();

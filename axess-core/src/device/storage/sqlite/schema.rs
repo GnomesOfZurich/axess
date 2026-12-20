@@ -4,7 +4,13 @@ use super::SqliteDeviceStore;
 
 impl SqliteDeviceStore {
     /// Create the `devices` and `device_bindings_refresh` tables and
-    /// supporting indexes. Idempotent: safe to call on every startup.
+    /// supporting indexes, and drop the indexes earlier releases made that
+    /// these replace. Idempotent: safe to call on every startup.
+    ///
+    /// The statements run one by one. Each acts only where its work is
+    /// still to be done (`IF NOT EXISTS`, `IF EXISTS`), so a crash part-way
+    /// leaves the statements before it applied, and the next call finishes
+    /// the schema.
     pub async fn init_schema(&self) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
@@ -54,19 +60,31 @@ impl SqliteDeviceStore {
         )
         .execute(&self.pool)
         .await?;
+        // Serve the lookups of one user's devices in the order they return
+        // them, the `id` tie-break included, so a user with many devices
+        // costs no sort. They replace `idx_devices_user` and
+        // `idx_devices_user_fingerprint` of earlier releases, which stop
+        // before `id`: `IF NOT EXISTS` never changes an index that exists,
+        // so the new ones have names of their own, and the old ones are
+        // dropped once the new ones stand.
         sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_devices_user \
-             ON devices (tenant_id, user_id, last_seen_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_devices_user_seen \
+             ON devices (tenant_id, user_id, last_seen_at DESC, id)",
         )
         .execute(&self.pool)
         .await?;
-
         sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint \
-             ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_devices_user_fingerprint_seen \
+             ON devices (tenant_id, user_id, fingerprint_hash, last_seen_at DESC, id)",
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query("DROP INDEX IF EXISTS idx_devices_user")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DROP INDEX IF EXISTS idx_devices_user_fingerprint")
+            .execute(&self.pool)
+            .await?;
 
         sqlx::query(
             r#"

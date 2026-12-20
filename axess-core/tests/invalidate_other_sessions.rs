@@ -14,6 +14,7 @@ use axess_core::testing::fixtures as common;
 use axess_clock::Clock as _;
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::event::{AuthEvent, AuthEventStatus, AuthEventType};
 use axess_core::authn::ids::{DeviceId, TenantId, UserId};
@@ -73,7 +74,10 @@ fn faulty(inner: MemorySessionRegistry, faults: &Faults) -> RegistryDouble {
                     return Step::Fail("registry down");
                 }
                 for id in arriving {
-                    inner.register(call.user(), &id).await.unwrap();
+                    inner
+                        .register(call.user(), &id, axess_core::Admission::immediate())
+                        .await
+                        .unwrap();
                 }
                 Step::Forward
             }
@@ -87,7 +91,10 @@ fn faulty(inner: MemorySessionRegistry, faults: &Faults) -> RegistryDouble {
             };
             async move {
                 for id in arriving {
-                    inner.register(call.user(), &id).await.unwrap();
+                    inner
+                        .register(call.user(), &id, axess_core::Admission::immediate())
+                        .await
+                        .unwrap();
                 }
             }
         })
@@ -210,7 +217,10 @@ async fn signed_in(
     seed: u64,
 ) -> SessionKey {
     let id = stored_session(store, who, seed).await;
-    registry.register(&uid(who), &id).await.unwrap();
+    registry
+        .register(&uid(who), &id, axess_core::Admission::immediate())
+        .await
+        .unwrap();
     id
 }
 
@@ -221,7 +231,6 @@ async fn refresh_token(tokens: &FaultyTokens, clock: &MockClock, who: &str, seed
             user_id: &uid(who),
             tenant_id: &tid("t1"),
             device_info: None,
-            family_id: None,
             device_id: None,
         },
         &RefreshTokenConfig::default(),
@@ -261,7 +270,9 @@ async fn world_with(attach_tokens: bool) -> World {
     if attach_tokens {
         builder = builder.with_refresh_store(tokens.clone());
     }
-    let svc = builder.build().with_audit_context(AuditContext::default());
+    let svc = builder
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let mut alice = Vec::new();
     for seed in [101, 202, 303, 404] {
         alice.push(signed_in(&registry, &store, "alice", seed).await);
@@ -393,7 +404,7 @@ async fn the_kept_session_survives_and_every_other_one_ends() {
     assert_eq!(rows[0].event_status, AuthEventStatus::Success);
     assert_eq!(rows[0].user_id, Some(uid("alice")));
     assert_eq!(
-        rows[0].session_id, None,
+        rows[0].session_key, None,
         "the row stands for all that ended"
     );
     assert_eq!(rows[0].actor_id, None, "the user acted for themselves");
@@ -547,10 +558,6 @@ async fn a_session_to_keep_that_another_request_moved_ends_with_the_rest() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].event_status, AuthEventStatus::Success);
     assert_eq!(rows[0].error, None);
-    assert!(matches!(
-        AuthnError::from(result.unwrap_err()),
-        AuthnError::NoFlow
-    ));
 }
 
 /// The caller is kept when its own request holds the key the session is
@@ -730,7 +737,7 @@ async fn a_registry_that_fails_is_reported_and_audited() {
     );
     assert_eq!(rows[0].user_id, Some(uid("alice")));
     assert_eq!(rows[0].actor_id, Some(uid("admin")));
-    assert_eq!(rows[0].session_id, None);
+    assert_eq!(rows[0].session_key, None);
     assert_eq!(OTHER_SESSIONS_NOT_ENDED_REASON, "other_sessions_not_ended");
 }
 
@@ -881,7 +888,7 @@ async fn without_a_registry_nothing_is_ended_or_audited() {
         .with_clock(clock.clone())
         .with_refresh_store(tokens.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let keep = session_from(707).session_key().await;
 
     let result = svc
@@ -912,39 +919,35 @@ async fn without_a_registry_nothing_is_ended_or_audited() {
     assert!(still_live, "a refused call revokes no token");
 }
 
-/// The error a handler answering with `AuthnError` gets: what each outcome
-/// carries.
-#[test]
-fn each_outcome_converts_to_the_error_it_carries() {
-    type Outcome = OtherSessionsError<std::io::Error>;
-    let converted = |outcome: Outcome| -> AuthnError<std::io::Error> { outcome.into() };
-    assert!(matches!(
-        converted(Outcome::Refused(AuthnError::Internal("none".into()))),
-        AuthnError::Internal(_)
-    ));
-    assert!(matches!(
-        converted(Outcome::SessionsNotEnded {
-            cause: AuthnError::ExternalService("down".into()),
-            refresh_tokens: Some(Box::new(AuthnError::Internal("tokens".into()))),
-            audit: Some(Box::new(AuthnError::Store(std::io::Error::other("audit")))),
-        }),
-        AuthnError::ExternalService(_)
-    ));
-    assert!(matches!(
-        converted(Outcome::RefreshTokensNotRevoked {
-            cause: AuthnError::ExternalService("down".into()),
-            audit: None,
-        }),
-        AuthnError::ExternalService(_)
-    ));
-    assert!(matches!(
-        converted(Outcome::Unrecorded(AuthnError::Store(
-            std::io::Error::other("audit")
-        ))),
-        AuthnError::Store(_)
-    ));
-    assert!(matches!(
-        converted(Outcome::CallerEnded),
-        AuthnError::NoFlow
-    ));
+/// A cut-off the registry made whose notice to the ended sessions'
+/// watchers failed is a cut-off made: the rows of the ended sessions are
+/// deleted, the refresh tokens revoked and the success row written, and the
+/// call answers `Ok`. The missed notice is logged apart.
+#[tokio::test]
+async fn a_cut_off_whose_notice_failed_deletes_the_rows_and_records_success() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let w = world().await;
+    w.registry.miss_notices(true);
+    let keep = w.alice[0];
+
+    let result = w
+        .svc
+        .invalidate_other_sessions(&uid("alice"), &keep, Actor::System)
+        .await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(w.held("alice").await, vec![keep]);
+    assert_eq!(w.stored(&w.alice).await, vec![keep], "the rows are deleted");
+    assert_eq!(w.alices_tokens_live().await, [false, false]);
+    let rows = w.invalidation_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].event_status, AuthEventStatus::Success);
+    assert_eq!(rows[0].error, None);
+    assert!(
+        capture.contains_at_level(
+            tracing::Level::WARN,
+            "their watchers on other nodes were not told"
+        ),
+        "the missed notice was not logged"
+    );
 }

@@ -1,15 +1,12 @@
 # The strict security profile
 
-A deployment that holds money or regulated data wants a tighter set of
-settings than a library can ship as defaults: a default has to suit the demo
-and the intranet app as well. `SecurityProfile::Strict` is that tighter set,
-named once, readable, and applied through one call per configuration type.
+`SecurityProfile::Strict` is a tighter set of settings for a deployment
+that holds money or regulated data, applied with one call per
+configuration type.
 
-It is opt-in: it changes no default, and an adopter who never mentions it
-gets exactly what they got before. `SecurityProfile::Standard`
-restates the defaults as the same set of values, so the two can be read
-side by side and a test can prove that applying `Standard` to the defaults
-changes nothing.
+It is opt-in and changes no default. `SecurityProfile::Standard` holds
+the defaults as the same set of values, so the two can be compared, and
+applying `Standard` to the defaults changes nothing.
 
 ## Using it
 
@@ -21,57 +18,73 @@ p.device_cookie_max_age = std::time::Duration::from_secs(30 * 24 * 3600); // ove
 
 let session = p.session_config_builder().cookie_name("app.sid").build();
 let refresh = p.refresh_config(RefreshTokenConfig::default());
+let step_up = p.step_up_policy(StepUpPolicy::default());
 let csrf = p.csrf_config(CsrfConfig::new(key), &["https://app.example"])?;
+let bearer = p.bearer_config(BearerConfig::new(vec![
+    BearerIssuerConfig::new("https://idp.example", "api", idp_keys).issues_access_tokens(),
+    BearerIssuerConfig::new("https://spire.example", "api", spire_keys), // a workload issuer
+]));
 let authn = p
     .authn_service_builder(AuthnService::builder(identity, factors))
     .try_build()?; // refuses a setting looser than the profile, by name
 ```
 
-`ProfileValues` holds every setting as a public field: read a field to see
-the value, assign to override it, then apply. Every `apply`-style method takes
-the configuration it adjusts and hands it back, so peppers, cookie names,
-keys and every other setting the profile does not name stay as the caller
-set them. `authn_service_builder` reads the FIDO2 options the builder holds
+`ProfileValues` holds every setting as a public field: read it, assign to
+override, then apply. Each apply method takes the configuration it
+adjusts and returns it, so every setting the profile does not name
+(peppers, cookie names, keys) stays as the caller set it.
+`authn_service_builder` reads the builder's FIDO2 options
 (`AuthnServiceBuilder::fido2_options`) and changes only the passkey-change
-recency, so an attested ceremony or a shorter ceremony timeout configured
-before the profile survives it.
+recency, so an attested ceremony or a shorter ceremony timeout set before
+the profile survives.
 
 ## Applying it never loosens
 
-Where a method takes a configuration that already holds a value, the result
-is the tighter of the configuration's value and the profile's, for every
-setting that has an order. A value tightened
-before the profile is applied survives it, applying a profile twice is
-applying it once, and a tightening can be written before or after. What
-"tighter" means for each kind of setting:
+Where a method takes a configuration that already holds a value, the
+result is the tighter of the two for every setting that has an order. A
+value tightened before the profile survives it, and applying a profile
+twice is applying it once. "Tighter" per kind of setting:
 
 | Kind of setting | Tighter | Settings |
 |---|---|---|
-| a lifetime, a window, a clock-skew tolerance | the shorter | `refresh_ttl`, `device_cookie_max_age`, `device_key_proof_ttl`, `device_key_challenge_ttl`, `jwt_leeway`, `password_reset_ttl`, `max_password_reset_ttl` |
+| a lifetime, a window, a clock-skew tolerance | the shorter | `refresh_ttl`, `refresh_reuse_grace`, `device_cookie_max_age`, `device_key_proof_ttl`, `device_key_challenge_ttl`, `jwt_leeway`, `password_reset_ttl`, `max_password_reset_ttl` |
 | a limit that may be absent (`None` is no limit) | any limit over none; of two limits the shorter | `refresh_max_lifetime`, `fido2_max_authn_age`, `ws_max_lifetime`, `impersonation_max_authn_age` |
-| a requirement that is on or off | on | `logout_typ_required`, `csrf_origin_check_required` |
+| a count | the smaller | `refresh_max_per_user`, `lockout_max_attempts` (a zero reads as the default of five it stands for) |
+| a delay a guesser waits | the longer; a throttle over none | `lockout_throttle_first_delay`, `lockout_throttle_max_delay` |
+| a requirement that is on or off | on | `logout_typ_required`, `csrf_origin_check_required`, `refresh_rotation_required` |
+| the step-up a device trust level asks for | a list of factors over an empty one; of two lists, the configuration's | `step_up` |
 | the Argon2id cost | the larger memory and the larger number of passes of the two, with the builder's own lanes | `argon2_cost` |
 
-Two settings have no order, and the profile's value is assigned: the `typ`
-of `access_token_verifier` (of two types neither is tighter, which is why the
-method is named for the token it retypes to) and the CSRF origin list, which
-`csrf_config` takes at the call. A default password reset lifetime is
-optional: a builder with none takes the profile's, and the result is never
-left above the cap in force. The two device-key lifetimes are each
-the shorter of the two, so a configuration valid on both sides stays valid;
-the acceptance grace stays the configuration's own, and where the profile's
-pair leaves no room for it (`Strict`'s five and ten minutes against a grace
-of five minutes) `DeviceKeyService::new` refuses the result rather than
-lengthen a lifetime to fit. The methods that build a configuration
-from nothing (`session_config_builder`, `auth_rate_limit_builder`,
-`cached_device_store`, `egress_policy`) have no earlier value to compare
-with and carry the profile's.
+Exceptions and details:
+
+- **No order, the profile's value is assigned.** The `typ` of
+  `access_token_verifier` and of the bearer issuers `bearer_config` finds
+  marked as issuing access tokens: of two types neither is tighter, so
+  only the access-token verifier and the marked issuers are retyped. The
+  CSRF origin list, which `csrf_config` takes at the call.
+- **Password reset.** A builder with no default reset lifetime takes the
+  profile's. The result never exceeds the cap in force.
+- **Device keys.** Each lifetime is the shorter of the two. The
+  acceptance grace stays the configuration's own. Where the profile's
+  pair leaves no room for it (`Strict`'s five and ten minutes against a
+  grace of five minutes), `DeviceKeyService::new` refuses the result
+  rather than lengthen a lifetime.
+- **Lockout.** `lockout_policy` keeps the policy's duration, attempt
+  window, counter-outage behaviour and throttle key. A policy with no
+  throttle gets the profile's, with the default key.
+- **Step-up.** `step_up_policy` reads the levels as
+  `StepUpPolicy::for_level` does, so an empty `revoked` list, which stands
+  for the `unknown` one, stays empty while the `unknown` list asks for
+  step-up.
+- **Built from nothing.** `session_config_builder`,
+  `auth_rate_limit_builder`, `cached_device_store` and `egress_policy`
+  have no earlier value and carry the profile's.
 
 ## The service holds its profile
 
-`authn_service_builder` also records the profile on the builder, and from
-then on the profile is a property of the service, not of that one call. The
-authentication service holds five of the profile's settings itself:
+`authn_service_builder` also records the profile on the builder, so the
+profile becomes a property of the service. The service holds five
+settings when it is built:
 
 | `ProfileSetting` | The service is built only when |
 |---|---|
@@ -81,19 +94,17 @@ authentication service holds five of the profile's settings itself:
 | `ImpersonationMaxAuthnAge` | there is a limit, at most the profile's (when the profile names one) |
 | `Fido2MaxAuthnAge` | there is a limit, at most the profile's |
 
-`AuthnServiceBuilder::try_build` checks each against the value of the
-profile the values came from (`SecurityProfile::Strict.values()`, regardless of what
-was assigned on a `ProfileValues` field since) and refuses a looser one with
-`AuthnBuildError::BelowProfileFloor`, which names the profile and the
-setting. It does not matter which setter wrote the value or when: a
-`with_argon2_cost` after the profile, a `with_fido2_options` that drops the
-recency, and a field loosened on the values before applying all meet the same
-refusal. `build` is `try_build` for the start-up path and stops the process
-with that message; `validate` asks without building. Two profiles applied
-to one builder leave it under the stricter.
+`AuthnServiceBuilder::try_build` checks each against the profile's own
+value (`SecurityProfile::Strict.values()`, whatever was assigned on a
+`ProfileValues` field since). A looser one is refused with
+`AuthnBuildError::BelowProfileFloor`, naming the profile and the setting.
+The setter and its order do not matter: a `with_argon2_cost` after the
+profile, a `with_fido2_options` that drops the recency, and a field
+loosened before applying all meet the same refusal. `build` stops the
+process with that message; `validate` checks without building. Two
+profiles applied to one builder leave it under the stricter.
 
-The one way below a profile's value is a waiver the caller writes out, per
-setting:
+The only way below a profile's value is a waiver, per setting:
 
 ```rust,ignore
 let authn = SecurityProfile::Strict
@@ -108,40 +119,85 @@ assert_eq!(authn.security_profile(), Some(SecurityProfile::Strict));
 assert_eq!(authn.profile_deviations(), [ProfileSetting::Fido2MaxAuthnAge]);
 ```
 
-A waived setting that is below the profile's value is logged once at `warn`
-when the service is built, with its value and the profile's, and listed by
-`AuthnService::profile_deviations`. A waiver for a setting that holds its
-value changes nothing and is not listed. So a service that says it runs a
-profile (`AuthnService::security_profile`) either holds it or says exactly
-where it does not, and a start-up check or a health endpoint can read both.
+A waived setting below the profile's value is logged once at `warn` when
+the service is built, with both values, and listed by
+`AuthnService::profile_deviations`. A waiver for a setting that meets the
+profile is not listed. A service that reports a profile
+(`AuthnService::security_profile`) therefore holds it or lists each
+deviation, and a start-up check or health endpoint can read both.
+
+### Held at run time
+
+Three settings live on the lockout policy each tenant's store returns
+(`IdentityStore::lockout_policy_for_tenant`), which the builder never
+sees. The service holds them on every policy it reads, after clamping it
+with `LockoutPolicy::bounded`:
+
+| `ProfileSetting` | The service serves a policy with |
+|---|---|
+| `LockoutMaxAttempts` | at most the profile's failed attempts before the lockout |
+| `LockoutThrottleFirstDelay` | a throttle whose first delay is at least the profile's; a store's `throttle: None` gets the profile's throttle |
+| `LockoutThrottleMaxDelay` | a throttle whose largest delay is at least the profile's |
+
+The doubling stops at the largest delay, so a largest delay below the
+first also caps the first. Holding the first delay therefore raises the
+largest to it, even with `LockoutThrottleMaxDelay` waived.
+
+Each is held at the profile's value, or at a tighter one assigned on the
+`ProfileValues` that `authn_service_builder` was called on; a looser one
+assigned there does not lower it.
+
+- **A store's value looser than that** is served at the held value, and
+  the fault is logged once per service at `error` with the setting, the
+  store's value and the value served. A store that loads its policy from
+  configuration can apply `lockout_policy` there to keep the log quiet.
+- **A waived setting** is left as each store gives it. Which tenants hold
+  it looser is unknown at build, so the service lists it as a deviation
+  from the start and logs it once at `warn`. Waiving
+  `LockoutThrottleFirstDelay` is how a service under a profile keeps a
+  store's `LockoutPolicy::without_throttle`.
+- **The failure counter** reads the held policy too.
+  `IdentityAuthnLog::failed_attempts` and
+  `IdentityAuthnLog::record_failed_attempt` receive the policy in force,
+  and a store expires failures by its attempt window and limit, not by its
+  own policy's. A lockout the service imposes at fewer attempts therefore
+  holds for every gate that reads the counter, for the lockout's duration.
 
 A `fido2_max_authn_age` of `None` assigned on the profile's values is not
-that opt-out: it names no limit, leaves the five minutes the options hold,
-and the service is still held to the profile's five minutes.
+the opt-out; the named waiver is. It names no limit, leaves the options'
+five minutes, and the service is still held to the profile's five
+minutes.
 
 Independently of any profile, `try_build` refuses a default reset lifetime
-above the cap on reset lifetimes (`AuthnBuildError::PasswordResetTtlAboveCap`,
-naming both settings): every reset under the default would be refused when
-requested, so the pair is refused when the service is built.
+above the cap (`AuthnBuildError::PasswordResetTtlAboveCap`, naming both
+settings), since every reset under that default would be refused.
 
-The other settings a profile names are applied to values the service never
-sees: the session layer's configuration, the refresh configuration handed
-to each refresh, the CSRF and rate-limit layers, a JWT verifier, the device
-cookie, a socket's options. For those the guarantee is the one in
-*Applying it never loosens*: the method leaves the tighter of the two at the call, and
-what is written on the returned value afterwards is the caller's own.
+The remaining settings apply to values the service never sees: the
+session layer's configuration, the refresh configuration, the step-up
+policy, the CSRF and rate-limit layers, a JWT verifier, the device cookie
+and socket options. For those the guarantee is the one in [Applying it
+never loosens](#applying-it-never-loosens): the method returns the
+tighter value, and what the caller writes on it afterwards is the
+caller's.
 
 ## What it sets
 
-| Setting | Standard (today) | Strict | Applied to |
+| Setting | Standard | Strict | Applied to |
 |---|---|---|---|
 | `session_idle_ttl` | 24 h, sliding | 15 min | `SessionConfig` through `session_config_builder` |
 | `session_max_authenticated_age` | 7 days | 8 h | `SessionConfig` through `session_config_builder` |
 | `refresh_ttl` | 30 days | 24 h | `RefreshTokenConfig` through `refresh_config` |
 | `refresh_max_lifetime` | 90 days | 7 days | `RefreshTokenConfig` through `refresh_config` |
+| `refresh_reuse_grace` | 0 | 0 | `RefreshTokenConfig` through `refresh_config` |
+| `refresh_max_per_user` | 10 | 5 | `RefreshTokenConfig` through `refresh_config` |
+| `refresh_rotation_required` | true | true | `RefreshTokenConfig` through `refresh_config` |
+| `lockout_max_attempts` | 5 | 5 | `LockoutPolicy` through `lockout_policy`, and every tenant's policy at run time in a service under the profile |
+| `lockout_throttle_first_delay` | 1 s | 2 s | `LockoutPolicy` through `lockout_policy`, and at run time |
+| `lockout_throttle_max_delay` | 64 s | 5 min | `LockoutPolicy` through `lockout_policy`, and at run time |
+| `step_up` | a possession factor at every trust level | the same | `StepUpPolicy` through `step_up_policy` (`device` feature) |
 | `fido2_max_authn_age` | 5 min | 5 min | `Fido2Options` through `fido2_options`, and the service builder, which is held to it; the opt-out is the named waiver |
 | `jwt_leeway` | 60 s | 30 s | `JwtVerifier` through `access_token_verifier` or `jwt_leeway_only` |
-| `jwt_expected_typ` | none | `at+jwt` | the access-token verifier, through `access_token_verifier` (`JwtVerifier::with_typ`); a verifier of ID, logout or DPoP tokens goes through `jwt_leeway_only` and keeps its own `typ` |
+| `jwt_expected_typ` | none | `at+jwt` | the access-token verifier, through `access_token_verifier` (`JwtVerifier::with_typ`); a verifier of ID, logout or DPoP tokens goes through `jwt_leeway_only` and keeps its own `typ`. The bearer issuers marked with `BearerIssuerConfig::issues_access_tokens`, through `bearer_config` (`BearerConfig::with_access_token_typ`, `bearer` feature), those added to its configuration later through `with_issuer` or `push_issuer` included; a workload issuer is left unmarked and keeps its own `typ`, or none |
 | `logout_typ_required` | false | true | `OAuthProviderBuilder` through `oauth_provider` |
 | `egress_screened` | true | true | `egress_policy()`, passed to the discovery entry points that take a policy; `false` is the named opt-out |
 | `device_cache_ttl` | 60 s | 5 s | `CachedDeviceStore` through `cached_device_store` |
@@ -158,69 +214,76 @@ what is written on the returned value afterwards is the caller's own.
 
 ## Why each value
 
-- **Idle lifetime 15 min, authenticated cap 8 h.** A session left open on a
-  shared machine, or a stolen cookie, is useful for as long as the session
-  lives. Fifteen idle minutes is the figure regulated deployments commonly
-  audit against, and eight hours is one working day: the person signs in
-  again the next morning.
-- **Refresh 24 h sliding, 7 days absolute.** Rotation and reuse detection
-  already make a 30-day refresh token defensible, and the standard profile
-  keeps it. A deployment that wants every device to prove itself weekly
-  takes the shorter pair; the absolute cap must stay at least the sliding
-  lifetime, which `RefreshTokenConfig::validate` checks.
+- **Idle lifetime 15 min, authenticated cap 8 h.** A session left open on
+  a shared machine, or a stolen cookie, is usable while the session
+  lives. Fifteen idle minutes is a common audit figure for regulated
+  deployments; eight hours is one working day.
+- **Refresh 24 h sliding, 7 days absolute.** Every device proves itself
+  weekly. The absolute cap must be at least the sliding lifetime, which
+  `RefreshTokenConfig::validate` checks.
+- **No refresh reuse grace, 5 tokens per user, rotation on.** A grace
+  lets a thief who replays just after the victim pass as a parallel
+  refresh; with none, any reuse revokes the family. Reuse detection rests
+  on rotation. Five live tokens cover a phone, a laptop and a few
+  browsers.
+- **Five attempts, then a throttle of 2 s doubling to 5 min.** Five
+  failed attempts before lockout is the most PSD2's regulatory technical
+  standard for strong customer authentication allows, and the library
+  default. The throttle slows a guesser where the lock does not apply (a
+  device the account has used), without changing the account's standing.
+  A person who mistypes twice waits six seconds. The service holds these
+  on every tenant's policy, because a store builds it from its own rows.
+- **Step-up at every trust level.** A trusted device is known by a cookie
+  that leaves with a copied browser profile, so a possession factor is
+  asked there too, as in the default. Applying the profile restores a
+  level a policy emptied.
 - **Passkey changes within 5 minutes of authenticating.** Enrolling or
-  removing a passkey is the step that turns a short-lived foothold into a
-  permanent one, so it asks for a recent authentication. This is the
-  library default too; the profile restates it, and a service under either
-  profile is held to it when it is built. The opt-out is `max_authn_age:
-  None` on the builder's options with the named waiver,
-  `waive_profile_floor(ProfileSetting::Fido2MaxAuthnAge)`; a `None` assigned
-  on the profile's values leaves the limit in force.
-- **JWT leeway 30 s.** Every token stays valid for the leeway after `exp`.
-  Thirty seconds covers real clock drift between servers that run NTP and
-  halves the replay window for a stolen bearer token.
-- **Access-token `typ` of `at+jwt`.** RFC 9068 gives access tokens their own
-  type so that an ID token, a logout token or a DPoP proof signed by the same
-  key is not accepted as one. The method is named for the access token,
-  `access_token_verifier`, because a verifier of another kind passed through
-  it would be retyped; `jwt_leeway_only` sets the leeway on those.
-- **Logout `typ` required.** The default accepts a missing or generic `typ`
-  because some identity providers send one; a deployment that knows its
-  provider sends `logout+jwt` should refuse everything else.
-- **Screened egress.** The server fetches discovery documents and key sets
-  from URLs a tenant may supply; a screened policy refuses reserved
-  addresses and, under it, the egress client never follows a proxy named in
-  the environment. This is the library default too; the profile restates it
-  so an adopter who assigns `false` sees the opt-out they are taking. An
-  adopter that can reach only an internal provider names the opt-out
-  (`EgressPolicy::unscreened`) in its own code.
-- **Device cache 5 s.** A device revoked on one process stays usable on the
-  others until their cached row expires, since there is no invalidation bus.
-  Five seconds bounds that exposure.
-- **Device cookie 90 days.** The device is recognised for as long as the
-  browser keeps the cookie, so this is how long a trusted browser stays
-  trusted without a visit. The standard 400 days is the browser maximum.
-- **CSRF origin check required.** The signed token is checked everywhere; the
-  profile adds the `Origin`/`Referer` allow-list as a second layer. The
-  profile cannot know the application's origins, so `csrf_config` refuses to
-  run with none rather than leave the check off, and refuses an entry that
-  is not an origin rather than drop it.
-- **WebSocket lifetime 8 h.** A socket should not outlive the session cap it
-  was upgraded under.
-- **Argon2id 64 MiB.** The standard cost is the OWASP minimum. A leaked hash
-  database is cracked offline at whatever cost the hashes carry; 64 MiB
-  raises that at the price of memory per concurrent login, which the
-  service's hashing pool bounds. Stored hashes made under another cost are
+  removing a passkey turns a short foothold into a permanent one. This
+  is the default too, and a service under either profile is held to it.
+  The opt-out is `max_authn_age: None` on the builder's options plus
+  `waive_profile_floor(ProfileSetting::Fido2MaxAuthnAge)`.
+- **JWT leeway 30 s.** A token stays valid for the leeway after `exp`.
+  Thirty seconds covers clock drift between NTP-synced servers and halves
+  the replay window of a stolen bearer token.
+- **Access-token `typ` of `at+jwt`.** RFC 9068 types access tokens so an
+  ID token, logout token or DPoP proof signed by the same key is not
+  accepted as one. Use `jwt_leeway_only` for verifiers of other tokens.
+  `bearer_config` requires `at+jwt` only of issuers marked as issuing
+  access tokens: a JWT-SVID or Kubernetes service account token carries
+  `JWT` or no `typ`, so its issuer stays unmarked.
+- **Logout `typ` required.** The default accepts a missing or generic
+  `typ` because some providers send one. A deployment whose provider
+  sends `logout+jwt` should refuse anything else.
+- **Screened egress.** Discovery documents and key sets are fetched from
+  URLs a tenant may supply. A screened policy refuses reserved addresses,
+  and the egress client never follows a proxy named in the environment.
+  This is the default too. A deployment that must reach an internal
+  provider names `EgressPolicy::unscreened` in its own code.
+- **Device cache 5 s.** With no invalidation bus, a device revoked on one
+  process stays usable on others until their cached row expires.
+- **Device cookie 90 days.** A trusted browser stays trusted this long
+  without a visit. The standard 400 days is the browser maximum.
+- **CSRF origin check required.** The profile adds the
+  `Origin`/`Referer` allow-list to the signed token. `csrf_config`
+  refuses an empty list, and refuses an entry that is not an origin: one
+  with a username or password, a path other than `/`, a query or a
+  fragment. So `https://app.example@evil.example`, whose origin is
+  `https://evil.example`, cannot pass as the application's own. Case and
+  the default port are folded.
+- **WebSocket lifetime 8 h.** A socket does not outlive the session cap
+  it was upgraded under.
+- **Argon2id 64 MiB.** The standard cost is the OWASP minimum. A leaked
+  hash database is cracked offline at the cost the hashes carry; 64 MiB
+  raises it at the price of memory per concurrent login, which the
+  service's hashing pool bounds. Hashes made under another cost are
   rehashed at the next successful login.
-- **Password reset 30 min, capped at 1 h.** A reset link is a password for as
-  long as it lives. The cap makes a caller's mistake (a lifetime of days) fail
-  loudly instead of quietly.
-- **Impersonation after a recent administrator login.** A stolen
-  administrator cookie otherwise becomes every user's session. The
-  administrator is asked to step up first.
-- **Authentication routes 15 per minute.** The generic limit of 100 suits a
-  page; a login or reset route wants a budget in single digits to low tens.
-  The profile gives the budget; the adopter keys it per route.
+- **Password reset 30 min, capped at 1 h.** A reset link is a password
+  while it lives. The cap makes a lifetime of days fail at build.
+- **Impersonation after a recent administrator login.** Otherwise a
+  stolen administrator cookie becomes every user's session.
+- **Authentication routes 15 per minute.** The generic 100 suits a page;
+  a login or reset route wants single digits to low tens. The adopter
+  keys the budget per route.
 
 ## What the profile leaves to you
 
@@ -228,8 +291,11 @@ what is written on the returned value afterwards is the caller's own.
   and breaks one that has it, since the callback arrives as a cross-site
   top-level navigation. The profile leaves `Lax`; set `Strict` yourself when
   nothing returns from another site.
-- **Refresh and session lifetimes are yours to tighten further.** The values
-  above are a starting point, not an audit position.
+- **Tighter lifetimes.** The values above are a starting point, not an
+  audit position.
+- **The lockout's duration, attempt window, counter-outage behaviour and
+  throttle key.** A longer lockout stops a guesser longer and also locks
+  out the owner longer.
 - **A breached-password check, peppers and encryption keys.** These need
   secrets or a data set the library cannot supply. The check is a trait the
   deployment implements (see *Breached passwords* on the
@@ -241,21 +307,9 @@ what is written on the returned value afterwards is the caller's own.
 
 ## Where it is tested
 
-The integration test `security_profile` asserts that `Standard` equals the
-default of every type it touches, that `Strict` yields exactly the table
-above, that each `apply` method writes the value it names and nothing else,
-and that the CSRF check refuses an empty or malformed origin list. Its
-property tests draw a profile and a configuration at random for the refresh
-configuration, the service builder, the passkey options, the JWT verifier,
-the device cookie and the socket options. They assert that each ordered
-setting comes out as the tighter of the two, that none comes out looser
-than the configuration had it (no component of an Argon2id cost falls, and
-a default reset lifetime never ends above the cap), and that a second
-application changes nothing. The two on-or-off settings have a test each:
-a profile never turns the CSRF origin check or the logout-token `typ`
-requirement off. For the service it asserts that a builder put under either
-profile holds it whatever it held before, that every setting the service
-holds is refused by name when a later setter or an edited value loosens it,
-that the named waiver builds the service and is read back from it, and that
-a default reset lifetime above the cap is refused in a sentence naming both
-settings.
+The integration tests `security_profile` and `profile_floors` check that
+`Standard` equals every default, that `Strict` yields the table above,
+that each apply method writes only what it names and never loosens, that
+a second application changes nothing, that the service refuses a looser
+setting by name and reads back a waiver, and the run-time lockout
+holding described above.

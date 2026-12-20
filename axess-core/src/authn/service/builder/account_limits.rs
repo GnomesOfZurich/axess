@@ -22,13 +22,12 @@ where
     /// How long an unverified `Candidate` account holds its identifier
     /// (default: 24 hours, [`DEFAULT_CANDIDATE_TTL`]).
     ///
-    /// `begin_signup` creates the account before anyone has proved control of
-    /// the identifier, so without a bound a stranger could reserve any
-    /// identifier for good by starting a signup nobody finishes. Once the
-    /// account is older than this, a new `begin_signup` for the same
-    /// identifier deletes it and starts afresh; the session that began it can
-    /// still submit it again. The bound is never shorter than
-    /// [`with_signup_verification_ttl`](Self::with_signup_verification_ttl),
+    /// `begin_signup` creates no account, so only an earlier release, or an
+    /// application that creates candidates itself, leaves `Candidate` rows.
+    /// Each holds its identifier until
+    /// [`purge_expired_candidates`](crate::authn::service::RequestAuthnService::purge_expired_candidates)
+    /// deletes it once it is older than this. The bound is never shorter
+    /// than [`with_signup_verification_ttl`](Self::with_signup_verification_ttl),
     /// so a verification secret that is still good never loses its account.
     pub fn with_candidate_ttl(mut self, ttl: std::time::Duration) -> Self {
         self.candidate_ttl = ttl;

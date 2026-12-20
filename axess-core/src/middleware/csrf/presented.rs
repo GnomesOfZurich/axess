@@ -21,15 +21,16 @@ pub(super) async fn validate_state_changing(
 ) -> Result<Request<Body>, Refused> {
     let method = req.method().clone();
     // Fail closed: without a session key we cannot verify the
-    // binding, so a mis-ordered layer stack (CsrfLayer outside the
-    // session layer) is rejected rather than silently validating
-    // an unbound token.
+    // binding. The CSRF step stands inside the sessions of its assembly,
+    // so a request without the session is one a layer rebuilt without
+    // its extensions; it is refused rather than validated unbound.
     let Some(session_key) = session_key else {
-        tracing::warn!(
+        tracing::error!(
             method = %method,
             route = %crate::logged_route::logged_route(req.extensions()),
-            "csrf: no session id on state-changing request \
-             (CsrfLayer must be layered inside the session layer)"
+            "csrf: no session id on a state-changing request: it reached the CSRF step \
+             without the session the assembly's sessions leave on every request, so a layer \
+             rebuilt it without its extensions; refused"
         );
         return Err(Refused(crate::metrics::CsrfRefusal::NoSession));
     };
@@ -138,16 +139,7 @@ pub(super) async fn extract_presented_token(
     // Form-field path is scoped to state-changing requests carrying an
     // urlencoded body. Anything else: no form field to look at, return
     // `None` with the request untouched.
-    let is_urlencoded = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            let base = s.split(';').next().unwrap_or("").trim();
-            base.eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        })
-        .unwrap_or(false);
-    if !is_urlencoded {
+    if !is_form_urlencoded(req.headers()) {
         return Ok((None, req));
     }
 
@@ -175,4 +167,16 @@ pub(super) async fn extract_presented_token(
         .filter(|s| !s.is_empty());
     let restored = Request::from_parts(parts, Body::from(bytes));
     Ok((field, restored))
+}
+
+/// Whether a request's body is `application/x-www-form-urlencoded`, the
+/// one body the token is read from.
+pub(super) fn is_form_urlencoded(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            let base = s.split(';').next().unwrap_or("").trim();
+            base.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
 }

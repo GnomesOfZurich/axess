@@ -39,17 +39,20 @@ where
     /// The throttle this request's guesses for `user_id` run under, or
     /// `None` when the tenant's policy throttles nothing.
     ///
-    /// Under [`ThrottleKey::AccountAndAddress`] the key carries the address
-    /// the client-IP layer resolved. A request with no address is keyed on
-    /// the account alone, and when the address is unknown because the layer
-    /// is not installed (`ip_source` is `Unknown`) that is a deployment
-    /// fault, reported once per service.
+    /// Under [`ThrottleKey::AccountAndAddress`] the key carries the client
+    /// address the request's audit context holds, which the edge resolved,
+    /// as its network under the edge's IPv6 grouping.
+    /// A handle with no address is keyed on the account alone. A served
+    /// request always carries one, so such a handle is a flow that
+    /// attributes no client to its rows (`ip_source` is `Unknown`), run
+    /// through [`AuthnService::without_client`](crate::authn::AuthnService::without_client),
+    /// which a login has no reason to be, so it is reported once per
+    /// service.
     fn resolve_throttle(&self, user_id: &UserId, tenant_id: &TenantId) -> Option<ResolvedThrottle> {
         let policy = self.lockout_policy(tenant_id);
         let throttle = policy.throttle?;
         if throttle.key == ThrottleKey::AccountAndAddress
             && self.audit.ip_address.is_none()
-            && self.audit.ip_source == crate::client_ip::Source::Unknown
             && !self
                 .inner
                 .throttle_address_unknown_reported
@@ -58,14 +61,20 @@ where
             tracing::error!(
                 tenant = %tenant_id,
                 ip_source = self.audit.ip_source.as_str(),
-                "the throttle keys on account and client address and this request \
-                 has no resolved client address, so guesses are throttled per account \
-                 for every address; install axess::client_ip::layer on the router \
-                 (reported once per service)"
+                "the throttle keys on account and client address and this flow \
+                 attributes no client address, so guesses are throttled per account \
+                 for every address; a login run through AuthnService::without_client() \
+                 is keyed so: a handler takes its request's RequestAudit and calls \
+                 with_audit_context (reported once per service)"
             );
         }
         Some(ResolvedThrottle {
-            key: throttle.subject(tenant_id, user_id, self.audit.ip_address),
+            key: throttle.subject(
+                tenant_id,
+                user_id,
+                self.audit.ip_address,
+                self.ipv6_grouping,
+            ),
             throttle,
             on_store_unavailable: policy.on_counter_unavailable,
         })

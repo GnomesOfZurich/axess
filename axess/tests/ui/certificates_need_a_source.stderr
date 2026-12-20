@@ -1,0 +1,59 @@
+error[E0277]: the trait bound `fn(PeerCertificates) -> impl Future<Output = String> {chain}: Handler<(axum_core::extract::private::ViaParts, PeerCertificates), Stacked<Sessionless>>` is not satisfied
+  --> tests/ui/certificates_need_a_source.rs:44:25
+   |
+44 |         .route("/", get(chain))
+   |                         ^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, PeerCertificates), Stacked<Sessionless>>` is not implemented for fn item `fn(PeerCertificates) -> impl Future<Output = String> {chain}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `fn(Option<PeerCertificates>) -> impl Future<Output = String> {maybe_chain}: Handler<(axum_core::extract::private::ViaParts, Option<PeerCertificates>), Stacked<Sessionless>>` is not satisfied
+  --> tests/ui/certificates_need_a_source.rs:45:30
+   |
+45 |         .route("/maybe", get(maybe_chain));
+   |                              ^^^^^^^^^^^ unsatisfied trait bound
+   |
+   = help: the trait `Handler<(axum_core::extract::private::ViaParts, Option<PeerCertificates>), Stacked<Sessionless>>` is not implemented for fn item `fn(Option<PeerCertificates>) -> impl Future<Output = String> {maybe_chain}`
+   = note: Consider using `#[axum::debug_handler]` to improve the error message
+note: required by a bound in `axum::routing::get`
+  --> $CARGO/axum-$VERSION/src/routing/method_routing.rs
+   |
+   |             H: Handler<T, S>,
+   |                ^^^^^^^^^^^^^ required by this bound in `get`
+...
+   | top_level_handler_fn!(get, GET);
+   | ------------------------------- in this macro invocation
+   = note: this error originates in the macro `top_level_handler_fn` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0599]: the method `peer_certificates` exists for struct `Edge`, but its trait bounds were not satisfied
+  --> tests/ui/certificates_need_a_source.rs:46:50
+   |
+46 |     let _ = Edge::new(TrustedProxies::default()).peer_certificates();
+   |                                                  ^^^^^^^^^^^^^^^^^
+   |
+  ::: $RUST/core/src/net/socket_addr.rs
+   |
+   | pub enum SocketAddr {
+   | ------------------- doesn't satisfy `std::net::SocketAddr: CertifiedPeer`
+   |
+   = note: the following trait bounds were not satisfied:
+           `std::net::SocketAddr: CertifiedPeer`
+
+error[E0599]: no method named `supplied_certificates` found for struct `Edge<TlsPeer, (), (), Certificates>` in the current scope
+  --> tests/ui/certificates_need_a_source.rs:49:10
+   |
+47 |     let _ = Edge::with_peer::<TlsPeer>(TrustedProxies::default())
+48 |         .peer_certificates()
+49 |         .supplied_certificates(|_, _| None);
+   |          ^^^^^^^^^^^^^^^^^^^^^ method not found in `Edge<TlsPeer, (), (), Certificates>`
+   |
+   = note: the method was found for `Edge<P, R, T>`

@@ -73,6 +73,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axess_clock::Timestamp;
+use axess_factors::egress::TrustAnchors;
 use axess_factors::http_body::log_safe_snippet;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -162,6 +163,7 @@ pub struct GcpFederatedToken {
 pub struct GcpStsClient {
     endpoint: Arc<Url>,
     http: reqwest::Client,
+    trust_anchors: TrustAnchors,
     timeout: Duration,
 }
 
@@ -173,16 +175,40 @@ impl GcpStsClient {
     /// ([`with_timeout`](Self::with_timeout)), which replaces the default
     /// client's 30-second request bound.
     ///
+    /// The trust anchors are the operating system's store
+    /// ([`TrustAnchors::platform`](axess_factors::egress::TrustAnchors::platform));
+    /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names others.
+    ///
     /// # Errors
     ///
-    /// [`GcpError::ClientBuild`] when the default HTTP client cannot be built (the
-    /// TLS backend failed to initialise). No client with the protections
-    /// missing is built in its place.
+    /// [`GcpError::ClientBuild`] when the default HTTP client cannot be built: the
+    /// process installed no rustls crypto provider, or the operating system's
+    /// trust store holds no certificate (a Linux host or container with no CA
+    /// bundle; [`new_with_trust_anchors`](Self::new_with_trust_anchors) names
+    /// other anchors). No client with the protections missing is built in its
+    /// place.
     pub fn new() -> Result<Self, GcpError> {
-        let http = crate::outbound_http::hardened_client(|settings| settings)?;
+        Self::new_with_trust_anchors(TrustAnchors::platform())
+    }
+
+    /// As [`new`](Self::new), the HTTP client believing `trust_anchors` in
+    /// place of the operating system's store: the bundled web roots
+    /// (`bundled-roots` feature) on a host or in a container with no CA
+    /// bundle, or the deployment's own set. The anchors stay when
+    /// [`with_client_settings`](Self::with_client_settings) builds the client
+    /// again, unless its settings name others.
+    ///
+    /// # Errors
+    ///
+    /// [`GcpError::ClientBuild`] when the HTTP client cannot be built: the
+    /// process installed no rustls crypto provider, or `trust_anchors` are
+    /// the operating system's and its store holds no certificate.
+    pub fn new_with_trust_anchors(trust_anchors: TrustAnchors) -> Result<Self, GcpError> {
+        let http = crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?;
         Ok(Self {
             endpoint: Arc::new(default_sts_endpoint()),
             http,
+            trust_anchors,
             timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
@@ -219,14 +245,17 @@ impl GcpStsClient {
             axess_factors::egress::ClientSettings,
         ) -> axess_factors::egress::ClientSettings,
     ) -> Result<Self, GcpError> {
-        self.http = crate::outbound_http::hardened_client(configure)?;
+        self.http = crate::outbound_http::hardened_client(&self.trust_anchors, configure)?;
         Ok(self)
     }
 
     /// Bound each call to `timeout` (default 30 seconds). The bound applies
-    /// to the request whichever HTTP client is configured.
+    /// to the request whichever HTTP client is configured, and is itself at
+    /// most
+    /// [`MAX_CREDENTIAL_REQUEST_TIMEOUT`](axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT)
+    /// (two minutes): a longer one is held to it.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = timeout.min(axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT);
         self
     }
 
@@ -339,6 +368,7 @@ pub struct GcpServiceAccountImpersonator {
     /// appended at call time.
     endpoint_base: Arc<Url>,
     http: reqwest::Client,
+    trust_anchors: TrustAnchors,
     timeout: Duration,
 }
 
@@ -349,16 +379,40 @@ impl GcpServiceAccountImpersonator {
     /// ([`with_timeout`](Self::with_timeout)), which replaces the default
     /// client's 30-second request bound.
     ///
+    /// The trust anchors are the operating system's store
+    /// ([`TrustAnchors::platform`](axess_factors::egress::TrustAnchors::platform));
+    /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names others.
+    ///
     /// # Errors
     ///
-    /// [`GcpError::ClientBuild`] when the default HTTP client cannot be built (the
-    /// TLS backend failed to initialise). No client with the protections
-    /// missing is built in its place.
+    /// [`GcpError::ClientBuild`] when the default HTTP client cannot be built: the
+    /// process installed no rustls crypto provider, or the operating system's
+    /// trust store holds no certificate (a Linux host or container with no CA
+    /// bundle; [`new_with_trust_anchors`](Self::new_with_trust_anchors) names
+    /// other anchors). No client with the protections missing is built in its
+    /// place.
     pub fn new() -> Result<Self, GcpError> {
-        let http = crate::outbound_http::hardened_client(|settings| settings)?;
+        Self::new_with_trust_anchors(TrustAnchors::platform())
+    }
+
+    /// As [`new`](Self::new), the HTTP client believing `trust_anchors` in
+    /// place of the operating system's store: the bundled web roots
+    /// (`bundled-roots` feature) on a host or in a container with no CA
+    /// bundle, or the deployment's own set. The anchors stay when
+    /// [`with_client_settings`](Self::with_client_settings) builds the client
+    /// again, unless its settings name others.
+    ///
+    /// # Errors
+    ///
+    /// [`GcpError::ClientBuild`] when the HTTP client cannot be built: the
+    /// process installed no rustls crypto provider, or `trust_anchors` are
+    /// the operating system's and its store holds no certificate.
+    pub fn new_with_trust_anchors(trust_anchors: TrustAnchors) -> Result<Self, GcpError> {
+        let http = crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?;
         Ok(Self {
             endpoint_base: Arc::new(default_iam_credentials_base()),
             http,
+            trust_anchors,
             timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
@@ -400,14 +454,17 @@ impl GcpServiceAccountImpersonator {
             axess_factors::egress::ClientSettings,
         ) -> axess_factors::egress::ClientSettings,
     ) -> Result<Self, GcpError> {
-        self.http = crate::outbound_http::hardened_client(configure)?;
+        self.http = crate::outbound_http::hardened_client(&self.trust_anchors, configure)?;
         Ok(self)
     }
 
     /// Bound each call to `timeout` (default 30 seconds). The bound applies
-    /// to the request whichever HTTP client is configured.
+    /// to the request whichever HTTP client is configured, and is itself at
+    /// most
+    /// [`MAX_CREDENTIAL_REQUEST_TIMEOUT`](axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT)
+    /// (two minutes): a longer one is held to it.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = timeout.min(axess_factors::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT);
         self
     }
 
@@ -478,7 +535,8 @@ impl GcpServiceAccountImpersonator {
                 "IAM Credentials accessToken field is empty".to_string(),
             ));
         }
-        let expire_time = Timestamp::parse_rfc3339(&parsed.expire_time)
+        // The endpoint's text: read to the grammar of RFC 3339 alone.
+        let expire_time = Timestamp::parse_rfc3339_strict(&parsed.expire_time)
             .map_err(|e| GcpError::MalformedResponse(format!("expireTime not RFC3339: {e}")))?;
 
         Ok(GcpServiceAccountToken {

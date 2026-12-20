@@ -1,0 +1,211 @@
+error[E0277]: `HashMap<std::string::String, std::string::String>` does not name the identifier its login signs in
+  --> tests/ui/login_forms_name_their_identifier.rs:11:22
+   |
+11 | async fn json_map(_: LimitedLogin<Json<HashMap<String, String>>>) {}
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `LoginIdentified` is not implemented for `HashMap<std::string::String, std::string::String>`
+   |
+   = note: implement `axess::LoginIdentified` for the login form: return the field the handler logs in
+   = note: for a map type, wrap it in a type of your own with `#[serde(transparent)]` and read the field from the map
+   = help: the following other types implement trait `LoginIdentified`:
+             BorrowedStr
+             Form<T>
+             Json<T>
+             MyJson<T>
+             NoFold
+             ReadsTheRawText
+   = note: required for `Json<HashMap<std::string::String, std::string::String>>` to implement `LoginIdentified`
+note: required by a bound in `LimitedLogin`
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | pub struct LimitedLogin<B: LoginIdentified>(pub B);
+   |                            ^^^^^^^^^^^^^^^ required by this bound in `LimitedLogin`
+
+error[E0277]: `HashMap<std::string::String, std::string::String>` does not name the identifier its login signs in
+  --> tests/ui/login_forms_name_their_identifier.rs:12:22
+   |
+12 | async fn form_map(_: LimitedLogin<Form<HashMap<String, String>>>) {}
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `LoginIdentified` is not implemented for `HashMap<std::string::String, std::string::String>`
+   |
+   = note: implement `axess::LoginIdentified` for the login form: return the field the handler logs in
+   = note: for a map type, wrap it in a type of your own with `#[serde(transparent)]` and read the field from the map
+   = help: the following other types implement trait `LoginIdentified`:
+             BorrowedStr
+             Form<T>
+             Json<T>
+             MyJson<T>
+             NoFold
+             ReadsTheRawText
+   = note: required for `Form<HashMap<std::string::String, std::string::String>>` to implement `LoginIdentified`
+note: required by a bound in `LimitedLogin`
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | pub struct LimitedLogin<B: LoginIdentified>(pub B);
+   |                            ^^^^^^^^^^^^^^^ required by this bound in `LimitedLogin`
+
+error[E0277]: `Value` does not name the identifier its login signs in
+  --> tests/ui/login_forms_name_their_identifier.rs:13:24
+   |
+13 | async fn json_value(_: LimitedLogin<Json<serde_json::Value>>) {}
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `LoginIdentified` is not implemented for `Value`
+   |
+   = note: implement `axess::LoginIdentified` for the login form: return the field the handler logs in
+   = note: for a map type, wrap it in a type of your own with `#[serde(transparent)]` and read the field from the map
+   = help: the following other types implement trait `LoginIdentified`:
+             BorrowedStr
+             Form<T>
+             Json<T>
+             MyJson<T>
+             NoFold
+             ReadsTheRawText
+   = note: required for `Json<Value>` to implement `LoginIdentified`
+note: required by a bound in `LimitedLogin`
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | pub struct LimitedLogin<B: LoginIdentified>(pub B);
+   |                            ^^^^^^^^^^^^^^^ required by this bound in `LimitedLogin`
+
+error[E0277]: `axum::body::Bytes` does not name the identifier its login signs in
+  --> tests/ui/login_forms_name_their_identifier.rs:14:19
+   |
+14 | async fn bytes(_: LimitedLogin<Bytes>) {}
+   |                   ^^^^^^^^^^^^^^^^^^^ the trait `LoginIdentified` is not implemented for `axum::body::Bytes`
+   |
+   = note: implement `axess::LoginIdentified` for the login form: return the field the handler logs in
+   = note: for a map type, wrap it in a type of your own with `#[serde(transparent)]` and read the field from the map
+   = help: the following other types implement trait `LoginIdentified`:
+             BorrowedStr
+             Form<T>
+             Json<T>
+             MyJson<T>
+             NoFold
+             ReadsTheRawText
+note: required by a bound in `LimitedLogin`
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | pub struct LimitedLogin<B: LoginIdentified>(pub B);
+   |                            ^^^^^^^^^^^^^^^ required by this bound in `LimitedLogin`
+
+error[E0053]: method `login_identifier` has an incompatible type for trait
+  --> tests/ui/login_forms_name_their_identifier.rs:18:35
+   |
+18 |     fn login_identifier(&self) -> Option<&str> {
+   |                                   ^^^^^^^^^^^^ expected `Cow<'_, str>`, found `&str`
+   |
+   = note: expected signature `fn(&BorrowedStr) -> Option<Cow<'_, str>>`
+              found signature `fn(&BorrowedStr) -> Option<&str>`
+help: change the output type to match the trait
+   |
+18 -     fn login_identifier(&self) -> Option<&str> {
+18 +     fn login_identifier(&self) -> Option<Cow<'_, str>> {
+   |
+
+error[E0185]: method `fold` has a `&self` declaration in the impl, but not in the trait
+  --> tests/ui/login_forms_name_their_identifier.rs:31:5
+   |
+31 |     fn fold(&self, normalised: String) -> String {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&self` used in impl
+   |
+   = note: `fold` from trait: `fn(std::string::String) -> std::string::String`
+
+error[E0046]: not all trait items implemented, missing: `fold`
+  --> tests/ui/login_forms_name_their_identifier.rs:37:1
+   |
+37 | impl LoginIdentified for NoFold {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `fold` in implementation
+   |
+   = help: implement the missing item: `fn fold(_: std::string::String) -> std::string::String { todo!() }`
+
+error[E0046]: not all trait items implemented, missing: `fold`
+  --> tests/ui/login_forms_name_their_identifier.rs:44:1
+   |
+44 | impl<T: LoginIdentified> LoginIdentified for MyJson<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `fold` in implementation
+   |
+   = help: implement the missing item: `fn fold(_: std::string::String) -> std::string::String { todo!() }`
+
+error[E0277]: `HashMap<std::string::String, std::string::String>` does not name the identifier its login signs in
+  --> tests/ui/login_forms_name_their_identifier.rs:11:66
+   |
+11 | async fn json_map(_: LimitedLogin<Json<HashMap<String, String>>>) {}
+   |                                                                  ^ the trait `LoginIdentified` is not implemented for `HashMap<std::string::String, std::string::String>`
+   |
+   = note: implement `axess::LoginIdentified` for the login form: return the field the handler logs in
+   = note: for a map type, wrap it in a type of your own with `#[serde(transparent)]` and read the field from the map
+   = help: the following other types implement trait `LoginIdentified`:
+             BorrowedStr
+             Form<T>
+             Json<T>
+             MyJson<T>
+             NoFold
+             ReadsTheRawText
+   = note: required for `Json<HashMap<std::string::String, std::string::String>>` to implement `LoginIdentified`
+note: required by a bound in `LimitedLogin`
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | pub struct LimitedLogin<B: LoginIdentified>(pub B);
+   |                            ^^^^^^^^^^^^^^^ required by this bound in `LimitedLogin`
+
+error[E0277]: `HashMap<std::string::String, std::string::String>` does not name the identifier its login signs in
+  --> tests/ui/login_forms_name_their_identifier.rs:12:66
+   |
+12 | async fn form_map(_: LimitedLogin<Form<HashMap<String, String>>>) {}
+   |                                                                  ^ the trait `LoginIdentified` is not implemented for `HashMap<std::string::String, std::string::String>`
+   |
+   = note: implement `axess::LoginIdentified` for the login form: return the field the handler logs in
+   = note: for a map type, wrap it in a type of your own with `#[serde(transparent)]` and read the field from the map
+   = help: the following other types implement trait `LoginIdentified`:
+             BorrowedStr
+             Form<T>
+             Json<T>
+             MyJson<T>
+             NoFold
+             ReadsTheRawText
+   = note: required for `Form<HashMap<std::string::String, std::string::String>>` to implement `LoginIdentified`
+note: required by a bound in `LimitedLogin`
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | pub struct LimitedLogin<B: LoginIdentified>(pub B);
+   |                            ^^^^^^^^^^^^^^^ required by this bound in `LimitedLogin`
+
+error[E0277]: `Value` does not name the identifier its login signs in
+  --> tests/ui/login_forms_name_their_identifier.rs:13:62
+   |
+13 | async fn json_value(_: LimitedLogin<Json<serde_json::Value>>) {}
+   |                                                              ^ the trait `LoginIdentified` is not implemented for `Value`
+   |
+   = note: implement `axess::LoginIdentified` for the login form: return the field the handler logs in
+   = note: for a map type, wrap it in a type of your own with `#[serde(transparent)]` and read the field from the map
+   = help: the following other types implement trait `LoginIdentified`:
+             BorrowedStr
+             Form<T>
+             Json<T>
+             MyJson<T>
+             NoFold
+             ReadsTheRawText
+   = note: required for `Json<Value>` to implement `LoginIdentified`
+note: required by a bound in `LimitedLogin`
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | pub struct LimitedLogin<B: LoginIdentified>(pub B);
+   |                            ^^^^^^^^^^^^^^^ required by this bound in `LimitedLogin`
+
+error[E0277]: `axum::body::Bytes` does not name the identifier its login signs in
+  --> tests/ui/login_forms_name_their_identifier.rs:14:39
+   |
+14 | async fn bytes(_: LimitedLogin<Bytes>) {}
+   |                                       ^ the trait `LoginIdentified` is not implemented for `axum::body::Bytes`
+   |
+   = note: implement `axess::LoginIdentified` for the login form: return the field the handler logs in
+   = note: for a map type, wrap it in a type of your own with `#[serde(transparent)]` and read the field from the map
+   = help: the following other types implement trait `LoginIdentified`:
+             BorrowedStr
+             Form<T>
+             Json<T>
+             MyJson<T>
+             NoFold
+             ReadsTheRawText
+note: required by a bound in `LimitedLogin`
+  --> $WORKSPACE/axess-core/src/middleware/ratelimit/login.rs
+   |
+   | pub struct LimitedLogin<B: LoginIdentified>(pub B);
+   |                            ^^^^^^^^^^^^^^^ required by this bound in `LimitedLogin`

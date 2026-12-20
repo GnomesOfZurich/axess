@@ -24,15 +24,64 @@ concurrency:
 permissions:
   contents: read
 
+# Every job stops after a time limit, at least twice its longest run so far,
+# so that a hung step fails by name instead of holding its runner for
+# GitHub's default of six hours.
 jobs:
-  build:
-    name: Build mdBook
+  # The release of the stable channel at this run, handed to the build job
+  # by number. What the build job makes, the deploy job publishes with its
+  # OIDC token, and scripts/check-workflow-pins.sh holds a job that such a
+  # job needs to an exact release. The resolve step is release.yml's, word
+  # for word (scripts/release-toolchain-tests.sh compares the two and runs
+  # its cases on that one).
+  toolchain:
+    name: Resolve the stable release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: github.event.repository.visibility == 'public'
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.resolve.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - id: resolve
+        name: The release the stable channel resolves to
+        run: |
+          set -eu
+          found=$(rustc --version) || {
+            echo "::error::refused: rustc did not run, so no stable release was resolved."
+            exit 1
+          }
+          echo "$found"
+          release=$(cut -d ' ' -f 2 <<<"$found")
+          if ! [[ "$found" =~ ^rustc\ [0-9]+[.][0-9]+[.][0-9]+\  ]] || ! [[ "$release" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo "::error::refused: rustc names no release X.Y.Z ($found); nothing was resolved."
+            exit 1
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "OK: the stable channel resolved to $release."
+
+  build:
+    name: Build mdBook
+    needs: toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: github.event.repository.visibility == 'public'
+    # The book's code is built with the release the toolchain job resolved,
+    # which rustup takes over rust-toolchain.toml.
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.toolchain.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ needs.toolchain.outputs.release }}
       # libclang and the system SQLite header: every feature on switches
       # `sqlite-unbundled` on, whose bindings bindgen generates.
       - uses: ./.github/actions/build-prerequisites
@@ -67,6 +116,7 @@ jobs:
     name: Deploy to GitHub Pages
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: github.event.repository.visibility == 'public'
     permissions:
       pages: write

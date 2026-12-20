@@ -17,7 +17,7 @@ AOvrqvniGAwR3I6EXZI5vT/mB8JRD6e+Ir1nRbrutHGH5kyENsRjhn9P
 fn rsa_pems() -> (String, String) {
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::pkcs8::EncodePrivateKey;
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("rsa key");
+    let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa key");
     (
         key.to_pkcs1_pem(Default::default())
             .expect("pkcs1")
@@ -45,7 +45,6 @@ fn header(jwt: &str) -> serde_json::Value {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).expect("base64url")).expect("json")
 }
 
-#[cfg(any(feature = "jwt-aws-lc", feature = "client-assertion-rsa"))]
 #[test]
 fn pkcs1_and_pkcs8_rsa_pems_both_sign() {
     let (pkcs1, pkcs8) = rsa_pems();
@@ -133,7 +132,8 @@ fn a_fixed_audience_wins_over_the_endpoint() {
 #[test]
 fn a_symmetric_algorithm_is_refused_at_construction() {
     for alg in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
-        let built = ClientAssertionSigner::new("c", EncodingKey::from_secret(b"shared"), alg);
+        let key = EncodingKey::from_secret(b"shared").expect("a non-empty HMAC key");
+        let built = ClientAssertionSigner::new("c", key, alg);
         assert_eq!(built.err(), Some(ClientAssertionError::Symmetric(alg)));
         assert_eq!(
             ClientAssertionSigner::from_pem("c", EC_PKCS8, alg).err(),
@@ -145,7 +145,6 @@ fn a_symmetric_algorithm_is_refused_at_construction() {
 /// A key that does not sign under the algorithm fails when the signer is
 /// built, not at the first request; the same key under its own algorithm
 /// builds.
-#[cfg(any(feature = "jwt-aws-lc", feature = "client-assertion-rsa"))]
 #[test]
 fn a_key_that_does_not_suit_the_algorithm_fails_at_construction() {
     let (_, pkcs8) = rsa_pems();
@@ -173,7 +172,6 @@ fn a_key_that_does_not_suit_the_algorithm_fails_at_construction() {
 }
 
 /// The typed refusals of `from_pem` name what was wrong.
-#[cfg(any(feature = "jwt-aws-lc", feature = "client-assertion-rsa"))]
 #[test]
 fn from_pem_refusals_are_typed() {
     let (pkcs1, _) = rsa_pems();
@@ -286,23 +284,6 @@ fn an_assertion_lifetime_that_is_no_time_or_not_whole_seconds_is_refused() {
     }
 }
 
-/// The choice is made per algorithm: every RSA one is refused where the
-/// build does not sign with RSA, and passes where it does; the EC and
-/// Edwards algorithms pass either way.
-#[test]
-fn an_rsa_algorithm_is_refused_where_the_build_did_not_choose_it() {
-    for algorithm in RSA_ALGORITHMS {
-        assert_eq!(
-            check_rsa_choice(algorithm, false),
-            Err(ClientAssertionError::RsaNotChosen(algorithm))
-        );
-        assert_eq!(check_rsa_choice(algorithm, true), Ok(()));
-    }
-    for algorithm in [Algorithm::ES256, Algorithm::ES384, Algorithm::EdDSA] {
-        assert_eq!(check_rsa_choice(algorithm, false), Ok(()));
-    }
-}
-
 /// Every RSA algorithm `private_key_jwt` takes.
 const RSA_ALGORITHMS: [Algorithm; 6] = [
     Algorithm::RS256,
@@ -313,61 +294,10 @@ const RSA_ALGORITHMS: [Algorithm; 6] = [
     Algorithm::PS512,
 ];
 
-/// On `jwt-rust-crypto` without the choice, a signer for every RSA
-/// algorithm is refused by name before its key is read, through each of
-/// the three constructors: text that is no PEM at all is refused as an RSA
-/// algorithm, not as text, and so is a key handed in already built. An EC
-/// key still signs.
-#[cfg(not(any(feature = "jwt-aws-lc", feature = "client-assertion-rsa")))]
+/// An RSA key signs assertions under every RSA algorithm on either
+/// backend, each carrying its algorithm.
 #[test]
-fn an_rsa_signer_is_refused_before_its_key_is_read_on_the_pure_rust_backend() {
-    let (pkcs1, pkcs8) = rsa_pems();
-    for algorithm in RSA_ALGORITHMS {
-        let refused = Some(ClientAssertionError::RsaNotChosen(algorithm));
-        assert_eq!(
-            ClientAssertionSigner::from_pem("c", "not pem", algorithm).err(),
-            refused,
-            "{algorithm:?} from text that is no PEM"
-        );
-        for pem in [&pkcs1, &pkcs8] {
-            assert_eq!(
-                ClientAssertionSigner::from_pem("c", pem, algorithm).err(),
-                refused,
-                "{algorithm:?} from an RSA PEM"
-            );
-        }
-        assert_eq!(
-            ClientAssertionSigner::new("c", EncodingKey::from_rsa_der(&[]), algorithm).err(),
-            refused,
-            "{algorithm:?} from a built key"
-        );
-        let spec = SignerSpec::new(algorithm);
-        assert_eq!(
-            ClientAssertionSigner::from_spec("c", &pkcs1, &spec).err(),
-            refused,
-            "{algorithm:?} from a spec"
-        );
-        assert_eq!(
-            ClientAssertionSigner::from_spec("c", "not pem", &spec).err(),
-            refused,
-            "{algorithm:?} from a spec with text that is no PEM"
-        );
-    }
-    let message = ClientAssertionError::RsaNotChosen(Algorithm::RS256).to_string();
-    assert!(message.contains("client-assertion-rsa"), "{message}");
-    assert!(message.contains("RUSTSEC-2023-0071"), "{message}");
-    let (clock, rng) = clock_and_rng();
-    let signer =
-        ClientAssertionSigner::from_pem("c", EC_PKCS8, Algorithm::ES256).expect("EC signs");
-    assert!(signer.mint("https://idp/token", &clock, &rng).is_ok());
-}
-
-/// Where the build chose RSA (the aws-lc backend, or `client-assertion-rsa`
-/// on the pure-Rust one), an RSA key signs assertions under every RSA
-/// algorithm, each carrying its algorithm.
-#[cfg(any(feature = "jwt-aws-lc", feature = "client-assertion-rsa"))]
-#[test]
-fn an_rsa_signer_signs_where_the_build_chose_it() {
+fn an_rsa_signer_signs_under_every_rsa_algorithm() {
     let (pkcs1, pkcs8) = rsa_pems();
     let (clock, rng) = clock_and_rng();
     for algorithm in RSA_ALGORITHMS {
@@ -380,4 +310,61 @@ fn an_rsa_signer_signs_where_the_build_chose_it() {
             assert_eq!(header(&jwt)["alg"], format!("{algorithm:?}"));
         }
     }
+}
+
+/// An RSA key under 2048 bits is refused when the signer is built, read from
+/// a PKCS#1 or a PKCS#8 PEM, for an `RS*` and a `PS*` algorithm, on either
+/// backend: its size is read from the modulus before the key is used. A
+/// 2048-bit key builds and gives its size.
+#[test]
+fn a_client_assertion_key_under_2048_bits_is_refused() {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    use rsa::pkcs8::EncodePrivateKey;
+    let weak = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).expect("rsa key");
+    let pems = [
+        weak.to_pkcs1_pem(Default::default())
+            .expect("pkcs1")
+            .to_string(),
+        weak.to_pkcs8_pem(Default::default())
+            .expect("pkcs8")
+            .to_string(),
+    ];
+    for pem in &pems {
+        for algorithm in [Algorithm::RS256, Algorithm::PS256] {
+            assert_eq!(
+                ClientAssertionSigner::from_pem("c", pem, algorithm).err(),
+                Some(ClientAssertionError::WeakRsaKey {
+                    bits: 1024,
+                    min_bits: 2048
+                }),
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    // An opaque key is measured by its probe signature, on the backend that
+    // signs with it (aws-lc refuses to sign with such a key at all).
+    #[cfg(not(feature = "jwt-aws-lc"))]
+    {
+        let der = weak.to_pkcs1_der().expect("pkcs1 der");
+        assert_eq!(
+            ClientAssertionSigner::new(
+                "c",
+                EncodingKey::from_rsa_der(der.as_bytes()),
+                Algorithm::RS256
+            )
+            .err(),
+            Some(ClientAssertionError::WeakRsaKey {
+                bits: 1024,
+                min_bits: 2048
+            })
+        );
+    }
+
+    let (pkcs1, _) = rsa_pems();
+    let signer = ClientAssertionSigner::from_pem("c", &pkcs1, Algorithm::PS256).expect("2048 bits");
+    assert_eq!(signer.rsa_bits(), Some(2048));
+    assert_eq!(signer.algorithm(), Algorithm::PS256);
+    let ec = ClientAssertionSigner::from_pem("c", EC_PKCS8, Algorithm::ES256).expect("an EC key");
+    assert_eq!(ec.rsa_bits(), None);
 }

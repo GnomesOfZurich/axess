@@ -6,6 +6,7 @@
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::service::AuthnService;
 use axess_core::blocking::KdfExecutor;
 use axess_core::testing::{
@@ -17,7 +18,7 @@ use common::{password_config, password_method, test_tenant, test_user, uid, user
 use std::sync::Arc;
 use std::time::Duration;
 
-// ── D22: the identifier is not recorded on a tracing span ───────────────────
+// ── the identifier is not recorded on a tracing span ────────────────────────
 
 #[tokio::test]
 async fn spans_do_not_record_the_login_identifier() {
@@ -42,7 +43,7 @@ async fn spans_do_not_record_the_login_identifier() {
         .with_clock(clock.clone())
         .with_kdf_executor(Arc::new(KdfExecutor::inline()))
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let secret = "secret.person@example.com";
     let _ = svc.begin_login(secret, "default", &test_session()).await;
     let _ = svc

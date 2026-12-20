@@ -279,8 +279,19 @@ pub enum FactorCredential {
     RecoveryCode(Arc<str>),
     /// FIDO2/WebAuthn authentication assertion (JSON-serialized `PublicKeyCredential`).
     ///
-    /// Use [`FactorCredential::fido2_assertion`] to construct, and
-    /// [`FactorCredential::as_public_key_credential`] (requires `fido2` feature)
+    /// Use
+    #[cfg_attr(feature = "fido2", doc = "[`FactorCredential::fido2_assertion`]")]
+    #[cfg_attr(not(feature = "fido2"), doc = "`FactorCredential::fido2_assertion`")]
+    /// to construct, and
+    #[cfg_attr(
+        feature = "fido2",
+        doc = "[`FactorCredential::as_public_key_credential`]"
+    )]
+    #[cfg_attr(
+        not(feature = "fido2"),
+        doc = "`FactorCredential::as_public_key_credential`"
+    )]
+    /// (requires `fido2` feature)
     /// to deserialize.
     Fido2Assertion(serde_json::Value),
 }

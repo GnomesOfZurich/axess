@@ -9,6 +9,7 @@ use axess_core::session::SessionKey;
 use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
 use axess_core::session::AuthSession;
@@ -59,7 +60,7 @@ fn hooked(
                         .invalidate_other_sessions(call.user(), &keep)
                         .await
                         .unwrap();
-                    assert!(matches!(cut, CutOff::KeptOne(_)), "{cut:?}");
+                    assert!(matches!(cut, CutOff::KeptOne { .. }), "{cut:?}");
                 }
                 None => {}
             }
@@ -94,7 +95,10 @@ async fn signed_in(registry: &RegistryDouble, seed: u64) -> AuthSession {
         .set_authenticated(uid("alice"), tid("default"), common::start())
         .await;
     let id = session.session_key().await;
-    registry.register(&uid("alice"), &id).await.unwrap();
+    registry
+        .register(&uid("alice"), &id, axess_core::Admission::immediate())
+        .await
+        .unwrap();
     session
 }
 
@@ -114,7 +118,7 @@ async fn world() -> World {
         .with_clock(clock.clone())
         .with_registry(registry.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = signed_in(&registry, 31).await;
     let old = session.session_key().await;
     let other = signed_in(&registry, 32).await.session_key().await;

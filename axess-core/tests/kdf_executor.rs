@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::{
     factor::{EmailOtpConfig, FactorConfig, FactorCredential, FactorKind, ZeroizedString},
     service::{AuthnService, FactorOutcome, PrepareOutcome},
@@ -41,7 +42,7 @@ fn password_world(
         .with_clock(clock.clone())
         .with_kdf_executor(kdf)
         .build()
-        .with_audit_context(AuditContext::default())
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 fn password(p: &str) -> FactorCredential {
@@ -132,7 +133,7 @@ fn email_otp_world(
         .with_rng(MockRng::new(seed))
         .with_kdf_executor(kdf)
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     (svc, factors)
 }
 
@@ -215,7 +216,7 @@ async fn a_reset_checks_history_and_hashes_in_one_job() {
         .with_rng(MockRng::new(5))
         .with_kdf_executor(kdf.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let token = svc
         .begin_password_reset("alice", "default", std::time::Duration::from_secs(60))
         .await
@@ -266,7 +267,9 @@ fn recovery_world(
         builder = builder.with_recovery_code_pepper(p);
     }
     (
-        builder.build().with_audit_context(AuditContext::default()),
+        builder
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default())),
         shown,
     )
 }

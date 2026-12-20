@@ -7,11 +7,11 @@
 //! Take this crate as a **dev-dependency** only. It carries a mock HTTP server
 //! (`wiremock`) and an RSA implementation with a published timing advisory
 //! (`rsa`), neither of which belongs in a release build; the workspace's
-//! dependency policy admits `wiremock` only through dev-dependency edges.
+//! dependency policy admits `wiremock` only as a dev-dependency.
 //!
-//! - [`durations`]: durations at the edges of a signed span's range, the
-//!   time types' and the one earlier releases held, for table-driven tests
-//!   of every TTL and interval.
+//! - [`durations`]: extreme durations (zero, the edges of the signed spans'
+//!   ranges, the largest `Duration`), for table-driven tests of every TTL
+//!   and interval.
 //! - [`ipv6_forms`]: the IPv6 address forms that carry an IPv4 address or
 //!   share a `/64`, for address screens and throttles.
 //! - [`mock_tracing`]: capture `tracing` events, or the lines a formatter

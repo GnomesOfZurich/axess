@@ -8,6 +8,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::Clock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::service::AuthnService;
 use axess_core::authn::store::{IdentityAdmin as _, IdentityLookup as _};
@@ -178,7 +179,7 @@ async fn a_tenant_whose_timed_suspension_has_lapsed_admits_an_impersonation() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(admin.id, admin.tenant_id, clock.now())
@@ -204,7 +205,7 @@ async fn a_tenant_that_does_not_load_refuses_an_impersonation_as_unknown() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(admin.id, admin.tenant_id, clock.now())
@@ -236,7 +237,7 @@ async fn no_one_is_impersonated_into_a_suspended_tenant() {
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
     session
         .set_authenticated(admin.id, admin.tenant_id, clock.now())
@@ -410,7 +411,7 @@ async fn the_administrators_stored_tenant_gates_impersonation_not_the_sessions()
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
-        .with_audit_context(AuditContext::default());
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     // A session that claims the active tenant for the same administrator.
     let session = test_session();
     session

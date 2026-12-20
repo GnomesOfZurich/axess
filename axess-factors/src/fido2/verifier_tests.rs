@@ -61,7 +61,7 @@ fn webauthn() -> Webauthn {
 /// A trust anchor holding one self-signed root.
 fn roots() -> AttestationCaList {
     let params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
-    let key = rcgen::KeyPair::generate().expect("key");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
     let der = params
         .self_signed(&key)
         .expect("self-signed")
@@ -80,7 +80,7 @@ fn provider() -> DefaultFido2Provider {
 
 /// A root that signs certificates, as DER, and one leaf it signed, as PEM.
 fn root_and_leaf() -> (Vec<u8>, String) {
-    let root_key = rcgen::KeyPair::generate().expect("root key");
+    let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("root key");
     let mut root = rcgen::CertificateParams::new(Vec::<String>::new()).expect("root params");
     root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     root.key_usages = vec![
@@ -91,7 +91,7 @@ fn root_and_leaf() -> (Vec<u8>, String) {
         .push(rcgen::DnType::CommonName, "attestation root");
     let root_der = root.self_signed(&root_key).expect("root").der().to_vec();
 
-    let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
     let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new()).expect("leaf params");
     leaf.distinguished_name
         .push(rcgen::DnType::CommonName, "authenticator");
@@ -100,9 +100,14 @@ fn root_and_leaf() -> (Vec<u8>, String) {
     (root_der, leaf_pem)
 }
 
-/// An attested passkey registered under `anchor` whose stored attestation is
-/// the one certificate `leaf_pem`.
+/// An attested passkey of the device model `Uuid::nil()`, registered under
+/// `anchor`, whose stored attestation is the one certificate `leaf_pem`.
 fn attested_by(id: &str, anchor: &str, leaf_pem: &str) -> Fido2Key {
+    attested_by_model(id, anchor, leaf_pem, Uuid::nil())
+}
+
+/// [`attested_by`] for the device model `aaguid`.
+fn attested_by_model(id: &str, anchor: &str, leaf_pem: &str, aaguid: Uuid) -> Fido2Key {
     // A stored credential writes binary as URL-safe base64 without padding;
     // a PEM body is the same bytes in the standard alphabet, padded.
     let leaf: String = leaf_pem
@@ -114,6 +119,8 @@ fn attested_by(id: &str, anchor: &str, leaf_pem: &str) -> Fido2Key {
     let chain = [leaf.trim_end_matches('=')];
     let mut cred = cred(id);
     cred["cred"]["attestation"]["data"] = json!({ "Basic": chain });
+    cred["cred"]["attestation"]["metadata"] = json!({ "Packed": { "aaguid": aaguid } });
+    cred["cred"]["attestation_format"] = json!("packed");
     Fido2Key::AttestedPasskey {
         key: serde_json::from_value(cred).expect("attested passkey fixture"),
         trust_anchor: anchor.into(),
@@ -221,6 +228,99 @@ fn a_presence_only_instance_serves_the_discouraged_ceremony() {
     assert_eq!(
         json["authenticatorSelection"]["userVerification"],
         "discouraged"
+    );
+}
+
+/// A presence-only instance for `example.com` that allows `origins`.
+fn presence_only_allowing(origins: &[&str]) -> Webauthn {
+    let first = Url::parse(origins[0]).unwrap();
+    origins[1..]
+        .iter()
+        .fold(
+            WebauthnBuilder::new("example.com", &first).unwrap(),
+            |builder, origin| builder.append_allowed_origin(&Url::parse(origin).unwrap()),
+        )
+        .danger_set_user_presence_only_security_keys(true)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_presence_only_instance_allowing_another_origin_is_refused() {
+    let wider = presence_only_allowing(&["https://example.com", "https://login.example.com"]);
+    assert!(matches!(
+        provider().with_presence_only_security_keys(wider),
+        Err(WebauthnError::Configuration)
+    ));
+}
+
+#[test]
+fn a_presence_only_instance_allowing_the_same_origins_in_another_order_is_accepted() {
+    let both = ["https://example.com", "https://login.example.com"];
+    let main = WebauthnBuilder::new("example.com", &Url::parse(both[1]).unwrap())
+        .unwrap()
+        .append_allowed_origin(&Url::parse(both[0]).unwrap())
+        .build()
+        .unwrap();
+    let accepted = DefaultFido2Provider::new(main)
+        .with_presence_only_security_keys(presence_only_allowing(&both));
+    assert!(accepted.is_ok(), "the origins are compared as a set");
+}
+
+/// The provider a reload leaves in force: the same relying party, without
+/// the trust anchor `roots` the ceremony began against.
+fn reloaded_without_roots() -> DefaultFido2Provider {
+    DefaultFido2Provider::new(webauthn())
+}
+
+/// What a browser posts to finish an authentication, with placeholder bytes:
+/// enough for a finish to read, nothing that verifies.
+fn placeholder_assertion() -> PublicKeyCredential {
+    serde_json::from_value(json!({
+        "id": AAAA, "rawId": AAAA, "type": "public-key",
+        "response": { "authenticatorData": "AAAA", "clientDataJSON": "AAAA",
+                      "signature": "AAAA", "userHandle": null }
+    }))
+    .expect("assertion fixture")
+}
+
+/// What a browser posts to finish a registration, with placeholder bytes.
+fn placeholder_registration() -> RegisterPublicKeyCredential {
+    serde_json::from_value(json!({
+        "id": AAAA, "rawId": AAAA, "type": "public-key",
+        "response": { "attestationObject": "AAAA", "clientDataJSON": "AAAA" }
+    }))
+    .expect("registration fixture")
+}
+
+#[test]
+fn an_attested_authentication_is_refused_once_a_reload_dropped_its_trust_anchor() {
+    let ceremony = Fido2Ceremony::AttestedPasskey {
+        trust_anchor: "roots".into(),
+    };
+    let (_, state) = provider()
+        .start_authentication(&ceremony, &[attested(AAAA, "roots")])
+        .expect("authentication starts while the anchor is held");
+    let finished = reloaded_without_roots().finish_authentication(&placeholder_assertion(), &state);
+    assert!(
+        matches!(finished, Err(WebauthnError::MissingAttestationCaList)),
+        "{finished:?}"
+    );
+}
+
+#[test]
+fn an_attested_registration_is_refused_once_a_reload_dropped_its_trust_anchor() {
+    let ceremony = Fido2Ceremony::AttestedPasskey {
+        trust_anchor: "roots".into(),
+    };
+    let (_, state) = provider()
+        .start_registration(&ceremony, Uuid::nil(), "alice", "Alice", None)
+        .expect("registration starts while the anchor is held");
+    let finished =
+        reloaded_without_roots().finish_registration(&placeholder_registration(), &state);
+    assert!(
+        matches!(finished, Err(WebauthnError::MissingAttestationCaList)),
+        "{finished:?}"
     );
 }
 
@@ -357,6 +457,51 @@ fn an_attestation_that_verifies_against_its_anchor_is_claimed_by_the_anchors_nam
         provider.attests(&attested_by(AAAA, "others", &leaf)),
         None,
         "a root that did not sign the chain"
+    );
+}
+
+/// A root that vouches only for named device models attests a credential
+/// of one of them alone, as a registration requires: a reload that drops a
+/// model from the anchor ends the claim for that model's credentials while
+/// the root stays.
+#[test]
+fn an_attestation_of_a_device_model_its_anchor_does_not_vouch_for_is_not_claimed() {
+    let (root, leaf) = root_and_leaf();
+    let model = Uuid::from_bytes(*b"device-model-one");
+    let other = Uuid::from_bytes(*b"device-model-two");
+    let vouching_for = |models: &[Uuid]| {
+        let mut builder = AttestationCaListBuilder::new();
+        for model in models {
+            builder
+                .insert_device_der(&root, *model, "test".into(), Default::default())
+                .expect("root");
+        }
+        builder.build()
+    };
+    let provider = DefaultFido2Provider::new(webauthn())
+        .with_trust_anchor("both", vouching_for(&[model, other]))
+        .with_trust_anchor("narrowed", vouching_for(&[other]));
+
+    assert_eq!(
+        provider.attests(&attested_by_model(AAAA, "both", &leaf, model)),
+        Some("both".to_string())
+    );
+    assert_eq!(
+        provider.attests(&attested_by_model(AAAA, "narrowed", &leaf, model)),
+        None,
+        "the root signed the chain, but no longer vouches for the model"
+    );
+
+    let mut unnamed = attested_by_model(AAAA, "both", &leaf, model);
+    if let Fido2Key::AttestedPasskey { key, .. } = &mut unnamed {
+        let mut stored = serde_json::to_value(&*key).unwrap();
+        stored["cred"]["attestation"]["metadata"] = json!("None");
+        *key = serde_json::from_value(stored).unwrap();
+    }
+    assert_eq!(
+        provider.attests(&unnamed),
+        None,
+        "a credential that names no model, under a root that vouches only for named ones"
     );
 }
 

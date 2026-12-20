@@ -5,13 +5,13 @@ use super::*;
 use crate::jwt::encode;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{EncodingKey, Header};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 
 /// Generate an RSA-2048 key pair and return (private DER, JwkSet with one key, kid).
 fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
-    let mut rng = rsa::rand_core::OsRng;
+    let mut rng = getrandom::SysRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("key generation");
     let public_key = private_key.to_public_key();
     let kid = "test-key-1".to_string();
@@ -22,8 +22,8 @@ fn rsa_keypair() -> (Vec<u8>, JwkSet, String) {
         .as_bytes()
         .to_vec();
 
-    let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+    let n = URL_SAFE_NO_PAD.encode(public_key.n_bytes());
+    let e = URL_SAFE_NO_PAD.encode(public_key.e_bytes());
 
     let jwk_json = serde_json::json!({
         "keys": [{
@@ -53,7 +53,7 @@ fn sample_claims() -> serde_json::Value {
     serde_json::json!({
         "iss": "https://idp.example.com",
         "sub": "user-42",
-        "aud": "my-client",
+        "aud": "example-api",
         "exp": now + 3600,
         "iat": now,
     })
@@ -67,7 +67,7 @@ fn valid_rs256_jwt_verifies() {
     let (der, jwks, kid) = rsa_keypair();
     let token = sign_jwt(&sample_claims(), &kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, Some("my-client"), ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, Some("example-api"), &JwsPolicy::default());
     assert!(result.is_ok(), "valid JWT must verify: {result:?}");
 
     let claims = result.unwrap();
@@ -99,7 +99,7 @@ fn verify_jwt_accepts_at_exact_exp_plus_leeway_boundary() {
         allow_any_issuer: true,
         ..ValidationConfig::default()
     };
-    let result = verify_jwt(&token, &jwks, &cfg, ALLOWED_ALGORITHMS, &clock);
+    let result = verify_jwt(&token, &jwks, &cfg, &JwsPolicy::default(), &clock);
     assert!(
         result.is_ok(),
         "token at exact exp+leeway boundary must verify (kills `> → >=` on line 285): {result:?}"
@@ -108,7 +108,7 @@ fn verify_jwt_accepts_at_exact_exp_plus_leeway_boundary() {
     // And one second past must reject; confirms the boundary is at
     // the right value, not shifted.
     let clock_after = MockClock::at(Timestamp::from_unix_seconds(now + 1).unwrap());
-    let result_after = verify_jwt(&token, &jwks, &cfg, ALLOWED_ALGORITHMS, &clock_after);
+    let result_after = verify_jwt(&token, &jwks, &cfg, &JwsPolicy::default(), &clock_after);
     assert!(
         matches!(result_after, Err(JwtError::VerificationFailed(_))),
         "token one second past exp+leeway must reject: {result_after:?}"
@@ -146,7 +146,7 @@ fn verify_jwt_accepts_at_exact_nbf_minus_leeway_boundary() {
         allow_any_issuer: true,
         ..ValidationConfig::default()
     };
-    let result = verify_jwt(&token, &jwks, &cfg, ALLOWED_ALGORITHMS, &clock);
+    let result = verify_jwt(&token, &jwks, &cfg, &JwsPolicy::default(), &clock);
     assert!(
         result.is_ok(),
         "token at exact nbf-leeway boundary must verify (kills `< → <=` on line 291): {result:?}"
@@ -154,7 +154,7 @@ fn verify_jwt_accepts_at_exact_nbf_minus_leeway_boundary() {
 
     // And one second before must reject.
     let clock_before = MockClock::at(Timestamp::from_unix_seconds(now - 1).unwrap());
-    let result_before = verify_jwt(&token, &jwks, &cfg, ALLOWED_ALGORITHMS, &clock_before);
+    let result_before = verify_jwt(&token, &jwks, &cfg, &JwsPolicy::default(), &clock_before);
     assert!(
         matches!(result_before, Err(JwtError::VerificationFailed(_))),
         "token one second before nbf-leeway must reject: {result_before:?}"
@@ -167,49 +167,27 @@ fn audience_none_skips_aud_check() {
     let (der, jwks, kid) = rsa_keypair();
     let token = sign_jwt(&sample_claims(), &kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         result.is_ok(),
         "audience=None must skip aud check: {result:?}"
     );
 }
 
-// ── Algorithm allowlist ────────────────────────────────────────────
+// ── Algorithm policy ───────────────────────────────────────────────
 
-/// HS256 (symmetric) is rejected even if the token is otherwise valid.
-/// Pins the allowlist check against removal; without it a crafted HS256
-/// token could bypass asymmetric verification.
+/// A token signed under an algorithm the policy does not hold is refused
+/// before any key is looked at, however good its signature.
 #[test]
-fn disallowed_algorithm_rejected() {
+fn an_algorithm_outside_the_policy_is_refused() {
     let (der, jwks, kid) = rsa_keypair();
-    // Sign with RS256 but restrict allowlist to ES256 only
     let token = sign_jwt(&sample_claims(), &kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, None, &[Algorithm::ES256]);
+    let es256_only = JwsPolicy::new([Algorithm::ES256]).expect("asymmetric");
+    let result = verify_jwt_signature(&token, &jwks, None, &es256_only);
     assert!(
         matches!(result, Err(JwtError::DisallowedAlgorithm(Algorithm::RS256))),
-        "RS256 not in allowlist must be rejected: {result:?}"
-    );
-}
-
-/// `ALLOWED_ALGORITHMS` contains exactly the expected asymmetric set.
-/// Pins against accidental inclusion of HS* or `none`.
-#[test]
-fn allowed_algorithms_are_asymmetric_only() {
-    for alg in ALLOWED_ALGORITHMS {
-        let name = format!("{alg:?}");
-        assert!(
-            !name.starts_with("HS"),
-            "symmetric algorithm {name} must not be in ALLOWED_ALGORITHMS"
-        );
-    }
-    assert!(
-        ALLOWED_ALGORITHMS.contains(&Algorithm::RS256),
-        "RS256 must be allowed"
-    );
-    assert!(
-        ALLOWED_ALGORITHMS.contains(&Algorithm::ES256),
-        "ES256 must be allowed"
+        "RS256 outside the policy must be refused: {result:?}"
     );
 }
 
@@ -225,7 +203,7 @@ fn missing_kid_rejected() {
     let key = EncodingKey::from_rsa_der(&der);
     let token = encode(&header, &sample_claims(), &key).expect("encode");
 
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::MissingKid)),
         "missing kid must be rejected: {result:?}"
@@ -238,7 +216,7 @@ fn unknown_kid_rejected() {
     let (der, jwks, _) = rsa_keypair();
     let token = sign_jwt(&sample_claims(), "nonexistent-kid", &der);
 
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::UnknownKid(ref k)) if k == "nonexistent-kid"),
         "unknown kid must be rejected: {result:?}"
@@ -251,14 +229,14 @@ fn unknown_kid_rejected() {
 fn oversized_token_is_refused_before_any_decoding() {
     let (_, jwks, _) = rsa_keypair();
     let over = "a".repeat(crate::jwt::claims::MAX_JWT_BYTES + 1);
-    let result = verify_jwt_signature(&over, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&over, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::TooLarge { len, max })
             if len == over.len() && max == crate::jwt::claims::MAX_JWT_BYTES),
         "{result:?}"
     );
     let at_limit = "a".repeat(crate::jwt::claims::MAX_JWT_BYTES);
-    let result = verify_jwt_signature(&at_limit, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&at_limit, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::InvalidHeader(_))),
         "{result:?}"
@@ -272,7 +250,7 @@ fn unknown_kid_in_the_error_is_truncated() {
     let long_kid = "k".repeat(2000);
     let token = sign_jwt(&sample_claims(), &long_kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     match result {
         Err(JwtError::UnknownKid(k)) => {
             assert!(k.len() <= MAX_KID_ECHO_BYTES, "{} bytes", k.len());
@@ -298,7 +276,7 @@ fn unknown_kid_in_the_error_is_escaped() {
         &der,
     );
 
-    let err = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS)
+    let err = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default())
         .expect_err("the kid names no key");
     assert!(matches!(err, JwtError::UnknownKid(_)), "{err:?}");
     let text = err.to_string();
@@ -324,7 +302,7 @@ fn algorithm_mismatch_rejected() {
     let key = EncodingKey::from_rsa_der(&der);
     let token = encode(&header, &sample_claims(), &key).expect("encode");
 
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::AlgorithmMismatch { .. })),
         "alg mismatch must be rejected: {result:?}"
@@ -339,7 +317,7 @@ fn wrong_audience_rejected() {
     let (der, jwks, kid) = rsa_keypair();
     let token = sign_jwt(&sample_claims(), &kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, Some("wrong-client"), ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, Some("wrong-client"), &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::VerificationFailed(_))),
         "wrong audience must be rejected: {result:?}"
@@ -352,7 +330,7 @@ fn wrong_audience_rejected() {
 #[test]
 fn garbage_input_rejected() {
     let jwks = JwkSet { keys: vec![] };
-    let result = verify_jwt_signature("not-a-jwt", &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature("not-a-jwt", &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::InvalidHeader(_))),
         "garbage input must fail at header decode: {result:?}"
@@ -367,7 +345,7 @@ fn expired_jwt_rejected() {
     claims["exp"] = serde_json::json!(0); // epoch = long expired
     let token = sign_jwt(&claims, &kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::VerificationFailed(_))),
         "expired JWT must be rejected: {result:?}"
@@ -385,7 +363,7 @@ fn missing_exp_rejected_by_default() {
     claims.as_object_mut().unwrap().remove("exp");
     let token = sign_jwt(&claims, &kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::VerificationFailed(ref m)) if m.contains("exp")),
         "a token without exp must be rejected: {result:?}"
@@ -399,7 +377,7 @@ fn missing_exp_rejected_by_default() {
             &token,
             &jwks,
             &config,
-            ALLOWED_ALGORITHMS,
+            &JwsPolicy::default(),
             &axess_clock::testing::MockClock::at_reference()
         )
         .is_ok()
@@ -419,7 +397,7 @@ fn non_integer_exp_rejected() {
         let mut claims = sample_claims();
         claims["exp"] = exp.clone();
         let token = sign_jwt(&claims, &kid, &der);
-        let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+        let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
         assert!(
             matches!(result, Err(JwtError::VerificationFailed(ref m)) if m.contains("exp")),
             "exp {exp} must be rejected: {result:?}"
@@ -435,7 +413,7 @@ fn non_integer_nbf_rejected() {
     let mut claims = sample_claims();
     claims["nbf"] = serde_json::json!("0");
     let token = sign_jwt(&claims, &kid, &der);
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::VerificationFailed(ref m)) if m.contains("nbf")),
         "a non-integer nbf must be rejected: {result:?}"
@@ -458,7 +436,7 @@ fn missing_iss_rejected_when_issuer_pinned() {
         &token,
         &jwks,
         &config,
-        ALLOWED_ALGORITHMS,
+        &JwsPolicy::default(),
         &axess_clock::testing::MockClock::at_reference(),
     );
     assert!(
@@ -473,7 +451,7 @@ fn missing_iss_rejected_when_issuer_pinned() {
             &token,
             &jwks,
             &config,
-            ALLOWED_ALGORITHMS,
+            &JwsPolicy::default(),
             &axess_clock::testing::MockClock::at_reference()
         )
         .is_ok()
@@ -488,7 +466,7 @@ fn missing_aud_rejected_when_audience_pinned() {
     claims.as_object_mut().unwrap().remove("aud");
     let token = sign_jwt(&claims, &kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, Some("my-client"), ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, Some("example-api"), &JwsPolicy::default());
     assert!(
         result.is_err(),
         "a pinned audience must require the claim: {result:?}"
@@ -511,7 +489,7 @@ fn tampered_signature_rejected() {
     let tampered_sig = URL_SAFE_NO_PAD.encode(&sig_bytes);
     let tampered = format!("{}.{}.{}", parts[0], parts[1], tampered_sig);
 
-    let result = verify_jwt_signature(&tampered, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&tampered, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::VerificationFailed(_))),
         "tampered signature must be rejected: {result:?}"
@@ -520,10 +498,11 @@ fn tampered_signature_rejected() {
 
 // ── Symmetric algorithms and key use ───────────────────────────────
 
-/// A symmetric algorithm in the caller's allowlist still does not verify: an
-/// HMAC key published in a JWKS lets anyone who can read the set forge tokens.
+/// A symmetric algorithm cannot be put in a policy, and an HMAC token does
+/// not verify under any policy: an HMAC key published in a JWKS lets anyone
+/// who can read the set forge tokens.
 #[test]
-fn an_hmac_token_is_refused_even_when_the_allowlist_lists_it() {
+fn an_hmac_token_is_refused_and_no_policy_can_list_its_algorithm() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let secret = b"a-shared-secret-published-in-the-jwks";
     let jwks: JwkSet = serde_json::from_value(serde_json::json!({
@@ -536,18 +515,17 @@ fn an_hmac_token_is_refused_even_when_the_allowlist_lists_it() {
     .expect("JwkSet parse");
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some("hmac-1".to_string());
-    let token =
-        encode(&header, &sample_claims(), &EncodingKey::from_secret(secret)).expect("encode");
+    let key = EncodingKey::from_secret(secret).expect("a non-empty HMAC key");
+    let token = encode(&header, &sample_claims(), &key).expect("encode");
 
-    let result = verify_jwt_signature(
-        &token,
-        &jwks,
-        None,
-        &[Algorithm::HS256, Algorithm::RS256, Algorithm::ES256],
+    assert_eq!(
+        JwsPolicy::new([Algorithm::HS256, Algorithm::RS256, Algorithm::ES256]),
+        Err(JwsPolicyError::NotAsymmetric(Algorithm::HS256))
     );
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(result, Err(JwtError::DisallowedAlgorithm(Algorithm::HS256))),
-        "an HS256 token must not verify, however the allowlist is built: {result:?}"
+        "an HS256 token must not verify: {result:?}"
     );
 }
 
@@ -560,7 +538,7 @@ fn a_jwk_marked_for_encryption_is_not_a_signature_key() {
     let jwks: JwkSet = serde_json::from_value(value).expect("JwkSet parse");
     let token = sign_jwt(&sample_claims(), &kid, &der);
 
-    let result = verify_jwt_signature(&token, &jwks, None, ALLOWED_ALGORITHMS);
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
     assert!(
         matches!(&result, Err(JwtError::KeyConstruction(m)) if m.contains("use")),
         "a `use: enc` key must not verify signatures: {result:?}"
@@ -572,8 +550,54 @@ fn a_jwk_marked_for_encryption_is_not_a_signature_key() {
     value["keys"][0].as_object_mut().unwrap().remove("use");
     let jwks: JwkSet = serde_json::from_value(value).expect("JwkSet parse");
     let token_no_use = sign_jwt(&sample_claims(), &kid, &der);
-    assert!(verify_jwt_signature(&token_no_use, &jwks, None, ALLOWED_ALGORITHMS).is_ok());
+    assert!(verify_jwt_signature(&token_no_use, &jwks, None, &JwsPolicy::default()).is_ok());
     let _ = token;
+}
+
+/// A token whose header lists, under `crit`, an extension parameter the
+/// verifier does not understand is refused, though the key it names signed
+/// it (RFC 7515 section 4.1.11): the signer asked every recipient that cannot
+/// process the parameter to reject the token. The same token without `crit`
+/// verifies, so the refusal is the header's.
+#[test]
+fn a_token_with_an_unknown_critical_header_parameter_is_refused() {
+    let (der, jwks, kid) = rsa_keypair();
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(kid);
+    header.extras.insert("urn:example:policy", "acme");
+    let key = EncodingKey::from_rsa_der(&der);
+    let plain = encode(&header, &sample_claims(), &key).expect("encode");
+    assert!(
+        verify_jwt_signature(&plain, &jwks, Some("example-api"), &JwsPolicy::default()).is_ok(),
+        "the extension parameter alone is ignored"
+    );
+
+    header.crit = Some(vec!["urn:example:policy".to_string()]);
+    let critical = encode(&header, &sample_claims(), &key).expect("encode");
+    let result = verify_jwt_signature(&critical, &jwks, Some("example-api"), &JwsPolicy::default());
+    assert!(
+        matches!(result, Err(JwtError::VerificationFailed(_))),
+        "a critical parameter the verifier does not understand must refuse the token: {result:?}"
+    );
+}
+
+/// An HMAC key with no bytes, in the key set under the token's `kid`, is
+/// refused when its key is built: it is no key, and nothing it would verify
+/// was signed by anyone in particular.
+#[test]
+fn an_empty_hmac_key_in_the_key_set_is_refused_when_its_key_is_built() {
+    let (der, _, kid) = rsa_keypair();
+    let jwks: JwkSet = serde_json::from_value(serde_json::json!({
+        "keys": [{ "kty": "oct", "kid": kid, "k": "" }]
+    }))
+    .expect("JwkSet parse");
+    let token = sign_jwt(&sample_claims(), &kid, &der);
+
+    let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
+    assert!(
+        matches!(result, Err(JwtError::KeyConstruction(_))),
+        "an empty HMAC key must be refused as a key: {result:?}"
+    );
 }
 
 /// A config that pins nothing and says so, for the tests of the other checks.
@@ -599,7 +623,7 @@ fn verify_jwt_refuses_an_unpinned_audience_and_issuer_unless_waived() {
             &token,
             &jwks,
             config,
-            ALLOWED_ALGORITHMS,
+            &JwsPolicy::default(),
             &axess_clock::testing::MockClock::at_reference(),
         )
     };
@@ -654,7 +678,7 @@ fn a_leeway_past_the_bound_is_refused_by_name() {
         &token,
         &jwks,
         &with_leeway(MAX_LEEWAY),
-        ALLOWED_ALGORITHMS,
+        &JwsPolicy::default(),
         &clock,
     );
     assert!(at_bound.is_ok(), "the bound itself verifies: {at_bound:?}");
@@ -673,7 +697,7 @@ fn a_leeway_past_the_bound_is_refused_by_name() {
             &token,
             &jwks,
             &with_leeway(leeway),
-            ALLOWED_ALGORITHMS,
+            &JwsPolicy::default(),
             &clock,
         ) {
             Err(JwtError::VerificationFailed(why)) => {
@@ -685,4 +709,42 @@ fn a_leeway_past_the_bound_is_refused_by_name() {
             other => panic!("a leeway of {leeway:?} must be refused, got {other:?}"),
         }
     }
+}
+
+/// `validate` judges a configuration as the first token would, with no
+/// token: a pinned config with a bounded leeway passes, an unbounded leeway
+/// and one with a fraction are refused naming the leeway, and an unpinned
+/// audience is refused naming it.
+#[test]
+fn validate_names_an_unbounded_leeway() {
+    let mut config = ValidationConfig::new();
+    config.issuer = Some("https://idp.example.com".to_string());
+    config.audience = Some("example-api".to_string());
+    assert!(config.validate().is_ok());
+    for (leeway, says) in [
+        (MAX_LEEWAY + Duration::from_secs(1), "above the bound"),
+        (
+            Duration::from_millis(1_500),
+            "not a whole number of seconds",
+        ),
+    ] {
+        let refused = ValidationConfig {
+            leeway,
+            ..config.clone()
+        }
+        .validate();
+        assert!(
+            matches!(&refused, Err(JwtError::VerificationFailed(why)) if why.contains("leeway") && why.contains(says)),
+            "{leeway:?}: {refused:?}"
+        );
+    }
+    let unpinned = ValidationConfig {
+        audience: None,
+        ..config
+    }
+    .validate();
+    assert!(
+        matches!(&unpinned, Err(JwtError::VerificationFailed(why)) if why.contains("audience")),
+        "{unpinned:?}"
+    );
 }

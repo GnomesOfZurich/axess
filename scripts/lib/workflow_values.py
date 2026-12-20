@@ -210,7 +210,7 @@ class Values:
                     continue
                 # The result of arithmetic is a number; its operands are
                 # judged where it stands, as arithmetic of its own.
-                if kind == "exp" and (text.startswith("$((") and text.endswith("))") or re.fullmatch(r"\$\{?[#?]\}?|\$\{#[^}]*\}", text)):
+                if kind == "exp" and (shell_words.arithmetic_expansion(text) or re.fullmatch(r"\$\{?[#?]\}?|\$\{#[^}]*\}", text)):
                     continue
                 if kind == "exp" and text.startswith("$(") and text.endswith(")") and number_output(text[2:-1]):
                     continue
@@ -285,7 +285,7 @@ def mentions(value, name):
             continue
         if re.search(r"\$\{?%s\b" % re.escape(name), text):
             return True
-        if text.startswith("$((") and re.search(r"(?<![A-Za-z0-9_$])%s\b" % re.escape(name), text[3:-2]):
+        if shell_words.arithmetic_expansion(text) and re.search(r"(?<![A-Za-z0-9_$])%s\b" % re.escape(name), text[3:-2]):
             return True
     return False
 

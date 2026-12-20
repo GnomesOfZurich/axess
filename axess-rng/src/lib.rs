@@ -2,14 +2,16 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Injectable [`SecureRng`] trait for deterministic simulation testing (DST).
+//! Injectable random source: the [`SecureRng`] trait and the operating
+//! system generator behind it.
 //!
-//! Production code depends on the trait, not on the operating system generator directly, so
-//! tests can swap in a [`testing::MockRng`] (a seeded PRNG) and get
-//! reproducible outputs from auth flows, token issuance, and key generation.
-//! This crate is a foundational primitive used by
-//! [`axess`](https://crates.io/crates/axess) and other crates that want
-//! random-driven behaviour to be reproducible.
+//! Code that takes a [`SecureRng`] instead of calling the operating system
+//! generator lets a test pass a
+#![cfg_attr(feature = "testing", doc = "[`testing::MockRng`]")]
+#![cfg_attr(not(feature = "testing"), doc = "`testing::MockRng`")]
+//! (a seeded generator) and get the same tokens and keys on every run.
+//! [`axess`](https://crates.io/crates/axess) draws randomness only through
+//! this crate.
 //!
 //! # Quick start
 //!
@@ -71,23 +73,20 @@ pub mod numeric;
 #[cfg_attr(docsrs, doc(cfg(feature = "numeric")))]
 pub use numeric::{NumericRng, Xoshiro256pp};
 
-/// Trait for secure random number generation (DST-friendly).
+/// Source of cryptographically secure random bytes.
 ///
-/// Uses interior mutability: `fill_bytes` takes `&self`, not `&mut self`,
-/// so a single RNG instance can be shared behind `Arc<dyn SecureRng>`
-/// (the shape used by `AuthnService`) without needing per-call write
-/// access. Production impls like [`SystemRng`] are stateless;
-/// stateful impls (e.g. [`testing::MockRng`]) must use an internal
-/// `Mutex`/atomic.
+/// `fill_bytes` takes `&self`, so one generator can be shared as
+/// `Arc<dyn SecureRng>`. [`SystemRng`] keeps no state; a stateful
+/// implementation (such as
+#[cfg_attr(feature = "testing", doc = " [`testing::MockRng`])")]
+#[cfg_attr(not(feature = "testing"), doc = " `testing::MockRng`)")]
+/// keeps it behind a `Mutex` or an atomic.
 pub trait SecureRng: Send + Sync + 'static {
     /// Fill `dest` with cryptographically secure random bytes.
     fn fill_bytes(&self, dest: &mut [u8]);
 }
 
-/// Blanket impl so `Arc<dyn SecureRng>` (and `Arc<T> where T: SecureRng`)
-/// satisfies `SecureRng` itself. This is what lets `AuthnService` hold
-/// the RNG as `Arc<dyn SecureRng>` and pass it directly to functions
-/// taking `&impl SecureRng` without an explicit deref dance.
+/// `Arc<dyn SecureRng>` and `Arc<T: SecureRng>` are generators too.
 impl<R: SecureRng + ?Sized> SecureRng for std::sync::Arc<R> {
     fn fill_bytes(&self, dest: &mut [u8]) {
         (**self).fill_bytes(dest);
@@ -106,17 +105,11 @@ impl<R: SecureRng + ?Sized> SecureRng for std::sync::Arc<R> {
 ///
 /// # Platform support
 ///
-/// This type is **not available on `wasm32-unknown-unknown`**. The
-/// underlying `getrandom` crate has no backend there unless the consumer
-/// opts into one, which is a contract that belongs to the application, not
-/// to this auth library. Refusing to compile here surfaces the choice at
-/// build time instead of at the first call.
-///
-/// On `wasm32-unknown-unknown`, supply your own [`SecureRng`] (typically
-/// one wrapping `web_sys::Crypto::get_random_values`) when constructing
-/// the `AuthnService`. WASI targets (`wasm32-wasi*`) and the browser-via-
-/// `wasm-bindgen` flow are unaffected because their `getrandom` backends
-/// are wired automatically.
+/// Not available on `wasm32-unknown-unknown`, where `getrandom` has no
+/// backend unless the application chooses one. That includes a browser
+/// build through `wasm-bindgen`: supply a [`SecureRng`] of your own, for
+/// example one over the Web Crypto `getRandomValues` call. WASI targets
+/// (`wasm32-wasi*`) have it.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemRng;

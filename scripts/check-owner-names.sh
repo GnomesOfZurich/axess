@@ -7,7 +7,7 @@
 # called `example-api`): a company's name in a fixture reads as the company's
 # own deployment, and an adopter who copies a doc example copies it too. The
 # publisher is named only where the text names the publisher: the
-# repository's address, the published book's address, the crates' `authors`,
+# repository's address, the published book's address, the book's `authors`,
 # the licences' copyright holder, the published security and conduct
 # contacts, and the user agent crates.io asks of the release workflow.
 #

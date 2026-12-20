@@ -3,7 +3,6 @@ name = "axess"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/axess"
@@ -36,6 +35,7 @@ features = [
     "service-secret",
     "trace-context",
     "ws",
+    "bearer",
     "fapi",
     "fido2",
     "jwt",
@@ -52,7 +52,7 @@ features = [
     "gcp-wif",
     "outbound-mtls",
     "outbound-oauth",
-    "client-assertion-rsa",
+    "bundled-roots",
     "delegated",
     "delegated-exchange",
     "delegated-stored",
@@ -70,27 +70,39 @@ features = [
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
+# sqlx is named only in the README's quick start, which a doc-test compiles
+# and cargo-udeps (scripts/unused-dependencies.sh) does not read.
+[package.metadata.cargo-udeps.ignore]
+development = ["sqlx"]
+
 [lints]
 workspace = true
 
 [dependencies]
-# `features` restates axess-core's defaults: the workspace entry sets
-# `default-features = false` so axess-macros can opt out, and this re-adds
-# the surface the facade has always relied on.
-axess-core = { workspace = true, features = ["authz", "device", "default-error-response", "serde"] }
+# `features` restates the axess-core defaults every build of the facade
+# needs (the workspace entry sets `default-features = false`). `authz` and
+# `device` are not among them: a feature named on a dependency line is on
+# whatever the facade's own features say, so naming them here compiled Cedar
+# into a build with `default-features = false`. The facade's `authz` and
+# `device` features below turn them on.
+axess-core = { workspace = true, features = ["default-error-response", "serde"] }
 axess-factors = { workspace = true }
 # Re-exports `testing::tenant` / `testing::user` so consumers can write
 # `axess::testing::tenant("alice")` without taking an axess-identity dep.
 # `features = ["serde"]` restores the default the workspace entry strips.
 axess-identity = { workspace = true, features = ["serde"] }
-axess-macros = { workspace = true }
 axum = { workspace = true, default-features = false, features = ["json"] }
-cedar-policy = { version = "4.14.1", optional = true }
+cedar-policy = { version = "4.15.0", optional = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
 axess-testing = { workspace = true }
 axum = { workspace = true, features = ["macros"] }
+# The README's quick start, which the crate's doc-tests compile, opens its
+# SQLite pool with sqlx, as the adopter it is written for does.
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
+# The login forms the compile-fail cases of the login limit derive.
+serde = { version = "1.0.230", features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }
 tower = { version = "0.5.3", features = ["util"] }
 # Compiles the program in tests/ui that names `axess::testing` without the
@@ -102,7 +114,7 @@ trybuild = "1.0.122"
 default = ["authz", "device"]
 
 # Core capabilities
-authz = ["axess-core/authz", "axess-macros/authz", "dep:cedar-policy"]
+authz = ["axess-core/authz", "dep:cedar-policy"]
 device = ["axess-core/device"]
 # Device keys: sessions and devices held to a key the client cannot export
 # (`axess::device_key`). Needs `jwt-aws-lc` or `jwt-rust-crypto` beside it.
@@ -125,6 +137,9 @@ ws = ["axess-core/ws"]
 # Federated authn
 # An alias for `oauth`.
 fapi = ["oauth", "axess-core/fapi"]
+# Passkeys through webauthn-rs 0.6.3, which brings a pre-release crate into
+# the build: kbkdf 0.1.0-rc.1. The `fido2` module of axess-factors says what
+# it is for and how to hold a lockfile to it.
 fido2 = ["axess-core/fido2"]
 # Generic JWT-bearer workload identity. Pulls the `WorkloadResolver`
 # adopters wire against GitHub Actions OIDC, Kubernetes SA, GitLab CI,
@@ -137,6 +152,10 @@ jwt = ["axess-core/jwt"]
 jwt-aws-lc = ["jwt", "axess-core/jwt-aws-lc"]
 jwt-rust-crypto = ["jwt", "axess-core/jwt-rust-crypto"]
 jwt-svid = ["jwt", "axess-core/jwt-svid"]
+# Routes that workloads call with a bearer JWT: `stack.bearer_tokens(..)`
+# with the bearer-token check of `axess::bearer`, the `BearerWorkload`
+# extractor and `RateLimiter::by_bearer_workload`.
+bearer = ["jwt", "axess-core/bearer"]
 ldap = ["axess-core/ldap"]
 mtls = ["axess-core/mtls"]
 oauth = ["axess-core/oauth"]
@@ -152,9 +171,10 @@ cloud-sts = ["aws-sts", "azure-fic", "gcp-wif", "axess-core/cloud-sts"]
 gcp-wif = ["axess-core/gcp-wif"]
 outbound-mtls = ["axess-core/outbound-mtls"]
 outbound-oauth = ["axess-core/outbound-oauth"]
-# RSA client keys for `private_key_jwt` on `jwt-rust-crypto`, a choice that
-# signs in rsa 0.9 (RUSTSEC-2023-0071); see the feature in axess-factors.
-client-assertion-rsa = ["axess-core/client-assertion-rsa"]
+# The bundled web roots as a choice of trust anchors for the HTTP clients
+# (`axess::tls::TrustAnchors::bundled`), beside the operating system's
+# store, the default.
+bundled-roots = ["axess-core/bundled-roots"]
 
 # OBO
 delegated = [
@@ -165,11 +185,11 @@ delegated = [
 ]
 delegated-exchange = ["axess-core/delegated-exchange"]
 delegated-stored = ["axess-core/delegated-stored"]
-delegated-stored-encrypted = ["axess-core/delegated-stored-encrypted"]
+delegated-stored-encrypted = ["delegated-stored", "axess-core/delegated-stored-encrypted"]
 
-# In-process IdP. Its keys are ES256; `local-idp-rsa` adds RSA keys and with
-# them the `rsa` crate, which carries RUSTSEC-2023-0071 (see the feature in
-# axess-core's manifest).
+# In-process IdP. Its keys are ES256 or ES384; `local-idp-rsa` adds RSA keys
+# and with them the `rsa` crate, at 0.10.0, the release that fixes
+# RUSTSEC-2023-0071 (see the feature in axess-core's manifest).
 local-idp = ["axess-core/local-idp"]
 local-idp-rsa = ["local-idp", "axess-core/local-idp-rsa"]
 

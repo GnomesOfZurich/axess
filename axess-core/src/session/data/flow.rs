@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// This says which one the session is in. It is set by the transition that
 /// opened the step (`begin_login` and the passwordless finish open a login,
 /// `begin_step_up` a step-up) and by nothing else, and it is what
-/// `AuthSession::step_up_pending` reads, so a route that finishes a step-up
+/// `ReadOnlySession::step_up_pending` reads, so a route that finishes a step-up
 /// never verifies a factor for a login, whatever the login's method is
 /// called.
 ///

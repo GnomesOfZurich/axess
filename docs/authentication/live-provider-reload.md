@@ -1,49 +1,49 @@
 # Live provider reload
 
 A running `AuthnService` can replace, add and remove its OAuth/OIDC, FIDO2
-and LDAP providers without a restart, so a rotated client secret, a moved IdP
-or a tenant that starts federating does not mean rebuilding the service and
-rewiring Axum state. This page describes
-the design: the slots that hold the providers, the API, the invariants,
-the failure modes and what an adopter changes.
+and LDAP providers without a restart: a rotated client secret, a moved IdP
+or a new tenant IdP needs no rebuild.
 
-It reuses the machinery of [live policy reload](../authorization/live-policy-reload.md):
-a lock-free swap slot, validation before the swap, a refusal that leaves the
-previous value in force and names itself, and a coordinator whose notice is a
-hint and never a payload.
+It uses the machinery of [live policy reload](../authorization/live-policy-reload.md):
+a lock-free swap slot, validation before the swap, a named refusal that
+leaves the previous value in force, and a coordinator whose notice is a hint,
+never a payload.
 
-## What you get
+## The API
 
-Every change an administrator makes goes through the request-scoped service
-(`authn.with_audit_context(audit)`) in that administrator's name, whose
-id is the first argument of each method, and is recorded; see [Who changed it](#who-changed-it).
-A change that a `ProviderSource` drives has no administrator and is recorded
-without one; see [Across instances](#across-instances).
+Changes go through the request-scoped service
+(`authn.with_audit_context(audit)`), with the administrator's id first, and
+are audited (see [Who changed it](#who-changed-it)). A change a
+`ProviderSource` drives has no administrator (see
+[Across instances](#across-instances)).
 
-- `reload_oauth_provider_as(actor, name, kind, candidate)` makes a validated
-  provider the one that `begin_oauth_login(name, ..)` uses from the next call
-  on, and `remove_oauth_provider_as(actor, name)` takes a provider out.
+- `reload_oauth_provider_as(actor, name, kind, candidate)` installs a
+  validated provider for `begin_oauth_login(name, ..)` from the next call;
+  `remove_oauth_provider_as(actor, name)` removes it.
 - `reload_tenant_oauth_provider_as(actor, tenant, name, kind, candidate)` and
-  `remove_tenant_oauth_provider_as(actor, tenant, name)` do the same for a
-  provider a tenant brought, in a registry keyed by `(tenant, name)`.
-- `kind` is the `FederatedProvider` every login through the new provider
-  records, as `AuthnServiceBuilder::with_oauth_provider_of_kind` names it at
-  construction: `FederatedProvider::Google` for a provider that is Google's,
-  `FederatedProvider::Custom(name)` for one of no named kind. Every way a
-  provider arrives names its kind: at construction, by a reload, and from a
-  `ProviderSource` (`BuiltProvider::OAuth { provider, kind }`). The kind is
-  configured, never read from the issuer URL, and a reload replaces the kind
-  the name had along with the provider.
+  `remove_tenant_oauth_provider_as(actor, tenant, name)` do the same in the
+  tenant registry, keyed by `(tenant, name)`.
+- `kind` is the `FederatedProvider` every login through the provider
+  records, as `AuthnServiceBuilder::with_oauth_provider_of_kind` names it:
+  `FederatedProvider::Google`, or `FederatedProvider::Custom(name)`. Every
+  path names it (construction, reload, `BuiltProvider::OAuth { provider, kind }`
+  from a source); it is never read from the issuer URL, and a reload
+  replaces the name's kind with its provider.
 - `reload_fido2_as(actor, candidate)` and `reload_ldap_as(actor, candidate)`
-  replace the single FIDO2 provider and the single LDAP provider, and
-  `remove_fido2_as(actor)` and `remove_ldap_as(actor)` take them out: the FIDO2 ceremony steps then
-  answer `AuthnError::NoFlow`, a factor chain with `LdapBind` answers
-  `InvalidCredential`, and registered passkeys stay in the store.
-- A reload that fails leaves the previous provider in force and answers with
-  a named `ProviderReloadError`, inside `ProviderChangeError::Refused`.
-- With a coordinator and a `ProviderSource`, one change reaches every
-  instance. A receiving instance re-reads its source and builds the provider
-  itself; the notice carries nothing it applies.
+  replace the single FIDO2 and LDAP providers; `remove_fido2_as(actor)` and
+  `remove_ldap_as(actor)` remove them.
+- A failed reload leaves the previous provider in force and answers a named
+  `ProviderReloadError` inside `ProviderChangeError::Refused`.
+
+With the FIDO2 or LDAP provider removed:
+
+- the FIDO2 ceremony steps answer `AuthnError::NoFlow`;
+- a `Fido2` or `LdapBind` step of a factor chain answers
+  `InvalidCredential`;
+- registered passkeys stay in the store;
+- each such answer logs an error naming the missing provider, on every
+  request. Beginning a passkey login takes no credential, so take the
+  passkey routes out of the router while the provider is out.
 
 ## The slots
 
@@ -56,184 +56,150 @@ without one; see [Across instances](#across-instances).
 | FIDO2 | `ArcSwapOption` of the provider | a snapshot at the top of a ceremony step |
 | LDAP | `ArcSwapOption` of the provider | a snapshot before the bind |
 
-A request takes a snapshot (a read that takes no lock and does not wait on a reload) and keeps
-it for the one step it is doing. A reload builds the next map off to the side
-and installs it with `rcu`, so two concurrent reloads of different names both
-land. Live policy reload already depends on `arc-swap`, so no new dependency
-enters the tree.
+A request takes a lock-free snapshot and keeps it for its step; it never
+waits on a reload. A reload builds the next map aside and installs it with
+`rcu`, so concurrent reloads of different names both land.
 
-A map snapshot is immutable. `AuthnService::oauth_providers()` therefore
-returns an `Arc<OAuthProviderRegistry>` (the registry as of the call) and not
-a reference into the service; `provider_names()` returns owned names.
+`AuthnService::oauth_providers()` returns an `Arc<OAuthProviderRegistry>`
+as of the call, and `provider_names()` returns owned names.
 
 ## Validate before swap
 
 The candidate is a future that builds the provider. The service awaits it
-under a deadline (`DEFAULT_PROVIDER_VALIDATION_TIMEOUT`, 30 seconds, changed
-with `with_provider_validation_timeout`), then checks what the type can say,
-and only then swaps:
+under a deadline (`DEFAULT_PROVIDER_VALIDATION_TIMEOUT`, 30 seconds;
+`with_provider_validation_timeout`), checks it, and only then swaps.
 
-- **OAuth.** The candidate is what `OAuthProviderConfig::discover(..).build()`
-  yields, so the discovery fetch, the issuer check that binds the document to
-  the issuer it was fetched from, the HTTPS rule and the key-set transport
-  check all run inside the candidate. An unreachable or inconsistent discovery
-  document is a `Build` refusal. The service also checks that the provider's
-  `name()` equals the `name` argument (`NameMismatch` otherwise), since a provider
-  swapped in under the wrong key would answer logins meant for another IdP.
-- **FIDO2.** The candidate parses the relying party (`WebauthnBuilder::build`),
-  so an invalid RP id or origin is a `Build` refusal. Changing the RP id
-  orphans every registered credential, because a passkey is bound to its RP
-  id. `Fido2Provider::relying_party_id()` is therefore a required method, and a
-  candidate whose id differs from the provider in force is refused as
-  `RpIdChanged`. The caller who means it passes
-  `reload_fido2_with_as(actor, candidate, ReloadFido2::allow_rp_id_change())`; the
-  change is counted (`ProviderRegistryMetrics::fido2_rp_id_changed`) and logged with both ids. A source states
-  the same intent by building `BuiltProvider::Fido2AllowingRpIdChange`; the
-  plain `BuiltProvider::Fido2` with another id is refused at every follower.
-  The id comes from a required trait method rather than a config field
-  because `Webauthn` does not expose its id, and a provider is the only value every reload path (a direct
-  call, a source) holds, so the comparison needs the id from the provider
-  itself. `DefaultFido2Provider::new` reads it from the instance it wraps
-  (the challenge a discoverable authentication would send names it), so it
-  cannot disagree with the ceremonies.
-- **LDAP.** The candidate builds the provider; the service then calls
+- **OAuth.** The candidate is `OAuthProviderConfig::discover(..).build()`,
+  so discovery, the issuer check, the HTTPS rule and the key-set transport
+  check run inside it; a failure is `Build`. The service also requires the
+  provider's `name()` to equal the `name` argument (`NameMismatch`), so a
+  provider cannot answer logins meant for another IdP.
+- **FIDO2.** The candidate parses the relying party
+  (`WebauthnBuilder::build`); a bad RP id or origin is `Build`. A passkey is
+  bound to its RP id, so a candidate whose `Fido2Provider::relying_party_id()`
+  differs from the provider in force is refused as `RpIdChanged`. To mean
+  it, call `reload_fido2_with_as(actor, candidate, ReloadFido2::allow_rp_id_change())`,
+  or build `BuiltProvider::Fido2AllowingRpIdChange` from a source; the
+  change is counted (`ProviderRegistryMetrics::fido2_rp_id_changed`) and
+  logged with both ids. `relying_party_id()` is required because `Webauthn`
+  does not expose its id. `DefaultFido2Provider::new` reads it from the
+  instance it wraps, so it matches the ceremonies.
+- **LDAP.** After the build, the service calls
   `LdapProvider::check_reachable` under the deadline. For
-  `LdapProviderConfig` that is a connection with the configured transport
-  (TLS or StartTLS, and the cleartext refusal) and an unbind, with no
-  credential sent. A provider that does not override the method answers a
-  configuration error, so a custom provider is refused by name rather than
-  swapped unchecked; an adopter who wants to reload a custom provider writes the override.
+  `LdapProviderConfig` that connects with the configured transport (TLS or
+  StartTLS, cleartext refused) and unbinds, sending no credential. A
+  provider that does not override it answers a configuration error, so a
+  custom provider is refused rather than swapped unchecked.
 
-Every refusal is a `ProviderReloadError` naming the step: `Build`,
-`TimedOut`, `NameMismatch`, `Unreachable`, `RpIdChanged`, `NotFound` (remove),
-`NoTenantRegistry`, `PairHeld` (a tenant provider whose issuer and client id
-another provider or a global one holds) and `WrongCategory` (a source built a provider of
-another category than its key names).
-Each increments `provider_reload_refused(category)` and logs a `warn!` on
-`axess::authn::provider_reload` with the category and the error, and the
-previous provider keeps serving.
+Refusals are `ProviderReloadError` variants: `Build`, `TimedOut`,
+`NameMismatch`, `Unreachable`, `RpIdChanged`, `NotFound` (remove),
+`NoTenantRegistry`, `PairHeld` (another provider holds the issuer and
+client id) and `WrongCategory` (a source built another category than its
+key names). Each increments `provider_reload_refused(category)` and logs a
+`warn!` on `axess::authn::provider_reload`.
 
 ## A login in flight across a swap
 
-The ceremony state lives in the session: the CSRF state, the nonce, the PKCE
-verifier and the issuer of the provider that began it. The rule: **a login
-begun against the old provider finishes against the new one only when the
-issuer is the same; otherwise it is refused by name.** The reload relies on the existing issuer check
-(`verify_provider_issuer_matches`, audited as `ProviderMismatch`) instead
-of adding a second.
+The session holds the ceremony state: CSRF state, nonce, PKCE verifier and
+the issuer of the provider that began it. **A login begun against the old
+provider finishes against the new one only when the issuer is the same;
+otherwise it is refused by name.** The issuer is compared as configured, so
+a trailing slash or an explicit default port is another issuer. The check
+is `verify_provider_issuer_matches`, audited as `ProviderMismatch`.
 
-Why not honour the old provider's state to the end? The authorization code
-the IdP issues is for the old authorization endpoint and the old client.
-Presenting it to a different issuer's token endpoint is a confused-deputy
-shape (a code from IdP A sent to IdP B), and no verifier minted by the old
-provider makes that safe. The same issuer with a rotated client secret or new
-scopes is the ordinary case, and the code is still good: the token request
-uses the new credentials, the IdP validates the code against the client id,
-and a changed client id fails closed at the IdP with `invalid_grant`. The
-user restarts the login either way; nothing stays half-open because the
-failure clears the ceremony.
+An authorization code from one issuer must never reach another's token
+endpoint. With the same issuer and a rotated secret or new scopes, the code
+is still good: the token request uses the new credentials, and a changed
+client id fails at the IdP with `invalid_grant`. A refusal clears the
+ceremony, so the user restarts the login.
 
-A provider removed mid-ceremony fails the callback with `UnknownProvider`
-(audited `ProviderUnavailable`), as before. FIDO2 and LDAP hold no state
-across a swap that the new provider would honour wrongly: a FIDO2 ceremony
-state finished by a provider with a different RP id fails verification (the
-origin check if the new provider no longer allows the origin, otherwise the
-RP id hash in the authenticator data), and an LDAP bind is one request.
+- A provider removed mid-ceremony fails the callback with
+  `UnknownProvider` (audited `ProviderUnavailable`).
+- A FIDO2 ceremony finished by a provider with another RP id fails
+  verification (the origin check, or the RP id hash). An attested-passkey
+  ceremony finishes only against a trust anchor the new provider holds.
+- An LDAP bind is one request and holds no state.
 
 ## The tenant-supplied IdP
 
-`LiveTenantOAuthProviders` is a `TenantOAuthProviders` over
-`(TenantId, name)`. Hand it to
-`AuthnServiceBuilder::with_live_tenant_oauth_providers` (which also installs
-it as the service's tenant source) and call
-`reload_tenant_oauth_provider_as(actor, tenant, name, kind, ..)`. The key includes the
-tenant, so a reload for tenant A replaces exactly `(A, name)`: tenant B's
-provider of the same name is a different map entry and is never rebuilt or
-read. `providers_for_issuer` serves the back-channel logout path from the same
-snapshot. One `(issuer, client_id)` pair belongs to one provider: a reload
-whose pair another `(tenant, name)` or a global provider holds is refused as
-`ProviderReloadError::PairHeld`, from an administrator or a follower alike,
-since two providers of one client make its logout tokens ambiguous. The
-registry asks for no proof of ownership: the operator who installs a provider
-through `reload_tenant_oauth_provider_as` is responsible for checking it, and
-the audit row names that operator. `StoredTenantOAuthProviders` (a store, rebuilt when a record's
-revision moves) is unchanged and is the choice when the configuration lives in
-a database that the service reads on demand; the live registry is for an
-adopter that pushes a built provider, or that follows a `ProviderSource`.
+`LiveTenantOAuthProviders` is a `TenantOAuthProviders` keyed by
+`(TenantId, name)`. Pass it to
+`AuthnServiceBuilder::with_live_tenant_oauth_providers`, which also makes it
+the tenant source, and call `reload_tenant_oauth_provider_as`.
+
+- A reload for tenant A replaces exactly `(A, name)`; tenant B's provider of
+  the same name is never touched.
+- `providers_for_issuer` serves back-channel logout from the same snapshot.
+- One `(issuer, client_id)` pair belongs to one provider. A reload whose
+  pair another provider holds is refused as `ProviderReloadError::PairHeld`,
+  since two providers of one client make its logout tokens ambiguous.
+- The registry asks for no proof of ownership. The operator who installs a
+  provider checks it, and the audit row names them.
+
+`StoredTenantOAuthProviders` (rebuilt when a record's revision moves) is
+for configuration the service reads from a database on demand. The live
+registry is for pushing a built provider or following a `ProviderSource`.
 
 ## Across instances
 
-`with_provider_coordinator(coordinator)` reuses `ReloadCoordinator` from live
-policy reload on its own channel: each coordinator is one channel, so the
-provider channel is a second coordinator value (`InProcessCoordinator::new`
-for tests, `ValkeyReloadCoordinator::start_named(.., "provider-reloaded", ..)`
-for Valkey, on the channel `{prefix}:provider-reloaded`). The two channels do not cross, and a live Valkey test
-(`provider_reload_valkey`, run with `--ignored`) shows both that a notice
-reaches a second service and that a policy notice is not a provider notice.
-The coordinator types
-moved to `axess::reload` and are still re-exported from `axess::authz::reload`.
-After a local reload or removal, the service announces a label of the key (`oauth:tenant:name`, `fido2`, `ldap`)
-for logs.
+`with_provider_coordinator(coordinator)` takes a `ReloadCoordinator` (from
+`axess::reload`) on its own channel, a second coordinator value beside the
+policy one: `InProcessCoordinator::new` for tests, or
+`ValkeyReloadCoordinator::start_named(.., "provider-reloaded", ..)`, on
+`{prefix}:provider-reloaded`. After a change the service announces a label
+of the key (`oauth:tenant:name`, `fido2`, `ldap`) for logs.
 
-`follow_provider_reloads(source, poll_every)` starts the receiving side. The
-adopter supplies a `ProviderSource`:
+`follow_provider_reloads(source, poll_every)` starts the receiving side,
+over your `ProviderSource`:
 
-- `desired()` lists `ProviderEntry { key, revision }`: the keys the instance
-  should run and an opaque revision per key. It is cheap and makes no network call;
-- `build(key)` builds one provider (discovery included), and is called only for a
-  key whose revision differs from the one the follower last applied. An OAuth
-  provider is built as `BuiltProvider::OAuth { provider, kind }`, with the
-  kind its configuration names, as a direct reload names it.
+- `desired()` lists `ProviderEntry { key, revision }`: the keys this
+  instance should run, with an opaque revision each. It makes no network
+  call.
+- `build(key)` builds one provider, discovery included, only for a key
+  whose revision moved. An OAuth provider is
+  `BuiltProvider::OAuth { provider, kind }`.
 
-`ProviderFollower::reads(ReadCause)` counts the reads by why they happened
-(`Start`, `Notice`, `Lagged`, `Poll`), so a deployment can see whether notices
-reach it or only the poll does.
+On a notice, on a lagged receiver, and every `poll_every`, the follower
+calls `desired()`, builds and installs what moved, and removes what it
+installed earlier and the source no longer lists. It applies nothing from a
+notice, and never removes a provider the source never named (providers
+registered at construction stay). A failure is counted, logged and retried
+next time. `ProviderFollower::reads(ReadCause)` counts reads by cause
+(`Start`, `Notice`, `Lagged`, `Poll`), to show whether notices arrive.
 
-On a notice, a lagged receiver, and every `poll_every`, the follower calls
-`desired()`, builds and installs what moved, and removes a provider of any
-category that it installed earlier and that the source no longer lists. It applies
-nothing from a notice and never removes a provider the source never named:
-providers registered at construction, FIDO2 and LDAP included, stay. A build
-or validation failure is counted, logged and retried at the next notice or poll.
-
-Each change the follower makes writes an audit row, as an administrator's
-`_as` change does: `MethodEnabled` for an install, `MethodDisabled` for a
-removal, naming the provider (an OAuth provider by the kind the source
-built it with, or for a removal the kind it was installed with) and, for a
-tenant's, the tenant. No
-administrator made it, so the row has no `actor_id` and carries the reason
+Each follower change writes an audit row: `MethodEnabled` for an install,
+`MethodDisabled` for a removal, naming the provider (an OAuth provider by
+its kind) and the tenant. It has no `actor_id` and carries the reason
 `PROVIDER_SOURCE_REASON` (`provider_source`). A change whose row cannot be
-written is undone, the previous provider keeps serving, and the follower
-tries it again at the next notice or poll.
+written is undone and retried.
 
 ## Metrics
 
-On the provider-registry concern (`ProviderRegistryMetrics`), with a closed
-`ProviderCategory` (`oauth`, `fido2`, `ldap`): `provider_reloaded(category)`,
-`provider_removed(category)` and `provider_reload_refused(category)`,
-exported as `axess_provider_reloads_total`, `axess_provider_removals_total`
-and `axess_provider_reload_refusals_total`, with `category` as the only label.
-The provider name and the tenant are not labels; they are in the event.
+`ProviderRegistryMetrics`, over a closed `ProviderCategory` (`oauth`,
+`fido2`, `ldap`), has `provider_reloaded(category)`,
+`provider_removed(category)` and `provider_reload_refused(category)`, each
+a no-op by default. The sqlite example exports them as
+`axess_provider_reloads_total`, `axess_provider_removals_total` and
+`axess_provider_reload_refusals_total`, with `category` the only label. The
+provider name and tenant are in the event, not labels.
 
 ## Who changed it
 
-Changing a provider is the most powerful administrative act in a
-multi-tenant deployment: a tenant's logins go wherever the new provider
-points. So there is no way to change one without saying who did: the `_as`
-methods on the request-scoped service
+A provider change sends a tenant's logins wherever the new provider points,
+so every change names who made it. The `_as` methods
 (`reload_oauth_provider_as`, `remove_oauth_provider_as`,
 `reload_tenant_oauth_provider_as`, `remove_tenant_oauth_provider_as`,
 `reload_fido2_as`, `reload_fido2_with_as`, `remove_fido2_as`,
 `reload_ldap_as`, `remove_ldap_as`) take the administrator's `UserId` first
-and write one audit row per change: `MethodEnabled` for a reload,
-`MethodDisabled` for a removal, naming the administrator, the provider and
-the tenant, with the request's client address and user agent from the audit
-context. An OAuth provider is named by its kind (`factor_kind`): the kind
-the reload configures, or for a removal the kind of the provider it took
-out. A refused change writes a failure row with the refusal. When the
-row cannot be written the swap is undone and the method returns
-`ProviderChangeError::Audit`: a provider change nobody can account for does
-not stand.
+and write one audit row per change:
+
+- `MethodEnabled` for a reload, `MethodDisabled` for a removal, naming the
+  administrator, the provider and the tenant, with the client address and
+  user agent from the audit context;
+- an OAuth provider is named by its kind (`factor_kind`);
+- a refused change writes a failure row with the refusal;
+- if the row cannot be written, the swap is undone and the method returns
+  `ProviderChangeError::Audit`.
 
 ```rust,ignore
 let request = authn.with_audit_context(audit);
@@ -252,7 +218,7 @@ request
 
 1. A provider is in a slot only after its candidate built, its name matched
    and, for LDAP, the directory answered.
-2. The request path takes no lock and never awaits on a reload.
+2. The request path takes no lock and never waits on a reload.
 3. A failed reload leaves every slot as it was.
 4. A tenant's reload touches that tenant's entry only.
 5. A notice never installs anything; the receiver builds from its source.
@@ -275,13 +241,3 @@ request
 | notice lost or receiver lagged | the follower re-reads the source; convergence by poll |
 | source unreadable | warn, previous providers serve |
 | the background JWKS refresh loop | it reads the live registry at every pass, so a reloaded provider's key set is the one refreshed and a removed provider is no longer polled |
-
-## Migration
-
-Behaviour is unchanged for an adopter that never reloads. These changes
-break compilation: `AuthnService::oauth_providers()` returns `Arc<OAuthProviderRegistry>`
-and `OAuthProviderRegistry::provider_names()` returns `Vec<Arc<str>>`;
-`ProviderRegistryMetrics` gains three defaulted methods; `LdapProvider` gains
-`check_reachable`, defaulted to a refusal that only an LDAP reload consults; and
-`Fido2Provider` gains the required `relying_party_id()`.
-The 0.16.0-to-0.17.0 migration page lists them.

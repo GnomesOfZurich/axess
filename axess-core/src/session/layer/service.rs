@@ -1,18 +1,19 @@
 //! Tower middleware service that runs the per-request session lifecycle.
 //!
-//! [`SessionService`] is the concrete `tower::Service` constructed by
-//! [`SessionLayer::layer`](super::SessionLayer). Its `call` method
+//! [`SessionService`] is the concrete `tower::Service` a session assembly
+//! wraps its routes in, through [`SessionsLayer`]. Its `call` method
 //! coordinates the four lifecycle steps: load → device-resolve →
 //! handler → finalize, then emits the response cookie.
 
 #[cfg(feature = "device")]
-use crate::device::resolver::{DeviceResolution, ErasedDeviceResolver};
-use crate::session::binding::SessionBinding;
+use crate::device::resolver::{DeviceResolution, ErasedDeviceResolver, ResolveContext};
+use crate::session::binding::{BindingRequest, SessionBinding};
 use crate::session::config::SessionConfig;
-use crate::session::layer::SessionLayer;
+use crate::session::layer::SessionsLayer;
 #[cfg(feature = "device-keys")]
 use crate::session::layer::device_keys;
-use crate::session::layer::handle::{ConsumeTarget, SessionHandle, SessionInner};
+use crate::session::layer::handle::{ConsumeTarget, HandleShared, SessionHandle, SessionInner};
+use crate::session::layer::lifecycle::ending::join_step;
 use crate::session::layer::lifecycle::{
     FinalizeOutcome, Fingerprints, LoadPolicy, Reporting, UncheckedBinding, apply_session_cookie,
     finalize_session, load_session, release_entries, settle_registry,
@@ -26,29 +27,23 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::sync::RwLock;
 use tower::{Layer, Service};
 
-/// Tower service wrapping an inner service with session management.
-///
-/// Returned by [`<SessionLayer as tower::Layer>::layer`](super::SessionLayer).
-/// `pub` because the [`tower::Layer`] impl is on the public
-/// `SessionLayer` and its `type Service = SessionService<…>`
-/// associated type cannot be more private than the trait impl.
-/// `#[doc(hidden)]` keeps the type out of rendered API docs;
-/// adopters reach it only through the trait surface.
-#[doc(hidden)]
+/// Tower service wrapping an inner service with session management: what
+/// [`SessionsLayer`] wraps a session assembly's routes in.
 #[derive(Clone)]
-pub struct SessionService<S, Inner> {
+pub(crate) struct SessionService<S, Inner> {
     inner: Inner,
     store: S,
     signing_keys: Arc<SigningKeyRing>,
-    /// Shared with [`SessionLayer`] via `Arc` to keep
+    /// Shared with [`Sessions`] via `Arc` to keep
     /// `Layer::layer` and per-request `Service::call` cloning cheap.
     config: Arc<SessionConfig>,
     binding: Option<Arc<dyn SessionBinding>>,
     metrics: Option<crate::metrics::MetricSinks>,
-    rng: Arc<dyn axess_rng::SecureRng>,
+    /// The RNG, the principal steps and the runtime, shared with every
+    /// handle.
+    shared: Arc<HandleShared>,
     clock: Arc<dyn axess_clock::Clock>,
     registry: Option<Arc<dyn crate::session::store::SessionRegistryHandle>>,
     unknown_liveness: crate::session::layer::UnknownLiveness,
@@ -81,22 +76,30 @@ pub(crate) struct FreshSession;
 /// value that stands for "no material": a session that logged in
 /// without it stays bound to that, and a replay that does present
 /// material fails the comparison instead of skipping it.
+///
+/// The binding is handed the request's headers and the client address the
+/// edge resolved: [`NoAddress`] for a request that does not carry the
+/// address, which is refused rather than bound to none.
 fn request_fingerprints(
     binding: Option<&dyn SessionBinding>,
     signing_keys: &SigningKeyRing,
     req: &Request<Body>,
-) -> (Option<String>, Option<String>) {
-    match binding {
-        Some(binding) => {
-            let material = binding
-                .extract(req)
-                .unwrap_or_else(|| crate::session::binding::NO_BINDING_MATERIAL.to_vec());
-            let (curr, prev) = signing_keys.compute_binding_fingerprints(&material);
-            (Some(curr), prev)
-        }
-        None => (None, None),
-    }
+) -> Result<(Option<String>, Option<String>), NoAddress> {
+    let Some(binding) = binding else {
+        return Ok((None, None));
+    };
+    let address = crate::client_address::Resolved::of(req.extensions()).ok_or(NoAddress)?;
+    let material = binding
+        .extract(&BindingRequest::new(req.headers(), address))
+        .unwrap_or_else(|| crate::session::binding::NO_BINDING_MATERIAL.to_vec());
+    let (curr, prev) = signing_keys.compute_binding_fingerprints(&material);
+    Ok((Some(curr), prev))
 }
+
+/// A request that reached a session layer with a binding without the
+/// address the stack's edge resolves: a layer between the edge and the
+/// session layer rebuilt it without its extensions.
+struct NoAddress;
 
 /// Whether `req` may proceed past the WebSocket Origin rule: anything that is
 /// not an upgrade, an upgrade from an allowed origin when there is an
@@ -115,73 +118,56 @@ fn websocket_origin_admitted(req: &Request<Body>, allowed: &[Arc<str>], secure: 
     }
 }
 
-impl<S, Inner> Layer<Inner> for SessionLayer<S>
+impl<S, Inner> Layer<Inner> for SessionsLayer<S>
 where
     S: SessionStore + Clone,
 {
     type Service = SessionService<S, Inner>;
 
-    /// # Panics
-    ///
-    /// Panics when the configuration is invalid; see the `# Panics` section
-    /// of [`SessionLayer`].
     fn layer(&self, inner: Inner) -> Self::Service {
-        // The one place the whole configuration is checked: setters run in
-        // any order, so only here can the combination be judged.
-        let config = Arc::new((*self.config).clone().finalize());
+        // The configuration was checked and resolved when the assembly
+        // applied the sessions.
+        let this = &self.sessions;
+        let config = this.config.clone();
+        // A key service comes with a device resolver: an assembly held to
+        // device keys takes only sessions that have one.
         #[cfg(feature = "device-keys")]
         let session_ttl = config.ttl;
-        // Keys are registered on, and sessions bound to, the device the
-        // resolver proves: a key service without a resolver binds nothing.
-        // One whose policy is `Off` needs none.
-        #[cfg(feature = "device-keys")]
-        if self.device_resolver.is_none()
-            && self.device_keys.as_ref().is_some_and(|keys| {
-                keys.config().policy() != crate::device_key::KeyBindingPolicy::Off
-            })
-        {
-            tracing::error!(
-                "this session layer was given a device-key service and no device resolver \
-                 (SessionLayer::with_device_resolver): no device is ever proven, so no key is \
-                 offered and no session is bound; under `Require` every session ends at the \
-                 end of its registration window"
-            );
-        }
         SessionService {
             inner,
-            store: self.store.clone(),
-            signing_keys: self.signing_keys.clone(),
+            store: this.store.clone(),
+            signing_keys: this.signing_keys.clone(),
             config,
-            clock: self.clock.clone(),
-            registry: self.registry.clone(),
-            unknown_liveness: self.unknown_liveness,
-            audit: self.audit.clone(),
-            websocket_origins: self.websocket_origins.clone(),
-            binding: self.binding.clone(),
-            metrics: self.metrics.clone(),
-            rng: self.rng.clone(),
+            clock: this.clock.clone(),
+            registry: this.registry.clone(),
+            unknown_liveness: this.unknown_liveness,
+            audit: this.audit.clone(),
+            websocket_origins: this.websocket_origins.clone(),
+            binding: this.binding.clone(),
+            metrics: this.metrics.clone(),
+            shared: self.shared.clone(),
             #[cfg(feature = "device")]
-            device_resolver: self.device_resolver.clone(),
+            device_resolver: this.device_resolver.clone(),
             #[cfg(feature = "device-keys")]
             // A session the gate ends is ended as the load ends one: through
             // the same audit sink, its claim written for the session's TTL.
-            key_gate: self.device_keys.clone().and_then(|keys| {
+            key_gate: this.device_keys.clone().and_then(|keys| {
                 let ending = device_keys::LayerEnding {
-                    audit: self.audit.clone(),
+                    audit: this.audit.clone(),
                     ttl: session_ttl,
-                    registry: self.registry.clone(),
+                    registry: this.registry.clone(),
                 };
-                let (ring, same_site) = (&self.signing_keys, self.config.same_site);
-                device_keys::KeyGate::new(keys, ring, self.clock.clone(), same_site, ending)
+                let (ring, same_site) = (&this.signing_keys, this.config.same_site);
+                device_keys::KeyGate::new(keys, ring, this.clock.clone(), same_site, ending)
             }),
             // A key service whose policy is `Off` is the one way to say that
             // bound sessions are served as bearer sessions.
             #[cfg(feature = "device-keys")]
-            unchecked_binding: Arc::new(UncheckedBinding::new(match &self.device_keys {
+            unchecked_binding: Arc::new(UncheckedBinding::new(match &this.device_keys {
                 Some(_) => None,
                 None => Some(
-                    "this session layer was given no device-key service \
-                     (SessionLayer::with_device_keys)",
+                    "this session layer's assembly mounts no device keys \
+                     (device_keys(..) on the session assembly)",
                 ),
             })),
             #[cfg(not(feature = "device-keys"))]
@@ -214,12 +200,36 @@ impl<S, Inner> SessionService<S, Inner> {
         }
         admitted
     }
+
+    /// What the request must pass before its session is read, and the
+    /// binding fingerprints it carries: the WebSocket Origin rule, refused
+    /// with 403, and the client address a binding is handed, whose absence
+    /// is refused with 500 and an error line.
+    fn admit(
+        &self,
+        req: &Request<Body>,
+    ) -> Result<(Option<String>, Option<String>), axum::http::StatusCode> {
+        if !self.websocket_admitted(req) {
+            return Err(axum::http::StatusCode::FORBIDDEN);
+        }
+        request_fingerprints(self.binding.as_deref(), &self.signing_keys, req).map_err(
+            |NoAddress| {
+                tracing::error!(
+                    target: "axess::session",
+                    "a session binding found no client address from the stack's edge: a layer \
+                     between the edge and the session layer rebuilt the request without its \
+                     extensions; answering 500"
+                );
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            },
+        )
+    }
 }
 
-/// An empty 403.
-fn forbidden<B: Default>() -> Response<B> {
+/// An empty response with `status`.
+fn empty<B: Default>(status: axum::http::StatusCode) -> Response<B> {
     let mut response = Response::new(B::default());
-    *response.status_mut() = axum::http::StatusCode::FORBIDDEN;
+    *response.status_mut() = status;
     response
 }
 
@@ -241,16 +251,17 @@ where
     }
 
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
-        // The Origin of a WebSocket upgrade is checked before the session is read.
-        if !self.websocket_admitted(&req) {
-            return Box::pin(async { Ok(forbidden()) });
-        }
-        let store = self.store.clone();
-        let config = self.config.clone();
+        // The Origin of a WebSocket upgrade, and the address a binding is
+        // handed, are checked before the session is read.
+        let (current_fingerprint, previous_fingerprint) = match self.admit(&req) {
+            Ok(fingerprints) => fingerprints,
+            Err(status) => return Box::pin(async move { Ok(empty(status)) }),
+        };
+        let (store, config) = (self.store.clone(), self.config.clone());
         let signing_keys = self.signing_keys.clone();
-        let session_binding = self.binding.clone();
+        let bound = self.binding.is_some();
         let metrics = self.metrics.clone();
-        let (rng, clock) = (self.rng.clone(), self.clock.clone());
+        let (shared, clock) = (self.shared.clone(), self.clock.clone());
         let registry = self.registry.clone();
         let (unknown_liveness, audit) = (self.unknown_liveness, self.audit.clone());
         #[cfg(feature = "device")]
@@ -263,9 +274,6 @@ where
         let mut inner = self.inner.clone();
         std::mem::swap(&mut inner, &mut self.inner);
 
-        let (current_fingerprint, previous_fingerprint) =
-            request_fingerprints(session_binding.as_deref(), &signing_keys, &req);
-
         Box::pin(async move {
             // 1. Load session; cookie verify, store load, fingerprint check, fresh-mint.
             let load = load_session(
@@ -277,7 +285,7 @@ where
                     current: current_fingerprint.as_deref(),
                     previous: previous_fingerprint.as_deref(),
                 },
-                &*rng,
+                &*shared.rng,
                 &LoadPolicy {
                     registry: registry.as_deref(),
                     unknown: unknown_liveness,
@@ -290,8 +298,9 @@ where
 
             // 1b. Hold the session to its device key (see `device_keys`).
             #[cfg(feature = "device-keys")]
-            let load = device_keys::admit(key_gate.as_ref(), load, &mut req, &store, &*rng).await;
-            let load = load.refuse_unchecked_binding(&unchecked, &*rng);
+            let load =
+                device_keys::admit(key_gate.as_ref(), load, &mut req, &store, &*shared.rng).await;
+            let load = load.refuse_unchecked_binding(&unchecked, &*shared.rng);
 
             // 1c. Resolve the device (best-effort; see `resolve_device`). The
             //     session is modified iff the resolved id differs from the loaded.
@@ -307,7 +316,7 @@ where
             // 2. Insert SessionHandle into request extensions. With a binding and no
             //    fingerprint on the session yet, pass the pre-computed one so the
             //    extractor applies it when the session becomes Authenticated.
-            let pending_fp = if session_binding.is_some() && load.data.fingerprint.is_none() {
+            let pending_fp = if bound && load.data.fingerprint.is_none() {
                 current_fingerprint.clone()
             } else {
                 None
@@ -321,10 +330,10 @@ where
                 (device_changed, registry.is_some()),
                 pending_fp,
                 &config,
-                rng.clone(),
+                shared.clone(),
                 Arc::new(store.clone()),
             );
-            let handle = SessionHandle(Arc::new(RwLock::new(inner_state)));
+            let handle = SessionHandle::new(inner_state);
             req.extensions_mut().insert(handle.clone());
             if !stored {
                 req.extensions_mut().insert(FreshSession);
@@ -337,7 +346,7 @@ where
                 config: config.clone(),
                 metrics,
                 clock,
-                rng,
+                shared,
                 registry,
                 unknown_liveness,
                 audit,
@@ -346,9 +355,9 @@ where
                 #[cfg(feature = "device-keys")]
                 key_binding: key_gate.clone(),
             };
-            let mut owed = FinishGuard(Some(finish));
+            let mut owed = FinishGuard::new(finish);
             let response = inner.call(req).await;
-            let Some(finish) = owed.0.take() else {
+            let Some(finish) = owed.finish.take() else {
                 return response;
             };
             let mut response = match response {
@@ -366,7 +375,7 @@ where
             };
 
             // 4 + 5. Finalize in a task of its own; set the cookie only when it changed.
-            let (outcome, registered) = finish_in_task(finish, &handle).await;
+            let (outcome, registered) = finish_answering(finish, &handle, &mut response).await;
             apply_session_cookie(
                 &signing_keys,
                 &config,
@@ -407,7 +416,7 @@ fn seed_session_state<S>(
     (device_changed, layer_moves_registry): (bool, bool),
     pending_fingerprint: Option<String>,
     config: &SessionConfig,
-    rng: Arc<dyn axess_rng::SecureRng>,
+    shared: Arc<HandleShared>,
     store: Arc<S>,
 ) -> SessionInner
 where
@@ -435,7 +444,7 @@ where
         pre_cycle: None,
         pending_fingerprint,
         max_custom_bytes: config.max_custom_bytes,
-        rng,
+        shared,
         consume: Some(ConsumeTarget {
             store,
             ttl: config.ttl,
@@ -458,19 +467,43 @@ struct ResolvedDevice {
     cookie: Option<axum::http::HeaderValue>,
 }
 
+/// [`finish_in_task`] for a request whose handler answered `response`: when
+/// the handler required the session to be stored and the finish did not
+/// store it as the request left it, a 500 takes the response's place
+/// ([`SessionHandle::lost_required_write`]).
+async fn finish_answering<S, B>(
+    finish: Finish<S>,
+    handle: &SessionHandle,
+    response: &mut Response<B>,
+) -> (FinalizeOutcome, bool)
+where
+    S: SessionStore + Clone + Send + Sync + 'static,
+    S::Error: Send + Sync + 'static,
+    B: Default,
+{
+    let settled = finish_in_task(finish, handle).await;
+    if let Some(refused) = handle.lost_required_write() {
+        *response = refused;
+    }
+    settled
+}
+
 /// Run the owed [`Finish`] in a task of its own, so that dropping the caller
-/// cannot cut it short.
+/// cannot cut it short. A task that panicked (in a store or a sink the
+/// application supplies) is logged at `error` and settles as one the
+/// shutdown of the runtime cancelled: nothing is known to be stored, so no
+/// cookie is set.
 async fn finish_in_task<S>(finish: Finish<S>, handle: &SessionHandle) -> (FinalizeOutcome, bool)
 where
     S: SessionStore + Clone + Send + Sync + 'static,
     S::Error: Send + Sync + 'static,
 {
-    match tokio::spawn(finish.run()).await {
-        Ok(settled) => settled,
-        Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
-        Err(_) => {
-            // The runtime is shutting down: nothing was settled, so no cookie
-            // is set for a session that may not be stored.
+    let task = tokio::spawn(finish.run());
+    match join_step(task, "finishing a request's session").await {
+        Some(settled) => settled,
+        None => {
+            // Nothing was settled, so no cookie is set for a session that
+            // may not be stored.
             let session = handle.0.read().await.session;
             (
                 FinalizeOutcome {
@@ -492,7 +525,7 @@ struct Finish<S> {
     config: Arc<SessionConfig>,
     metrics: Option<crate::metrics::MetricSinks>,
     clock: Arc<dyn axess_clock::Clock>,
-    rng: Arc<dyn axess_rng::SecureRng>,
+    shared: Arc<HandleShared>,
     registry: Option<Arc<dyn crate::session::store::SessionRegistryHandle>>,
     unknown_liveness: crate::session::layer::UnknownLiveness,
     /// Told of a session the finish ends (a rotation the registry cannot
@@ -534,7 +567,7 @@ where
             &*self.clock,
             &self.handle,
             self.stored,
-            &*self.rng,
+            &*self.shared.rng,
         )
         .await;
         #[cfg(feature = "device-keys")]
@@ -575,10 +608,33 @@ where
 
 /// Runs the owed [`Finish`] in a task of its own when the request future is
 /// dropped before the handler returned.
-struct FinishGuard<S>(Option<Finish<S>>)
+///
+/// The task goes to the runtime the drop happens in, else to the one the
+/// sessions were built in (held with the handles' shared state, and read
+/// only here), so a future dropped off every runtime context (a server's
+/// executor that drops it on a plain thread) is finished while that runtime
+/// lives. With neither, nothing can run it: the request's writes are not
+/// saved, and a registry entry it made stays until the registry's lifetime
+/// of an entry passes.
+struct FinishGuard<S>
 where
     S: SessionStore + Clone + Send + Sync + 'static,
-    S::Error: Send + Sync + 'static;
+    S::Error: Send + Sync + 'static,
+{
+    finish: Option<Finish<S>>,
+}
+
+impl<S> FinishGuard<S>
+where
+    S: SessionStore + Clone + Send + Sync + 'static,
+    S::Error: Send + Sync + 'static,
+{
+    fn new(finish: Finish<S>) -> Self {
+        Self {
+            finish: Some(finish),
+        }
+    }
+}
 
 impl<S> Drop for FinishGuard<S>
 where
@@ -586,15 +642,20 @@ where
     S::Error: Send + Sync + 'static,
 {
     fn drop(&mut self) {
-        let Some(finish) = self.0.take() else {
+        let Some(finish) = self.finish.take() else {
             return;
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
+        match tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| finish.shared.runtime.clone())
+        {
+            Some(runtime) => {
                 runtime.spawn(finish.run());
             }
-            Err(_) => tracing::error!(
-                "a request was dropped outside a runtime; its session was not finalized"
+            None => tracing::error!(
+                "a request was dropped outside every runtime; its session was not finalized: its \
+                 writes are not saved, and a registry entry it made stays until the registry's \
+                 lifetime of an entry passes"
             ),
         }
     }
@@ -607,9 +668,10 @@ where
 /// absent resolver clear it (see `forget_device_held_for_nobody`).
 /// `axum::body::Body` is `!Sync`, so `&Request<Body>` cannot be
 /// borrowed across an `await`: the request is split into `(Parts, Body)`, the
-/// resolver runs against the parts, and the request is reassembled. Reports
-/// whether the resolved id differs from the loaded one, so an unchanged
-/// device on a stable session does not trigger a save on every request.
+/// resolver runs against the context built from the parts and the loaded
+/// session, and the request is reassembled. Reports whether the resolved id
+/// differs from the loaded one, so an unchanged device on a stable session
+/// does not trigger a save on every request.
 #[cfg(feature = "device")]
 async fn resolve_device(
     mut load: crate::session::layer::lifecycle::LoadOutcome,
@@ -624,36 +686,33 @@ async fn resolve_device(
             cookie: None,
         };
     };
-    let (mut parts, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
+    let mut cx = ResolveContext::read(&parts);
     // Hand the resolver the person at the browser, so a device is matched
     // to its owner: the signed-in user, and under impersonation the
     // administrator, whose browser it is. A session in a step-up is still
     // that signed-in session and supplies the same, so its device, and a
     // bound key's proof of it, carry through the step. A guest, or a
     // session part-way through a login, supplies none: its claimed user is
-    // not verified.
+    // not verified. Beside the person go the tenant the session runs in,
+    // the device it was last bound to, for a request that presents no
+    // device token, and whether it is an impersonation, whose tenant is the
+    // user's and not the administrator's.
     if let Some(owner) = load.data.auth_state.person_at_browser() {
-        parts.extensions.insert(crate::device::SessionUser(owner));
-        // The tenant the session logged in under, for a resolver whose
-        // tenant is a property of the user rather than of the request.
-        if let Some(tenant) = load.data.auth_state.tenant_id() {
-            parts
-                .extensions
-                .insert(crate::device::SessionTenant(*tenant));
-        }
-        // The device the session was last bound to, for a request that
-        // presents no device token.
-        if let Some(device) = load.data.device_id {
-            parts
-                .extensions
-                .insert(crate::device::SessionDevice(device));
-        }
+        let impersonated = load
+            .data
+            .auth_state
+            .signed_in()
+            .is_some_and(|signed_in| signed_in.impersonator.is_some());
+        cx = cx.signed_in(
+            owner,
+            load.data.auth_state.tenant_id().copied(),
+            load.data.device_id,
+            impersonated,
+        );
     }
-    let slot = crate::device::DeviceCookieSlot::default();
-    parts.extensions.insert(slot.clone());
-    let resolution = resolver.resolve_erased(&parts).await;
-    parts.extensions.remove::<crate::device::DeviceCookieSlot>();
-    let request = Request::from_parts(parts, body);
+    let resolution = resolver.resolve_erased(&cx).await;
+    let cookie = cx.take_device_cookie();
     // Whether the device was proven is this request's answer and is never
     // stored: only the device's id is, so a session that is recognised on
     // one request and proven on the next is not rewritten for it. A resolver
@@ -674,10 +733,8 @@ async fn resolve_device(
                 .copied()
                 .filter(|binding| load.data.key_proven && id == Some(binding.device_id))
                 .and_then(|binding| {
-                    request
-                        .extensions()
-                        .get::<crate::device_key::KeyCheck>()
-                        .and_then(|check| check.for_device(&binding.tenant_id, &binding.device_id))
+                    cx.keys()
+                        .for_device(&binding.tenant_id, &binding.device_id)
                         .copied()
                 });
             load.data.device_proven =
@@ -688,10 +745,9 @@ async fn resolve_device(
             // prove is not taken.
             load.data.device_key = match resolved {
                 Some(crate::device::BoundDevice::Proven(proven)) => match proven.proof() {
-                    crate::device_key::DeviceProof::Key(thumbprint) => request
-                        .extensions()
-                        .get::<crate::device_key::KeyCheck>()
-                        .and_then(|check| check.key_of(&proven.id(), &thumbprint)),
+                    crate::device_key::DeviceProof::Key(thumbprint) => {
+                        cx.keys().key_of(&proven.id(), &thumbprint)
+                    }
                     crate::device_key::DeviceProof::Token => None,
                 },
                 _ => None,
@@ -705,11 +761,12 @@ async fn resolve_device(
         }
         DeviceResolution::Failed => forget_device_held_for_nobody(&mut load.data),
     };
+    drop(cx);
     ResolvedDevice {
         load,
         changed,
-        request,
-        cookie: slot.take(),
+        request: Request::from_parts(parts, body),
+        cookie,
     }
 }
 
@@ -722,3 +779,6 @@ async fn resolve_device(
 fn forget_device_held_for_nobody(data: &mut crate::session::SessionData) -> bool {
     data.auth_state.person_at_browser().is_none() && data.device_id.take().is_some()
 }
+
+#[cfg(test)]
+mod tests;

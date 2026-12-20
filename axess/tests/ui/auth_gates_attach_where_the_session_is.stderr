@@ -1,0 +1,57 @@
+error[E0277]: `Sessionless` is not a level inside the session
+  --> tests/ui/auth_gates_attach_where_the_session_is.rs:17:15
+   |
+17 |         .gate(AuthGate::authenticated());
+   |          ---- ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `InSession` is not implemented for `Sessionless`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: the session is read under the routes of `guarded(..)` or `session_without_csrf(..)`, and in the guarded assembly's slot; a sessionless router has none
+help: the following other types implement trait `InSession`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl InSession for BeforeCsrf {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BeforeCsrf`
+   | impl InSession for SessionOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SessionOnly`
+   | impl InSession for Guarded {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `Guarded`
+   = note: required for `AuthGate` to implement `IntoGate<Sessionless, Edge, ()>`
+note: required by a bound in `axess::RouterGates::gate`
+  --> $WORKSPACE/axess-core/src/stack/gate.rs
+   |
+   | pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
+...
+   |     fn gate<G, M: 'static>(self, gate: G) -> Self
+   |     where
+   |         G: IntoGate<L, E, M> + RouterWide;
+   |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`
+
+error[E0277]: `Sessionless` is not a level inside the session
+  --> tests/ui/auth_gates_attach_where_the_session_is.rs:21:15
+   |
+21 |         .gate(AuthGate::partial());
+   |          ---- ^^^^^^^^^^^^^^^^^^^ the trait `InSession` is not implemented for `Sessionless`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: the session is read under the routes of `guarded(..)` or `session_without_csrf(..)`, and in the guarded assembly's slot; a sessionless router has none
+help: the following other types implement trait `InSession`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl InSession for BeforeCsrf {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BeforeCsrf`
+   | impl InSession for SessionOnly {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SessionOnly`
+   | impl InSession for Guarded {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^ `Guarded`
+   = note: required for `AuthGate<false, Screening>` to implement `IntoGate<Sessionless, Edge, ()>`
+note: required by a bound in `EdgeAssembly::<A, E>::gate`
+  --> $WORKSPACE/axess-core/src/stack.rs
+   |
+   | impl<A, E> EdgeAssembly<A, E>
+...
+   |     pub fn gate<G, M>(self, g: G) -> Self
+   |     where
+   |         G: IntoGate<Sessionless, E::Bare, M> + RouterWide,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `EdgeAssembly::<A, E>::gate`

@@ -1,29 +1,31 @@
-//! Principal abstraction.
+//! Principal abstraction: one identity type covering humans and workloads.
+//! See [`docs/workload-identity/README.md`](https://github.com/GnomesOfZurich/axess/blob/main/docs/workload-identity/README.md).
 //!
 //! Type definitions, the [`PrincipalResolver`] trait, [`CliResolver`],
-//! and [`MockResolver`] live in the
-//! lightweight [`axess_identity`] sub-crate (no axum/tokio/Cedar deps)
-//! so adopters needing just the principal *data* (event-envelope
-//! stamping, log spans, audit attribution) can depend on
-//! `axess-identity` directly and skip the full axess-core surface.
+//! and
+#![cfg_attr(feature = "testing", doc = "[`MockResolver`]")]
+#![cfg_attr(not(feature = "testing"), doc = "`MockResolver`")]
+//! live in the [`axess_identity`] crate, which has no axum, tokio or Cedar
+//! dependency: code that only needs the principal data (event envelopes,
+//! log spans, audit attribution) can depend on it alone.
 //!
-//! This module re-exports the leaf types and adds the two pieces that
-//! need axess-core's session and Cedar surfaces:
+//! This module re-exports them and adds what needs the session or Cedar:
 //!
-//! - `SessionResolver`: extracts a [`HumanPrincipal`] from an
-//!   authenticated `AuthSession`. Lives in
-//!   axess-core because it depends on the session state machine.
-//! - `PrincipalResolverChain`: the session and workload resolvers the
-//!   Axum extractors use, in the order the application states.
-//! - `crate::principal::cedar::ToCedarEntity`: trait emitting
-//!   `cedar_policy::Entity` values for adopters using axess Cedar
-//!   authorization. Gated on the existing `authz` feature.
+//! - `SessionResolver`: the [`HumanPrincipal`] of an authenticated
+//!   `AuthSession`.
+//! - [`SessionPrincipals`] and [`WorkloadSteps`]: the session step and the
+//!   workload steps the Axum extractors resolve through, handed by value to
+//!   the stack that holds them: a session assembly's `sessions(..)`, or
+//!   `workloads(..)` for routes only workloads call.
+//! - `crate::principal::cedar::ToCedarEntity` (feature `authz`): a
+//!   principal as a `cedar_policy::Entity`, for Cedar authorization.
 
 #[cfg(feature = "authz")]
 pub mod cedar;
-mod chain;
 pub mod extractor;
 pub mod session_resolver;
+mod steps;
+mod workload_check;
 
 #[cfg(any(test, feature = "testing"))]
 pub use axess_identity::testing::MockResolver;
@@ -32,9 +34,13 @@ pub use axess_identity::{
     PrincipalResolver, TrustDomain, WorkloadId, WorkloadIdComponents, WorkloadPrincipal,
 };
 
-pub use chain::PrincipalResolverChain;
 pub use extractor::{AuthHumanPrincipal, AuthPrincipal, AuthWorkloadPrincipal, PrincipalRejection};
 pub use session_resolver::SessionResolver;
+#[cfg(feature = "mtls")]
+pub(crate) use steps::read_chain;
+pub use steps::{HeadersOnly, NeedsCertificates, Presented, SessionPrincipals, WorkloadSteps};
+pub(crate) use steps::{PrincipalSteps, WorkloadAnswer};
+pub(crate) use workload_check::{checked_workload, workload_check_layer};
 
 #[cfg(feature = "authz")]
 pub use cedar::{

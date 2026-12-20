@@ -7,6 +7,14 @@
 //!
 //! - What the agent sends replaces what the slot holds once it has been
 //!   checked. An answer that is refused changes nothing.
+//! - An X.509 SVID whose `notBefore` lies ahead of the clock by more than
+//!   the allowance is held, not taken: the slot goes on serving the SVID
+//!   it holds, and the held SVID replaces it at the first check of the
+//!   clock at which it is valid. The agent sends an SVID once, so refusing
+//!   it would leave the source without it until the next rotation. The
+//!   bundles that come with a held SVID are taken at once, beside the SVID
+//!   the slot holds: each answer that holds the SVID confirms them, and
+//!   ends a withdrawal under grace, as any answer with the identity does.
 //! - A failure (the agent is down, the stream drops, the answer is refused)
 //!   is counted, reported and retried with back-off. The slot keeps serving
 //!   what it holds for as long as that is valid. A stream that had been
@@ -50,6 +58,7 @@ use super::feed::Feed;
 use super::observe::WorkloadApiEvent;
 pub(crate) use super::slot::Lifetime;
 use super::slot::{Lost, Shared};
+use super::svid::{NOT_BEFORE_ALLOWANCE, has_started};
 use super::transport::{Message, Responses, TARGET};
 
 /// Stops the watcher when the last handle of its source is dropped.
@@ -93,6 +102,7 @@ impl<T: Send + Sync + 'static> Handle<T> {
             feed,
             shared: shared.clone(),
             stream: None,
+            pending: None,
             ask_at: None,
             ask_timer: None,
             carried_end: None,
@@ -112,6 +122,11 @@ impl<T: Send + Sync + 'static> Handle<T> {
     /// Wait until the slot holds a value.
     pub(crate) async fn ready(&self) {
         self.shared.ready().await;
+    }
+
+    /// Wait until the slot holds a value, for at most `wait`.
+    pub(crate) async fn ready_within(&self, wait: std::time::Duration) -> Result<(), SpireError> {
+        self.shared.ready_within(wait).await
     }
 
     /// How many times the slot has changed.
@@ -164,6 +179,9 @@ struct Watcher<F: Feed> {
     /// The open stream of a streaming feed. `None` before the first answer
     /// and after the stream failed, and always for a feed that is asked.
     stream: Option<Responses>,
+    /// What the agent sent that is not valid yet by the clock, held until
+    /// it is. `None` when nothing is held.
+    pending: Option<F::Item>,
     /// Paces the asks after failures. Its steps are the failures in a row.
     failures: Backoff,
     /// Paces the asks after answers that brought nothing newer.
@@ -201,6 +219,7 @@ impl<F: Feed> Watcher<F> {
                 () = elapsed(&mut self.ask_timer) => self.ask().await,
                 _ = ticker.tick() => {
                     self.reconnected = false;
+                    self.take_pending();
                     if self.due() {
                         self.ask().await;
                     }
@@ -270,21 +289,116 @@ impl<F: Feed> Watcher<F> {
         }
     }
 
-    /// Check one answer, put it in the slot, and set when to ask next.
+    /// Check one answer, and put it in the slot, or hold it when it is not
+    /// valid yet.
     fn accept(&mut self, message: &[u8]) -> Result<Change, SpireError> {
         let item = self.feed.admit(&self.inner, message)?;
         let now = self.inner.clock.now();
+        if let Some(starts_at) = F::starts_at(&item).filter(|start| !has_started(*start, now)) {
+            return Ok(self.hold(item, starts_at, now));
+        }
+        // What is valid now replaces whatever was held for later.
+        self.pending = None;
+        Ok(self.take(item, now))
+    }
+
+    /// Hold an answer that is not valid yet, and go on serving what the
+    /// slot holds. What of the answer is valid now ([`Feed::valid_now`]) is
+    /// taken at once, which confirms what the slot holds or replaces it.
+    /// The held item is taken at the first check of the clock at which it
+    /// is valid ([`take_pending`](Self::take_pending)); the agent is not
+    /// asked for it again, and is asked next as for the held item. Reported
+    /// as a refresh that failed, once for each item held.
+    fn hold(&mut self, item: F::Item, starts_at: Timestamp, now: Timestamp) -> Change {
+        self.schedule(&item, now);
+        let taken = self
+            .shared
+            .held()
+            .and_then(|(held, _)| F::valid_now(&held, &item))
+            .map_or(Change::Same, |valid| self.store(valid, now));
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|held| F::unchanged(held, &item))
+        {
+            return taken;
+        }
+        self.pending = Some(item);
+        let error = SpireError::Refused(format!(
+            "the {} is not valid until {}",
+            F::KIND.as_str(),
+            starts_at.to_rfc3339_numeric_offset()
+        ));
+        // Counted as a failure in the run, without a wait of its own: the
+        // held item is taken by the clock.
+        let _ = self.failures.next_wait(self.inner.rng.as_ref());
+        let retry_in = starts_at
+            .since(now)
+            .checked_sub(NOT_BEFORE_ALLOWANCE)
+            .map_or(std::time::Duration::ZERO, |left| left.unsigned_abs());
+        let still_serving = self.shared.current().is_ok();
+        self.inner
+            .metrics
+            .workload_credential_refresh_failed(F::KIND);
+        self.inner
+            .listener
+            .on_event(&WorkloadApiEvent::RefreshFailed {
+                kind: F::KIND,
+                error: &error,
+                consecutive_failures: self.failures.steps(),
+                retry_in,
+                still_serving,
+            });
+        tracing::warn!(
+            target: TARGET,
+            kind = F::KIND.as_str(),
+            error = %error,
+            consecutive_failures = self.failures.steps(),
+            retry_in_ms = retry_in.as_millis() as u64,
+            still_serving,
+            "workload API sent a credential that is not valid yet; it is held until it is",
+        );
+        Change::Newer
+    }
+
+    /// Take the held item once it is valid by the clock. One that has
+    /// expired meanwhile is dropped.
+    fn take_pending(&mut self) {
+        let now = self.inner.clock.now();
+        let Some(starts_at) = self.pending.as_ref().and_then(F::starts_at) else {
+            return;
+        };
+        if !has_started(starts_at, now) {
+            return;
+        }
+        let Some(item) = self.pending.take() else {
+            return;
+        };
+        if F::validity(&item).is_some_and(|(_, until)| until <= now) {
+            return;
+        }
+        self.take(item, now);
+    }
+
+    /// Put an item that is valid now in the slot, and set when to ask next.
+    fn take(&mut self, item: F::Item, now: Timestamp) -> Change {
         // The agent answered with something this client accepts: whatever
         // run of failures there was is over.
         self.failures.reset();
         self.schedule(&item, now);
+        self.store(item, now)
+    }
+
+    /// Put `item` in the slot, or record that the agent sent again what the
+    /// slot holds.
+    fn store(&mut self, item: F::Item, now: Timestamp) -> Change {
         if self
             .shared
             .held()
             .is_some_and(|(held, _)| F::unchanged(&held, &item))
         {
             self.shared.confirm(now);
-            return Ok(Change::Same);
+            return Change::Same;
         }
         let expires_at = F::validity(&item).map(|(_, until)| until);
         let trust_domains = F::trust_domains(&item);
@@ -323,7 +437,7 @@ impl<F: Feed> Watcher<F> {
                 "workload API bundle entry left out",
             );
         }
-        Ok(Change::Newer)
+        Change::Newer
     }
 
     /// Set when to ask next, from what the agent just sent.
@@ -480,7 +594,12 @@ impl<F: Feed> Watcher<F> {
             SpireError::Status {
                 code: GrpcCode::PermissionDenied,
                 ..
-            } => self.withdraw_after_grace(),
+            } => {
+                // What is held for later was issued before the agent's
+                // refusal, and is not taken after it, grace or not.
+                self.pending = None;
+                self.withdraw_after_grace();
+            }
             _ => {}
         }
         self.report_failure(error, false);
@@ -545,8 +664,10 @@ impl<F: Feed> Watcher<F> {
         );
     }
 
-    /// Stop serving what the slot holds: the agent no longer issues it.
+    /// Stop serving what the slot holds, and drop what is held for later:
+    /// the agent no longer issues it.
     fn withdraw(&mut self) {
+        self.pending = None;
         let Some((held, _)) = self.shared.held() else {
             return;
         };
