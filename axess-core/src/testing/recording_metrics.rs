@@ -16,6 +16,7 @@
 //! assert_eq!(recorder.count("auth_attempt"), 1);
 //! ```
 
+use crate::device_key::RefreshSkipped;
 use crate::metrics::{
     AuditMetrics, AuthFlowMetrics, AuthzCacheMetrics, CsrfRefusal, DeviceKeyMetrics, FactorMetrics,
     ProviderCategory, ProviderRegistryMetrics, RequestGuardMetrics, RotationMetrics,
@@ -111,6 +112,9 @@ impl SessionMetrics for RecordingMetrics {
     }
     fn session_row_refused(&self) {
         self.record("session_row_refused", 1);
+    }
+    fn session_row_too_large(&self) {
+        self.record("session_row_too_large", 1);
     }
     fn sid_map_evicted(&self, count: u64) {
         self.record("sid_map_evicted", count);
@@ -334,6 +338,16 @@ impl DeviceKeyMetrics for RecordingMetrics {
     }
     fn bound_session_unproven(&self) {
         self.record("bound_session_unproven", 1);
+    }
+    fn bound_session_refresh_skipped(&self, reason: RefreshSkipped) {
+        self.record(
+            match reason {
+                RefreshSkipped::Unreachable => "bound_session_refresh_skipped:unreachable",
+                RefreshSkipped::ServerError => "bound_session_refresh_skipped:server_error",
+                RefreshSkipped::QuotaExceeded => "bound_session_refresh_skipped:quota_exceeded",
+            },
+            1,
+        );
     }
     fn unbound_session_ended(&self) {
         self.record("unbound_session_ended", 1);

@@ -68,6 +68,10 @@ impl Faulty {
 impl SessionStore for Faulty {
     type Error = <MemorySessionStore as SessionStore>::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        MemorySessionStore::is_unreadable_row(error)
+    }
+
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
         self.inner.load(&self.name(key)).await
     }

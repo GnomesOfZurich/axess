@@ -81,6 +81,15 @@ impl OAuthProviderRegistry {
         self.providers.values()
     }
 
+    /// The first provider, by name, that names no issuer.
+    pub(crate) fn first_without_issuer(&self) -> Option<&Arc<str>> {
+        self.providers
+            .iter()
+            .filter(|(_, provider)| provider.issuer().is_none())
+            .map(|(name, _)| name)
+            .min()
+    }
+
     /// The kind the logins through the provider `name` record: the one its
     /// registration named, or `FederatedProvider::Custom(name)` when it named
     /// none (and for a name nothing registered).
@@ -91,6 +100,13 @@ impl OAuthProviderRegistry {
             .unwrap_or_else(|| FederatedProvider::Custom(name.to_string()))
     }
 
+    /// The registered providers, in the order of their names.
+    pub fn providers(&self) -> Vec<Arc<dyn OAuthProvider>> {
+        let mut providers: Vec<_> = self.providers.iter().collect();
+        providers.sort_by_key(|(name, _)| *name);
+        providers.into_iter().map(|(_, p)| p.clone()).collect()
+    }
+
     /// Return the names of all registered providers.
     pub fn provider_names(&self) -> Vec<Arc<str>> {
         self.providers.keys().cloned().collect()
@@ -99,6 +115,31 @@ impl OAuthProviderRegistry {
     /// Return the number of registered providers.
     pub fn provider_count(&self) -> usize {
         self.providers.len()
+    }
+}
+
+/// The global providers of a running service, as they are whenever they are
+/// read: a reload or a removal is seen by every holder of this value. Taken
+/// from
+/// [`AuthnService::live_oauth_providers`](crate::authn::service::AuthnService::live_oauth_providers).
+#[derive(Clone)]
+pub struct LiveOAuthProviders {
+    current: Arc<arc_swap::ArcSwap<OAuthProviderRegistry>>,
+}
+
+impl LiveOAuthProviders {
+    /// The registry as of now.
+    #[must_use]
+    pub fn load(&self) -> Arc<OAuthProviderRegistry> {
+        self.current.load_full()
+    }
+}
+
+impl std::fmt::Debug for LiveOAuthProviders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveOAuthProviders")
+            .field("names", &self.load().provider_names())
+            .finish()
     }
 }
 
@@ -113,6 +154,13 @@ impl OAuthRegistrySlot {
     /// The registry as of now.
     pub(crate) fn load(&self) -> Arc<OAuthProviderRegistry> {
         self.current.load_full()
+    }
+
+    /// The registry for a holder outside the service.
+    pub(crate) fn live(&self) -> LiveOAuthProviders {
+        LiveOAuthProviders {
+            current: self.current.clone(),
+        }
     }
 
     /// A shared handle on the slot's current registry, for a background task

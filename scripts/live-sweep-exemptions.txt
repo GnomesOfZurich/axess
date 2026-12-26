@@ -23,3 +23,11 @@ test	axess-core/src/replay/valkey/tests.rs	new_asks_every_node_of_a_cluster
 test	axess-core/tests/authz_reload_valkey.rs	a_reload_on_one_store_reaches_a_second_store_through_valkey
 test	axess-core/tests/provider_reload_valkey.rs	a_provider_reload_on_one_service_reaches_a_second_service_through_valkey
 test	axess-core/tests/provider_reload_valkey.rs	the_policy_channel_and_the_provider_channel_do_not_cross
+
+# This one subscribes to a channel of its own run and publishes nothing; the
+# user it signs in as is removed by the guard that made it
+# (testing::valkey_server::AclUser), and a user is not a key.
+test	axess-core/src/reload/valkey.rs	valkey_a_dropped_coordinator_closes_its_connection
+
+# This one sends PING and QUIT.
+test	axess-core/src/session/storage/valkey/subscriber/tests.rs	an_open_connection_answers_a_ping_and_a_closed_one_does_not

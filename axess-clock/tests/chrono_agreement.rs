@@ -10,11 +10,14 @@
 //! Each case draws values from a small deterministic generator, across the
 //! whole range and near its ends, and compares the two libraries on them.
 //!
-//! One difference is by design. chrono kept a second of 60 as a leap second:
-//! its Unix second was that of second 59 and its fraction was a whole second
-//! or more. A `Timestamp` has no leap second and reads such a text as the
-//! last nanosecond of second 59, so the Unix second is the same and the
-//! fraction is 999,999,999. The reader cases compare with that rule.
+//! Two differences are by design, both in a second of 60. chrono read one in
+//! any minute; the reader here takes it only where a leap second can stand,
+//! 23:59:60 UTC on the last day of a month, and refuses it elsewhere. And
+//! chrono kept it as a leap second: its Unix second was that of second 59 and
+//! its fraction was a whole second or more. A `Timestamp` has no leap second
+//! and reads such a text as the last nanosecond of second 59, so the Unix
+//! second is the same and the fraction is 999,999,999. The reader cases
+//! compare with those rules.
 
 use axess_clock::{SignedDuration, Timestamp, UtcDate};
 use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, TimeDelta, Timelike, Utc};
@@ -126,19 +129,32 @@ fn their_span_fields(span: TimeDelta) -> (i64, i32) {
     (span.num_seconds(), span.subsec_nanos())
 }
 
+/// Whether chrono holds `at` as a leap second.
+fn is_leap_second(at: DateTime<Utc>) -> bool {
+    at.timestamp_subsec_nanos() >= 1_000_000_000
+}
+
+/// Whether a leap second can stand at `at`: in 23:59 UTC on the last day of
+/// a month, by chrono's calendar.
+fn leap_second_can_stand(at: DateTime<Utc>) -> bool {
+    let next_day = at.date_naive().succ_opt();
+    (at.hour(), at.minute()) == (23, 59) && next_day.is_none_or(|day| day.day() == 1)
+}
+
 /// What the reader here gives for what chrono's reader gave: the same
-/// instant, and for chrono's leap second the last nanosecond of second 59.
-fn read_as(theirs: DateTime<Utc>) -> (i64, u32) {
-    match their_fields(theirs) {
-        (secs, leap) if leap >= 1_000_000_000 => (secs, 999_999_999),
-        instant => instant,
+/// instant; for chrono's leap second, the last nanosecond of second 59 where
+/// one can stand and a refusal anywhere else.
+fn read_as(theirs: DateTime<Utc>) -> Option<(i64, u32)> {
+    if !is_leap_second(theirs) {
+        return Some(their_fields(theirs));
     }
+    leap_second_can_stand(theirs).then(|| (theirs.timestamp(), 999_999_999))
 }
 
 /// Holds the two readers to each other on one text: both refuse it, or both
-/// read it as the same instant.
+/// read it as the same instant, save for a second of 60 ([`read_as`]).
 fn assert_read_alike(text: &str) {
-    let theirs = text.parse::<DateTime<Utc>>().ok().map(read_as);
+    let theirs = text.parse::<DateTime<Utc>>().ok().and_then(read_as);
     let ours = Timestamp::parse_rfc3339(text).ok().map(fields);
     assert_eq!(ours, theirs, "the two readers differ on {text:?}");
 }
@@ -681,6 +697,9 @@ const SEEDS: &[&str] = &[
     "1969-12-31T23:59:59.999999999Z",
     "2026-01-01T00:00:60Z",
     "2026-01-01T23:59:60.5Z",
+    "2016-12-31T23:59:60Z",
+    "2016-12-31T23:59:60.5+00:00",
+    "2017-01-01T00:59:60+01:00",
     "2016-12-31T23:59:60+01:00",
     "+262142-12-31T23:59:60Z",
     "+262142-12-31T23:59:60.999999999Z",
@@ -886,7 +905,7 @@ fn the_reader_reads_and_refuses_spelled_texts_as_chrono_did() {
         assert_read_alike(&mutated(&mut generator, &text));
         if let Ok(theirs) = text.parse::<DateTime<Utc>>() {
             read += 1;
-            if theirs.timestamp_subsec_nanos() >= 1_000_000_000 {
+            if is_leap_second(theirs) {
                 leap_seconds += 1;
             }
         }
@@ -899,6 +918,47 @@ fn the_reader_reads_and_refuses_spelled_texts_as_chrono_did() {
         leap_seconds > VALUES / 200,
         "{leap_seconds} seconds of 60 read"
     );
+}
+
+/// A second of 60 in the last minute of a month, or a minute, an hour or a
+/// day away from it, written with an offset of up to a day less a minute:
+/// read where chrono's calendar puts it at the end of a month, refused
+/// elsewhere.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "tens of thousands of generated texts are too slow to interpret; the unit tests cover the reader under Miri"
+)]
+fn a_second_of_60_is_read_where_a_leap_second_can_stand_and_nowhere_else() {
+    let mut generator = Generator::new(0xC0DE_0010);
+    let (mut stood, mut refused) = (0, 0);
+    for _ in 0..VALUES / 4 {
+        let year = generator.between(-262_000, 262_000) as i32;
+        let next_month = NaiveDate::from_ymd_opt(year, generator.between(1, 12) as u32, 1)
+            .and_then(|day| day.and_hms_opt(0, 0, 0))
+            .expect("the first day of a month");
+        let away = generator.pick(&[0, 0, 0, 0, -1, 1, -60, 60, -1_440, 1_440]);
+        let offset = generator.between(-1_439, 1_439);
+        let written = next_month + TimeDelta::minutes(-1 + away + offset);
+        let text = format!(
+            "{:+05}-{}{}{:02}:{:02}",
+            written.year(),
+            written.format("%m-%dT%H:%M:60"),
+            if offset < 0 { '-' } else { '+' },
+            offset.abs() / 60,
+            offset.abs() % 60
+        );
+        assert_read_alike(&text);
+        let read = Timestamp::parse_rfc3339(&text);
+        assert_eq!(read.is_ok(), away == 0, "{text}");
+        if read.is_ok() {
+            stood += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    assert!(stood > VALUES / 20, "{stood} seconds of 60 read");
+    assert!(refused > VALUES / 20, "{refused} seconds of 60 refused");
 }
 
 #[test]

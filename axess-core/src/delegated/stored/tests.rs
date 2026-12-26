@@ -5,6 +5,7 @@
 //! contract end-to-end. `MockClock` makes the refresh-before-expiry
 //! decision deterministic.
 
+use super::test_clients::{exchange_client, session};
 use super::*;
 use axess_clock::Timestamp;
 use axess_clock::testing::MockClock;
@@ -95,7 +96,6 @@ fn begin_grant_respects_scope_override() {
 
 #[tokio::test]
 async fn complete_grant_exchanges_code_for_credential() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -116,7 +116,7 @@ async fn complete_grant_exchanges_code_for_credential() {
     let provider = build_provider(&server.uri());
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
 
-    let http = grant_client(|settings| settings).expect("client");
+    let http = exchange_client();
     let clock = MockClock::at(t0());
     let cred = complete_grant(&provider, &ctx, "auth-code-42", &ctx.state, &http, &clock)
         .await
@@ -135,14 +135,13 @@ async fn complete_grant_exchanges_code_for_credential() {
 
 #[tokio::test]
 async fn complete_grant_rejects_state_mismatch() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     // No mock mounted; `complete_grant` must reject before any HTTP
     // call lands.
     let provider = build_provider(&server.uri());
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
 
-    let http = grant_client(|settings| settings).expect("client");
+    let http = exchange_client();
     let err = complete_grant(
         &provider,
         &ctx,
@@ -164,7 +163,6 @@ async fn complete_grant_rejects_state_mismatch() {
 
 #[tokio::test]
 async fn complete_grant_surfaces_token_endpoint_error() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -177,7 +175,7 @@ async fn complete_grant_surfaces_token_endpoint_error() {
     let provider = build_provider(&server.uri());
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
 
-    let http = grant_client(|settings| settings).expect("client");
+    let http = exchange_client();
     let err = complete_grant(
         &provider,
         &ctx,
@@ -246,9 +244,7 @@ async fn session_returns_fresh_token_from_store() {
     store.save(&tenant, &user, credential).await.expect("save");
 
     let clock = Arc::new(MockClock::at(t0()));
-    let session = StoredDelegationSession::new(provider, store.clone(), tenant, user)
-        .expect("the default client builds")
-        .with_clock(clock);
+    let session = session(provider, store.clone(), tenant, user).with_clock(clock);
     let token = session.get_access_token().await.expect("token");
     assert_eq!(token, "fresh-token");
     // No HTTP call should have happened; fresh token in store.
@@ -263,8 +259,7 @@ async fn session_not_connected_when_store_empty() {
     let server = MockServer::start().await;
     let provider = build_provider(&server.uri());
     let store = Arc::new(MemoryDelegatedCredentialStore::new());
-    let session = StoredDelegationSession::new(provider, store, sample_tenant(), sample_user())
-        .expect("the default client builds");
+    let session = session(provider, store, sample_tenant(), sample_user());
     let err = session
         .get_access_token()
         .await
@@ -310,9 +305,7 @@ async fn session_refreshes_expired_access_token() {
     store.save(&tenant, &user, credential).await.expect("save");
 
     let clock = Arc::new(MockClock::at(t0()));
-    let session = StoredDelegationSession::new(provider.clone(), store.clone(), tenant, user)
-        .expect("the default client builds")
-        .with_clock(clock);
+    let session = session(provider.clone(), store.clone(), tenant, user).with_clock(clock);
     let token = session
         .get_access_token()
         .await
@@ -358,9 +351,7 @@ async fn session_preserves_refresh_token_when_idp_omits_it() {
     store.save(&tenant, &user, credential).await.expect("save");
 
     let clock = Arc::new(MockClock::at(t0()));
-    let session = StoredDelegationSession::new(provider.clone(), store.clone(), tenant, user)
-        .expect("the default client builds")
-        .with_clock(clock);
+    let session = session(provider.clone(), store.clone(), tenant, user).with_clock(clock);
     let _ = session.get_access_token().await.expect("refresh");
 
     let after = store
@@ -403,9 +394,7 @@ async fn session_surfaces_refresh_rejected_on_invalid_grant() {
     store.save(&tenant, &user, credential).await.expect("save");
 
     let clock = Arc::new(MockClock::at(t0()));
-    let session = StoredDelegationSession::new(provider, store, tenant, user)
-        .expect("the default client builds")
-        .with_clock(clock);
+    let session = session(provider, store, tenant, user).with_clock(clock);
     let err = session
         .get_access_token()
         .await
@@ -421,7 +410,6 @@ async fn session_surfaces_refresh_rejected_on_invalid_grant() {
 
 #[tokio::test]
 async fn complete_grant_form_encodes_basic_credentials() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
@@ -449,7 +437,7 @@ async fn complete_grant_form_encodes_basic_credentials() {
         &ctx,
         "c",
         &ctx.state,
-        &grant_client(|settings| settings).expect("client"),
+        &exchange_client(),
         &axess_clock::testing::MockClock::at_reference(),
     )
     .await
@@ -458,7 +446,6 @@ async fn complete_grant_form_encodes_basic_credentials() {
 
 #[tokio::test]
 async fn complete_grant_refuses_out_of_range_expires_in() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     for body in [
         r#"{"access_token":"t","expires_in":10000000000000000}"#,
         r#"{"access_token":"t","expires_in":18446744073709551615}"#,
@@ -476,7 +463,7 @@ async fn complete_grant_refuses_out_of_range_expires_in() {
             &ctx,
             "c",
             &ctx.state,
-            &grant_client(|settings| settings).expect("client"),
+            &exchange_client(),
             &axess_clock::testing::MockClock::at_reference(),
         )
         .await

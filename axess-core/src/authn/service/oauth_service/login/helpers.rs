@@ -132,37 +132,37 @@ pub(super) fn encode_dpop_key(key: &axess_factors::oauth::DpopKey) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.to_bytes().as_slice())
 }
 
-/// The key [`encode_dpop_key`] spelled, or `None` for anything else.
+/// The key [`encode_dpop_key`] spelled.
 ///
-/// A ceremony begun before 0.21 stored the bare 32-byte seed of a P-256 key,
-/// which is read as that key through 0.21.x, so a login in flight across the
-/// upgrade completes; 0.22 reads the tagged form alone. The bytes are decoded
-/// into a zeroizing stack buffer, and a seed is handed on by value to
-/// [`DpopKey::from_seed`](axess_factors::oauth::DpopKey::from_seed), which
-/// wipes its own copy, so no unwiped copy of the key is left behind here.
-pub(super) fn decode_dpop_key(encoded: &str) -> Option<axess_factors::oauth::DpopKey> {
-    use axess_factors::oauth::DpopKey;
+/// A ceremony begun by 0.20 stashed the bare 32-byte seed of a P-256 key,
+/// which is refused as
+/// [`Untagged`](axess_factors::oauth::StoredDpopKeyError::Untagged) and not
+/// carried over: a ceremony lives for minutes, and its user begins the login
+/// again. Anything else is
+/// [`Malformed`](axess_factors::oauth::StoredDpopKeyError::Malformed). The
+/// bytes are decoded into a zeroizing stack buffer, so no unwiped copy of the
+/// key is left behind here.
+pub(super) fn decode_dpop_key(
+    encoded: &str,
+) -> Result<axess_factors::oauth::DpopKey, axess_factors::oauth::StoredDpopKeyError> {
+    use axess_factors::oauth::{DpopKey, StoredDpopKeyError};
     use base64::Engine as _;
     // Room for a tagged P-384 key, the longest form (49 bytes), with the
     // slack the decoder's length estimate asks for; anything longer fails to
     // decode and is refused.
     let mut buf = zeroize::Zeroizing::new([0u8; 52]);
-    let len = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode_slice(encoded, &mut *buf)
-        .ok()?;
-    let bytes = buf.get(..len)?;
-    if bytes.len() == 32 {
-        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(bytes);
-        return Some(DpopKey::from_seed(*seed));
-    }
+        .ok()
+        .and_then(|len| buf.get(..len))
+        .ok_or(StoredDpopKeyError::Malformed)?;
     DpopKey::from_bytes(bytes)
 }
 
 #[cfg(test)]
 mod dpop_key_tests {
     use super::{decode_dpop_key, encode_dpop_key};
-    use axess_factors::oauth::{DpopAlgorithm, DpopKey};
+    use axess_factors::oauth::{DpopAlgorithm, DpopKey, StoredDpopKeyError};
     use base64::Engine as _;
 
     fn thumbprint(key: &DpopKey) -> String {
@@ -180,24 +180,31 @@ mod dpop_key_tests {
         }
     }
 
-    /// A ceremony begun before the upgrade stored the bare 32-byte P-256
-    /// seed; the callback after the upgrade restores the same key from it.
+    /// A ceremony 0.20 began stashed the bare 32-byte P-256 seed, which 0.21
+    /// restored as that key: it is refused, and the refusal says what it is.
     #[test]
-    fn a_ceremony_state_written_by_0_20_restores_its_p256_key() {
-        let seed = [7u8; 32];
-        let written = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(seed);
-        let back = decode_dpop_key(&written).expect("decodes");
-        assert_eq!(back.algorithm(), DpopAlgorithm::Es256);
-        assert_eq!(thumbprint(&back), thumbprint(&DpopKey::from_seed(seed)));
+    fn a_ceremony_state_written_by_0_20_is_refused_by_name() {
+        let written = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+        assert_eq!(
+            decode_dpop_key(&written).err(),
+            Some(StoredDpopKeyError::Untagged)
+        );
     }
 
     #[test]
-    fn anything_but_a_seed_or_a_tagged_key_is_refused() {
+    fn anything_but_a_tagged_key_is_refused() {
         let enc = |n: usize| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![7u8; n]);
         for n in [0, 31, 33, 49, 64, 200] {
-            assert!(decode_dpop_key(&enc(n)).is_none(), "{n} bytes");
+            assert_eq!(
+                decode_dpop_key(&enc(n)).err(),
+                Some(StoredDpopKeyError::Malformed),
+                "{n} bytes"
+            );
         }
-        assert!(decode_dpop_key("not base64!").is_none());
+        assert_eq!(
+            decode_dpop_key("not base64!").err(),
+            Some(StoredDpopKeyError::Malformed)
+        );
     }
 }
 
@@ -247,7 +254,7 @@ mod claim_lock_tests {
         }
         assert_eq!(first, URL_SAFE_NO_PAD.encode(hasher.finalize()));
 
-        session.clear().await;
+        session.reset().await;
         assert_ne!(session.session_key().await, key);
         assert_ne!(
             first,

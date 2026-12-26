@@ -654,6 +654,31 @@ fn the_pins_are_reported() {
     assert!(with_store.has_issuer() && with_store.has_audience());
 }
 
+/// What a verifier was built with reads back: a resolver refuses one by it,
+/// and a caller that depends on single use refuses a store that keeps
+/// nothing.
+#[test]
+fn the_policy_the_waiver_the_skew_and_the_replay_store_are_reported() {
+    let bare = JwtVerifier::new(handle(JwkSet { keys: vec![] }));
+    assert_eq!(bare.policy(), &JwsPolicy::default());
+    assert_eq!(bare.clock_skew(), Duration::from_secs(60));
+    assert!(!bare.allows_any_issuer());
+
+    let set = bare
+        .with_policy(JwsPolicy::cnsa_transition())
+        .with_clock_skew(Duration::from_secs(5))
+        .allow_any_issuer();
+    assert_eq!(set.policy(), &JwsPolicy::cnsa_transition());
+    assert_eq!(set.clock_skew(), Duration::from_secs(5));
+    assert!(set.allows_any_issuer());
+
+    assert!(!NoReplay.records());
+    assert!(
+        InMemReplay::default().records(),
+        "a store records unless it says otherwise"
+    );
+}
+
 /// A verifier with no audience pin and no waiver refuses every token, since a
 /// token minted for another service of the same issuer would otherwise
 /// verify; the waiver and the pin each lift the refusal.
@@ -932,4 +957,93 @@ async fn cnsa_transition_refuses_es256_and_a_2048_bit_rs384_key() {
         .verify::<serde_json::Value>(&rs384)
         .await
         .expect("2048 bits meet the default floor");
+}
+
+/// A token of another kind handed to the SVID resolver is refused before its
+/// `jti` is spent: whoever it is for can still use it.
+#[cfg(feature = "jwt-svid")]
+#[tokio::test]
+async fn an_svid_check_does_not_spend_the_jti_of_another_kind_of_token() {
+    let (der, jwks, kid) = rsa_keypair();
+    let now = now_secs();
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(kid);
+    header.typ = Some("at+jwt".to_owned());
+    let claims = serde_json::json!({
+        "sub": "x",
+        "aud": "my-svc",
+        "exp": now + 3600,
+        "iat": now,
+        "jti": "tok-1",
+    });
+    let token = encode(&header, &claims, &EncodingKey::from_rsa_der(&der)).expect("encode");
+    let verifier = JwtVerifier::new(handle(jwks))
+        .with_clock(std::sync::Arc::new(
+            axess_clock::testing::MockClock::at_reference(),
+        ))
+        .with_audience("my-svc")
+        .allow_any_issuer()
+        .with_replay_store(InMemReplay::default());
+
+    verifier
+        .verify_for_svid::<serde_json::Value>(&token, &[Algorithm::RS256])
+        .await
+        .expect_err("not an SVID");
+    verifier
+        .verify::<serde_json::Value>(&token)
+        .await
+        .expect("its first use");
+}
+
+/// So is one that does not hold the claims the caller asks for: the caller
+/// cannot use it, and another verifier on the same replay store can.
+#[tokio::test]
+async fn a_token_without_the_callers_claims_does_not_spend_its_jti() {
+    #[derive(Debug, serde::Deserialize)]
+    struct Order {
+        order: u64,
+    }
+    let (der, jwks, kid) = rsa_keypair();
+    let now = now_secs();
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(kid);
+    let claims = serde_json::json!({
+        "sub": "x",
+        "aud": "my-svc",
+        "exp": now + 3600,
+        "iat": now,
+        "jti": "tok-1",
+        "order": "not a number",
+    });
+    let token = encode(&header, &claims, &EncodingKey::from_rsa_der(&der)).expect("encode");
+    let verifier = JwtVerifier::new(handle(jwks))
+        .with_clock(std::sync::Arc::new(
+            axess_clock::testing::MockClock::at_reference(),
+        ))
+        .with_audience("my-svc")
+        .allow_any_issuer()
+        .with_replay_store(InMemReplay::default());
+
+    let refused = verifier.verify::<Order>(&token).await;
+    assert!(refused.map(|claims| claims.custom.order).is_err());
+    verifier
+        .verify::<serde_json::Value>(&token)
+        .await
+        .expect("its first use");
+}
+
+/// The claims type needs no bound of its own for the check to run on a
+/// spawned task.
+#[tokio::test]
+async fn the_check_is_send_whatever_the_claims_are() {
+    #[derive(serde::Deserialize)]
+    struct Local(std::marker::PhantomData<*const ()>);
+    fn is_send<T: Send>(future: T) -> T {
+        future
+    }
+    let (_, jwks, _) = rsa_keypair();
+    let verifier = JwtVerifier::new(handle(jwks))
+        .allow_any_audience()
+        .allow_any_issuer();
+    assert!(is_send(verifier.verify::<Local>("no token")).await.is_err());
 }

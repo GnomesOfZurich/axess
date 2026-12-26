@@ -9,6 +9,8 @@ error[E0308]: mismatched types
 note: method defined here
   --> $WORKSPACE/axess-core/src/authn/service.rs
    |
+   | impl<I, F> AuthnService<I, F>
+...
    |     pub fn with_audit_context(
    |            ^^^^^^^^^^^^^^^^^^
 

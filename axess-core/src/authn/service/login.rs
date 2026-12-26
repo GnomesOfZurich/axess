@@ -1,4 +1,4 @@
-//! Login flow: begin_login, prepare_factor, verify_factor, check_session, logout.
+//! Login flow: begin_login, prepare_factor, verify_factor.
 
 use super::factor_pipeline::GuessSlot;
 use super::outcomes::{FactorOutcome, LoginOutcome, PrepareOutcome};
@@ -13,7 +13,6 @@ use crate::authn::{
 #[cfg(feature = "fido2")]
 use crate::authn::{factor::FactorConfig, types::AuthnScope};
 use crate::session::extractor::AuthSession;
-use crate::session::store::note_revocation;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -35,6 +34,16 @@ where
     /// Updates the session to `Authenticating`.
     ///
     /// Returns a [`LoginOutcome`] describing what the UI should do next.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthnError::NoFlow`] when the session's custom data leaves no room
+    /// for the stamp every later step checks the login by, whoever the
+    /// identifier names. The attempt is recorded as a failure with the reason
+    /// `session_full`, and a session nobody is signed in on is cleared, so
+    /// that the next attempt has the room.
+    /// [`AuthnError::Store`] when a store cannot answer, and the audit error
+    /// when the attempt's row cannot be written; the session is as it was.
     ///
     /// # Enumeration
     ///
@@ -62,6 +71,7 @@ where
     ) -> Result<LoginOutcome, AuthnError<I::Error>> {
         use crate::validation::MAX_IDENTIFIER_BYTES;
 
+        session.require_checked().await?;
         self.inner.metrics.auth_flow.auth_attempt();
 
         // 0. Reject oversized identifiers before hitting the database.
@@ -73,6 +83,8 @@ where
             self.inner.metrics.auth_flow.auth_failure();
             return Ok(LoginOutcome::InvalidCredentials);
         }
+        let unnamed = AuthEventBuilder::failure(AuthEventType::LoginAttempt);
+        self.require_room_for_flow(session, unnamed).await?;
 
         let tenant = match self.admit_tenant(identifier, tenant_identifier).await? {
             ControlFlow::Continue(tenant) => tenant,
@@ -95,19 +107,31 @@ where
             .credential_epoch(&user.id, &tenant.id, &first.method_name)
             .await?;
 
-        // 5. Record the login attempt BEFORE the session moves: a failed
+        // 5. The stamp every later step checks the login by, which a full
+        // session has no room for.
+        let attempt = |event: AuthEventBuilder| {
+            event
+                .attributed_to(&user.id, &tenant.id)
+                .with_factor(first.first_kind.clone())
+        };
+        let refused = attempt(AuthEventBuilder::failure(AuthEventType::LoginAttempt));
+        let stamp = self
+            .flow_stamp(session, &first.method_name, epoch, refused)
+            .await?;
+
+        // 6. Record the login attempt BEFORE the session moves: a failed
         // audit write fails the call with the session untouched, where the
         // other order left it in `Authenticating` and the flow could carry
         // on with no audit row.
-        self.emit_audit(
-            AuthEventBuilder::success(AuthEventType::LoginAttempt)
-                .attributed_to(&user.id, &tenant.id)
-                .with_factor(first.first_kind.clone()),
-        )
+        self.emit_audit(attempt(AuthEventBuilder::success(
+            AuthEventType::LoginAttempt,
+        )))
         .await?;
 
-        // 6. Begin the authentication flow in the session.
-        self.stamp_flow(session, &first.method_name, epoch).await;
+        // 7. Begin the authentication flow in the session.
+        if !stamp.put_in(session).await {
+            return Err(AuthnError::NoFlow);
+        }
         session
             .begin_authenticating(user.id, tenant.id, first.method_name, first.steps)
             .await;
@@ -215,7 +239,11 @@ where
                 // Surface the lockout expiry so UIs can render
                 // "locked until X" on the begin path.
                 let until = match (&status, derived) {
-                    (EntityState::Suspended(detail), _) if status_lockout => detail.until,
+                    // Reached for a suspended row only when its cause is a
+                    // lockout: `derived` is `None` for a row that is not
+                    // active, so `revealable` is false for any other hold,
+                    // which the return above answers.
+                    (EntityState::Suspended(detail), _) => detail.until,
                     (_, Some(lock)) => lock.until,
                     _ => None,
                 };
@@ -356,6 +384,8 @@ where
     ///   [`PrepareOutcome::Ready`], and the step then verifies no assertion.
     ///
     /// The session must be in [`AuthState::Authenticating`](crate::session::data::AuthState::Authenticating).
+    ///
+    #[cfg_attr(feature = "testing", doc = include_str!("login/prepare_factor.md"))]
     #[tracing::instrument(skip(self, session))]
     pub async fn prepare_factor(
         &self,
@@ -388,6 +418,7 @@ where
     ) -> Result<PrepareOutcome, AuthnError<I::Error>> {
         use super::factor_pipeline::AccountStatusEnforcement;
 
+        session.require_checked().await?;
         let (user_id, tenant_id, remaining) = session
             .authenticating_state()
             .await
@@ -542,8 +573,14 @@ where
                     AuthnError::NoFlow
                 })?;
 
-        // Store the ceremony state and timestamp in the session.
-        let state_json = serde_json::to_value(&auth_state).map_err(|_| AuthnError::NoFlow)?;
+        // Store the ceremony state, with whose login it is, and its timestamp
+        // in the session.
+        let state_json = serde_json::to_value(super::fido2_service::StepInFlight {
+            user: *user_id,
+            tenant: *tenant_id,
+            state: auth_state,
+        })
+        .map_err(|_| AuthnError::NoFlow)?;
         if !session.set_custom(fido2_keys::AUTH_STATE, state_json).await {
             // The ceremony state did not fit; a challenge handed out without
             // it could never be finished.
@@ -584,12 +621,19 @@ where
     ///
     /// The session must be in [`AuthState::Authenticating`](crate::session::data::AuthState::Authenticating).
     /// Returns a [`FactorOutcome`] describing the next step.
+    ///
+    /// A handler that drops this future, by a timeout of its own, signs
+    /// nobody in: until the login's audit row is written, the response leaves
+    /// a guest, also where a step-up of a signed-in session was under way.
+    ///
+    #[cfg_attr(feature = "testing", doc = include_str!("login/verify_factor.md"))]
     #[tracing::instrument(skip(self, credential, session))]
     pub async fn verify_factor(
         &self,
         credential: &FactorCredential,
         session: &AuthSession,
     ) -> Result<FactorOutcome, AuthnError<I::Error>> {
+        session.require_checked().await?;
         let (user_id, tenant_id, remaining) = session
             .authenticating_state()
             .await
@@ -670,68 +714,6 @@ where
         self.verify_local_factor(credential, session, user_id, tenant_id, prepared, reserved)
             .await
     }
-
-    /// Log out the current session: clear it and invalidate it in the registry.
-    ///
-    /// Only this session ends. The user's other sessions (another browser, a
-    /// phone) stay signed in; use
-    /// [`invalidate_user_sessions`](crate::authn::service::RequestAuthnService::invalidate_user_sessions)
-    /// to end all of them. The registry entry ended is the one the registry
-    /// holds for the session ([`ReadOnlySession::registered_key`](crate::session::ReadOnlySession::registered_key)), also after
-    /// a rotation earlier in the same request.
-    ///
-    /// The session is cleared and its id rotated **whatever the audit store
-    /// does**: the registry entry is dropped, the session is cleared, and
-    /// only then is the audit event written, so a caller that gives up on a
-    /// slow audit store (a timeout, a client that hangs up) has still logged
-    /// the user out. When the audit write fails the call returns the store
-    /// error so the failure is not hidden, but the user is logged out: a
-    /// degraded audit store never leaves a session authenticated.
-    #[tracing::instrument(skip(self, session))]
-    pub async fn logout(&self, session: &AuthSession) -> Result<(), AuthnError<I::Error>> {
-        let Some(user_id) = session.pending_user_id().await else {
-            // `clear` also cycles the session id, which prevents session
-            // fixation after logout.
-            session.clear().await;
-            return Ok(());
-        };
-        self.inner.metrics.session.session_invalidated();
-        // The key the registry holds the session under, which a rotation
-        // earlier in this request has not moved yet: the session's own key
-        // may name no entry at all. It is the entry this logout ends, and the
-        // key its audit row names, as a kick's row names the key the session
-        // was under when it ended.
-        let held = session.registered_key().await;
-        let tenant_id = session.pending_tenant_id().await;
-        if let Some(reg) = &self.inner.registry {
-            note_revocation(
-                reg.invalidate_session(&user_id, &held).await,
-                "logout or a refused login",
-            );
-        }
-        // Cleared before the audit write is awaited: everything the row needs
-        // was captured above, and nothing that can wait on a store stands
-        // between the user and being logged out.
-        session.clear().await;
-
-        // When the session is authenticated (user_id exists) but the tenant
-        // is somehow missing, record the logout event with `tenant_id = None`
-        // rather than inventing an attribution. Logged at WARN because it
-        // should never happen in practice: authenticated sessions always
-        // carry a tenant_id.
-        if tenant_id.is_none() {
-            tracing::warn!(
-                user_id = %user_id,
-                "logout: authenticated session missing tenant_id; audit event will have no tenant attribution",
-            );
-        }
-        self.emit_audit(
-            AuthEventBuilder::success(AuthEventType::LogoutAttempt)
-                .maybe_attributed_to(Some(&user_id), tenant_id.as_ref())
-                .with_session(held),
-        )
-        .await
-    }
 }
 
 // Re-export fido2_keys for use in prepare_factor when fido2 feature is enabled.
@@ -745,10 +727,11 @@ pub(crate) mod flow;
 mod local_factor;
 #[cfg(test)]
 mod login_tests;
+mod logout;
 mod password_entry;
 mod prepare;
 use prepare::PreparedFactorStep;
-mod reauth;
+pub(in crate::authn::service) mod reauth;
 pub(crate) mod rehash;
 #[cfg(test)]
 mod security_tests;

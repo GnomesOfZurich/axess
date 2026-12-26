@@ -10,7 +10,7 @@ use cedar_policy::{Entities, Entity, EntityUid};
 
 use super::EntityCache;
 use super::test_support::{guest_session, uid};
-use crate::authz::error::AuthzError;
+use crate::authz::ProviderError;
 use crate::authz::provider::RequestEntityProvider;
 use crate::session::ReadOnlySession;
 
@@ -27,7 +27,7 @@ impl RequestEntityProvider for SlowProvider {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         // The set depends on the principal and the resource alone.
         let calls = self.calls.clone();

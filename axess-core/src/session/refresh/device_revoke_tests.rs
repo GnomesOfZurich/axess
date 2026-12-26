@@ -43,6 +43,7 @@ async fn issue<S: RefreshTokenStore>(
             tenant_id: &fixture_tenant(),
             device_info: info.map(str::to_owned),
             device_id: device,
+            tenant_provider: None,
         },
         &test_config(),
         store,

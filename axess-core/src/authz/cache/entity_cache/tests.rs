@@ -209,6 +209,38 @@ async fn flush_metrics_reports_totals_in_one_call_per_counter() {
     assert_eq!(sink.calls.load(Ordering::SeqCst), 4);
 }
 
+/// An event counted while a flush hands its totals on is in the next flush:
+/// the counters are read and set back in one step.
+#[tokio::test]
+async fn an_event_counted_during_a_flush_is_in_the_next_one() {
+    struct Meanwhile {
+        cached: Arc<EntityCache<CountingProvider>>,
+        invalidations: AtomicUsize,
+    }
+    impl crate::metrics::AuthzCacheMetrics for Meanwhile {
+        fn authz_cache_hits(&self, _: u64) {
+            self.cached.invalidate_all();
+        }
+        fn authz_cache_invalidations(&self, count: u64) {
+            self.invalidations
+                .fetch_add(count as usize, Ordering::SeqCst);
+        }
+    }
+    let cached = Arc::new(EntityCache::new(CountingProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    let (s, p, a, r) = (guest_session(), principal(), action(), doc("d"));
+    cached.entities_for(&s, &p, &r, &a).await.unwrap();
+    let sink = Meanwhile {
+        cached: Arc::clone(&cached),
+        invalidations: AtomicUsize::new(0),
+    };
+    cached.flush_metrics(&sink);
+    assert_eq!(sink.invalidations.load(Ordering::SeqCst), 0);
+    cached.flush_metrics(&sink);
+    assert_eq!(sink.invalidations.load(Ordering::SeqCst), 1);
+}
+
 /// An implementation of the per-event methods alone still sees every event.
 #[test]
 fn per_event_metrics_implementations_receive_batched_totals() {
@@ -256,7 +288,7 @@ impl RequestEntityProvider for SessionAwareProvider {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -428,7 +460,7 @@ impl RequestEntityProvider for FolderedProvider {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -479,4 +511,27 @@ async fn invalidating_a_folder_drops_the_entries_of_the_documents_in_it() {
         4,
         "both documents were rebuilt under the changed folder"
     );
+}
+
+/// A flush starts a new window: the next one reports only what happened
+/// since, and the counters read zero in between.
+#[tokio::test]
+async fn a_second_flush_reports_only_what_happened_since_the_first() {
+    let cached = EntityCache::new(CountingProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+    })
+    .with_clock(Arc::new(MockClock::at(MockClock::reference_time())));
+    let (s, p, a, r) = (guest_session(), principal(), action(), doc("d"));
+    for _ in 0..4 {
+        cached.entities_for(&s, &p, &r, &a).await.unwrap();
+    }
+    let first = BatchMetrics::default();
+    cached.flush_metrics(&first);
+    assert_eq!(first.hits.load(Ordering::SeqCst), 3);
+    assert_eq!(cached.stats(), axess_cache::CacheStats::default());
+
+    cached.entities_for(&s, &p, &r, &a).await.unwrap();
+    let second = BatchMetrics::default();
+    cached.flush_metrics(&second);
+    assert_eq!(second.hits.load(Ordering::SeqCst), 1);
 }

@@ -15,6 +15,24 @@ use crate::jwk_ec::EcPublicKey;
 const TAG_P256: u8 = 0x01;
 /// The first byte of [`DpopKey::to_bytes`] for a P-384 key.
 const TAG_P384: u8 = 0x02;
+/// The length of the bare P-256 seed 0.20 and earlier stored.
+const UNTAGGED_LEN: usize = 32;
+
+/// Why stored bytes are not read as a [`DpopKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StoredDpopKeyError {
+    /// The bytes are a bare 32-byte seed, which names no curve: what 0.20
+    /// and earlier stored. [`DpopKey::tag_stored_seed`] gives the bytes to
+    /// store in its place.
+    #[error(
+        "the stored DPoP key is a bare 32-byte seed of 0.20 or earlier, which this release does \
+         not read; carry it over with DpopKey::tag_stored_seed"
+    )]
+    Untagged,
+    /// The bytes are no stored key in any form.
+    #[error("the stored bytes are not a DPoP key")]
+    Malformed,
+}
 
 /// A DPoP signing key: a private scalar on P-256 (`ES256`) or P-384
 /// (`ES384`).
@@ -61,7 +79,7 @@ impl DpopKey {
             DpopAlgorithm::Es256 => {
                 let mut seed = Zeroizing::new([0u8; 32]);
                 rng.fill_bytes(&mut *seed);
-                Self::from_seed(*seed)
+                Self::p256_of_seed(seed)
             }
             DpopAlgorithm::Es384 => {
                 use sha2::Digest;
@@ -77,22 +95,57 @@ impl DpopKey {
         }
     }
 
-    /// The P-256 key whose scalar is `seed` (or, when `seed` is not a valid
-    /// scalar, the hash of it, repeated until one is): how a key stored by
-    /// 0.20 and earlier, which held only P-256 keys as their bare scalar, is
-    /// read back. Store new keys with [`to_bytes`](Self::to_bytes), which
-    /// keeps the curve; this reader goes in 0.22.
-    pub fn from_seed(mut seed: [u8; 32]) -> Self {
+    /// The P-256 key whose scalar is `seed` or, when `seed` is not a valid
+    /// scalar, the hash of it, repeated until one is.
+    pub(crate) fn p256_of_seed(mut seed: Zeroizing<[u8; 32]>) -> Self {
         use sha2::Digest;
-        loop {
-            if p256::SecretKey::from_slice(&seed).is_ok() {
-                let key = Self {
-                    scalar: Scalar::P256(Zeroizing::new(seed)),
-                };
-                zeroize::Zeroize::zeroize(&mut seed);
-                return key;
+        while p256::SecretKey::from_slice(&*seed).is_err() {
+            *seed = sha2::Sha256::digest(*seed).into();
+        }
+        Self {
+            scalar: Scalar::P256(seed),
+        }
+    }
+
+    /// The bytes to store in place of `stored`, or `None` when `stored` is
+    /// already what [`to_bytes`](Self::to_bytes) writes.
+    ///
+    /// The one step of a sweep over the keys an application stored. 0.20 and
+    /// earlier held a key as its bare 32-byte P-256 seed, which names no
+    /// curve and which [`from_bytes`](Self::from_bytes) refuses; this gives
+    /// the tagged bytes of the same key, so a token bound to it stays usable.
+    /// A sweep calls it for each row and writes the answer on the condition
+    /// that the row still holds `stored`. It can be stopped at any row and
+    /// run again: a row already moved answers `None`.
+    ///
+    /// ```
+    /// use axess_factors::oauth::{DpopKey, StoredDpopKeyError};
+    ///
+    /// let stored_by_0_20 = [7u8; 32];
+    /// let refused = DpopKey::from_bytes(&stored_by_0_20).unwrap_err();
+    /// assert_eq!(refused, StoredDpopKeyError::Untagged);
+    ///
+    /// let moved = DpopKey::tag_stored_seed(&stored_by_0_20)?.expect("a bare seed");
+    /// assert!(DpopKey::from_bytes(&moved).is_ok());
+    /// assert!(DpopKey::tag_stored_seed(&moved)?.is_none());
+    /// # Ok::<(), StoredDpopKeyError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`StoredDpopKeyError::Malformed`] for bytes that are neither a bare
+    /// seed nor a tagged key.
+    pub fn tag_stored_seed(
+        stored: &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StoredDpopKeyError> {
+        match Self::from_bytes(stored) {
+            Ok(_) => Ok(None),
+            Err(StoredDpopKeyError::Untagged) => {
+                let mut seed = Zeroizing::new([0u8; UNTAGGED_LEN]);
+                seed.copy_from_slice(stored);
+                Ok(Some(Self::p256_of_seed(seed).to_bytes()))
             }
-            seed = sha2::Sha256::digest(seed).into();
+            Err(refused @ StoredDpopKeyError::Malformed) => Err(refused),
         }
     }
 
@@ -111,11 +164,31 @@ impl DpopKey {
         bytes
     }
 
-    /// The key [`to_bytes`](Self::to_bytes) wrote, or `None` for anything
-    /// else: an unknown curve byte, a scalar of the wrong length, or one
-    /// outside its curve's order. Nothing is rehashed here: bytes that are
-    /// not a stored key are refused, never read as some other key.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The key [`to_bytes`](Self::to_bytes) wrote. Nothing is rehashed here:
+    /// bytes that are not a stored key are refused, never read as some other
+    /// key.
+    ///
+    /// A refusal is not an absent key. A token bound to the stored key is of
+    /// no use without it, so a caller reports the error or has its user sign
+    /// in again, and never goes on as if no key had been stored.
+    ///
+    /// # Errors
+    ///
+    /// [`StoredDpopKeyError::Untagged`] for 32 bytes, the bare seed 0.20 and
+    /// earlier stored ([`tag_stored_seed`](Self::tag_stored_seed) carries it
+    /// over), and [`StoredDpopKeyError::Malformed`] for anything else: an
+    /// unknown curve byte, a scalar of the wrong length, or one outside its
+    /// curve's order.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, StoredDpopKeyError> {
+        // A tagged key is 33 or 49 bytes, so no tagged key has this length.
+        if bytes.len() == UNTAGGED_LEN {
+            return Err(StoredDpopKeyError::Untagged);
+        }
+        Self::from_tagged(bytes).ok_or(StoredDpopKeyError::Malformed)
+    }
+
+    /// The key of a curve byte and a scalar of that curve.
+    fn from_tagged(bytes: &[u8]) -> Option<Self> {
         let (tag, scalar) = bytes.split_first()?;
         let scalar = match *tag {
             TAG_P256 => {
@@ -227,7 +300,7 @@ mod tests {
 
     #[test]
     fn debug_never_shows_the_scalar() {
-        let key = DpopKey::from_seed([0x42; 32]);
+        let key = DpopKey::p256_of_seed(Zeroizing::new([0x42; 32]));
         let shown = format!("{key:?}");
         assert!(shown.contains("redacted"), "{shown}");
         assert!(shown.contains(&key.thumbprint().unwrap()), "{shown}");
@@ -235,17 +308,67 @@ mod tests {
         assert!(!shown.contains("66, 66"), "{shown}");
     }
 
-    /// A seed stored by 0.20 reads as the P-256 key whose tagged bytes hold
-    /// that seed, so a key read from its seed is stored again with
-    /// `to_bytes` and reads back the same.
+    /// A seed as 0.20 and earlier stored it: the bare scalar of a P-256 key.
+    const STORED_BY_0_20: [u8; 32] = [0x07; 32];
+
+    /// The thumbprint of the key 0.20 and 0.21 read [`STORED_BY_0_20`] as:
+    /// what the tokens bound to it carry as `cnf.jkt`.
+    const ITS_THUMBPRINT: &str = "gWjt7nmB1udyFpLYVp0SxJnI8lJEvl7q8AFYZRqnGV8";
+
+    /// A bare seed was read as a P-256 key through 0.21; it is refused, by
+    /// an error that says what it is and what to do.
     #[test]
-    fn a_legacy_seed_stores_again_as_the_same_key() {
-        let key = DpopKey::from_seed([0x07; 32]);
-        let bytes = key.to_bytes();
-        assert_eq!(bytes[0], TAG_P256);
-        assert_eq!(bytes[1..], [0x07; 32]);
-        let back = DpopKey::from_bytes(&bytes).expect("reads back");
-        assert_eq!(key.thumbprint().unwrap(), back.thumbprint().unwrap());
+    fn a_bare_seed_is_refused_by_name() {
+        let refused = DpopKey::from_bytes(&STORED_BY_0_20).expect_err("a bare seed");
+        assert_eq!(refused, StoredDpopKeyError::Untagged);
+        let said = refused.to_string();
+        assert!(said.contains("0.20 or earlier"), "{said}");
+        assert!(said.contains("DpopKey::tag_stored_seed"), "{said}");
+        // Whatever its first byte is, a curve's tag included.
+        for first in [TAG_P256, TAG_P384, 0x00, 0xff] {
+            let mut seed = STORED_BY_0_20;
+            seed[0] = first;
+            assert_eq!(
+                DpopKey::from_bytes(&seed).err(),
+                Some(StoredDpopKeyError::Untagged)
+            );
+        }
+    }
+
+    /// The sweep's step gives the tagged bytes of the key the seed was read
+    /// as, so the tokens bound to it stay usable, and leaves them alone when
+    /// it meets them again.
+    #[test]
+    fn a_bare_seed_is_carried_over_as_the_same_key_once() {
+        let moved = DpopKey::tag_stored_seed(&STORED_BY_0_20)
+            .expect("a seed")
+            .expect("moved");
+        assert_eq!(moved[0], TAG_P256);
+        assert_eq!(moved[1..], STORED_BY_0_20);
+        let key = DpopKey::from_bytes(&moved).expect("reads");
+        assert_eq!(key.algorithm(), DpopAlgorithm::Es256);
+        assert_eq!(key.thumbprint().unwrap(), ITS_THUMBPRINT);
+        assert_eq!(DpopKey::tag_stored_seed(&moved), Ok(None));
+    }
+
+    /// A seed outside the curve's order was read as the hash of it, so it is
+    /// carried over as that key too.
+    #[test]
+    fn a_seed_outside_the_order_is_carried_over_as_the_key_it_was_read_as() {
+        use sha2::Digest;
+        // The all-ones scalar is above the P-256 group order.
+        let moved = DpopKey::tag_stored_seed(&[0xff; 32])
+            .expect("a seed")
+            .expect("moved");
+        assert_eq!(moved[1..], *sha2::Sha256::digest([0xff; 32]));
+        assert_eq!(
+            DpopKey::from_bytes(&moved)
+                .unwrap()
+                .thumbprint()
+                .unwrap()
+                .len(),
+            43
+        );
     }
 
     #[test]
@@ -275,32 +398,23 @@ mod tests {
         short.truncate(33);
         let mut out_of_range = vec![0xffu8; 49];
         out_of_range[0] = p384.to_bytes()[0];
-        for bytes in [&[][..], &unknown_tag, &short, &out_of_range, &[0x07; 32]] {
-            assert!(
-                DpopKey::from_bytes(bytes).is_none(),
+        for bytes in [&[][..], &unknown_tag, &short, &out_of_range, &[0x07; 31]] {
+            let malformed = StoredDpopKeyError::Malformed;
+            assert_eq!(
+                DpopKey::from_bytes(bytes).err(),
+                Some(malformed),
                 "{} bytes",
                 bytes.len()
             );
+            assert_eq!(DpopKey::tag_stored_seed(bytes), Err(malformed));
         }
     }
 
     #[test]
-    fn a_legacy_seed_is_a_p256_key() {
-        assert_eq!(
-            DpopKey::from_seed([0x07; 32]).algorithm(),
-            DpopAlgorithm::Es256
-        );
+    fn a_generated_key_is_a_p256_key_unless_asked_otherwise() {
         assert_eq!(
             DpopKey::generate(&axess_rng::testing::MockRng::new(13)).algorithm(),
             DpopAlgorithm::Es256
         );
-    }
-
-    #[test]
-    fn an_out_of_range_seed_is_rehashed_not_rejected() {
-        // The all-ones scalar is above the P-256 group order.
-        let key = DpopKey::from_seed([0xff; 32]);
-        assert_ne!(key.to_bytes()[1..], [0xff; 32]);
-        assert_eq!(key.thumbprint().unwrap().len(), 43);
     }
 }

@@ -3,10 +3,11 @@
 //! tenant acme and refuses another tenant's workload.
 
 use super::*;
+use crate::authz::ProviderError;
 use crate::authz::store::PolicyStore;
 use crate::{HumanPrincipal, TenantId, TrustDomain, UserId, WorkloadId, WorkloadPrincipal};
 use axess_identity::Issuer;
-use cedar_policy::{RestrictedExpression, Schema};
+use cedar_policy::{Entities, RestrictedExpression, Schema};
 use std::collections::{BTreeMap, HashSet};
 
 /// The example of `docs/authentication/principal.md`, "The Cedar bridge".
@@ -97,14 +98,13 @@ impl AcmeDocuments {
 
 impl AuthzEntityProvider for AcmeDocuments {
     type ResourceId = String;
-    type Error = AuthzError;
 
     async fn entities_for(
         &self,
         principal: &EntityUid,
         resource_id: &Self::ResourceId,
         action: &EntityUid,
-    ) -> Result<Entities, AuthzError> {
+    ) -> Result<Entities, ProviderError> {
         self.entities_for_tenant(principal, None, resource_id, action)
             .await
     }
@@ -115,11 +115,25 @@ impl AuthzEntityProvider for AcmeDocuments {
         tenant: Option<&str>,
         resource_id: &Self::ResourceId,
         _: &EntityUid,
-    ) -> Result<Entities, AuthzError> {
+    ) -> Result<Entities, ProviderError> {
         self.tenants_seen
             .lock()
             .unwrap()
             .push(tenant.map(str::to_string));
+        self.build(resource_id).map_err(ProviderError::undecided)
+    }
+
+    fn resource_uid(&self, id: &Self::ResourceId) -> Result<EntityUid, AuthzError> {
+        make_uid("", "Document", id)
+    }
+
+    fn validate_schema(&self, _: &Schema) -> Result<(), AuthzError> {
+        Ok(())
+    }
+}
+
+impl AcmeDocuments {
+    fn build(&self, resource_id: &String) -> Result<Entities, AuthzError> {
         let data = make_uid("", "TenantData", "acme")?;
         let document = Entity::new(
             self.resource_uid(resource_id)?,
@@ -135,14 +149,6 @@ impl AuthzEntityProvider for AcmeDocuments {
         let mut entities = vec![document, Entity::with_uid(data)];
         entities.extend(self.principal_entity.clone());
         Entities::from_entities(entities, None).map_err(|e| AuthzError::EntityBuild(e.to_string()))
-    }
-
-    fn resource_uid(&self, id: &Self::ResourceId) -> Result<EntityUid, AuthzError> {
-        make_uid("", "Document", id)
-    }
-
-    fn validate_schema(&self, _: &Schema) -> Result<(), AuthzError> {
-        Ok(())
     }
 }
 
@@ -201,7 +207,10 @@ async fn the_pages_policy_admits_a_human_and_a_workload_of_acme_and_refuses_anot
     assert!(stranger.require("read", &document).await.is_err());
 
     let other_person = store.for_principal(&human(other_tenant())).unwrap();
-    assert!(!other_person.is_permitted("read", &document).await);
+    assert_eq!(
+        other_person.is_permitted("read", &document).await,
+        Ok(false)
+    );
 }
 
 #[tokio::test]

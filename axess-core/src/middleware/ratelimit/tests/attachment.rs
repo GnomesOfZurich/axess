@@ -270,3 +270,69 @@ async fn a_direct_user_key_keeps_two_anonymous_clients_of_one_proxy_apart() {
     assert_eq!(send(&app, first).await, StatusCode::OK);
     assert_eq!(send(&app, second).await, StatusCode::OK);
 }
+
+/// A custom key reads the request it is asked about: its method, its URI,
+/// its headers and the host it names. Any of them read from elsewhere would
+/// count one request in another's bucket.
+#[tokio::test]
+async fn a_custom_key_reads_the_method_the_uri_the_headers_and_the_host() {
+    let limiter = RateLimiter::by_key(cfg(5), |req: &KeyRequest<'_, level::Sessionless>| {
+        let client = req.headers().get("x-client")?.to_str().ok()?;
+        let host = req.host()?;
+        Some(format!(
+            "{} {} {} {client}",
+            req.method(),
+            host.name(),
+            req.uri()
+        ))
+    });
+    let app = Router::new()
+        .route("/orders", get(ok).post(ok))
+        .route_layer(at::<_, Sessionless>(limiter.clone()));
+    let mut request = post_from("/orders?page=2", A, None);
+    request
+        .headers_mut()
+        .insert("host", "api.example.org".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-client", "one".parse().unwrap());
+    assert_eq!(send(&app, request).await, StatusCode::OK);
+    assert_eq!(
+        limiter.shared.store.keys(),
+        ["key:POST api.example.org /orders?page=2 one"]
+    );
+}
+
+/// Inside the session a custom key is handed the session, attached
+/// directly and inside an authenticating gate alike: without it the key
+/// answers `None`, and a signed-in caller would be limited per address.
+#[tokio::test]
+async fn a_custom_key_inside_the_session_is_handed_the_session() {
+    fn by_session() -> RateLimiter<crate::middleware::ratelimit::limit_key::Custom<Guarded>> {
+        RateLimiter::by_key(cfg(5), |req: &KeyRequest<'_, level::Guarded>| {
+            req.session().map(|_| "with a session".to_owned())
+        })
+    }
+    let (direct, inside) = (by_session(), by_session());
+    let app = Router::new()
+        .route("/direct", get(ok.layer(at::<_, Guarded>(direct.clone()))))
+        .route(
+            "/inside",
+            get(ok.layer(at::<_, Guarded>(
+                AuthGate::authenticated().then(inside.clone()),
+            ))),
+        );
+    let user = signed_in("u-1", "t-1").await;
+    for (path, limiter) in [("/direct", direct), ("/inside", inside)] {
+        assert_eq!(
+            send(&app, get_from(path, A, Some(&user))).await,
+            StatusCode::OK,
+            "{path}"
+        );
+        assert_eq!(
+            limiter.shared.store.keys(),
+            ["key:with a session"],
+            "{path}"
+        );
+    }
+}

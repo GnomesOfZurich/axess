@@ -218,3 +218,33 @@ fn the_registered_times_are_whole_unix_seconds() {
     assert_eq!(json["nbf"], serde_json::json!(-1));
     assert_eq!(json["iat"], serde_json::json!(1_767_225_600));
 }
+
+/// The expiry is judged as the token will state it, in whole seconds: one
+/// whose stated `exp` is not after now is born expired.
+#[test]
+fn max_ttl_refuses_a_lifetime_that_ends_in_the_second_it_begins() {
+    use axess_clock::SignedDuration;
+    let now = axess_clock::testing::MockClock::reference_time();
+    let claims = MintClaims::new("worker-1", now.plus(SignedDuration::milliseconds(500)));
+    assert_eq!(
+        build_claims_json("https://idp.example.org", &claims)["exp"],
+        serde_json::json!(now.unix_seconds())
+    );
+    assert_eq!(
+        enforce_max_ttl_fallible(&claims, std::time::Duration::from_hours(1), now),
+        Err(TtlRefusal::Invalid(
+            crate::local_idp::LifetimeFault::AlreadyExpired
+        ))
+    );
+}
+
+/// A token that begins to be valid in the instant it expires is never valid.
+#[test]
+fn max_ttl_refuses_a_token_that_begins_as_it_expires() {
+    use axess_clock::SignedDuration;
+    let now = axess_clock::testing::MockClock::reference_time();
+    let end = now.plus(SignedDuration::minutes(5));
+    let claims = MintClaims::new("worker-1", end).with_not_before(end);
+    let minted = enforce_max_ttl_fallible(&claims, std::time::Duration::from_hours(1), now);
+    assert!(matches!(minted, Err(TtlRefusal::Invalid(_))), "{minted:?}");
+}

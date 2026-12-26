@@ -301,6 +301,15 @@ pub trait RouterGates<L: Level, E: EdgeProfile>: Sized {
     /// (`Router::route_layer`): the routes the router holds when it is
     /// called. A route added, merged or nested afterwards is served without
     /// the gate, so attach the gate last.
+    ///
+    /// The fallback of a router nested in this one is left out as well:
+    /// `nest` makes it part of this router's fallback. Where it must be
+    /// guarded, gate the nested router with [`gate`](Self::gate) before
+    /// nesting it.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a router without routes, as `Router::route_layer` does.
     fn gate_routes<G, M: 'static>(self, gate: G) -> Self
     where
         G: IntoGate<L, E, M> + RouterWide;
@@ -345,6 +354,10 @@ pub trait MethodGates<L: Level, E: EdgeProfile>: Sized {
     /// `gate` around the methods only (the method router's `route_layer`):
     /// the methods the router holds when it is called. A method added
     /// afterwards is served without the gate, so attach the gate last.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a method router without methods, as its `route_layer` does.
     fn gate_routes<G, M: 'static>(self, gate: G) -> Self
     where
         G: IntoGate<L, E, M> + RouterWide;

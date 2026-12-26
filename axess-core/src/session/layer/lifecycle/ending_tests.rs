@@ -49,6 +49,7 @@ impl Held {
         StoredEnding {
             store,
             audit: self.sink.clone(),
+            registry: None,
             what: Ending {
                 row: self.row.clone(),
                 ended: self.record(),
@@ -118,7 +119,7 @@ async fn a_claim_that_loses_records_nothing_and_touches_nothing() {
 
     let ended = held.ending(held.memory.clone()).run_detached().await;
 
-    assert_eq!(ended, Ended::Deferred);
+    assert_eq!(ended, Ended::Overtaken);
     assert!(held.sink.told().is_empty());
     assert_eq!(stored(&held.stored().await), stored(&Some(written)));
 }
@@ -135,8 +136,8 @@ async fn two_endings_from_one_loaded_row_record_one() {
     );
 
     let mut outcomes = [first, second];
-    outcomes.sort_by_key(|ended| *ended == Ended::Deferred);
-    assert_eq!(outcomes, [Ended::Done, Ended::Deferred]);
+    outcomes.sort_by_key(|ended| *ended == Ended::Overtaken);
+    assert_eq!(outcomes, [Ended::Done, Ended::Overtaken]);
     assert_eq!(held.sink.told().len(), 1);
     assert!(held.stored().await.is_none());
 }
@@ -242,6 +243,16 @@ async fn a_removal_that_keeps_failing_leaves_the_row_claimed() {
     );
 }
 
+/// A step whose task was cancelled, as the shutdown of the runtime cancels
+/// it, has no answer; it is told apart from one that panicked, which has a
+/// text to log, and the request that waits for it goes on.
+#[tokio::test]
+async fn a_cancelled_step_has_no_answer() {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    assert_eq!(super::ending::join_step(task, "a step").await, None);
+}
+
 /// The claim's lease, to the second, in both directions: a stamp further in
 /// the future than a lease (a clock that stepped) holds nothing either.
 #[test]
@@ -315,6 +326,7 @@ async fn a_release_clears_the_claim_on_a_row_another_request_wrote_meanwhile() {
     let ending = StoredEnding {
         store: memory.clone(),
         audit: sink.clone(),
+        registry: None,
         what: Ending {
             row: row.clone(),
             ended: ended_record(&row, SessionKey::of(&id), SessionEndReason::AgeCap)
@@ -343,6 +355,106 @@ async fn a_release_clears_the_claim_on_a_row_another_request_wrote_meanwhile() {
     assert_eq!(released.ending, None, "the claim is taken back");
     assert_eq!(released.custom, serde_json::json!({"cart": 1}));
     assert!(released.auth_state.is_authenticated());
+}
+
+/// A claim another request has taken over meanwhile is that request's: one
+/// whose own record then fails takes back its own claim only, and leaves
+/// the row under the other.
+#[tokio::test]
+async fn a_release_leaves_the_claim_another_request_took_over() {
+    let memory = memory_store();
+    let id = SessionId::new(&MockRng::new(36));
+    let key = SessionKey::of(&id);
+    let row = authenticated();
+    memory.save(&key, &row, TTL).await.unwrap();
+    let sink = Arc::new(Sink::on(&memory).failing().gated());
+    let ending = StoredEnding {
+        store: memory.clone(),
+        audit: sink.clone(),
+        registry: None,
+        what: Ending {
+            ended: ended_record(&row, key, SessionEndReason::AgeCap).expect("authenticated"),
+            row,
+            now: MockClock::reference_time(),
+            ttl: TTL,
+            resumed: false,
+        },
+    };
+    let running = tokio::spawn(ending.run_detached());
+    sink.entered.notified().await;
+
+    // The sink is waiting past the claim's lease: the next request that
+    // presents the session takes the ending over.
+    let mut taken = memory.load(&key).await.unwrap().unwrap();
+    let lease = axess_clock::SignedDuration::try_from(ENDING_CLAIM_LEASE).unwrap();
+    let theirs = taken
+        .ending
+        .expect("the claim is written")
+        .taken_over_at(MockClock::reference_time().plus(lease));
+    let read = taken.revision;
+    taken.revision += 1;
+    taken.ending = Some(theirs);
+    assert_eq!(
+        memory
+            .update_if_revision(&key, read, &taken, TTL)
+            .await
+            .unwrap(),
+        ConditionalUpdate::Written
+    );
+
+    sink.open();
+    assert_eq!(running.await.unwrap(), Ended::Deferred);
+    let left = memory.load(&key).await.unwrap().unwrap();
+    assert_eq!(
+        left.ending,
+        Some(theirs),
+        "the other request's claim stands"
+    );
+}
+
+/// The claim is marked recorded on the row as this request wrote it: the
+/// store is read only when another write came between. A store that
+/// answers no load still learns that the record is written, so that the
+/// request that removes the row later writes no second one.
+#[tokio::test]
+async fn the_claim_is_marked_recorded_without_reading_the_row_again() {
+    let held = Held::new().await;
+    let store = Faulty::over(&held.memory);
+    store.faults.loads.store(usize::MAX, Ordering::SeqCst);
+    store.faults.deletes.store(usize::MAX, Ordering::SeqCst);
+
+    assert_eq!(held.ending(store).run_detached().await, Ended::Done);
+
+    let row = held.stored().await.expect("the store kept the row");
+    assert!(row.ending.expect("claimed").recorded);
+}
+
+/// A stored session that another request is already ending is left to it:
+/// a rotation that failed, or a settlement, tells the sink of no second
+/// ending and writes nothing over the claim.
+#[tokio::test]
+async fn a_session_another_request_is_ending_is_not_ended_twice() {
+    let held = Held::new().await;
+    let mut claimed = held.row.clone();
+    claimed.revision += 1;
+    claimed.ending = Some(held.claim());
+    held.memory
+        .save(&SessionKey::of(&held.id), &claimed, TTL)
+        .await
+        .unwrap();
+
+    let ended = super::finalize::end_stored_session(
+        &held.memory,
+        &*held.sink,
+        held.record(),
+        held.now,
+        TTL,
+    )
+    .await;
+
+    assert_eq!(ended, super::finalize::RowEnding::Kept);
+    assert!(held.sink.told().is_empty(), "nothing is recorded here");
+    assert_eq!(stored(&held.stored().await), stored(&Some(claimed)));
 }
 
 /// The record of an ending is read from the session: its user, its tenant,

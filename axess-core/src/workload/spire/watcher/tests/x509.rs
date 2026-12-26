@@ -70,7 +70,7 @@ async fn the_first_answer_fills_the_source() {
         world.metrics.count("workload_credential_rotated:x509_svid"),
         1
     );
-    assert_eq!(world.recorder.lines(), ["rotated:x509_svid"]);
+    assert_eq!(world.recorder.lines(), ["rotated:x509_svid:domains=1"]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -4,7 +4,7 @@
 //! callback and the completion, that is the `iss` of the ID token the
 //! provider verified at the callback, not the provider's name.
 
-use super::super::helpers::compute_claim_lock;
+use super::claim_lock::leave_finished;
 use crate::authn::service::AuthnService;
 use crate::session::MemorySessionRegistry;
 use crate::testing::{
@@ -12,7 +12,7 @@ use crate::testing::{
     tenant_record_at, test_session, user_record_at,
 };
 use axess_clock::testing::MockClock;
-use axess_factors::oauth::{OAuthClaims, types::keys as oauth_keys};
+use axess_factors::oauth::OAuthClaims;
 
 /// The issuer the provider was configured with and pinned the ID token's
 /// `iss` to.
@@ -49,10 +49,7 @@ async fn a_login_whose_provider_a_reload_removed_is_recorded_under_its_verified_
         dpop_key: None,
     };
     let session = test_session();
-    let lock = compute_claim_lock("corp", &claims.subject, &session).await;
-    session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(&svc, &session, "corp", &claims.subject, None, None).await;
     svc.with_audit_context(crate::authn::RequestAudit::for_test(
         crate::authn::event::AuditContext::default(),
     ))

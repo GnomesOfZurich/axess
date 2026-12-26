@@ -362,3 +362,33 @@ async fn a_keyed_device_is_proven_only_by_its_own_key_for_its_own_tenant() {
         assert_eq!(proof, expected, "{keys:?}");
     }
 }
+
+/// A trust write on a revoked device that has no owner says the device is
+/// revoked, as for an owned one, and claims it for nobody.
+#[tokio::test]
+async fn a_trust_write_on_an_unowned_revoked_device_is_answered_revoked() {
+    let service = DeviceLifecycleService::new(MemoryDeviceStore::new());
+    let id = crate::authn::ids::testing::device("guest-revoked");
+    service
+        .ensure_device(&tenant(), None, fingerprint(6), at(0), || id)
+        .await
+        .unwrap();
+    service
+        .store
+        .set_trust_level(&tenant(), &id, DeviceTrustLevel::Revoked, at(1))
+        .await
+        .unwrap();
+    let paired = UserDevice::for_tests(tenant(), user(), ProvenDevice::for_tests(id));
+
+    assert_eq!(
+        service.promote_on_authn(&paired, at(2)).await.unwrap(),
+        Some(DeviceTrustLevel::Revoked)
+    );
+    assert_eq!(
+        service.grant_trust(&paired, at(3)).await.unwrap(),
+        Some(DeviceTrustLevel::Revoked)
+    );
+    let row = level(&service, &id).await;
+    assert_eq!(row.trust_level, DeviceTrustLevel::Revoked);
+    assert_eq!(row.user_id, None, "a revoked device is claimed for nobody");
+}

@@ -48,6 +48,10 @@ async fn the_minted_token_is_the_seeded_rngs_nonce_bound_to_the_session() {
 
     // The token binds the key of the session the layer minted, not its id.
     let session = SessionKey::of(&SessionId::new(&MockRng::new(1)));
-    let expected = mint_token(session.as_bytes(), &[7u8; 32], &MockRng::new(2));
+    let expected = mint_token(
+        session.as_bytes(),
+        &TokenKey::new(&[7u8; 32]),
+        &MockRng::new(2),
+    );
     assert_eq!(csrf_cookie(&resp), expected);
 }

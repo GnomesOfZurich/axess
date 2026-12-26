@@ -29,7 +29,9 @@ organisation's IdP.
 
 `LdapProviderConfig` carries the connection details:
 
-```rust,ignore
+```rust
+# use std::time::Duration;
+# use axess::federation::ldap::LdapGroupSearch;
 pub struct LdapProviderConfig {
     pub url: String,                          // ldaps://ad.example.com:636
     pub bind_dn_template: String,             // "uid={user},ou=people,dc=example,dc=com"
@@ -38,6 +40,9 @@ pub struct LdapProviderConfig {
     pub group_search: Option<LdapGroupSearch>,
     pub allow_cleartext: bool,                // see allow_cleartext() below
 }
+# axess_check_book::same_struct!(axess::federation::ldap::LdapProviderConfig => LdapProviderConfig {
+#     url, bind_dn_template, starttls, connection_timeout, group_search, allow_cleartext,
+# });
 ```
 
 `url` is the directory's URL. `ldaps://` is TLS at the transport layer
@@ -77,18 +82,43 @@ the service keeps them in the session's authenticated state, not in the
 custom data: a handler cannot overwrite them and the custom-data cap does not
 apply. Read them with `ReadOnlySession::ldap_groups()` on any later request.
 They are the groups at login; a change in the directory shows at the next
-login. Without a group search, and for a session that did not authenticate
-by LDAP bind, the list is empty.
+login. Without a group search the list is empty, and a session that did not
+authenticate by LDAP bind answers `None`.
 
-```rust,ignore
+```rust
+# use std::num::NonZeroU32;
 pub struct LdapGroupSearch {
     pub base_dn: String,           // "ou=groups,dc=example,dc=com"
     pub filter_template: String,   // "(member={dn})"
-    pub group_attr: String,        // "cn": attribute identifying the group
+    pub group_attr: String,        // "cn": attribute identifying the group, in any case
     pub size_limit: NonZeroU32,    // default 1000
 }
+# axess_check_book::same_struct!(axess::federation::ldap::LdapGroupSearch => LdapGroupSearch {
+#     base_dn, filter_template, group_attr, size_limit,
+# });
+```
 
+Both are built with `new` and given to the service:
+
+```rust
+use axess::authn::AuthnService;
+use axess::federation::ldap::{LdapGroupSearch, LdapProviderConfig};
+
+# use std::time::Duration;
+# let identity = axess::InMemoryBackend::new();
+# let factors = identity.clone();
 let search = LdapGroupSearch::new("ou=groups,dc=example,dc=com", "(member={dn})", "cn");
+# assert_eq!(search.size_limit.get(), 1000);
+let ldap = LdapProviderConfig::new(
+    "ldaps://ad.example.com:636",
+    "uid={user},ou=people,dc=example,dc=com",
+)
+.with_group_search(search);
+# use axess::federation::ldap::LdapProvider;
+# assert_eq!(ldap.connection_timeout, Duration::from_secs(5));
+# assert_eq!(ldap.build_bind_dn("alice"), "uid=alice,ou=people,dc=example,dc=com");
+# assert_eq!(ldap.build_bind_dn("a,b+c"), r"uid=a\,b\+c,ou=people,dc=example,dc=com");
+let authn = AuthnService::builder(identity, factors).with_ldap(ldap).build();
 ```
 
 The search is bounded. The directory is asked for at most `size_limit`
@@ -105,6 +135,19 @@ unless set), and its answer does not say which limit it met, so the refusal
 names the limit sent and carries the directory's text. The connection timeout
 ends the search no later than the time limit sent, so a `timeLimitExceeded`
 answer comes from the directory's own limit.
+
+One gap is left. A directory may answer a search with continuation references
+to other servers, as Active Directory does for a search from the root of a
+domain. The provider follows none and does not refuse them, so a group that
+only another server holds is missing from the list. Set `base_dn` to a subtree
+the directory itself holds, or connect to one that holds every group, such as
+a global catalogue, before a policy denies by group.
+
+The groups are stored in the session, so a login whose groups do not fit in
+the session store's row, beside all the custom data the session may hold,
+fails as an outage too (`AuthnError::ExternalService`), and the service logs
+the size of the groups and the room at error. The defaults leave the groups
+186,926 bytes.
 
 `filter_template` interpolates `{dn}` (the bound user's DN) or `{user}` (the
 login identifier) into an LDAP filter. `(member={dn})` matches groups that
@@ -131,11 +174,12 @@ bytes that are no LDAP message) it logs why at warn under the target
 `axess::factors::ldap`, because the waiting step sees only a closed
 connection.
 
-A successful bind advances the session as any factor does: `advance_factor`
-returns `Completed` if LDAP was the last required factor, or
-`StillAuthenticating` if more are required. A failed bind returns
-`FactorOutcome::InvalidCredential`, and the user sees the standard
-failed-login message.
+A successful bind advances the session as any factor does: `verify_factor`
+answers `FactorOutcome::Authenticated` if LDAP was the last required factor, or
+`FactorOutcome::FactorRequired` with the next one. A bind the directory refuses
+answers `FactorOutcome::InvalidCredential`, and the user sees the standard
+failed-login message. A directory that cannot be reached, or cannot judge the
+password, answers `AuthnError::ExternalService` and counts no attempt.
 
 Each attempt opens a fresh connection and closes it; there is no connection
 pool. Each login pays a new connection and, on TLS, a handshake. A directory
@@ -174,7 +218,9 @@ offline. Like any password, it does not resist reuse from another service or
 a common-password guess; pair it with a second factor where that matters.
 
 It is as strong as the directory. A directory that allows anonymous binds
-leaks attributes; one that accepts empty passwords for any DN lets anyone in.
+leaks attributes. One that accepts an empty password for any DN would let
+anyone in, so axess refuses an empty password before it connects; other
+clients of the directory may not.
 Configure and audit the directory accordingly.
 
 Axess never logs the bind password, at any level. Your login handler must
@@ -189,6 +235,7 @@ straight to the verifier.
 | The connection opens, then the bind times out | The directory is loaded, or a middlebox is inspecting the connection and buffering slowly. The timeout fires and the user sees a generic failure | Inspect the network path |
 | Every login fails with an external-service error, and a warn names `size_limit` | The filter matches more entries than a size limit: the one sent, or a lower one the directory holds for the bound user. A user is in more groups than that, or the filter is wider than the user's groups | Narrow `filter_template` or `base_dn`. Where the warn says the directory answered `sizeLimitExceeded` and the user's groups number fewer than `size_limit`, raise the directory's limit for the bound user (OpenLDAP: `olcLimits`); otherwise raise `size_limit` with `with_size_limit` |
 | Every login fails with an external-service error, and a warn names `time_limit_seconds` | The directory stopped the search at a time limit of its own, shorter than the connection timeout | Raise the directory's time limit for the bound user (OpenLDAP: `olcTimeLimit` or `olcLimits`), or narrow the search |
+| A login fails with an external-service error, and an error line says the bind returned more groups than the row holds | The user's groups take more room than the session store's row has | Narrow `filter_template`, name a shorter `group_attr` than the DN, or raise the store's limit with `with_max_payload` |
 | The group search comes back empty | A wrong `filter_template`, or a bound user without permission to read group membership. OpenLDAP often wants an explicit ACL for a user to enumerate their own groups; Active Directory usually grants it | Run the same search through a known-good LDAP client |
 | TLS fails on certificate validation | The directory's certificate is signed by a private CA your trust store does not carry | Add the CA through `SSL_CERT_FILE` or `SSL_CERT_DIR` |
 

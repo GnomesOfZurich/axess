@@ -6,9 +6,8 @@
 use super::encryption::{encrypted_codec, encrypted_codec_with_rotation, plaintext_codec};
 use super::internal::{
     COMPARE_DEL_SCRIPT, COMPARE_MOVE_SCRIPT, COMPARE_SET_SCRIPT, CYCLE_SCRIPT,
-    DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_PREFIX, FallbackNotice, KEYS_IN_TWO_SLOTS, RESEAL_SCRIPT,
-    ScriptRoute, ValkeyStoreError, ex_seconds, live_ex_seconds, script_route, script_unavailable,
-    session_row_key,
+    DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_PREFIX, FallbackNotice, KEYS_IN_TWO_SLOTS, ScriptRoute,
+    ValkeyStoreError, ex_seconds, live_ex_seconds, script_refused, script_route, session_row_key,
 };
 use crate::session::{
     data::SessionData,
@@ -23,7 +22,7 @@ use fred::bytes::Bytes;
 use fred::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::debug;
 use zeroize::Zeroize;
 
 // ── ValkeySessionStore ───────────────────────────────────────────────────────
@@ -36,11 +35,11 @@ use zeroize::Zeroize;
 #[derive(Clone)]
 pub struct ValkeySessionStore {
     pub(super) client: Client,
-    prefix: Arc<str>,
+    pub(super) prefix: Arc<str>,
     /// Shared session codec: handles MessagePack serialization and
     /// optional AES-256-GCM encryption uniformly across SQL and Valkey
     /// backends.
-    codec: SessionCodec,
+    pub(super) codec: SessionCodec,
     /// Maximum encoded payload size in bytes. Prevents unbounded session
     /// growth from consuming Valkey memory.
     max_payload_bytes: usize,
@@ -128,11 +127,17 @@ impl ValkeySessionStore {
         self
     }
 
-    /// Override the maximum encoded payload size (default: 64 KiB).
+    /// Override the maximum encoded payload size (default: 256 KiB).
     ///
     /// Encoded size is checked after serialization (and encryption, if enabled)
     /// but before writing to Valkey. This protects against unbounded growth of
     /// `SessionData.custom`.
+    ///
+    /// Leave room for the custom-data cap
+    /// ([`with_max_custom_bytes`](crate::session::Sessions::with_max_custom_bytes))
+    /// and for what the library itself puts into a row: an assembly refuses
+    /// sessions whose cap does not fit, naming every number
+    /// ([`SessionStore::max_row_bytes`]).
     pub fn with_max_payload(mut self, max_bytes: usize) -> Self {
         self.max_payload_bytes = max_bytes;
         self
@@ -151,11 +156,6 @@ impl ValkeySessionStore {
         let encoded = self.codec.encode_bytes(key, data)?;
 
         if encoded.len() > self.max_payload_bytes {
-            warn!(
-                size = encoded.len(),
-                max = self.max_payload_bytes,
-                "session payload exceeds maximum allowed size"
-            );
             return Err(ValkeyStoreError::PayloadTooLarge {
                 size: encoded.len(),
                 max: self.max_payload_bytes,
@@ -176,37 +176,6 @@ impl ValkeySessionStore {
         bytes: &[u8],
     ) -> Result<SessionData, ValkeyStoreError> {
         Ok(self.codec.decode_bytes(key, bytes)?)
-    }
-
-    /// Re-seal in the current form, under the current key, a blob the codec
-    /// marked for a re-seal: one that only the previous key opened, or one
-    /// sealed in the form the previous release wrote. Best
-    /// effort and conditional on the key still holding the bytes that were
-    /// read (so a save that landed meanwhile is kept); the key keeps its
-    /// expiry. Without scripting the blob is re-sealed by its next save.
-    async fn reseal(&self, key: &SessionKey, old: &[u8], data: &SessionData) {
-        let row = session_row_key(&self.prefix, key);
-        let sealed = match self.encode(key, data) {
-            Ok(sealed) => sealed,
-            Err(e) => {
-                warn!(error = %e, "could not re-seal a stale session blob");
-                return;
-            }
-        };
-        let result: Result<i64, _> = self
-            .client
-            .eval(
-                RESEAL_SCRIPT,
-                vec![row],
-                vec![
-                    Value::Bytes(Bytes::from(old.to_vec())),
-                    Value::Bytes(Bytes::from(sealed)),
-                ],
-            )
-            .await;
-        if let Err(e) = result {
-            warn!(error = %e, "could not re-seal a stale session blob");
-        }
     }
 }
 
@@ -316,6 +285,11 @@ impl ValkeySessionStore {
 }
 
 impl SessionStore for ValkeySessionStore {
+    /// The limit set with [`with_max_payload`](Self::with_max_payload).
+    fn max_row_bytes(&self) -> Option<usize> {
+        Some(self.max_payload_bytes)
+    }
+
     /// Sessions are sealed blobs named by their key with the user inside, so Valkey
     /// cannot list them by user without reading every key.
     async fn find_sessions_for_user(
@@ -327,6 +301,10 @@ impl SessionStore for ValkeySessionStore {
     }
 
     type Error = ValkeyStoreError;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        error.is_of_one_row()
+    }
 
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
         let row = session_row_key(&self.prefix, key);
@@ -354,13 +332,14 @@ impl SessionStore for ValkeySessionStore {
         ttl: Duration,
     ) -> Result<(), Self::Error> {
         let row = session_row_key(&self.prefix, key);
-        let bytes = self.encode(key, data)?;
         let Some(ex) = ex_seconds(ttl) else {
             // Already expired: nothing may be stored, and a previous value
             // under this key must not outlive the expiry it was just given.
+            // Not encoded first: a session too large to store ends as well.
             self.client.del::<(), _>(&row).await?;
             return Ok(());
         };
+        let bytes = self.encode(key, data)?;
         self.client
             .set::<(), _, _>(&row, bytes, Some(Expiration::EX(ex)), None, false)
             .await?;
@@ -382,12 +361,12 @@ impl SessionStore for ValkeySessionStore {
         ttl: Duration,
     ) -> Result<bool, Self::Error> {
         let row = session_row_key(&self.prefix, key);
-        let bytes = self.encode(key, data)?;
         let Some(ex) = ex_seconds(ttl) else {
             // Already expired: nothing may stay stored under this key.
             self.client.del::<(), _>(&row).await?;
             return Ok(false);
         };
+        let bytes = self.encode(key, data)?;
         // `SET ... XX` writes only while the key exists, so a session deleted
         // since the caller loaded it is not brought back.
         let written: Option<String> = self
@@ -423,7 +402,6 @@ impl SessionStore for ValkeySessionStore {
     ) -> Result<CycleOutcome, Self::Error> {
         let old_row = session_row_key(&self.prefix, old);
         let new_row = session_row_key(&self.prefix, new);
-        let bytes = self.encode(new, data)?;
         let Some(ex) = ex_seconds(ttl) else {
             // Already expired: the rotated session is stored nowhere, so both
             // keys go and the session is reported gone, never as rotated.
@@ -436,6 +414,7 @@ impl SessionStore for ValkeySessionStore {
             }
             return Ok(CycleOutcome::SessionGone);
         };
+        let bytes = self.encode(new, data)?;
 
         // One server-side script checks that the old key exists when that is
         // required, writes the new key, then removes the old one (which it
@@ -461,7 +440,9 @@ impl SessionStore for ValkeySessionStore {
         match scripted {
             Ok(0) => return Ok(CycleOutcome::SessionGone),
             Ok(_) => {}
-            Err(e) if script_unavailable(&e) => {
+            // Not where the script was refused a command: the sequence sends
+            // the same ones, and its first removes the old row.
+            Err(e) if script_refused(&e) => {
                 self.fallback.note("session cycle", &e.to_string());
                 return self.cycle_sequenced(old, new, bytes, ex, require_old).await;
             }
@@ -561,6 +542,32 @@ impl CasRow for ValkeySessionStore {
             )
             .await?;
         Ok(script_outcome(swapped))
+    }
+
+    /// Two commands: this runs only where the keys lie in different slots,
+    /// which no script reaches together.
+    async fn move_if(
+        &self,
+        old: &SessionKey,
+        seen: &Vec<u8>,
+        new: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<CasWrite, Self::Error> {
+        let bytes = self.encode(new, data)?;
+        let removed = self.delete_if(old, seen).await?;
+        if matches!(removed, CasWrite::Done) {
+            self.client
+                .set::<(), _, _>(
+                    &session_row_key(&self.prefix, new),
+                    bytes,
+                    Some(Expiration::EX(live_ex_seconds(ttl))),
+                    None,
+                    false,
+                )
+                .await?;
+        }
+        Ok(removed)
     }
 }
 

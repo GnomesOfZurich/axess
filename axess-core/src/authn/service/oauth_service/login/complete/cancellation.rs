@@ -5,7 +5,9 @@ use super::pending_ends::PendingEnds;
 use crate::authn::ids::TenantId;
 use crate::authn::ids::UserId;
 use crate::authn::service::builder::OwedEnds;
-use crate::federation::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidMap};
+use crate::federation::sid_map::{
+    DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidLookup, SidMap, SubjectSession,
+};
 use crate::federation::sid_store::{SidFuture, SidStore};
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::{SessionRegistry, SessionRegistryAdapter, SessionRegistryHandle};
@@ -61,7 +63,7 @@ async fn fixture(delay: Duration) -> Fixture {
             .register(&user, s, crate::Admission::immediate())
             .await
             .unwrap();
-        sid_map.register_subject_session(ISS, &user.to_string(), None, user, *s);
+        sid_map.register_subject_session(ISS, &user.to_string(), None, None, user, *s);
     }
     let now = at();
     sid_map.insert(
@@ -233,12 +235,13 @@ impl SidStore for StallingSid {
         &'a self,
         issuer: &'a str,
         subject: &'a str,
+        sid: Option<&'a str>,
         tenant: Option<TenantId>,
         user: UserId,
         session: SessionKey,
     ) -> SidFuture<'a, ()> {
         self.inner
-            .register_subject_session(issuer, subject, tenant, user, session)
+            .register_subject_session(issuer, subject, sid, tenant, user, session)
     }
 
     fn forget_subject_session<'a>(
@@ -255,7 +258,7 @@ impl SidStore for StallingSid {
         issuer: &'a str,
         subject: &'a str,
         scope: Option<&'a TenantId>,
-    ) -> SidFuture<'a, Vec<(UserId, SessionKey)>> {
+    ) -> SidFuture<'a, Vec<SubjectSession>> {
         self.inner.subject_sessions(issuer, subject, scope)
     }
 
@@ -270,12 +273,21 @@ impl SidStore for StallingSid {
         self.inner.remove_session(session)
     }
 
-    fn evict_inserted_before(
+    fn mappings_before(
         &self,
         cutoff: Timestamp,
         max: usize,
     ) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
-        self.inner.evict_inserted_before(cutoff, max)
+        self.inner.mappings_before(cutoff, max)
+    }
+
+    fn renew_mapping<'a>(
+        &'a self,
+        key: &'a SidKey,
+        session: &'a SessionKey,
+        at: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        self.inner.renew_mapping(key, session, at)
     }
 
     fn evict_oldest(&self, max: usize) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
@@ -284,6 +296,37 @@ impl SidStore for StallingSid {
 
     fn mapping_count(&self) -> SidFuture<'_, usize> {
         self.inner.mapping_count()
+    }
+
+    fn look_up<'a>(
+        &'a self,
+        key: &'a SidKey,
+        scope: Option<&'a TenantId>,
+    ) -> SidFuture<'a, SidLookup> {
+        self.inner.look_up(key, scope)
+    }
+
+    fn note_logout<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: Option<&'a str>,
+        scope: Option<&'a TenantId>,
+        at: Timestamp,
+    ) -> SidFuture<'a, ()> {
+        self.inner.note_logout(issuer, sid, subject, scope, at)
+    }
+
+    fn logout_noted_after<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: &'a str,
+        tenant: Option<&'a TenantId>,
+        after: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        self.inner
+            .logout_noted_after(issuer, sid, subject, tenant, after)
     }
 }
 

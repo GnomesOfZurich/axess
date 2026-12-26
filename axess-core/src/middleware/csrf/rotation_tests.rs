@@ -97,9 +97,13 @@ async fn rotated_token_is_reachable_in_the_same_request_and_matches_the_cookie()
         after, cookie,
         "the embedded token is the cookie the response sets"
     );
-    assert!(validate_token(after, sid_after.as_bytes(), &key));
+    assert!(validate_token(
+        after,
+        sid_after.as_bytes(),
+        &TokenKey::new(&key)
+    ));
     assert!(
-        !validate_token(stale, sid_after.as_bytes(), &key),
+        !validate_token(stale, sid_after.as_bytes(), &TokenKey::new(&key)),
         "the extension token is bound to the pre-rotation id"
     );
 
@@ -117,4 +121,50 @@ async fn rotated_token_is_reachable_in_the_same_request_and_matches_the_cookie()
         .body(Body::empty())
         .unwrap();
     assert_eq!(service.oneshot(post).await.unwrap().status(), 200);
+}
+
+/// A handler that rotates the session twice gets a token for each key: the
+/// second is bound to the key the session ends the request under, and it is
+/// the token the response's cookie carries.
+#[tokio::test]
+async fn a_second_rotation_in_one_request_mints_a_token_for_the_last_key() {
+    let key = [43u8; 32];
+    let rotate_twice = service_fn(|req: Request<Body>| async move {
+        let issuer = req.extensions().get::<Issuer>().unwrap().clone();
+        let session = req.extensions().get::<SessionHandle>().unwrap().clone();
+        session.0.write().await.rotate_id();
+        let first = issuer.current_token().await;
+        session.0.write().await.rotate_id();
+        let second = issuer.current_token().await;
+        Ok::<_, Infallible>(Response::new(Body::from(format!("{first}\n{second}"))))
+    });
+    let service = CsrfConfig::into_layer(CsrfConfig::new(key)).layer(rotate_twice);
+    let h = handle(5);
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/login-done")
+        .extension(h.clone())
+        .body(Body::empty())
+        .unwrap();
+    let resp = service.oneshot(req).await.unwrap();
+    let cookie = set_cookie_value(&resp);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let (first, second) = body.split_once('\n').unwrap();
+
+    let last_key = *h.0.read().await.session.key();
+    assert_ne!(first, second, "each key has a token of its own");
+    assert!(!validate_token(
+        first,
+        last_key.as_bytes(),
+        &TokenKey::new(&key)
+    ));
+    assert!(validate_token(
+        second,
+        last_key.as_bytes(),
+        &TokenKey::new(&key)
+    ));
+    assert_eq!(second, cookie, "the cookie carries the last token");
 }

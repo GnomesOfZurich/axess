@@ -9,16 +9,31 @@
 //!
 //! # Wire-up
 //!
-//! ```ignore
+//! ```
 //! use axess_example_workload_identity::kubernetes::{
 //!     k8s_sa_mapper_pinned, K8sCustomClaims, SaUidPins,
 //! };
 //! use axess_factors::federation::workload::WorkloadResolver;
 //! use axess::profile::SecurityProfile;
 //! use axess_factors::jwt::verifier::JwtVerifier;
-//! use axess_identity::{Issuer, TrustDomain};
+//! use axess_identity::{IdentityError, Issuer, PrincipalResolver, TrustDomain};
 //! use std::sync::Arc;
 //!
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_token/mod.rs"));
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+//! # let cluster = ExampleIssuer::new("https://kubernetes.default.svc.cluster.local");
+//! # let token_of = |uid: &str| {
+//! #     let account = serde_json::json!({ "name": "worker", "uid": uid });
+//! #     let claims = serde_json::json!({ "namespace": "payments", "serviceaccount": account });
+//! #     cluster.token("axess-platform", serde_json::json!({ "kubernetes.io": claims }))
+//! # };
+//! # let cluster_jwks_handle = cluster.jwks();
+//! # let bearer_token = token_of("5f6e1c0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a");
+//! # let of_a_recreated_account = token_of("0a1b2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d");
+//! # let acme = axess::testing::tenant("acme");
+//! # let tenants = Arc::new(std::collections::HashMap::from([("payments".to_owned(), acme)]));
 //! // Startup wiring:
 //! // Under the strict profile's clock-skew tolerance. Not
 //! // `access_token_verifier`: these tokens are not access tokens and carry
@@ -26,26 +41,38 @@
 //! let verifier = Arc::new(
 //!     SecurityProfile::Strict.values().jwt_leeway_only(
 //!         JwtVerifier::new(cluster_jwks_handle)
+//! #           .with_clock(clock)
 //!             .with_issuer("https://kubernetes.default.svc.cluster.local")
 //!             .with_audience("axess-platform"),
 //!     ),
 //! );
-//! let trust_domain = TrustDomain::new("cluster.local").unwrap();
+//! let trust_domain = TrustDomain::new("cluster.local")?;
 //! // The service accounts you trust, each with the UID the cluster gave it
 //! // (`kubectl get sa worker -n payments -o jsonpath='{.metadata.uid}'`).
 //! // A token for any other account, or for a recreated one, is refused.
-//! let pins = SaUidPins::new().pin("payments", "worker", "5f6e1c0a-...");
+//! let pins = SaUidPins::new().pin("payments", "worker", "5f6e1c0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a");
+//! let issuer = Issuer::custom("kubernetes")?;
 //!
 //! // Per-request:
-//! let resolver = WorkloadResolver::<K8sCustomClaims, _, _>::new(
-//!     verifier.clone(),
-//!     trust_domain.clone(),
-//!     |namespace| tenants.get(namespace).copied(), // None refuses the token
-//!     Issuer::custom("kubernetes").unwrap(),
-//!     bearer_token,
-//!     k8s_sa_mapper_pinned(pins),
-//! );
-//! let principal = resolver.resolve().await?;
+//! let resolver = |bearer_token: String| {
+//!     let tenants = tenants.clone();
+//!     WorkloadResolver::<K8sCustomClaims, _, _>::new(
+//!         verifier.clone(),
+//!         trust_domain.clone(),
+//!         move |namespace: &str| tenants.get(namespace).copied(), // None refuses the token
+//!         issuer.clone(),
+//!         bearer_token,
+//!         k8s_sa_mapper_pinned(pins.clone()),
+//!     )
+//! };
+//! let principal = resolver(bearer_token).resolve().await?;
+//! assert_eq!(principal.tenant_id(), &tenants["payments"]);
+//!
+//! // The account was deleted and created again under its old name.
+//! let refused = resolver(of_a_recreated_account).resolve().await;
+//! assert!(matches!(refused, Err(IdentityError::InvalidComponent(_))));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Pin the service-account UID

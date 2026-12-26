@@ -53,6 +53,28 @@ async fn a_missing_principal_is_reported_once_per_route() {
     assert_eq!(errors, 1, "{:?}", capture.events());
 }
 
+/// A session that could not be checked is no sign of how the limiter is
+/// attached: it is limited per client address, and nothing is reported.
+#[tokio::test]
+async fn an_unverified_session_is_no_wiring_fault() {
+    let capture = TracingCapture::install();
+    let app = Router::new()
+        .route("/", get(ok))
+        .route_layer(at::<_, crate::stack::Guarded>(RateLimiter::by_user(cfg(1))));
+    let unverified = unverified();
+    for (ip, status) in [
+        (A, StatusCode::OK),
+        (A, StatusCode::TOO_MANY_REQUESTS),
+        (B, StatusCode::OK),
+    ] {
+        assert_eq!(
+            send(&app, get_from("/", ip, Some(&unverified))).await,
+            status
+        );
+    }
+    assert!(!capture.contains("no signed-in principal"));
+}
+
 /// An authenticated caller who leaves out the keyed header, or sends a value
 /// that is not text, holds one fixed slot of its own, not a second budget in
 /// the address bucket.

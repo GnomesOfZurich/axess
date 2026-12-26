@@ -10,6 +10,8 @@ members = [
     "axess-rng",
     "axess-strings",
     "axess-testing",
+    "checks/book",
+    "checks/device-keys-browser",
     "checks/validation-no-dev-deps",
     "examples/*",
 ]
@@ -36,7 +38,7 @@ resolver = "3"
 # Per-crate fields (`name`, `description`, `keywords`, `categories`, `exclude`)
 # stay local because they genuinely differ.
 [workspace.package]
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
@@ -74,14 +76,14 @@ repository = "https://github.com/GnomesOfZurich/axess"
 # override unless the workspace entry has it too. Members that want the
 # defaults restate them via `features = [...]`. The other entries leave
 # defaults enabled so the common case stays terse.
-axess-cache    = { path = "axess-cache",    version = "=0.21.0" }
-axess-clock    = { path = "axess-clock",    version = "=0.21.0" }
-axess-core     = { path = "axess-core",     version = "=0.21.0", default-features = false }
-axess-factors  = { path = "axess-factors",  version = "=0.21.0" }
-axess-identity = { path = "axess-identity", version = "=0.21.0", default-features = false }
-axess-rng      = { path = "axess-rng",      version = "=0.21.0" }
-axess-strings  = { path = "axess-strings",  version = "=0.21.0", default-features = false }
-axess-testing  = { path = "axess-testing",  version = "=0.21.0" }
+axess-cache    = { path = "axess-cache",    version = "=0.22.0" }
+axess-clock    = { path = "axess-clock",    version = "=0.22.0" }
+axess-core     = { path = "axess-core",     version = "=0.22.0", default-features = false }
+axess-factors  = { path = "axess-factors",  version = "=0.22.0" }
+axess-identity = { path = "axess-identity", version = "=0.22.0", default-features = false }
+axess-rng      = { path = "axess-rng",      version = "=0.22.0" }
+axess-strings  = { path = "axess-strings",  version = "=0.22.0", default-features = false }
+axess-testing  = { path = "axess-testing",  version = "=0.22.0" }
 
 # RustCrypto family + x509-parser; see preamble above.
 # `zeroize` on the cipher, the hashes and the MAC: a cipher's key schedule

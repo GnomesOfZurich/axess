@@ -57,6 +57,21 @@ async fn into_response_emits_documented_status_per_variant() {
             axum::http::StatusCode::TOO_MANY_REQUESTS,
         ),
         (
+            AuthnError::SessionNotEnded(crate::session::UncheckedSession {
+                key: crate::session::id::SessionKey::of(&axess_identity::testing::session("s")),
+                user: None,
+            }),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            AuthnError::SessionUnverified(crate::authn::SessionUnverified),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            AuthnError::BoundSessionNotEnded,
+            axum::http::StatusCode::UNAUTHORIZED,
+        ),
+        (
             AuthnError::Internal("hash task panicked".into()),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         ),

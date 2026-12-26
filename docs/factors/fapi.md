@@ -13,7 +13,8 @@ offers signed authorization responses (JARM), and bounds ID token lifetimes.
 > authorization response can be required to arrive as a signed JWT (JARM).
 
 The `oauth` feature carries the client side of the profile and the
-resource-server side of DPoP, `verify_dpop_proof`; `fapi` is an alias for it.
+resource-server side of DPoP, `axess::federation::oauth::verify_dpop_proof`;
+`fapi` is an alias for it.
 *OAuth 2.0 and OIDC* covers what stays the same under FAPI; this chapter
 covers what changes.
 
@@ -141,10 +142,17 @@ profile on. `build` returns a provider that keeps all of it, or an
 `OAuthError::Config` naming what is missing, whatever order the settings were
 applied in.
 
-```rust,ignore
+```rust
 use axess::federation::oauth::{FapiConfig, SenderConstraint};
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::federation::oauth::{Algorithm, ClientAssertionSigner, OAuthProvider};
+# use axess_check_book::setup::oauth::{CLIENT_ID, CLIENT_KEY, Idp};
+# let builder = Idp::start().await?.discover("bank").await?;
+# let signer = ClientAssertionSigner::from_pem(CLIENT_ID, CLIENT_KEY, Algorithm::ES256)?;
 let provider = builder
+    .with_private_key_jwt(signer) // the client's authentication, below
     .with_par_endpoint("https://idp.example.com/par") // if discovery did not find it
     .with_fapi(FapiConfig {
         sender_constraint: SenderConstraint::DPoP,
@@ -152,6 +160,9 @@ let provider = builder
         ..FapiConfig::default()
     })
     .build()?;
+assert!(provider.binds_to_dpop());
+# Ok(())
+# }
 ```
 
 * `sender_constraint` chooses DPoP or mTLS, below.
@@ -206,10 +217,16 @@ measured exactly; one given as an `EncodingKey`, in whole bytes. The
 [OAuth chapter](oauth.md) covers the signer, its key formats and the `kid` and
 thumbprint headers.
 
-```rust,ignore
-use axess::federation::oauth::{ClientAssertionSigner, FapiConfig, OAuthProviderConfig};
+```rust,no_run
+use axess::federation::oauth::{
+    Algorithm, ClientAssertionSigner, FapiConfig, OAuthProviderConfig,
+};
 
-let signer = ClientAssertionSigner::from_pem(client_id, &private_key_pem, jsonwebtoken::Algorithm::ES256)?
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (client_id, issuer) = ("example-api", "https://idp.example.com");
+let private_key_pem = std::fs::read_to_string("client-key.pem")?;
+let signer = ClientAssertionSigner::from_pem(client_id, &private_key_pem, Algorithm::ES256)?
     .with_key_id("2026-11");
 let provider = OAuthProviderConfig::discover_with_private_key_jwt(
     "bank", issuer, signer, "https://app.example.com/auth/callback",
@@ -217,6 +234,8 @@ let provider = OAuthProviderConfig::discover_with_private_key_jwt(
 .await?
 .with_fapi(FapiConfig::default()) // DPoP-bound tokens, assertion-authenticated client
 .build()?;
+# Ok(())
+# }
 ```
 
 **mTLS.** Choose `SenderConstraint::Mtls` with the certificate and key paths.
@@ -260,9 +279,10 @@ The key is the caller's to keep: axess does not store it. Store
 paths into the HTTP client every request uses, so a TLS server that asks for
 a client certificate gets one. The client authenticates with the certificate
 (`tls_client_auth`) and sends no client secret. When the discovery document
-has `mtls_endpoint_aliases`, the token, userinfo, revocation and PAR requests
-go to those aliases, including an endpoint set with `with_par_endpoint` or
-`with_revocation_endpoint`. Missing or unreadable files, a bad PEM, or an
+has `mtls_endpoint_aliases`, the token, userinfo, revocation, PAR and device
+authorization requests go to those aliases, including an endpoint set with
+`with_par_endpoint`, `with_revocation_endpoint` or
+`with_device_authorization_endpoint`. Missing or unreadable files, a bad PEM, or an
 alias that is not an HTTPS URL fail `build`, not the first login. The tokens
 are certificate-bound but say `Bearer`, as RFC 8705 has it. Under mTLS, DPoP
 is off even where the IdP advertises it, and `build` refuses `with_dpop()`:
@@ -285,12 +305,23 @@ carrying `error` ends the ceremony.
 
 Under FAPI, a federated login starts through PAR:
 
-```rust,ignore
-let auth_url = service
-    .begin_oauth_login(&session, "fapi-provider", OAuthLoginOptions::default())
+```rust
+use axess::federation::oauth::OAuthLoginOptions;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess_check_book::setup::oauth::{AppState, Idp};
+# let (idp, session) = (Idp::start().await?, axess::testing::test_session());
+# let service = AppState::with_provider(idp.fapi_provider().await?).authn;
+let (auth_url, _) = service
+    .begin_oauth_login("bank", &OAuthLoginOptions::default(), &session)
     .await?;
 // auth_url looks like:
 //   https://idp.example.com/authorize?client_id=...&request_uri=urn:ietf:params:oauth:request_uri:...
+let names: Vec<_> = auth_url.query_pairs().map(|(name, _)| name).collect();
+assert_eq!(names, ["client_id", "request_uri"]);
+# Ok(())
+# }
 ```
 
 `begin_oauth_login` POSTs the authorization parameters (client id, redirect
@@ -346,27 +377,43 @@ it), and pass it to every proof and to the refresh and userinfo calls.
 trait method it calls, `OAuthProvider::generate_dpop_proof`, takes the key,
 `iat` and `jti_bytes` as arguments and reads no clock or random source.
 
-```rust,ignore
-let key = claims.dpop_key.expect("a DPoP login returns its key"); // kept for the token's life
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::authn::{AuditContext, RequestAudit};
+# use axess_check_book::setup::oauth::{AppState, Idp};
+# let (idp, session) = (Idp::start().await?, axess::testing::test_session());
+# let state = AppState::with_provider(idp.fapi_provider().await?);
+# let claims = state.sign_in(&idp, "bank", None, &session).await?;
+# let access_token = claims.access_token.ok_or("an access token")?;
+# let authn = state.authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+# let http_client = reqwest::Client::new();
+# let data = format!("{}/data", idp.issuer());
+// Kept for the token's life: a DPoP login returns its key.
+let key = claims.dpop_key.ok_or("no key: the provider does not bind tokens")?;
 
-let proof: DpopProof = authn
+// `data` is the target, such as `https://resource.example.com/data`.
+let proof = authn
     .oauth_for_session(&session)                       // the provider the login used
     .await
     .generate_dpop_proof(
         "bank",                                        // provider name
         &key,                                          // the token's key
         "GET",                                         // HTTP method
-        "https://resource.example.com/data",           // target URL
+        &data,                                         // target URL
         Some(&access_token),                           // bind to this access token
     )
     .await?;
 
 let response = http_client
-    .get("https://resource.example.com/data")
-    .header("Authorization", format!("DPoP {}", access_token))
+    .get(&data)
+    .header("Authorization", format!("DPoP {}", &*access_token))
     .header("DPoP", &proof.proof_jwt)
     .send()
     .await?;
+assert!(response.status().is_success());
+# Ok(())
+# }
 ```
 
 The proof JWT holds the HTTP method, the target URL, a unique `jti`, an `iat`,
@@ -386,11 +433,28 @@ exported scalar as you guard the refresh token.
 FAPI 2.0 expects compromised tokens to be revocable at the IdP's revocation
 endpoint (RFC 7009). Call it at logout, when a session is ended by an
 administrator, or when token theft is detected, through
-`OAuthProvider::revoke_token`:
+`ScopedOAuth::revoke_oauth_token`. It calls `OAuthProvider::revoke_token` and
+writes the audit rows of a revocation
+([Audit rows of these calls](oauth.md#audit-rows-of-these-calls)):
 
-```rust,ignore
-provider.revoke_token(&access_token, Some("access_token")).await?;
-provider.revoke_token(&refresh_token, Some("refresh_token")).await?;
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::authn::{AuditContext, RequestAudit};
+# use axess_check_book::setup::oauth::{AppState, Idp};
+# let (idp, session) = (Idp::start().await?, axess::testing::test_session());
+# let state = AppState::with_provider(idp.fapi_provider().await?);
+# let claims = state.sign_in(&idp, "bank", None, &session).await?;
+# let access_token = claims.access_token.ok_or("an access token")?;
+# let refresh_token = claims.refresh_token.ok_or("a refresh token")?;
+# let key = claims.dpop_key.ok_or("a key")?;
+# let authn = state.authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+let provider = authn.oauth_for_session(&session).await;
+provider.revoke_oauth_token("bank", &refresh_token, Some("refresh_token"), Some(&key)).await?;
+provider.revoke_oauth_token("bank", &access_token, Some("access_token"), Some(&key)).await?;
+# assert_eq!(idp.revoked(), ["refresh-1", "access-1"]);
+# Ok(())
+# }
 ```
 
 The hint is the RFC 7009 string, passed through as is, because an IdP may

@@ -38,6 +38,10 @@ async fn yielded() {
 impl<S: DeviceStore> DeviceStore for Interleaved<S> {
     type Error = S::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        S::is_unreadable_row(error)
+    }
+
     async fn load(&self, t: &TenantId, id: &DeviceId) -> Result<Option<Device>, Self::Error> {
         yielded().await;
         self.0.load(t, id).await
@@ -62,6 +66,14 @@ impl<S: DeviceStore> DeviceStore for Interleaved<S> {
     ) -> Result<Vec<Device>, Self::Error> {
         yielded().await;
         self.0.find_for_user(t, u, limit).await
+    }
+    async fn find_ids_by_refresh_family(
+        &self,
+        t: &TenantId,
+        f: &str,
+    ) -> Result<Vec<DeviceId>, Self::Error> {
+        yielded().await;
+        self.0.find_ids_by_refresh_family(t, f).await
     }
     async fn find_by_refresh_family(
         &self,
@@ -151,6 +163,10 @@ pub(crate) struct ReadThenWrite<S>(pub(crate) S);
 impl<S: DeviceStore> DeviceStore for ReadThenWrite<S> {
     type Error = S::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        S::is_unreadable_row(error)
+    }
+
     fn load(
         &self,
         t: &TenantId,
@@ -179,6 +195,13 @@ impl<S: DeviceStore> DeviceStore for ReadThenWrite<S> {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
         self.0.find_for_user(t, u, limit)
+    }
+    fn find_ids_by_refresh_family(
+        &self,
+        t: &TenantId,
+        f: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        self.0.find_ids_by_refresh_family(t, f)
     }
     fn find_by_refresh_family(
         &self,

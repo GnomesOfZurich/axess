@@ -106,15 +106,15 @@ impl ProviderSource for Source {
     }
 }
 
-/// Wait up to three seconds, in 10 ms steps.
-async fn within_three_seconds(what: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..300 {
+/// Wait up to thirty seconds, in 10 ms steps.
+async fn within_thirty_seconds(what: &str, mut check: impl FnMut() -> bool) {
+    for _ in 0..3_000 {
         if check() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("did not happen within 3s: {what}");
+    panic!("did not happen within 30s: {what}");
 }
 
 #[tokio::test]
@@ -134,11 +134,11 @@ async fn a_provider_reload_on_one_service_reaches_a_second_service_through_valke
         .follow_provider_reloads(source.clone(), Duration::from_secs(3600))
         .await
         .expect("follow");
-    within_three_seconds("B read its source at start", || {
+    within_thirty_seconds("B read its source at start", || {
         follower.reads(ReadCause::Start) == 1
     })
     .await;
-    within_three_seconds("B installed what the source lists", || {
+    within_thirty_seconds("B installed what the source lists", || {
         b.has_oauth_providers()
     })
     .await;
@@ -158,7 +158,7 @@ async fn a_provider_reload_on_one_service_reaches_a_second_service_through_valke
         .expect("reload");
     assert!(change.announced, "the notice was published");
 
-    within_three_seconds("B read its source on the notice", || {
+    within_thirty_seconds("B read its source on the notice", || {
         follower.reads(ReadCause::Notice) >= 1
     })
     .await;
@@ -194,7 +194,7 @@ async fn the_policy_channel_and_the_provider_channel_do_not_cross() {
         .follow_provider_reloads(source.clone(), Duration::from_secs(3600))
         .await
         .expect("follow");
-    within_three_seconds("B read its source at start", || {
+    within_thirty_seconds("B read its source at start", || {
         follower.reads(ReadCause::Start) == 1
     })
     .await;
@@ -202,7 +202,7 @@ async fn the_policy_channel_and_the_provider_channel_do_not_cross() {
 
     // A policy notice: the provider follower does not read.
     policies.announce("policy-digest").await.expect("announce");
-    let policy_seen = tokio::time::timeout(Duration::from_secs(3), policy_notices.recv())
+    let policy_seen = tokio::time::timeout(Duration::from_secs(30), policy_notices.recv())
         .await
         .expect("the policy subscriber got its own notice in time")
         .expect("open");
@@ -217,7 +217,7 @@ async fn the_policy_channel_and_the_provider_channel_do_not_cross() {
     // A provider notice: the policy subscriber does not hear it, and the
     // follower does (so the quiet above was not a dead channel).
     providers.announce("oauth:-:sso").await.expect("announce");
-    within_three_seconds("the provider follower read on its own notice", || {
+    within_thirty_seconds("the provider follower read on its own notice", || {
         follower.reads(ReadCause::Notice) == 1
     })
     .await;

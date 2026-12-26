@@ -9,6 +9,7 @@ use axess_core::testing::fixtures as common;
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
 use axess_core::authn::error::AuthnError;
+use axess_core::authn::event::AuthEventType;
 use axess_core::authn::factor::{
     DiscoverablePrompt, FactorConfig, FactorKind, Fido2Config, Fido2Credential,
 };
@@ -153,17 +154,19 @@ impl Fido2Provider for PhoneProvider {
 struct Fixture {
     service: RequestAuthnService<MockIdentityStore, MockFactorStore>,
     credentials: Vec<Fido2Credential>,
+    identity: MockIdentityStore,
 }
 
 /// Alice, with the phone's passkey stored and a passkey-only login method,
 /// on a provider that issues the discoverable challenge as `webauthn-rs`
 /// does.
 fn fixture() -> Fixture {
-    fixture_on(true)
+    fixture_on(true, "passkey")
 }
 
-/// [`fixture`], on a provider that issues mediation or none.
-fn fixture_on(issues_mediation: bool) -> Fixture {
+/// [`fixture`], on a provider that issues mediation or none, with the login
+/// method named `method`.
+fn fixture_on(issues_mediation: bool, method: &str) -> Fixture {
     let user = test_user("u1", "alice");
     let scope = AuthnScope::User {
         tenant_id: user.tenant_id,
@@ -174,7 +177,7 @@ fn fixture_on(issues_mediation: bool) -> Fixture {
     let factors = MockFactorStore::new()
         .with_method(
             &user.id,
-            AuthMethod::sequential("passkey", vec![FactorKind::Fido2], scope.clone()),
+            AuthMethod::sequential(method, vec![FactorKind::Fido2], scope.clone()),
         )
         .with_factor(
             scope,
@@ -191,7 +194,7 @@ fn fixture_on(issues_mediation: bool) -> Fixture {
         .with_clock(clock.clone())
         .with_default_tenant(test_tenant())
         .with_user(user);
-    let service = AuthnService::builder(identity, factors)
+    let service = AuthnService::builder(identity.clone(), factors)
         .with_fido2(PhoneProvider {
             relying_party: DefaultFido2Provider::new(webauthn),
             issues_mediation,
@@ -202,6 +205,7 @@ fn fixture_on(issues_mediation: bool) -> Fixture {
     Fixture {
         service,
         credentials,
+        identity,
     }
 }
 
@@ -231,7 +235,7 @@ async fn the_plain_begin_of_the_default_provider_is_the_autofill_prompt() {
 /// it; only a prompt the caller chose rewrites it.
 #[tokio::test]
 async fn a_begin_without_a_prompt_keeps_the_providers_challenge() {
-    let f = fixture_on(false);
+    let f = fixture_on(false, "passkey");
     let plain = f
         .service
         .begin_discoverable_login(&test_session())
@@ -363,4 +367,39 @@ async fn a_named_credential_carries_the_hybrid_transport_it_registered() {
         serde_json::json!(["hybrid", "internal"])
     );
     assert!(challenge["publicKey"].get("hints").is_none(), "{challenge}");
+}
+
+/// A passkey login writes the stamp the later steps are checked against. A
+/// session with no room for it does not begin the login: the row says that the
+/// session is full and none says that the passkey was good. The visitor's
+/// session is cleared, so the next attempt has the room. The stamp names the
+/// method, here by more than the room the used challenge leaves.
+#[tokio::test]
+async fn a_passkey_login_whose_stamp_does_not_fit_does_not_begin() {
+    let f = fixture_on(true, &"passkey".repeat(300));
+    let session = test_session();
+    f.service.begin_discoverable_login(&session).await.unwrap();
+    let mut refused = 0;
+    for size in (4..16).rev().map(|power| 1_usize << power) {
+        let kept = session.set_custom(format!("fill{size}"), "x".repeat(size).into());
+        refused += usize::from(!kept.await);
+    }
+    assert!(refused > 0, "the session has room left");
+    let outcome = f
+        .service
+        .finish_discoverable_login(&assertion(), &alice(), &f.credentials, &session)
+        .await;
+    assert!(matches!(outcome, Err(AuthnError::NoFlow)), "{outcome:?}");
+    assert_eq!(session.pending_user_id().await, None);
+    let rows: Vec<_> = f
+        .identity
+        .events()
+        .iter()
+        .filter(|row| row.event_type == AuthEventType::FactorVerified)
+        .map(|row| row.error.as_ref().map(ToString::to_string))
+        .collect();
+    assert_eq!(rows, [Some("session_full".to_owned())]);
+
+    let kept = session.get_custom("fill16384").await;
+    assert!(kept.is_none(), "the next attempt has the room");
 }

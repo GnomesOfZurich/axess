@@ -8,23 +8,73 @@
 //!
 //! [`AuthzSession`] is the per-request handle. Calling `.require()` on it
 //! builds the Cedar entity set (using the provider), evaluates the policy,
-//! and returns `Ok(())` or `Err(`[`AuthzDenied`]`)`.
+//! and returns `Ok(())` or `Err(`[`AuthzRefusal`](super::AuthzRefusal)`)`.
 //!
 //! # Typical handler usage
 //!
-//! ```rust,ignore
-//! async fn view_ledger(
-//!     State(state): State<AppState>,
-//!     session: AuthSession<OurBackend, OurRegistry, SystemRng>,
-//!     Path(ledger_id): Path<Uuid>,
-//! ) -> Result<impl IntoResponse, AppError> {
-//!     let user_id = session.get_user_id().ok_or(AuthzDenied)?;
+#![cfg_attr(feature = "testing", doc = "```")]
+#![cfg_attr(not(feature = "testing"), doc = "```ignore")]
+//! use axess_core::authz::{AuthzError, AuthzRefusal, AuthzStore};
+//! use axess_core::stack::App;
+//! use axess_core::AuthSession;
+//! use axum::extract::Path;
+//! use std::sync::Arc;
+//! # use axess_core::authz::PolicyStore;
+//! # use axess_core::testing::mock_policy::MockEntityProvider as MyEntityProvider;
+//! # use axess_core::testing::{AuthSessionTestExt, MockClock, test_session};
+//! # use axess_core::{Clock, authn::ids::{TenantId, UserId}};
+//! # #[derive(Debug)]
+//! # enum AppError { Denied, Undecided, NotAsked }
+//! # impl From<AuthzRefusal> for AppError {
+//! #     fn from(refused: AuthzRefusal) -> Self {
+//! #         match refused {
+//! #             AuthzRefusal::Undecided(_) => Self::Undecided,
+//! #             _ => Self::Denied,
+//! #         }
+//! #     }
+//! # }
+//! # impl From<AuthzError> for AppError {
+//! #     fn from(_: AuthzError) -> Self { Self::NotAsked }
+//! # }
 //!
-//!     let authz = state.authz.for_user_id(&user_id.to_string())?;
+//! async fn view_ledger(
+//!     session: AuthSession,
+//!     App(authz): App<Arc<AuthzStore<MyEntityProvider>>>,
+//!     Path(ledger_id): Path<String>,
+//! ) -> Result<String, AppError> {
+//!     let user_id = session.user_id().await.ok_or(AuthzError::NoPrincipal)?;
+//!
+//!     let authz = authz.for_user_id(&user_id.to_string())?;
 //!     authz.require("ViewLedger", &ledger_id).await?;
 //!
-//!     // ...handler body
+//!     Ok(format!("ledger {ledger_id}"))
 //! }
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let schema = r#"{ "MyApp": {
+//! #     "entityTypes": { "User": {}, "Resource": {} },
+//! #     "actions": { "ViewLedger": { "appliesTo": {
+//! #         "principalTypes": ["User"], "resourceTypes": ["Resource"]
+//! #     } } }
+//! # } }"#;
+//! # let (alice, bob) = (UserId::from_bytes([1; 16]), UserId::from_bytes([2; 16]));
+//! # let policies = format!(r#"permit (principal == MyApp::User::"{alice}", action, resource);"#);
+//! # let policies = Arc::new(PolicyStore::from_text(&policies, schema)?);
+//! # let provider = Arc::new(MyEntityProvider::new("MyApp"));
+//! # let store = Arc::new(AuthzStore::try_new(policies, provider, "MyApp")?);
+//! # let view = async |user: Option<UserId>| {
+//! #     let session = test_session();
+//! #     if let Some(user) = user {
+//! #         let now = MockClock::at_reference().now();
+//! #         session.set_authenticated(user, TenantId::from_bytes([9; 16]), now).await;
+//! #     }
+//! #     view_ledger(session, App(store.clone()), Path("main".into())).await
+//! # };
+//! # assert_eq!(view(Some(alice)).await.ok().as_deref(), Some("ledger main"));
+//! # assert!(matches!(view(Some(bob)).await, Err(AppError::Denied)));
+//! # assert!(matches!(view(None).await, Err(AppError::NotAsked)));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! `for_user_id` supplies no request context and is for policies that read
@@ -33,20 +83,66 @@
 //!
 //! # With ABAC context
 //!
-//! ```rust,ignore
-//! use axess_core::authz::context::StandardRequestContext;
-//! use axess_core::client_address::ClientAddress;   // handler argument,
-//!                                                   // the address the edge resolved
+#![cfg_attr(feature = "testing", doc = "```")]
+#![cfg_attr(not(feature = "testing"), doc = "```ignore")]
+//! use axess_core::authn::factor::FactorKind;
+//! use axess_core::authz::{AuthzError, AuthzSession, AuthzStore, StandardRequestContext};
+//! use axess_core::{AuthSession, ClientAddress};
+//! use std::sync::Arc;
+//! # use axess_core::authz::{AuthzRefusal, PolicyStore};
+//! # use axess_core::testing::mock_policy::MockEntityProvider as MyEntityProvider;
+//! # use axess_core::testing::{AuthSessionTestExt, MockClock, test_session};
+//! # use axess_core::{Clock, authn::ids::{TenantId, UserId}};
 //!
-//! // `mfa_complete` is the application's own fact, derived from what it
-//! // recorded when the user finished the factors its policy demands (the
-//! // session carries the authentication state, not an MFA flag).
-//! let ctx = StandardRequestContext::new(
-//!     mfa_complete,
-//!     Some(client_address.ip()),
-//! );
-//! let authz = state.authz.for_user_id_with_context(&user_id, ctx)?;
-//! authz.require("PostJournalEntry", &ledger_id).await?;
+//! /// Begins the authorization of a request. A handler takes the session and
+//! /// the `ClientAddress`, which the edge resolved, as arguments.
+//! async fn authorize(
+//!     authz: &Arc<AuthzStore<MyEntityProvider>>,
+//!     session: &AuthSession,
+//!     client_address: Option<ClientAddress>,
+//! ) -> Result<AuthzSession<MyEntityProvider, StandardRequestContext>, AuthzError> {
+//!     // What counts as MFA is the application's rule; the session says which
+//!     // factors it verified.
+//!     let mfa_complete = session.has_completed_factor(&FactorKind::Totp).await;
+//!     let ctx = StandardRequestContext::new(mfa_complete, client_address.map(|a| a.ip()));
+//!     // The user and the tenant of the session; a session that is not signed
+//!     // in is refused with `AuthzError::NoPrincipal`.
+//!     authz.for_session(session, ctx).await
+//! }
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let schema = r#"{ "MyApp": {
+//! #     "entityTypes": { "User": {}, "Resource": {} },
+//! #     "actions": { "PostJournalEntry": { "appliesTo": {
+//! #         "principalTypes": ["User"], "resourceTypes": ["Resource"],
+//! #         "context": { "type": "Record", "attributes": {
+//! #             "mfa_verified": { "type": "Boolean" },
+//! #             "ip_address": { "type": "String", "required": false }
+//! #         } }
+//! #     } } }
+//! # } }"#;
+//! # let policies = "permit (principal, action, resource) when { context.mfa_verified };";
+//! # let policies = Arc::new(PolicyStore::from_text(policies, schema)?);
+//! # let provider = Arc::new(MyEntityProvider::new("MyApp"));
+//! # let store = Arc::new(AuthzStore::try_new(policies, provider, "MyApp")?);
+//! # let ledger_id = "main".to_string();
+//! # let (user, tenant) = (UserId::from_bytes([1; 16]), TenantId::from_bytes([9; 16]));
+//! # let now = MockClock::at_reference().now();
+//! # let session = test_session();
+//! # assert!(matches!(authorize(&store, &session, None).await, Err(AuthzError::NoPrincipal)));
+//! # session.set_authenticated(user, tenant, now).await;
+//! # let authz = authorize(&store, &session, None).await?;
+//! # assert_eq!(authz.require("PostJournalEntry", &ledger_id).await, Err(AuthzRefusal::Denied));
+//! # let factors = vec![FactorKind::Password, FactorKind::Totp];
+//! # let session = test_session();
+//! # session.begin_authenticating(user, tenant, "both".into(), factors.clone()).await;
+//! # for factor in &factors {
+//! #     session.advance_factor(factor, now).await;
+//! # }
+//! # let authz = authorize(&store, &session, None).await?;
+//! # assert_eq!(authz.require("PostJournalEntry", &ledger_id).await, Ok(()));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # For any principal
@@ -58,16 +154,91 @@
 //! the provider supplies, so one policy that reads `principal.tenant_id`
 //! decides for both kinds:
 //!
-//! ```rust,ignore
+#![cfg_attr(feature = "testing", doc = "```")]
+#![cfg_attr(not(feature = "testing"), doc = "```ignore")]
+//! use axess_core::authz::AuthzStore;
+//! use axess_core::principal::AuthPrincipal;
+//! use axess_core::stack::App;
+//! use axum::extract::Path;
+//! use std::sync::Arc;
+//! # use axess_core::authz::{AuthzError, AuthzRefusal, PolicyStore};
+//! # use axess_core::testing::mock_policy::MockEntityProvider as MyEntityProvider;
+//! # use axess_core::authn::ids::{TenantId, UserId};
+//! # use axess_core::principal::{
+//! #     HumanPrincipal, Issuer, Principal, TrustDomain, WorkloadId, WorkloadPrincipal,
+//! # };
+//! # #[derive(Debug)]
+//! # enum AppError { Denied, Undecided, NotAsked }
+//! # impl From<AuthzRefusal> for AppError {
+//! #     fn from(refused: AuthzRefusal) -> Self {
+//! #         match refused {
+//! #             AuthzRefusal::Undecided(_) => Self::Undecided,
+//! #             _ => Self::Denied,
+//! #         }
+//! #     }
+//! # }
+//! # impl From<AuthzError> for AppError {
+//! #     fn from(_: AuthzError) -> Self { Self::NotAsked }
+//! # }
+//!
 //! async fn read_report(
-//!     State(state): State<AppState>,
 //!     principal: AuthPrincipal,
+//!     App(authz): App<Arc<AuthzStore<MyEntityProvider>>>,
 //!     Path(report_id): Path<String>,
-//! ) -> Result<impl IntoResponse, AppError> {
-//!     let authz = state.authz.for_principal(&principal)?;
+//! ) -> Result<String, AppError> {
+//!     let authz = authz.for_principal(&principal)?;
 //!     authz.require("read", &report_id).await?;
-//!     // ...handler body
+//!     Ok(format!("report {report_id}"))
 //! }
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let attributes = r#""type": "Record", "attributes": { "tenant_id": { "type": "String" },"#;
+//! # let schema = format!(r#"{{
+//! #     "MyApp": {{ "entityTypes": {{ "Resource": {{}} }}, "actions": {{ "read": {{ "appliesTo": {{
+//! #         "principalTypes": ["axess::Human", "axess::Workload"], "resourceTypes": ["Resource"]
+//! #     }} }} }} }},
+//! #     "axess": {{ "actions": {{}}, "entityTypes": {{
+//! #         "Human": {{ "shape": {{ {attributes} "user_id": {{ "type": "String" }} }} }} }},
+//! #         "Workload": {{ "shape": {{ {attributes}
+//! #             "workload_id": {{ "type": "String" }}, "trust_domain": {{ "type": "String" }},
+//! #             "issuer": {{ "type": "String" }}, "tenant_slug": {{ "type": "String" }},
+//! #             "service_name": {{ "type": "String" }}
+//! #         }} }} }}
+//! #     }} }}
+//! # }}"#);
+//! # let (acme, other) = (TenantId::from_bytes([1; 16]), TenantId::from_bytes([2; 16]));
+//! # let policies = format!(
+//! #     r#"permit (principal, action, resource) when {{ principal.tenant_id == "{acme}" }};"#);
+//! # let policies = Arc::new(PolicyStore::from_text(&policies, &schema)?);
+//! # let provider = Arc::new(MyEntityProvider::new("MyApp"));
+//! # let store = Arc::new(AuthzStore::try_new(policies, provider, "MyApp")?);
+//! # let human = |tenant_id| Principal::Human(HumanPrincipal {
+//! #     user_id: UserId::from_bytes([3; 16]),
+//! #     tenant_id,
+//! #     session_key: None,
+//! #     impersonator: None,
+//! #     attributes: Default::default(),
+//! # });
+//! # let trust_domain = TrustDomain::new("example.org")?;
+//! # let workload = |tenant_id, slug: &str| Ok::<_, axess_core::principal::IdentityError>(
+//! #     Principal::Workload(WorkloadPrincipal {
+//! #         workload_id: WorkloadId::build(&trust_domain, "billing", slug)?,
+//! #         trust_domain: trust_domain.clone(),
+//! #         issuer: Issuer::Cli,
+//! #         tenant_id,
+//! #         tenant_slug: slug.into(),
+//! #         service_name: "billing".into(),
+//! #         attributes: Default::default(),
+//! #     }));
+//! # let read = async |principal| {
+//! #     read_report(AuthPrincipal(principal), App(store.clone()), Path("q4".into())).await
+//! # };
+//! # assert_eq!(read(human(acme)).await.ok().as_deref(), Some("report q4"));
+//! # assert_eq!(read(workload(acme, "acme")?).await.ok().as_deref(), Some("report q4"));
+//! # assert!(matches!(read(human(other)).await, Err(AppError::Denied)));
+//! # assert!(matches!(read(workload(other, "other")?).await, Err(AppError::Denied)));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The user-id constructors are the same path for a principal given as a
@@ -76,19 +247,21 @@
 
 use arc_swap::ArcSwap;
 use axess_identity::Principal;
-use cedar_policy::{Context, Entities, Entity, EntityUid};
+use cedar_policy::{Entity, EntityUid};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tracing::{error, warn};
 
 use super::{
     context::{BuildRequestContext, NoContext},
-    error::{AuthzDenied, AuthzError},
+    error::AuthzError,
     provider::AuthzEntityProvider,
     reload::ReloadState,
-    store::{AuthzDecision, PolicyEvaluator, Snapshot, make_uid},
+    store::{PolicyEvaluator, make_uid},
 };
 use crate::principal::cedar::ToCedarEntity;
+
+mod per_request;
+pub use per_request::AuthzSession;
 
 // ── AuthzStore ────────────────────────────────────────────────────────────────
 
@@ -210,8 +383,9 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
     ///
     /// The question is asked of the policies in force at this call, and
     /// asked again at every check the session makes: a session begun here
-    /// and still held when a reload brings a read of `context` in is denied
-    /// from then on.
+    /// and still held when a reload brings a read of `context` in is not
+    /// decided from then on
+    /// ([`AuthzUndecided::Context`](super::AuthzUndecided::Context)).
     ///
     /// The session has no tenant; use
     /// [`for_user_in_tenant`][Self::for_user_in_tenant] or
@@ -277,13 +451,17 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
     /// cannot come from different states, and only reads it: a handler
     /// passes `&auth_session`, a gate its `ReadOnlySession`. Returns
     /// [`AuthzError::NoPrincipal`] when the session is not authenticated,
-    /// and otherwise what
+    /// [`AuthzError::SessionUnverified`] when that could not be checked, and
+    /// otherwise what
     /// [`for_user_id_with_context`][Self::for_user_id_with_context] returns.
     pub async fn for_session<Ctx: BuildRequestContext>(
         self: &Arc<Self>,
         session: &crate::session::ReadOnlySession,
         ctx: Ctx,
     ) -> Result<AuthzSession<P, Ctx>, AuthzError> {
+        if session.is_unverified().await {
+            return Err(crate::authn::SessionUnverified.into());
+        }
         let snapshot = session.snapshot().await.ok_or(AuthzError::NoPrincipal)?;
         let mut authz = self.for_user_id_with_context(&snapshot.user_id.to_string(), ctx)?;
         authz.tenant = Some(snapshot.tenant_id.to_string());
@@ -407,309 +585,6 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
             ctx: std::marker::PhantomData,
         })
     }
-}
-
-// ── AuthzSession ──────────────────────────────────────────────────────────────
-
-/// Per-request authorization session.
-///
-/// Created by [`AuthzStore::for_principal`], [`AuthzStore::for_user_id`],
-/// their `_with_context` forms and their siblings.
-/// `Send`: safe to hold across `.await` in Axum handlers.
-pub struct AuthzSession<P: AuthzEntityProvider, Ctx = NoContext> {
-    store: Arc<AuthzStore<P>>,
-    principal: EntityUid,
-    /// The principal's entity, for a session begun for a [`Principal`]:
-    /// added to the provider's entities at each check.
-    principal_entity: Option<Entity>,
-    tenant: Option<String>,
-    context: Context,
-    /// Whether the session was begun with a request context. A session
-    /// without one is denied by any policy set that reads `context`.
-    context_supplied: bool,
-    // Per-request entity cache: (action_uid_str, resource_uid_str) → entities.
-    // Deduplicates repeated identical checks within one request.
-    // Uses Mutex (not RefCell) so the session is Send for Axum handlers.
-    // The lock is never held across .await points.
-    cache: Mutex<HashMap<(String, String), Arc<Entities>>>,
-    ctx: std::marker::PhantomData<Ctx>,
-}
-
-impl<P: AuthzEntityProvider, Ctx> AuthzSession<P, Ctx> {
-    /// Check access and return an error on denial.
-    ///
-    /// Returns `Ok(())` if Cedar permits, `Err(AuthzDenied)` otherwise.
-    /// `Err(AuthzDenied)` implements [`IntoResponse`][axum::response::IntoResponse]
-    /// and converts to a 403 JSON response; handlers can propagate it directly
-    /// with `?`.
-    ///
-    /// Fail-closed: any error in entity building or evaluation returns `Deny`.
-    #[tracing::instrument(skip(self, resource))]
-    pub async fn require(&self, action: &str, resource: &P::ResourceId) -> Result<(), AuthzDenied> {
-        match self.check(action, resource).await {
-            AuthzDecision::Allow => Ok(()),
-            AuthzDecision::Deny => Err(AuthzDenied),
-        }
-    }
-
-    /// Check access, and on a denial say whether a step-up would cure it.
-    ///
-    /// `Err(AuthzRefusal::StepUpRequired(step_up))` when the policies would
-    /// permit after the step-up their `@step_up` annotations name (see
-    /// [`PolicyEvaluator::step_up_for`]),
-    /// `Err(AuthzRefusal::Denied)` for every other denial. Both convert to a
-    /// 403; the step-up's body names it and nothing of the policy. Needs a
-    /// context that carries `assurance`
-    /// ([`StandardRequestContext::with_assurance`](super::context::StandardRequestContext::with_assurance)).
-    #[tracing::instrument(skip(self, resource))]
-    pub async fn require_with_step_up(
-        &self,
-        action: &str,
-        resource: &P::ResourceId,
-    ) -> Result<(), super::assurance::AuthzRefusal> {
-        match self.evaluate(action, resource).await {
-            Evaluated::Decided {
-                decision: AuthzDecision::Allow,
-                ..
-            } => Ok(()),
-            Evaluated::Decided {
-                decision: AuthzDecision::Deny,
-                question,
-            } => {
-                // Asked of the set that denied, not of one a reload has
-                // brought in since.
-                match question.snapshot.step_up_for(
-                    &question.entities,
-                    self.principal.clone(),
-                    question.action,
-                    question.resource,
-                    self.context.clone(),
-                ) {
-                    Some(step_up) => Err(super::assurance::AuthzRefusal::StepUpRequired(step_up)),
-                    None => Err(super::assurance::AuthzRefusal::Denied),
-                }
-            }
-            Evaluated::Refused => Err(super::assurance::AuthzRefusal::Denied),
-        }
-    }
-
-    /// Check access and return a boolean.
-    ///
-    /// Returns `true` if Cedar permits, `false` on denial or any error.
-    /// Use this for UI capability hints (which buttons to show) where a hard
-    /// 403 is not wanted.
-    #[tracing::instrument(skip(self, resource))]
-    pub async fn is_permitted(&self, action: &str, resource: &P::ResourceId) -> bool {
-        matches!(self.check(action, resource).await, AuthzDecision::Allow)
-    }
-
-    /// Check multiple (action, resource) pairs in sequence.
-    ///
-    /// Returns a vec of `(action_name, decision)` in the same order as `checks`.
-    /// Entity results are cached across the batch, so repeated resource loads
-    /// within the batch are deduplicated.
-    ///
-    /// Useful for computing per-resource capability sets (which toolbar buttons
-    /// are enabled) without N separate handler round-trips.
-    #[tracing::instrument(skip(self, checks))]
-    pub async fn batch_check(
-        &self,
-        checks: &[(&str, &P::ResourceId)],
-    ) -> Vec<(String, AuthzDecision)> {
-        let mut results = Vec::with_capacity(checks.len());
-        for (action, resource) in checks {
-            let decision = self.check(action, resource).await;
-            results.push(((*action).to_string(), decision));
-        }
-        results
-    }
-
-    /// Return the principal [`EntityUid`] for this session.
-    pub fn principal(&self) -> &EntityUid {
-        &self.principal
-    }
-
-    // ── Internal evaluation ───────────────────────────────────────────────────
-
-    async fn check(&self, action: &str, resource: &P::ResourceId) -> AuthzDecision {
-        match self.evaluate(action, resource).await {
-            Evaluated::Decided { decision, .. } => decision,
-            Evaluated::Refused => AuthzDecision::Deny,
-        }
-    }
-
-    async fn evaluate(&self, action: &str, resource: &P::ResourceId) -> Evaluated {
-        // 1. Build action UID.
-        let action_uid = match self.store.action_uid(action) {
-            Ok(uid) => uid,
-            Err(e) => {
-                warn!("authz: invalid action UID '{}': {e}", action);
-                super::audit::emit_early_deny(
-                    &self.principal.to_string(),
-                    action,
-                    "",
-                    "invalid_action",
-                );
-                return Evaluated::Refused;
-            }
-        };
-
-        // 2. Build resource UID.
-        let resource_uid = match self.store.provider.resource_uid(resource) {
-            Ok(uid) => uid,
-            Err(e) => {
-                warn!("authz: invalid resource UID: {e}");
-                super::audit::emit_early_deny(
-                    &self.principal.to_string(),
-                    &action_uid.to_string(),
-                    "",
-                    "invalid_resource",
-                );
-                return Evaluated::Refused;
-            }
-        };
-
-        // 3. Check per-request entity cache.
-        let cache_key = (action_uid.to_string(), resource_uid.to_string());
-        let entities = {
-            let cached = self
-                .cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&cache_key)
-                .cloned();
-            if let Some(arc) = cached {
-                arc
-            } else {
-                // 4. Build entities via the provider.
-                match self
-                    .store
-                    .provider
-                    .entities_for_tenant(
-                        &self.principal,
-                        self.tenant.as_deref(),
-                        resource,
-                        &action_uid,
-                    )
-                    .await
-                {
-                    Ok(ent) => {
-                        let ent = match self.with_principal_entity(ent) {
-                            Ok(ent) => ent,
-                            Err(reason) => {
-                                warn!(
-                                    "authz: the provider's entities do not admit the principal's \
-                                     own entity ({reason}); denied"
-                                );
-                                super::audit::emit_early_deny(
-                                    &self.principal.to_string(),
-                                    &action_uid.to_string(),
-                                    &resource_uid.to_string(),
-                                    reason,
-                                );
-                                return Evaluated::Refused;
-                            }
-                        };
-                        let arc = Arc::new(ent);
-                        self.cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(cache_key, Arc::clone(&arc));
-                        arc
-                    }
-                    Err(e) => {
-                        warn!("authz: entity provider error: {e}");
-                        super::audit::emit_early_deny(
-                            &self.principal.to_string(),
-                            &action_uid.to_string(),
-                            &resource_uid.to_string(),
-                            "entity_provider_error",
-                        );
-                        return Evaluated::Refused;
-                    }
-                }
-            }
-        };
-
-        // 5. Evaluate Cedar policy against one snapshot of the policy set:
-        // the evaluator in the swap slot and, for a `PolicyStore`, the set a
-        // reload has put in force, read once. Every question of this
-        // decision is asked of that one set, so a reload that lands now
-        // applies to the next request and never splits this one.
-        let snapshot = Snapshot::of(Arc::clone(&**self.store.evaluator.load()));
-        // A session begun without a context is refused where it is begun
-        // when the policies read `context`. A reload can bring that read in
-        // while the session is held, so the set that is about to decide is
-        // asked once more, and a session without a context is denied by it.
-        if !self.context_supplied && snapshot.mentions_context() {
-            // Who and what is in the decision event below; the error line
-            // says what the operator has to change.
-            error!(
-                "authz: the policies in force read `context` and this session was begun \
-                 without one (a policy reload brought the read in); denied"
-            );
-            super::audit::emit_early_deny(
-                &self.principal.to_string(),
-                &action_uid.to_string(),
-                &resource_uid.to_string(),
-                "context_required",
-            );
-            return Evaluated::Refused;
-        }
-        let decision = snapshot.is_authorized(
-            &entities,
-            self.principal.clone(),
-            action_uid.clone(),
-            resource_uid.clone(),
-            self.context.clone(),
-        );
-        Evaluated::Decided {
-            decision,
-            question: Box::new(Question {
-                entities,
-                action: action_uid,
-                resource: resource_uid,
-                snapshot,
-            }),
-        }
-    }
-}
-
-impl<P: AuthzEntityProvider, Ctx> AuthzSession<P, Ctx> {
-    /// `entities` with the principal's own entity in it, for a session
-    /// begun for a [`Principal`]; the provider's set as it is otherwise. A
-    /// provider entity of the principal's UID that is not the same entity is
-    /// refused, with the reason the decision log records.
-    fn with_principal_entity(&self, entities: Entities) -> Result<Entities, &'static str> {
-        let Some(entity) = &self.principal_entity else {
-            return Ok(entities);
-        };
-        match entities.get(&entity.uid()) {
-            Some(supplied) if supplied.deep_eq(entity) => Ok(entities),
-            Some(_) => Err("principal_entity_conflict"),
-            None => entities
-                .add_entities([entity.clone()], None)
-                .map_err(|_| "principal_entity_merge_failed"),
-        }
-    }
-}
-
-/// One check's outcome: decided by the policies (with what they were asked,
-/// for a step-up question), or refused before they ran.
-enum Evaluated {
-    Decided {
-        decision: AuthzDecision,
-        question: Box<Question>,
-    },
-    Refused,
-}
-
-/// What the policies were asked, and the set that answered.
-struct Question {
-    entities: Arc<Entities>,
-    action: EntityUid,
-    resource: EntityUid,
-    snapshot: Snapshot,
 }
 
 #[cfg(test)]

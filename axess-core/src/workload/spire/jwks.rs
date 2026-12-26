@@ -122,7 +122,9 @@ impl JwtBundleSource {
     /// domain, again when the agent stops serving one, and again when the
     /// source's bundle set goes stale (the agent has not confirmed it within
     /// the client's maximum bundle age): tokens of a trust domain without
-    /// keys are refused. Asking for the key set of a
+    /// keys are refused. The key set does not keep the source running: once
+    /// the last clone of the source is dropped the set holds no key either,
+    /// so keep one for as long as the verifier is in use. Asking for the key set of a
     /// federated trust domain is how a deployment decides to verify that
     /// trust domain's tokens; build one verifier per trust domain, each on
     /// its own key set, so that a token is only ever checked against the

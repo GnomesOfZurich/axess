@@ -181,7 +181,8 @@ that cannot succeed.
   `{"error": "Access denied"}`.
 - `AuthzSession::require_with_step_up(action, resource)` returns
   `Err(AuthzRefusal::StepUpRequired(StepUp))` or
-  `Err(AuthzRefusal::Denied)`. `require` and `is_permitted` answer as
+  `Err(AuthzRefusal::Denied)`, and `Err(AuthzRefusal::Undecided(_))` for a
+  check that could not be made. `require` and `is_permitted` answer as
   without annotations.
 - `PolicyEvaluator::step_up_for` asks the question itself; it defaults to
   `None` for evaluators other than `PolicyStore`.

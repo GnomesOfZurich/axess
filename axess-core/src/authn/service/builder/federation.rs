@@ -12,6 +12,11 @@ where
 {
     /// Register an OAuth/OIDC identity provider.
     ///
+    /// The provider must name its issuer
+    /// ([`OAuthProvider::issuer`](axess_factors::oauth::OAuthProvider::issuer)):
+    /// one that answers `None` is refused by [`try_build`](Self::try_build),
+    /// as no login through it could finish.
+    ///
     /// Call once per provider at startup. Multiple providers can be registered
     /// (e.g. Google + GitHub + corporate IdP), each under a distinct name.
     ///
@@ -119,7 +124,8 @@ where
     /// powers back-channel logout by `sid`.
     ///
     /// The map is populated per successful OAuth login that returns an
-    /// `oidc_sid` claim; when at/over this cap, the maintenance path
+    /// `oidc_sid` claim, and holds a mapping while its session lives, for
+    /// days when it is in use; when at/over this cap, the maintenance path
     /// evicts a batch of oldest entries. Default:
     /// [`DEFAULT_SID_MAP_CAPACITY`](super::DEFAULT_SID_MAP_CAPACITY) (10 000). Raise for high-throughput
     /// deployments where legitimate concurrent OIDC sessions exceed the

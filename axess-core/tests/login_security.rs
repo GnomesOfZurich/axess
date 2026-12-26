@@ -17,10 +17,11 @@ use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{AuthnService, FactorOutcome, LoginOutcome, RequestAuthnService};
 use axess_core::authn::{
     error::AuthnError,
-    factor::{FactorCredential, FactorKind, ZeroizedString},
-    types::{EntityState, LockoutPolicy, StatusDetail},
+    factor::{FactorCredential, FactorKind, ZeroizedString, default_catalog},
+    types::{AuthnScope, EntityState, LockoutPolicy, StatusDetail},
 };
 use axess_core::blocking::KdfExecutor;
+use axess_core::session::extractor::AuthSession;
 use axess_core::testing::AuthSessionTestExt;
 use axess_core::testing::{
     mock_authn::{CallLog, MockFactorStore, MockIdentityStore},
@@ -309,19 +310,51 @@ async fn a_flow_at_the_second_factor_does_not_survive_a_password_reset() {
     assert!(!session.is_authenticated().await);
 }
 
+/// A login begun on another instance, whose clock is a little ahead, goes on;
+/// one that began more than a minute ahead has no age to judge.
+#[tokio::test]
+async fn a_flow_begun_by_a_clock_that_is_a_little_ahead_goes_on() {
+    for (ahead, admitted) in [(60, true), (61, false)] {
+        let clock = common::test_clock();
+        let r = rig(&clock);
+        let session = test_session();
+        r.svc
+            .begin_login("alice", "default", &session)
+            .await
+            .unwrap();
+        r.clock
+            .advance(axess_clock::SignedDuration::seconds(-ahead));
+        let res = r.svc.verify_factor(&pw("Sample2+"), &session).await;
+        assert_eq!(res.is_ok(), admitted, "{ahead} s: {res:?}");
+        assert_eq!(session.is_authenticated().await, admitted);
+    }
+}
+
+/// The ten minutes a login may take by default include the last second.
 #[tokio::test]
 async fn an_idle_flow_expires_after_the_flow_ttl() {
-    let clock = common::test_clock();
-    let r = rig(&clock);
-    let session = test_session();
-    r.svc
-        .begin_login("alice", "default", &session)
-        .await
-        .unwrap();
-    r.clock.advance(axess_clock::SignedDuration::minutes(11));
-    let res = r.svc.verify_factor(&pw("Sample2+"), &session).await;
-    assert!(matches!(res, Err(AuthnError::NoFlow)), "{res:?}");
-    assert!(!session.is_authenticated().await);
+    for (seconds, admitted) in [(600, true), (601, false)] {
+        let clock = common::test_clock();
+        let r = rig(&clock);
+        let session = test_session();
+        r.svc
+            .begin_login("alice", "default", &session)
+            .await
+            .unwrap();
+        r.clock
+            .advance(axess_clock::SignedDuration::seconds(seconds));
+        let res = r.svc.verify_factor(&pw("Sample2+"), &session).await;
+        if admitted {
+            assert!(res.is_ok(), "{seconds} s: {res:?}");
+        } else {
+            assert!(
+                matches!(res, Err(AuthnError::NoFlow)),
+                "{seconds} s: {res:?}"
+            );
+            assert!(session.auth_state().await.is_guest());
+        }
+        assert_eq!(session.is_authenticated().await, admitted);
+    }
 }
 
 #[tokio::test]
@@ -357,6 +390,7 @@ async fn a_password_reset_revokes_the_users_refresh_tokens() {
             tenant_id: &tenant,
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &config,
         &store,
@@ -579,6 +613,145 @@ async fn step_up_asks_an_authenticated_session_for_another_factor() {
     );
 }
 
+/// A step-up is the same person's session throughout, so what the
+/// application stored in it stays. The record of the step-up's flow goes.
+#[tokio::test]
+async fn a_step_up_keeps_the_sessions_custom_data() {
+    let clock = common::test_clock();
+    let r = rig_with(&clock, EntityState::Active, true);
+    let session = test_session();
+    session
+        .set_authenticated(uid("u1"), common::tid("t1"), r.clock.now())
+        .await;
+    let cart = serde_json::json!(["a-17"]);
+    assert!(session.set_custom("cart", cart.clone()).await);
+
+    step_up_by_totp(&r, &session).await;
+
+    assert_eq!(session.get_custom("cart").await, Some(cart));
+    assert_eq!(session.get_custom("axess.login.flow").await, None);
+}
+
+/// Step `session` up with an authenticator code.
+async fn step_up_by_totp(r: &Rig, session: &AuthSession) {
+    r.svc
+        .begin_step_up(session, vec![FactorKind::Totp])
+        .await
+        .unwrap();
+    let code = generate_totp_code(SECRET, r.clock.now().try_into().unwrap());
+    let done = r
+        .svc
+        .verify_factor(&FactorCredential::OtpCode(code.into()), session)
+        .await
+        .unwrap();
+    assert!(matches!(done, FactorOutcome::Authenticated), "{done:?}");
+}
+
+/// The tenant whose own provider the session logged in through is still that
+/// login's after a step-up.
+#[cfg(feature = "oauth")]
+#[tokio::test]
+async fn a_step_up_keeps_the_tenant_whose_provider_the_login_came_through() {
+    use axess_core::authn::FederatedProvider;
+    use axess_core::testing::oauth_provider::{BegunFor, FinishedLogin, leave_finished_login};
+    let clock = common::test_clock();
+    let r = rig_with(&clock, EntityState::Active, true);
+    let session = test_session();
+    let claims = axess_factors::oauth::OAuthClaims {
+        provider: Arc::from("sso"),
+        subject: "idp-alice".to_owned(),
+        email: None,
+        email_verified: None,
+        name: None,
+        groups: vec![],
+        roles: vec![],
+        access_token: None,
+        refresh_token: None,
+        oidc_sid: None,
+        id_token_hint: None,
+        additional_claims: serde_json::Value::Null,
+        nonce: None,
+        dpop_key: None,
+    };
+    let login = FinishedLogin {
+        claims: &claims,
+        at: clock.now(),
+        issuer: Some("https://idp.example.org"),
+        kind: FederatedProvider::Custom("sso".to_owned()),
+        begun_for: BegunFor::TenantProvider(common::tid("t1")),
+    };
+    leave_finished_login(&session, login).await;
+    let alice = test_user("u1", "alice");
+    r.svc
+        .complete_oauth_login(&alice, &claims, &session)
+        .await
+        .unwrap();
+    let record = session.get_custom("axess.oauth.login_tenant").await;
+    assert!(record.is_some(), "the login leaves its record");
+
+    step_up_by_totp(&r, &session).await;
+
+    assert_eq!(session.get_custom("axess.oauth.login_tenant").await, record);
+}
+
+/// Custom data that leaves no room for the record of a flow.
+async fn fill(session: &axess_core::session::extractor::AuthSession) {
+    let room = 64 * 1024 - r#"{"cart":""}"#.len();
+    assert!(session.set_custom("cart", "x".repeat(room).into()).await);
+}
+
+/// A login whose record does not fit in the session is refused at the begin.
+/// Before, the begin asked for the password and the next step found no record
+/// and cleared the session. The refusal is about the session, so an
+/// identifier nobody has gets it too: a visitor who fills their session
+/// learns nothing about who has an account. The session is cleared, since it
+/// would refuse every later login as well.
+#[tokio::test]
+async fn a_login_whose_record_does_not_fit_is_refused_whoever_it_names() {
+    let clock = common::test_clock();
+    let r = rig(&clock);
+    for identifier in ["alice", "nobody"] {
+        let session = test_session();
+        fill(&session).await;
+
+        let begun = r.svc.begin_login(identifier, "default", &session).await;
+
+        assert!(matches!(begun, Err(AuthnError::NoFlow)), "{begun:?}");
+        assert!(session.auth_state().await.is_guest());
+        assert_eq!(session.get_custom("cart").await, None, "{identifier}");
+
+        fill(&session).await;
+        let entered = r
+            .svc
+            .login_with_password(identifier, "default", "Sample2+", &session)
+            .await;
+        assert!(
+            matches!(entered, Ok(FactorOutcome::InvalidCredential)),
+            "{entered:?}"
+        );
+        assert_eq!(session.get_custom("cart").await, None, "{identifier}");
+    }
+}
+
+/// The same for a step-up: the session stays signed in, with its data.
+#[tokio::test]
+async fn a_step_up_whose_record_does_not_fit_leaves_the_session_signed_in() {
+    let clock = common::test_clock();
+    let r = rig_with(&clock, EntityState::Active, true);
+    let session = test_session();
+    session
+        .set_authenticated(uid("u1"), common::tid("t1"), r.clock.now())
+        .await;
+    fill(&session).await;
+    let before = session.get_custom("cart").await;
+
+    let begun = r.svc.begin_step_up(&session, vec![FactorKind::Totp]).await;
+
+    assert!(matches!(begun, Err(AuthnError::NoFlow)), "{begun:?}");
+    assert!(session.is_authenticated().await);
+    assert_eq!(session.get_custom("cart").await, before);
+}
+
 /// A session is fresh while its last authentication is no older than the
 /// window: at the window's edge it still is and a second past it is not. A
 /// session nobody is signed in on, and one whose authentication is dated
@@ -619,10 +792,10 @@ async fn authenticated_within_measures_the_age_of_the_last_authentication() {
         !session
             .authenticated_within(
                 window,
-                signed_in_at.minus(axess_clock::SignedDuration::seconds(1))
+                signed_in_at.minus(axess_clock::SignedDuration::seconds(61))
             )
             .await,
-        "an authentication dated after now proves nothing fresh"
+        "an authentication dated far after now proves nothing fresh"
     );
 }
 
@@ -670,6 +843,47 @@ async fn completed_factor_within_measures_the_factors_own_age() {
     );
 }
 
+/// The clocks of two instances differ by a little: a sign-in, and a factor, up
+/// to a minute ahead of the clock that judges it is recent, and one further
+/// ahead is not.
+#[tokio::test]
+async fn a_sign_in_a_moment_ahead_of_the_clock_is_recent() {
+    let clock = common::test_clock();
+    let r = rig_with(&clock, EntityState::Active, true);
+    let session = test_session();
+    session
+        .set_authenticated(uid("u1"), common::tid("t1"), r.clock.now())
+        .await;
+    r.svc
+        .begin_step_up(&session, vec![FactorKind::Totp])
+        .await
+        .unwrap();
+    let code = generate_totp_code(SECRET, r.clock.now().try_into().unwrap());
+    let done = r
+        .svc
+        .verify_factor(&FactorCredential::OtpCode(code.into()), &session)
+        .await
+        .unwrap();
+    assert!(matches!(done, FactorOutcome::Authenticated), "{done:?}");
+
+    let max = Duration::from_secs(300);
+    for (ahead, recent) in [(1, true), (60, true), (61, false), (3600, false)] {
+        let now = r
+            .clock
+            .now()
+            .plus(axess_clock::SignedDuration::seconds(-ahead));
+        let signed_in = session.authenticated_within(max, now).await;
+        let factor = session
+            .completed_factor_within(&FactorKind::Totp, max, now)
+            .await;
+        assert_eq!(
+            (signed_in, factor),
+            (recent, recent),
+            "{ahead} seconds ahead"
+        );
+    }
+}
+
 /// A step-up for a factor the user has not enrolled is refused. Moving the
 /// session into `Authenticating` with a step nothing could ever satisfy
 /// would cost the session its access and leave it no way to finish.
@@ -691,6 +905,40 @@ async fn step_up_refuses_a_factor_the_user_has_not_enrolled() {
     );
     let stamp = session.get_custom("axess.login.flow").await;
     assert!(stamp.is_none(), "no flow stamp is left behind: {stamp:?}");
+}
+
+/// A tenant's template holds no credential of the person, so a tenant made
+/// with the whole default catalogue does not make its users enrolled: each
+/// kind is refused, and the session keeps its access.
+#[tokio::test]
+async fn step_up_refuses_a_factor_only_the_tenants_template_names() {
+    let clock = common::test_clock();
+    let tenant = AuthnScope::Tenant(common::tid("t1"));
+    let templates = default_catalog();
+    let mut factors = MockFactorStore::new().with_method(&uid("u1"), password_method());
+    for template in &templates {
+        factors = factors.with_factor(tenant.clone(), template.default_config.clone());
+    }
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant())
+        .with_user(test_user("u1", "alice"));
+    let svc = AuthnService::builder(identity, factors)
+        .with_clock(clock.clone())
+        .allow_plaintext_factor_secrets()
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+
+    for template in templates {
+        let session = test_session();
+        session
+            .set_authenticated(uid("u1"), common::tid("t1"), clock.now())
+            .await;
+        let kind = template.kind;
+        let res = svc.begin_step_up(&session, vec![kind.clone()]).await;
+        assert!(matches!(res, Err(AuthnError::NoFlow)), "{kind}: {res:?}");
+        assert!(session.is_authenticated().await, "{kind}");
+    }
 }
 
 /// Among several alternatives only the enrolled ones are asked for; the

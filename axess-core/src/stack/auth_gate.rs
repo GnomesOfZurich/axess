@@ -27,8 +27,9 @@ use tower::Service;
 
 use super::gate::{InnerService, IntoGate, RouterWide};
 use super::{EdgeProfile, InSession, sealed};
-use crate::authn::SessionValidator;
+use crate::authn::{SessionUnverified, SessionValidator};
 use crate::session::extractor::{AuthSession, AuthSnapshot, ReadOnlySession};
+use crate::session::gate::LoginPage;
 
 /// What a gate proves of the requests it admits: the second parameter of
 /// [`AuthGate`]. Neither has a value code outside axess can write.
@@ -55,18 +56,48 @@ type Predicate = dyn for<'a> Fn(&'a ReadOnlySession) -> CheckFuture<'a> + Send +
 /// A gate axess decides on the request's session: admitted, the request goes
 /// on to what the gate wraps; refused, it is answered here.
 ///
+/// Where a gate would refuse a request and the session the request brought
+/// could not be checked ([`ReadOnlySession::is_unverified`]), or the validator
+/// or a provider of the gate did not get an answer, it answers 503 with a
+/// `Retry-After` in place of its refusal. No session is ended for it. Such a
+/// request reaches a gate as a guest's, and only
+/// [`predicate`](AuthGate::predicate) admits a guest: where its test does.
+///
 /// `PATH` says whether the gate reads a path parameter: only an
 /// authorization gate whose resource is a placeholder does, and it attaches
 /// through `route_gate!`, which checks the placeholder against the route.
 /// `K` is what the gate proves ([`gate_kind`]).
 ///
-/// ```rust,ignore
-/// use axess::prelude::*;
-/// use axess::AuthGate;
+#[cfg_attr(all(feature = "testing", feature = "memory"), doc = "```")]
+#[cfg_attr(not(all(feature = "testing", feature = "memory")), doc = "```ignore")]
+/// use axess_core::stack::prelude::*;
+/// use axess_core::stack::{AuthGate, AuthStack, Guarded, Stacked};
+/// use axum::{Router, routing::get};
+/// # use axess_core::testing::{test_csrf, test_edge, test_sessions};
+/// # use axess_core::{MemorySessionStore, principal::SessionPrincipals};
+/// # use axum::{body::Body, http::Request};
+/// # use tower::ServiceExt;
+///
+/// async fn dashboard() -> &'static str {
+///     "signed in"
+/// }
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// let routes: Router<Stacked<Guarded>> = Router::new()
 ///     .route("/dashboard", get(dashboard))
 ///     .gate_routes(AuthGate::authenticated().redirect_to("/login", "next"));
+/// # let stack = AuthStack::new((), test_edge());
+/// # let routes = stack
+/// #     .guarded(routes)
+/// #     .csrf(test_csrf())
+/// #     .sessions(test_sessions(MemorySessionStore::new()), SessionPrincipals::session())?;
+/// # let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+/// # let answer = app.oneshot(Request::get("/dashboard").body(Body::empty())?).await?;
+/// # assert_eq!(answer.status(), 307);
+/// # assert_eq!(answer.headers()["location"], "/login?next=%2Fdashboard");
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// A gate is not a tower layer: it attaches with `.gate(..)` or
@@ -129,11 +160,8 @@ enum Check {
 enum Refusal {
     /// 401 Unauthorized.
     Unauthorized,
-    /// A redirect to the login page, the request's URI in `param`.
-    Redirect {
-        login_url: Arc<str>,
-        param: &'static str,
-    },
+    /// A redirect to the login page, the request's URI in its parameter.
+    Redirect(Arc<LoginPage>),
     /// The answer a predicate gate was given.
     Answer(Arc<dyn Fn() -> Response + Send + Sync>),
 }
@@ -143,9 +171,7 @@ impl Refusal {
     fn answer(&self, parts: &Parts) -> Response {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED.into_response(),
-            Self::Redirect { login_url, param } => {
-                crate::session::gate::login_redirect(login_url, param, parts)
-            }
+            Self::Redirect(login) => login.redirect(parts),
             Self::Answer(answer) => answer(),
         }
     }
@@ -177,6 +203,58 @@ impl AuthGate {
     /// 401. The one write it makes ends a session that no longer
     /// authenticates anyone, so it stands in the guarded slot, before CSRF,
     /// as well as inside it.
+    ///
+    /// # Example
+    ///
+    /// Behind sessions built without a registry, this gate is what refuses a
+    /// session that was ended elsewhere:
+    ///
+    /// ```
+    /// use axess_core::stack::{AuthGate, RouterGates, SessionOnly, Stacked};
+    /// use axum::{Router, routing::get};
+    ///
+    /// # #[cfg(not(feature = "testing"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "testing")]
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # use axess_core::authn::{Actor, AuditContext, AuthnService, RequestAudit};
+    /// # use axess_core::session::{AuthSession, UnrecordedSessionEnds};
+    /// # use axess_core::testing::{fixtures::serve_session_only, test_signing_key};
+    /// # use axess_core::{InMemoryBackend, MemorySessionRegistry, MemorySessionStore, Sessions};
+    /// # use axum::{body::Body, http::{Request, StatusCode, header}};
+    /// # use tower::ServiceExt;
+    /// # let backend = InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme Inc.")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// # let authn = AuthnService::builder_from_backend(backend)
+    /// #     .with_registry(MemorySessionRegistry::new())
+    /// #     .build();
+    /// let account: Router<Stacked<SessionOnly>> = Router::new()
+    ///     .route("/account", get(|| async { "your account" }))
+    ///     .gate_routes(AuthGate::live(authn.session_validator()));
+    /// # let service = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let sign_in = service.clone();
+    /// # let login = get(async move |session: AuthSession| {
+    /// #     let login = sign_in.login_with_password("alice", "acme", "Sample2+", &session).await;
+    /// #     let user = session.user_id().await.map(|user| user.to_string());
+    /// #     login.map(|_| user.unwrap_or_default())
+    /// # });
+    /// # let sessions = Sessions::without_registry_insecure(
+    /// #     MemorySessionStore::new(), test_signing_key(1), UnrecordedSessionEnds::insecure(),
+    /// # );
+    /// # let app = serve_session_only(account.route("/login", login), sessions);
+    /// # let signed_in = app.clone().oneshot(Request::get("/login").body(Body::empty())?).await?;
+    /// # let cookie = signed_in.headers().get(header::SET_COOKIE).ok_or("a cookie")?.clone();
+    /// # let alice = axum::body::to_bytes(signed_in.into_body(), 64).await?;
+    /// # let alice = std::str::from_utf8(&alice)?.parse()?;
+    /// # let account = || Request::get("/account").header(header::COOKIE, &cookie).body(Body::empty());
+    /// # assert_eq!(app.clone().oneshot(account()?).await?.status(), StatusCode::OK);
+    /// # service.invalidate_user_sessions(&alice, Actor::System).await?;
+    /// # assert_eq!(app.oneshot(account()?).await?.status(), StatusCode::UNAUTHORIZED);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn live(validator: SessionValidator) -> AuthGate<false, gate_kind::Authenticating> {
         gate_of(Check::Live(validator), Refusal::Unauthorized)
     }
@@ -193,14 +271,51 @@ impl AuthGate {
     /// rest. The test is given the session read only, so it cannot write
     /// it, wherever the gate stands:
     ///
-    /// ```rust,ignore
+    #[cfg_attr(all(feature = "testing", feature = "memory"), doc = "```")]
+    #[cfg_attr(not(all(feature = "testing", feature = "memory")), doc = "```ignore")]
+    /// use axess_core::stack::prelude::*;
+    /// use axess_core::stack::{AuthGate, AuthStack, Guarded, Stacked};
+    /// use axum::{Router, http::StatusCode, routing::get};
+    /// # use axess_core::testing::{test_csrf, test_edge, test_sessions};
+    /// # use axess_core::{AuthSession, MemorySessionStore, principal::SessionPrincipals};
+    /// # use axum::{body::Body, http::Request};
+    /// # use tower::ServiceExt;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///
     /// let beta = AuthGate::predicate(
     ///     |session| Box::pin(async move { session.get_custom("beta").await.is_some() }),
     ///     StatusCode::FORBIDDEN,
     /// );
+    /// let routes: Router<Stacked<Guarded>> = Router::new()
+    ///     .route("/preview", get(|| async { "a preview" }))
+    ///     .gate_routes(beta);
+    /// # let join = get(async |session: AuthSession| {
+    /// #     session.set_custom("beta", true.into()).await.to_string()
+    /// # });
+    /// # let routes = routes.route("/join", join);
+    /// # let stack = AuthStack::new((), test_edge());
+    /// # let routes = stack
+    /// #     .guarded(routes)
+    /// #     .csrf(test_csrf())
+    /// #     .sessions(test_sessions(MemorySessionStore::new()), SessionPrincipals::session())?;
+    /// # let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+    /// # let answer = app.clone().oneshot(Request::get("/preview").body(Body::empty())?).await?;
+    /// # assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    /// # let joined = app.clone().oneshot(Request::get("/join").body(Body::empty())?).await?;
+    /// # let set = joined.headers().get_all("set-cookie").iter();
+    /// # let cookies: Vec<_> = set.filter_map(|c| c.to_str().ok()?.split(';').next()).collect();
+    /// # let preview = Request::get("/preview").header("cookie", cookies.join("; "));
+    /// # assert_eq!(app.oneshot(preview.body(Body::empty())?).await?.status(), StatusCode::OK);
+    /// # Ok(())
+    /// # }
     /// ```
     ///
-    /// It proves no signed-in principal: a test may admit a guest.
+    /// It proves no signed-in principal: a test may admit a guest. A session
+    /// that could not be checked is given to the test as an empty guest, so a
+    /// test that is true where something is absent (no `suspended` mark, say)
+    /// admits it during an outage of the session store. Ask for what must be
+    /// there, or ask [`ReadOnlySession::is_unverified`] in the test as well.
     pub fn predicate<F, R>(test: F, refusal: R) -> AuthGate<false, gate_kind::Screening>
     where
         F: for<'a> Fn(&'a ReadOnlySession) -> CheckFuture<'a> + Send + Sync + 'static,
@@ -215,19 +330,36 @@ impl AuthGate {
 
 impl<const PATH: bool, K> AuthGate<PATH, K> {
     /// The gate, answering a request it refuses as not signed in with
-    /// `307 Temporary Redirect` to `login_url`, the URI the request asked
-    /// for in the query parameter `param` (as axum's `OriginalUri` reads
-    /// it), in place of its 401 or the answer a predicate was given. An
-    /// authorization gate keeps its 403 for a signed-in caller the policies
-    /// deny.
+    /// `307 Temporary Redirect` to `login_url`, the path and query the
+    /// request asked for in the query parameter `param` (as axum's
+    /// `OriginalUri` reads them), in place of its 401 or the answer a
+    /// predicate was given. An authorization gate keeps its 403 for a
+    /// signed-in caller the policies deny. Where `login_url` names `param`
+    /// itself, the page the request asked for takes its place. A fragment
+    /// (`/login#form`) stays at the end.
+    ///
+    /// The value begins with exactly one slash and names no host, so it
+    /// resolves on this application's origin whatever the request asked for.
+    /// Anyone can link to the login page with a value of their own, though:
+    /// the login handler checks the parameter before it follows it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `login_url` is neither a path (`/login`) nor a URL with its
+    /// scheme and host: no browser can be sent to it. `//id.example.org/login`
+    /// is neither, as a browser reads it as another host.
     #[must_use]
+    #[track_caller]
     pub fn redirect_to(self, login_url: impl Into<String>, param: &'static str) -> Self {
         let login_url: String = login_url.into();
         let mut spec = Arc::unwrap_or_clone(self.spec);
-        spec.refusal = Refusal::Redirect {
-            login_url: Arc::from(login_url),
-            param,
+        let Some(login) = LoginPage::new(&login_url, param) else {
+            panic!(
+                "AuthGate::redirect_to: {login_url:?} is neither a path nor a URL with its \
+                 scheme and host"
+            );
         };
+        spec.refusal = Refusal::Redirect(Arc::new(login));
         Self {
             spec: Arc::new(spec),
             kind: PhantomData,
@@ -242,8 +374,38 @@ impl<const PATH: bool> AuthGate<PATH, gate_kind::Authenticating> {
     /// anonymous caller. Only a gate that proves a signed-in principal has it:
     /// `authenticated()`, `live(v)` and the authorization gate.
     ///
-    /// ```rust,ignore
-    /// let routes = routes.gate_routes(AuthGate::authenticated().then(RateLimiter::by_user(cfg)));
+    #[cfg_attr(all(feature = "testing", feature = "memory"), doc = "```")]
+    #[cfg_attr(not(all(feature = "testing", feature = "memory")), doc = "```ignore")]
+    /// use axess_core::middleware::ratelimit::{RateLimitConfig, RateLimiter};
+    /// use axess_core::stack::prelude::*;
+    /// use axess_core::stack::{AuthGate, AuthStack, Guarded, Stacked};
+    /// use axum::{Router, routing::get};
+    /// use std::time::Duration;
+    /// # use axess_core::testing::{test_csrf, test_edge, test_sessions};
+    /// # use axess_core::{MemorySessionStore, principal::SessionPrincipals};
+    /// # use axum::{body::Body, http::Request};
+    /// # use tower::ServiceExt;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///
+    /// let once = RateLimitConfig::builder().max_requests(1).window(Duration::from_secs(60)).build();
+    /// let routes: Router<Stacked<Guarded>> = Router::new()
+    ///     .route("/reports", get(|| async { "a report" }))
+    ///     .gate_routes(AuthGate::authenticated().then(RateLimiter::by_user(once)));
+    /// # let stack = AuthStack::new((), test_edge());
+    /// # let routes = stack
+    /// #     .guarded(routes)
+    /// #     .csrf(test_csrf())
+    /// #     .sessions(test_sessions(MemorySessionStore::new()), SessionPrincipals::session())?;
+    /// # let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+    ///
+    /// // An anonymous caller is refused by the gate and never counted.
+    /// for _ in 0..3 {
+    ///     let asked = Request::get("/reports").body(Body::empty())?;
+    ///     assert_eq!(app.clone().oneshot(asked).await?.status(), 401);
+    /// }
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn then<Key: crate::middleware::ratelimit::limit_key::InsideGate>(
         self,
@@ -437,8 +599,12 @@ async fn decide(spec: &Spec, parts: Parts) -> Result<Admitted, Refused> {
             (snapshot.is_some(), snapshot)
         }
         Check::Live(validator) => match read.snapshot().await {
-            Some(snapshot) if validator.enforce_read_only(read).await => (true, Some(snapshot)),
-            _ => (false, None),
+            Some(snapshot) => match validator.enforce_read_only(read).await {
+                Ok(true) => (true, Some(snapshot)),
+                Ok(false) => (false, None),
+                Err(unverified) => return Err(Box::new(unverified.into_response())),
+            },
+            None => (false, None),
         },
         Check::Partial => (read.auth_state().await.is_authenticating(), None),
         Check::Predicate(test) => (test(read).await, None),
@@ -459,6 +625,10 @@ async fn decide(spec: &Spec, parts: Parts) -> Result<Admitted, Refused> {
             parts,
             signed_in: snapshot.map(|snapshot| (session, snapshot)),
         })
+    } else if read.is_unverified().await {
+        // What the gate judged is a guest standing in for a session nobody
+        // could check, so its refusal would be of the wrong caller.
+        Err(Box::new(SessionUnverified.into_response()))
     } else {
         Err(Box::new(spec.refusal.answer(&parts)))
     }

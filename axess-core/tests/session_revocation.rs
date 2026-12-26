@@ -83,6 +83,7 @@ fn world_on(
     let clock_login = clock.clone();
     let (reg_impersonated, clock_impersonated) = (registry.clone(), clock.clone());
     let reg_kicked = registry.clone();
+    let reg_required = registry.clone();
     let app = axess_core::testing::fixtures::serve_session_only(
         Router::new()
             .route(
@@ -165,6 +166,21 @@ fn world_on(
                             .await
                             .expect("revoke");
                         "regen"
+                    }
+                }),
+            )
+            // The same, by a handler whose answer depends on the session.
+            .route(
+                "/required-while-revoked",
+                get(move |s: AuthSession| {
+                    let reg = reg_required.clone();
+                    async move {
+                        s.regenerate().await;
+                        s.must_persist().await;
+                        reg.invalidate_user(&testing::user("u1"))
+                            .await
+                            .expect("revoke");
+                        "stored"
                     }
                 }),
             ),
@@ -600,4 +616,26 @@ async fn the_row_of_an_ended_impersonation_names_the_administrator() {
         row.error.as_ref().map(|e| e.as_str()),
         Some(SessionEndReason::ImpersonationNotRegistered.as_str())
     );
+}
+
+/// A session whose row was written and then ended, since it was revoked
+/// while the request ran, is not stored as the request left it: a handler
+/// that required the write does not have its answer sent.
+#[tokio::test]
+async fn a_required_write_of_a_session_revoked_meanwhile_answers_500() {
+    let w = world(None);
+    let mut jar = None;
+    get_as(&w.app, &mut jar, "/login").await;
+
+    let request = Request::get("/required-while-revoked")
+        .header(header::COOKIE, jar.unwrap())
+        .body(Body::empty())
+        .unwrap();
+    let response = w.app.clone().oneshot(request).await.unwrap();
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
 }

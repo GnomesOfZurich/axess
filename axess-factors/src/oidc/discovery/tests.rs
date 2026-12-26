@@ -123,6 +123,32 @@ async fn document_fetch_rejects_non_https_non_loopback() {
     );
 }
 
+/// Every endpoint a document names is `https`, or loopback, whether or not
+/// the client screens addresses: a token endpoint over plain HTTP would take
+/// the client's secret and the user's code in the clear.
+#[tokio::test]
+async fn document_fetch_rejects_a_plain_http_endpoint_without_screening_too() {
+    for member in [
+        "token_endpoint",
+        "authorization_endpoint",
+        "revocation_endpoint",
+    ] {
+        let server = MockServer::start().await;
+        let jwks_uri = format!("{}/jwks", server.uri());
+        let mut document = discovery_json(&server.uri(), &jwks_uri);
+        document[member] = serde_json::json!("http://idp.example.com/endpoint");
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(document))
+            .mount(&server)
+            .await;
+
+        let fetched = DiscoveryDocument::fetch(&server.uri(), &unscreened_client()).await;
+
+        assert!(fetched.is_err(), "{member} over plain HTTP was accepted");
+    }
+}
+
 /// A document whose `issuer` is not the URL it was fetched from is a
 /// mix-up, refused as such.
 #[tokio::test]
@@ -203,6 +229,7 @@ async fn discovery_fetch_chains_jwks() {
     Mock::given(method("GET"))
         .and(path("/jwks"))
         .respond_with(ResponseTemplate::new(200).set_body_json(sample_jwks_json()))
+        .expect(2) // the discovery and the refresh
         .mount(&server)
         .await;
 
@@ -213,6 +240,10 @@ async fn discovery_fetch_chains_jwks() {
     assert_eq!(discovery.document().issuer, server.uri());
     let handle = discovery.jwks();
     assert_eq!(handle.read().unwrap().keys.len(), 1);
+
+    handle.write().unwrap().keys.clear();
+    discovery.refresh_jwks().await.expect("refresh ok");
+    assert_eq!(handle.read().unwrap().keys.len(), 1, "fetched again");
 }
 
 /// A discovery body over the cap is refused, not buffered.

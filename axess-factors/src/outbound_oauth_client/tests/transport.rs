@@ -167,6 +167,25 @@ async fn a_hung_token_endpoint_times_out_and_releases_the_gate() {
     assert!(again.expect("the second call must not hang").is_err());
 }
 
+/// A bound longer than the default holds: the endpoint answers after 31 s and
+/// the fetch may take a minute. A client whose settings name a shorter one is
+/// held to that.
+#[test]
+fn the_bound_of_a_fetch_is_not_cut_by_the_default() {
+    super::install_provider();
+    let policy = crate::egress::EgressPolicy::screened_allowing_loopback_http();
+    let built = |configure: fn(crate::egress::ClientSettings) -> crate::egress::ClientSettings| {
+        let client = super::super::build_http_client(&policy, configure).expect("a client");
+        format!("{client:?}")
+    };
+    assert!(built(|settings| settings).contains("120s"));
+    let shorter = built(|settings| settings.timeout(Duration::from_secs(5)));
+    assert!(
+        shorter.contains("5s") && !shorter.contains("120s"),
+        "{shorter}"
+    );
+}
+
 /// A transport error names no URL: the token endpoint can carry a tenant
 /// path or a key in its query, and the error reaches adopter logs.
 #[tokio::test]

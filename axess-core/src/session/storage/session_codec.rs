@@ -55,27 +55,26 @@ use std::time::Duration;
 /// A blob is opened through
 /// [`SessionCrypto::open_current`](crate::session::crypto::SessionCrypto::open_current):
 /// it must carry the marker and authenticate under the AAD of its own row.
-/// The same form as an earlier release sealed it (`AXS 0x82`, its record
-/// key derived under the configured key itself) is bound to its row in the
-/// same way, so it is read too, and re-sealed. Every other blob is refused
-/// whatever
+/// The same form as 0.20.0 sealed it (`AXS 0x82`, its record key derived
+/// under the configured key itself) is refused as
+/// [`CryptoError::EarlierForm`](crate::session::crypto::CryptoError::EarlierForm),
+/// and only [`reseal_bytes`](Self::reseal_bytes) reads it. Every other blob
+/// is refused whatever
 /// [`LegacyBlobs`](crate::session::crypto::LegacyBlobs) policy the crypto
 /// carries: the first session format (`AXS 0x81`, bound to the session id),
 /// the direct layout under the configured key itself, and a blob with no
-/// marker and no binding, which would open under any row. A session the
-/// previous release stored is in the `AXS 0x82` form and is carried over;
-/// one an older release stored in another form is not, so nothing is lost
-/// by refusing those, and a deployment that reads legacy device blobs
-/// through the same `SessionCrypto` does not thereby read a moved session.
+/// marker and no binding, which would open under any row. A deployment that
+/// reads legacy device blobs through the same `SessionCrypto` does not
+/// thereby read a moved session.
 ///
-/// A blob in the current form that only the previous key opened, and a blob
-/// in that form as an earlier release sealed it, is re-sealed in the current
-/// form under the current key by the store that reads it (a conditional write
+/// A blob in the current form that only the previous key opened is re-sealed
+/// under the current key by the store that reads it (a conditional write
 /// that keeps the row's expiry and never overwrites a newer save). Plaintext
 /// codecs have nothing to bind.
 ///
 /// Used by [`SqliteSessionStore`](super::sqlite::SqliteSessionStore),
-/// [`PostgresSessionStore`](super::postgres::PostgresSessionStore), and
+/// [`PostgresSessionStore`](super::postgres::PostgresSessionStore),
+/// [`MysqlSessionStore`](super::mysql::MysqlSessionStore), and
 /// [`ValkeySessionStore`](super::valkey::ValkeySessionStore). Every backend
 /// stores the raw bytes ([`encode_bytes`](Self::encode_bytes)) and reads
 /// them back ([`decode_bytes_checked`](Self::decode_bytes_checked)): the SQL
@@ -164,11 +163,6 @@ impl SessionCodec {
     ) -> Result<Vec<u8>, SqlStoreError> {
         let encoded = self.encode_bytes(key, data)?;
         if encoded.len() > max {
-            tracing::warn!(
-                size = encoded.len(),
-                max,
-                "session payload exceeds maximum allowed size"
-            );
             return Err(SqlStoreError::PayloadTooLarge {
                 size: encoded.len(),
                 max,
@@ -197,10 +191,8 @@ impl SessionCodec {
 
     /// [`decode_bytes`](Self::decode_bytes) plus whether the store that read
     /// the blob should re-seal it ([`encode_bytes`](Self::encode_bytes) writes
-    /// it under the current key): true for a blob in the current form that
-    /// only the previous key opened and for a blob in that form as an
-    /// earlier release sealed it, each holding a row at the current schema
-    /// version. A row above the version, which a newer release wrote, is
+    /// it under the current key): true for a blob that only the previous key
+    /// opened, holding a row at the current schema version. A row above the version, which a newer release wrote, is
     /// served but never re-sealed by a read, so a read alone never rewrites
     /// it in this release's shape. A blob in any other form is not read at
     /// all.
@@ -211,6 +203,29 @@ impl SessionCodec {
     ) -> Result<Decoded, SqlStoreError> {
         let (data, reseal) = self.decode_payload(key, payload)?;
         Ok(Decoded { data, reseal })
+    }
+
+    /// Whether the codec seals what it stores.
+    pub fn seals(&self) -> bool {
+        self.crypto.is_some()
+    }
+
+    /// The bytes to store in place of `payload`, or `None` when it is at rest
+    /// in the current form under the current key already, for the sweep over
+    /// every row.
+    ///
+    /// The session inside is carried over byte for byte and not read, so
+    /// unlike a load, which writes a session back in this release's shape,
+    /// the sweep also moves a row a newer release wrote.
+    pub fn reseal_bytes(
+        &self,
+        key: &SessionKey,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, SqlStoreError> {
+        Ok(match &self.crypto {
+            Some(crypto) => crypto.reseal_bound(BoundFormat::SESSION, key.as_bytes(), payload)?,
+            None => None,
+        })
     }
 
     /// Decrypt (when the codec encrypts) and deserialize a blob, and say
@@ -340,7 +355,7 @@ pub enum SqlStoreError {
     Crypto(#[from] crate::session::crypto::CryptoError),
 
     /// The encoded session payload exceeds the store's maximum size
-    /// (`with_max_payload`; 64 KiB by default).
+    /// (`with_max_payload`; 256 KiB by default).
     #[error("encoded session payload too large ({size} bytes, max {max} bytes)")]
     PayloadTooLarge {
         /// Encoded payload length in bytes.
@@ -354,8 +369,20 @@ pub enum SqlStoreError {
     Unsupported(&'static str),
 }
 
-/// The default largest encoded session payload a store accepts: 64 KiB.
-pub(crate) const DEFAULT_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+impl SqlStoreError {
+    /// Whether the error is of the one row that was read, which does not
+    /// open or decode, and not of the store.
+    pub(crate) fn is_of_one_row(&self) -> bool {
+        matches!(self, Self::Decode(_) | Self::Crypto(_))
+    }
+}
+
+/// The default largest encoded session payload a store accepts: 256 KiB.
+///
+/// It holds custom data at its default cap of 64 KiB of JSON whatever its
+/// shape (a list of fractions takes nine bytes stored for four of JSON) and
+/// beside it the most the library itself puts into a row.
+pub(crate) const DEFAULT_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 
 #[cfg(test)]
 mod tests;

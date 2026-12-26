@@ -126,6 +126,7 @@ async fn an_impersonated_sessions_other_tenant_resolves_no_device_and_is_not_rep
     let mut cx = impersonation.cx();
     cx.impersonated = true;
     assert_eq!(resolver.resolve(&cx).await.unwrap(), None);
+    drop(cx);
     assert!(issued_cookie(&impersonation).is_none(), "no cookie");
     assert!(!resolver.reported_other_tenant());
 

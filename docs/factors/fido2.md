@@ -69,6 +69,9 @@ time. A challenge is answered at most once:
 
 - A begin first retires the session's ceremony of its kind, whether or not
   the begin succeeds, so an earlier challenge can no longer be finished.
+- A login that begins on the session retires the authentication challenge of
+  any login before it: a challenge is answered with the keys of the user it
+  was issued to, never with another's.
 - The finish takes the state in the same step that reads it, so two parallel
   finishes cannot both use it, and a refused finish leaves nothing to retry.
 - A state older than `Fido2Options::ceremony_timeout` (five minutes by
@@ -89,7 +92,16 @@ identifies it by an origin (scheme, host and port) and a relying-party id (a
 domain suffix of the origin's host). Both are set on the `webauthn-rs`
 instance the provider wraps:
 
-```rust,ignore
+```rust
+// webauthn-rs = "0.6.3" in your own Cargo.toml: the crate axess wraps.
+use axess::authn::AuthnService;
+use axess::federation::fido2::{DefaultFido2Provider, Fido2Options};
+use webauthn_rs::prelude::{Url, WebauthnBuilder};
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let identity = axess::InMemoryBackend::new();
+# let factors = identity.clone();
 let origin = Url::parse("https://accounts.example.com")?;
 let webauthn = WebauthnBuilder::new("example.com", &origin)?
     .rp_name("Example Inc.")
@@ -98,6 +110,10 @@ let authn = AuthnService::builder(identity, factors)
     .with_fido2(DefaultFido2Provider::new(webauthn))
     .with_fido2_options(Fido2Options::default())
     .build();
+# let challenge = authn.begin_discoverable_login(&axess::testing::test_session()).await?;
+# assert_eq!(challenge["publicKey"]["rpId"], "example.com");
+# Ok(())
+# }
 ```
 
 The relying-party id equals the origin's host or is a suffix of it. The apex
@@ -158,6 +174,20 @@ returns the challenge for the browser.
 the assertion against the user's stored keys and lets the user's own method
 decide how far the passkey goes.
 
+**Some method of the user must accept `Fido2` in its first step.** A user with
+none is refused with `AuthnError::NoFlow` and a failed audit row, however good
+the passkey. The registration before it is not refused; it logs one warning
+with the user's id. A tenant whose only method begins with `Required(Password)`
+has no such user. Give the user a method of their own, for example one step,
+`FactorStep::Required(FactorKind::Fido2)`. Save that one only after
+`finish_fido2_registration` has succeeded, and expect the warning: saved
+before, it locks out a user whose registration then fails. Of the methods that
+begin with a passkey:
+
+- a first step that takes a passkey, and no step after it, signs in;
+- a method that goes on after the passkey answers with the factor it wants
+  next.
+
 The assertion's user handle (`response.userHandle`) must be present and equal
 to `User::webauthn_id` of the user it is finished for, or the finish refuses
 it as a failed assertion. The handle is unsigned and proves nothing alone; it
@@ -185,7 +215,8 @@ A `DiscoverableLogin` holds two settings:
 takes a prompt; both send the challenge as the provider issued it, which for
 `DefaultFido2Provider` is conditional mediation.
 
-A passkey signs in this way only if the authenticator stored it.
+**The default registration does not promise a passkey that signs in this way.**
+Only a credential the authenticator stored can.
 `Fido2Options::discoverable_credential` sets what a passkey or
 attested-passkey registration asks for, as the challenge's `residentKey`:
 
@@ -215,11 +246,23 @@ The QR code and the Bluetooth link run between the browser and the phone. The
 relying party sees an ordinary assertion, so `DiscoverablePrompt::CrossDevice`
 on the passwordless login is all it does:
 
-```rust,ignore
+```rust
+use axess::federation::fido2::{DiscoverableLogin, DiscoverablePrompt};
+
+# use axess_check_book::setup::factors::{Acme, passkey};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = Acme::new().await?;
+# let tenant_id = acme.alice.tenant_id;
+# let authn = acme.service().with_fido2(passkey::provider()?).build();
+# let session = axess::testing::test_session();
 let login = DiscoverableLogin::default()
     .in_tenant(tenant_id)
     .with_prompt(DiscoverablePrompt::CrossDevice);
 let challenge = authn.begin_discoverable_login_with(&session, login).await?;
+# assert_eq!(challenge["publicKey"]["hints"], serde_json::json!(["hybrid"]));
+# Ok(())
+# }
 ```
 
 - **A hint, not a requirement.** `hints` is WebAuthn Level 3. A browser that
@@ -281,7 +324,11 @@ authenticator (or the browser, for a passkey) picks one.
 The counter catches a cloned authenticator. An authenticator that implements
 it increments it on each signature. When the assertion's counter or the stored
 one is non-zero, `webauthn-rs` refuses an assertion whose counter is not
-greater than the stored one. axess counts that as a failed attempt (the
+greater than the one stored when the challenge was issued, and axess asks the
+same of the credential as it is stored when the login is recorded, so of two
+ceremonies open at once the second cannot repeat the counter of the first. A
+discoverable login is held to the stored counter as well, whatever counter the
+credentials you pass carry. axess counts that as a failed attempt (the
 failure counter and an audit row, as for a wrong code) and leaves the
 credential in place; deleting it is the application's decision. An
 authenticator without a counter, including most synced passkeys, reports zero
@@ -310,6 +357,20 @@ without a claim, then claims in its `fido2_credential_claims` table with one
 insert that returns the existing row on a conflict. A store that deletes a
 user releases the user's claims with it.
 
+### The user handle
+
+Every passkey of a user carries one handle, `User::webauthn_id`. A
+registration of a user who has none mints it and calls
+`IdentityAdmin::assign_webauthn_id`, which stores it once and answers the
+handle the user holds; `begin_fido2_registration` refuses a store that answers
+`None`. A store that runs passkeys therefore has a nullable column for it,
+reads it back in every query that builds a `User`, and writes it with one
+conditional update, as the SQLite example does:
+
+```sql
+UPDATE users SET webauthn_id = ?2 WHERE id = ?1 AND webauthn_id IS NULL
+```
+
 A store of your own that keeps passkeys inside one opaque or sealed row keeps
 an index of `(tenant_id, credential_id, user_id)` with a unique key on the
 first two, claims with one statement that returns the holder on a conflict,
@@ -320,10 +381,44 @@ because every login verifies against that user's stored public key; it only
 confuses an inventory.
 
 `finish_discoverable_login` matches the assertion on credential id and public
-key, never on the id alone. Turning the assertion's credential id or user
-handle into a `User` is your step, and it must be tenant-scoped: a credential
-id is not unique across tenants, so an unscoped lookup can name another
-tenant's user (the tenant rail then refuses the login).
+key, never on the id alone. Turning the assertion's user handle or credential
+id into a `User` is your step, and it must be tenant-scoped: a credential id is
+not unique across tenants, so an unscoped lookup can name another tenant's user
+(the tenant rail then refuses the login). `list_fido2_credentials` then loads
+the keys the finish compares with, and the names a settings page shows:
+
+```rust
+use axess::authn::FactorOutcome;
+use webauthn_rs::prelude::Uuid;
+
+# use axess_check_book::setup::factors::{Acme, passkey, request};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = Acme::new().await?;
+# let tenant_id = acme.alice.tenant_id;
+# let authn = request(&acme.service().with_fido2(passkey::provider()?).build());
+# let (first, session) = (axess::testing::test_session(), axess::testing::test_session());
+# let authenticator = passkey::Authenticator::enrolled(&acme, &authn, &first).await?;
+# let challenge = authn.begin_discoverable_login_in_tenant(&tenant_id, &session).await?;
+# let assertion = authenticator.sign(&challenge)?;
+# let store = passkey::Users(&acme.store);
+# let refused = || "no such passkey";
+// `response.userHandle` is `User::webauthn_id`, a UUID of your own column.
+let handle = assertion
+    .get_user_unique_id()
+    .and_then(|handle| Uuid::from_slice(handle).ok())
+    .ok_or_else(refused)?;
+let user = store.user_by_webauthn_id(&tenant_id, handle).await?.ok_or_else(refused)?;
+let credentials = authn.list_fido2_credentials(&user).await?;
+let outcome = authn
+    .finish_discoverable_login(&assertion, &user, &credentials, &session)
+    .await?;
+// `Authenticated`, or `FactorRequired` where the user's method goes on.
+let signed_in = matches!(outcome, FactorOutcome::Authenticated);
+# assert!(signed_in && session.is_authenticated().await);
+# Ok(())
+# }
+```
 
 ## Who may enrol and delete
 
@@ -365,7 +460,14 @@ A common rollout keeps the password-and-TOTP method and offers passkeys as an
 opt-in. A single method cannot say "TOTP only after a password", because
 `FactorStep` does not nest:
 
-```rust,ignore
+```rust
+use axess::authn::{AuthMethod, AuthnScope, FactorKind, FactorStep};
+
+# use axess::authn::{FactorCredential, FactorOutcome, FactorStore, LoginOutcome};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = axess_check_book::setup::factors::Acme::new().await?;
+# let tenant_id = acme.alice.tenant_id;
 let passkey_or_password = AuthMethod {
     name: "passkey-or-password".into(),
     scope: AuthnScope::Tenant(tenant_id),
@@ -377,6 +479,18 @@ let passkey_or_password = AuthMethod {
         // A second factor only after Password cannot be expressed here.
     ],
 };
+# // In place of the tenant's method, which asks for the password alone.
+# acme.store.remove_method(&passkey_or_password.scope, "default").await?;
+# acme.store.save_method(&passkey_or_password.scope.clone(), passkey_or_password).await?;
+# let authn = axess_check_book::setup::factors::request(&acme.service().build());
+# let session = axess::testing::test_session();
+# let begun = authn.begin_login("alice", "acme", &session).await?;
+# assert!(matches!(begun, LoginOutcome::FactorRequired(FactorKind::Fido2)));
+# let password = FactorCredential::Password("Sample2+Sample".into());
+# let outcome = authn.verify_factor(&password, &session).await?;
+# assert!(matches!(outcome, FactorOutcome::Authenticated));
+# Ok(())
+# }
 ```
 
 Use two methods instead: `passkey-only` (one FIDO2 step) and
@@ -419,6 +533,24 @@ A ceremony in flight across a reload:
   anchor as proved only while the key still verifies against it.
 
 See [live provider reload](../authentication/live-provider-reload.md).
+
+## Testing a passkey login
+
+`axess::testing::MockFido2Provider` refuses every ceremony. It tests what the
+application answers then, and no registration or login completes with it:
+`webauthn-rs` gives out the result of a ceremony only for an authenticator's
+answer that it has checked itself. For a passkey
+that works, use `DefaultFido2Provider` with the relying-party id and origin of
+the test, and an authenticator that signs:
+
+- in process, one written in software. The examples of this book run on
+  [`checks/book/src/setup/factors/passkey.rs`](https://github.com/GnomesOfZurich/axess/blob/main/checks/book/src/setup/factors/passkey.rs),
+  which answers a registration with a P-256 key and signs a login challenge
+  with it. Take its `Authenticator` as the model for your tests; the rest of
+  the file belongs to the book's fixtures.
+- through the page, the browser's virtual authenticator: WebDriver has one,
+  and the Chrome DevTools protocol has it as
+  `WebAuthn.addVirtualAuthenticator`.
 
 ## Threat model
 

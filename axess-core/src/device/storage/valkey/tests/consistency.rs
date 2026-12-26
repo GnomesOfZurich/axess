@@ -2,6 +2,7 @@
 //! a damaged row, and the shared contract. Live-server tests, ignored by
 //! default (`VALKEY_URL=redis://127.0.0.1:6404`).
 
+use super::super::row::{family_index_key, user_index_key};
 use super::*;
 use crate::device::cascade::cascade_revoke_devices;
 use crate::device::lifecycle::DeviceLifecycleService;

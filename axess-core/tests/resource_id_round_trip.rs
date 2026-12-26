@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axess_core::authn::{AuthnService, TenantId, UserId};
-use axess_core::authz::{AuthzError, AuthzGates, PolicyStore, RequestEntityProvider};
+use axess_core::authz::{AuthzGates, PolicyStore, ProviderError, RequestEntityProvider};
 use axess_core::axum::Router;
 use axess_core::axum::body::Body;
 use axess_core::axum::http::{Request, StatusCode, header};
@@ -55,7 +55,7 @@ impl RequestEntityProvider for Recording {
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         action: &'a EntityUid,
-    ) -> Pin<Box<dyn Future<Output = Result<Entities, AuthzError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
         // Only the resource is recorded.
         let _ = (session, principal, action);
         self.0.lock().expect("not poisoned").push((

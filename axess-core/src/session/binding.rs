@@ -20,6 +20,10 @@
 //! - **`begin_authenticating`**: when a multi-factor flow starts.
 //! - **`set_authenticated` / `advance_factor`**: when authentication completes.
 //!
+//! The value stays pending for the whole request, so a handler that clears a
+//! bound session and signs somebody in within one request leaves a session
+//! bound to that request's client.
+//!
 //! Binding as early as possible (during `Identifying`) ensures that even
 //! pre-MFA sessions cannot be replayed from a different device. Once the
 //! fingerprint is set it persists for the lifetime of the session; the

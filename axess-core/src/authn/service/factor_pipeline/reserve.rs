@@ -7,6 +7,7 @@
 //! verifiers started, not on verdicts reached.
 
 use super::super::{RequestAuthnService, outcomes::FactorOutcome};
+use super::locked_attempt_row;
 use crate::authn::{
     error::AuthnError,
     factor::FactorKind,
@@ -41,7 +42,8 @@ where
     /// Calls the identity store's `reserve_attempt` with the tenant's
     /// lockout policy. A refusal is audited as an attempt against a
     /// locked account and answers [`FactorOutcome::Locked`] with the expiry
-    /// the counter implies.
+    /// the counter implies. So is one while the counter cannot be read, under a
+    /// policy that fails closed.
     pub(in crate::authn::service) async fn reserve_guess(
         &self,
         user_id: &UserId,
@@ -87,6 +89,21 @@ where
                 Ok(match policy.on_counter_unavailable {
                     CounterUnavailable::Lock => {
                         self.inner.metrics.auth_flow.account_locked();
+                        // The answer stays the refusal when its row cannot be
+                        // written either.
+                        let row = locked_attempt_row(
+                            user_id,
+                            tenant_id,
+                            Some(kind.clone()),
+                            session.session_key().await,
+                        );
+                        if let Err(e) = self.record_audit_carrying_on(row).await {
+                            tracing::error!(
+                                user_id = %user_id,
+                                error = %e,
+                                "the refusal of a guess during a counter outage was not recorded"
+                            );
+                        }
                         GuessSlot::Refused(FactorOutcome::Locked {
                             until: fallback_until(),
                         })

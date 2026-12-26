@@ -153,24 +153,75 @@ async fn an_unknown_identifier_makes_the_same_store_calls_as_a_known_one() {
     assert_eq!(per_identifier[2], per_identifier[0], "unknown tenant");
 }
 
+/// A generator that draws the same bytes every time, so every reset token of
+/// a service built on it is the same one.
+struct Repeating;
+
+impl axess_rng::SecureRng for Repeating {
+    fn fill_bytes(&self, dest: &mut [u8]) {
+        dest.fill(7);
+    }
+}
+
+/// The token stored for an unknown identifier is expired from the moment it
+/// is written, so not even its plaintext redeems it.
 #[tokio::test]
 async fn the_dummy_token_of_an_unknown_identifier_cannot_be_redeemed() {
-    let (svc, identity) = world(None);
-    svc.begin_password_reset("nobody", "default", Duration::from_secs(300))
+    use axess_core::authn::store::IdentityPasswordReset;
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant())
+        .with_user(test_user("u1", "alice"));
+    let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock.clone())
+        .with_rng(Repeating)
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let ttl = Duration::from_secs(300);
+    let none = svc
+        .begin_password_reset("nobody", "default", ttl)
         .await
         .unwrap();
-    let sentinel = axess_core::authn::ids::UserId::system();
-    use axess_core::authn::store::IdentityPasswordReset;
-    // Whatever hash was stored, it is already expired at the next instant.
+    assert!(none.is_none());
+    // Alice's token is made of the same bytes as the one of the unknown
+    // identifier, which is never handed out.
+    let token = svc
+        .begin_password_reset("alice", "default", ttl)
+        .await
+        .unwrap()
+        .expect("token");
+    let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(token.as_bytes()));
+
+    // The id the service keeps for tokens of unknown identifiers.
+    let dummy = axess_core::authn::ids::UserId::from_uuid(uuid::Uuid::from_u128(
+        0x6178_6573_7300_4000_8000_6475_6d6d_7900,
+    ));
+    let now = common::start();
+    let before = now.minus(axess_clock::SignedDuration::seconds(1));
+    assert!(
+        identity
+            .check_reset_token(&uid("u1"), &hash, now)
+            .await
+            .unwrap(),
+        "a known user's token is live"
+    );
+    assert!(
+        identity
+            .check_reset_token(&dummy, &hash, before)
+            .await
+            .unwrap(),
+        "the token of the unknown identifier is stored under the reserved id"
+    );
     assert!(
         !identity
-            .check_reset_token(
-                &sentinel,
-                "any",
-                common::start().plus(axess_clock::SignedDuration::seconds(1))
-            )
+            .check_reset_token(&dummy, &hash, now)
             .await
-            .unwrap()
+            .unwrap(),
+        "the token of the unknown identifier is live"
     );
 }
 
@@ -397,6 +448,8 @@ mod masked_failures {
     use super::*;
     use axess_core::session::store::MemorySessionRegistry;
     use axess_core::testing::registry_double::{RegistryDouble, RegistryOp, Step};
+    use axess_testing::mock_tracing::TracingCapture;
+    use std::sync::Arc;
 
     /// A registry whose `invalidate_user` fails: the sessions stay open.
     fn stuck(inner: MemorySessionRegistry) -> RegistryDouble {
@@ -442,6 +495,50 @@ mod masked_failures {
             matches!(err, AuthnError::ExternalService(_)),
             "the registry failure, not the audit failure, is the answer: {err:?}"
         );
+    }
+
+    /// The log says the sessions were ended only when they were: an operator
+    /// who reads it after a stolen cookie must not be told so in error, nor
+    /// where no registry could end any.
+    #[tokio::test]
+    async fn the_log_says_the_sessions_ended_only_when_they_did() {
+        let clock = common::test_clock();
+        let working = || MemorySessionRegistry::new().with_clock(Arc::new(clock.clone()));
+        let cases = [
+            (Some(RegistryDouble::over(working())), true),
+            (Some(stuck(working())), false),
+            (None, false),
+        ];
+        for (registry, ended) in cases {
+            let user = test_user("u1", "alice");
+            let identity = MockIdentityStore::new()
+                .with_clock(clock.clone())
+                .with_tenant(test_tenant())
+                .with_user(user.clone());
+            let mut builder =
+                AuthnService::builder(identity, MockFactorStore::new()).with_clock(clock.clone());
+            if let Some(registry) = registry {
+                builder = builder.with_registry(registry);
+            }
+            let svc = builder
+                .build()
+                .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+            let token = svc
+                .begin_password_reset("alice", "default", Duration::from_secs(300))
+                .await
+                .unwrap()
+                .expect("token");
+
+            let logged = TracingCapture::install();
+            let outcome = svc
+                .complete_password_reset(&user.id, &token, "New-password-123")
+                .await;
+            assert_eq!(
+                logged.contains("invalidated all sessions"),
+                ended,
+                "{outcome:?}"
+            );
+        }
     }
 }
 

@@ -334,3 +334,35 @@ async fn a_read_reseals_a_current_format_blob_sealed_under_the_previous_key() {
     let again = only_new.load(&t, &d).await.unwrap().unwrap();
     assert_eq!(again.bindings, bindings);
 }
+
+/// Someone who can write the database empties the sealed column of a device
+/// to rid it of its key. The row is refused rather than read as a device
+/// that never had one, no write goes over it, and it can still be revoked.
+#[tokio::test]
+async fn a_device_whose_sealed_bindings_were_emptied_is_refused() {
+    let mut store = encrypted_store().await;
+    store.codec = BindingsCodec::encrypted(SessionCrypto::new(KEY));
+    let (t, u, d) = ids();
+    let device = build_device(&t, Some(&u), &d, 0xab, vec![refresh("fam-1")]);
+    let now = crate::device::test_now();
+    store.save(&device, now).await.unwrap();
+    overwrite_blob(&store, &d, "").await;
+
+    let error = store.load(&t, &d).await.expect_err("refused");
+    assert!(SqliteDeviceStore::is_unreadable_row(&error), "{error}");
+    assert!(store.load_fresh(&t, &d).await.is_err());
+    assert!(store.find_for_user(&t, &u, 10).await.unwrap().is_empty());
+    let bound = [refresh("fam-2")];
+    assert!(
+        store
+            .replace_bindings(&t, &d, &[], &bound, now)
+            .await
+            .is_err()
+    );
+    assert_eq!(stored_blob(&store, &d).await, "");
+
+    store
+        .set_trust_level(&t, &d, DeviceTrustLevel::Revoked, now)
+        .await
+        .expect("revoked without its bindings being read");
+}

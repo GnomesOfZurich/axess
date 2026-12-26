@@ -102,11 +102,12 @@ impl TimeProvider for ClockTimeProvider {
 }
 
 impl X509Bundle {
-    /// The authorities that have not expired at `now`, as a rustls root
-    /// store. rustls does not read a root's own validity, so an authority
-    /// past its `notAfter` is left out here; a bundle with none left is
-    /// refused with [`SpireError::AuthoritiesExpired`] and never becomes an
-    /// empty store that some other error would have to explain.
+    /// The authorities valid at `now`, as a rustls root store. rustls does
+    /// not read a root's own validity, so an authority before its `notBefore`
+    /// or past its `notAfter` is left out here; a bundle with none left is
+    /// refused, with [`SpireError::AuthoritiesExpired`] or, where one is still
+    /// to become valid, [`SpireError::AuthoritiesNotYetValid`], and never
+    /// becomes an empty store that some other error would have to explain.
     pub fn root_store(&self, now: Timestamp) -> Result<RootCertStore, SpireError> {
         let mut store = RootCertStore::empty();
         for authority in self.valid_at(now) {
@@ -118,7 +119,7 @@ impl X509Bundle {
             })?;
         }
         if store.is_empty() {
-            return Err(SpireError::AuthoritiesExpired(self.trust_domain().clone()));
+            return Err(self.no_trust_anchor(now));
         }
         Ok(store)
     }

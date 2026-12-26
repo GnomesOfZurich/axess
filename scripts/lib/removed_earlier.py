@@ -14,7 +14,7 @@ stopped checking something it should.
 Holds bare type and method names and `Type::member` alike; every branch of
 the gate consults it, so a removed *type* has a way through the gate that is
 not ALLOW, which would be a false claim about provenance. A removal of
-0.21.0 goes into scripts/lib/removed_in_0_21.py, never here.
+0.22.0 goes into scripts/lib/removed_in_0_22.py, never here.
 
 Run with `python3 -I`; the caller puts this directory on sys.path.
 """

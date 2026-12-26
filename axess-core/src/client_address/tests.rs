@@ -900,3 +900,36 @@ fn a_grouping_keys_a_plain_ipv6_address_on_its_prefix_alone() {
         }
     }
 }
+
+/// The walk starts at the entry the proxy appended, so what a client wrote
+/// to the left of it changes nothing, whatever its bytes are and whether
+/// the proxy appended to the client's line or added one of its own: a
+/// caller cannot choose to be taken for the proxy.
+#[test]
+fn a_client_s_unreadable_entry_does_not_hide_the_one_the_proxy_appended() {
+    let client: IpAddr = "203.0.113.9".parse().unwrap();
+    let chains: [&[&[u8]]; 3] = [
+        &[b"junk, 203.0.113.9"],
+        &[b"\xff, 203.0.113.9"],
+        &[b"\xff", b"203.0.113.9"],
+    ];
+    for chain in chains {
+        let mut headers = HeaderMap::new();
+        for line in chain {
+            headers.append(
+                "X-Forwarded-For",
+                axum::http::HeaderValue::from_bytes(line).unwrap(),
+            );
+        }
+        assert_eq!(
+            trusted_proxy_set().resolve(&headers, Some(proxy())),
+            Some((client, Source::Forwarded)),
+            "behind a proxy with an address: {headers:?}"
+        );
+        assert_eq!(
+            TrustedProxies::private_transport().resolve(&headers, None),
+            Some((client, Source::Forwarded)),
+            "on a connection with no peer address: {headers:?}"
+        );
+    }
+}

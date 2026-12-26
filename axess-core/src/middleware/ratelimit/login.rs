@@ -560,9 +560,22 @@ where
 /// not a bare `LimitedLogin<..>` (an `Option` or a `Result` of it is not
 /// taken), and a handler already gated.
 ///
-/// ```rust,ignore
+/// ```rust
+/// use axess_core::middleware::ratelimit::{LoginHandlers, RateLimiter};
+/// use axum::routing::post;
+///
+/// # use axess_core::middleware::ratelimit::{LimitedLogin, LoginIdentified, RateLimitConfig};
+/// # use axess_core::stack::{Sessionless, Stacked};
+/// # async fn login_handler<T: LoginIdentified>(LimitedLogin(_): LimitedLogin<axum::Json<T>>) {}
+/// # fn route<T>(cfg: RateLimitConfig) -> axum::routing::MethodRouter<Stacked<Sessionless>>
+/// # where
+/// #     T: LoginIdentified + serde::de::DeserializeOwned + Send + 'static,
+/// # {
+/// # let login_handler = login_handler::<T>;
 /// let per_login = RateLimiter::by_login_identifier(cfg, 16 * 1024);
 /// let login = post(login_handler.limit_logins(per_login));
+/// # login
+/// # }
 /// ```
 #[diagnostic::on_unimplemented(
     message = "`limit_logins` wraps a login handler whose last argument is `LimitedLogin<..>`",

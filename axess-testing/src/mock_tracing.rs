@@ -1,13 +1,20 @@
 //! Tracing test subscriber that captures events for assertion.
 //!
 //! Use [`TracingCapture::install`] in tests to capture `tracing` events,
-//! then assert on them with [`TracingCapture::events`].
+//! then assert on them with [`TracingCapture::contains`] or
+//! [`TracingCapture::events`].
 //!
-//! ```rust,ignore
+//! ```
+//! use axess_testing::mock_tracing::TracingCapture;
+//!
 //! let capture = TracingCapture::install();
-//! // ... exercise code that emits tracing events ...
+//! // The code under test.
+//! tracing::warn!(sessions = 3, "session registry unavailable");
+//!
+//! assert!(capture.contains("session registry"));
 //! let events = capture.events();
-//! assert!(events.iter().any(|e| e.contains("session registry")));
+//! assert_eq!(events[0].level, tracing::Level::WARN);
+//! assert_eq!(events[0].message, "session registry unavailable sessions=3");
 //! ```
 //!
 //! [`TracingCapture`] keeps the fields of each event. What a stock
@@ -16,10 +23,15 @@
 //! close. [`LineCapture::install`] captures those lines, for a test of what
 //! reaches a log file:
 //!
-//! ```rust,ignore
+//! ```
+//! use axess_testing::mock_tracing::LineCapture;
+//!
 //! let lines = LineCapture::install();
-//! // ... exercise code that runs inside a span ...
-//! assert!(lines.lines().iter().any(|l| l.contains(" login{")));
+//! // The code under test.
+//! tracing::info_span!("login", tenant = "acme").in_scope(|| tracing::info!("verified"));
+//!
+//! let verified = lines.lines().into_iter().find(|line| line.contains("verified"));
+//! assert!(verified.is_some_and(|line| line.contains(r#" login{tenant="acme"}"#)));
 //! ```
 
 use std::sync::{Arc, Mutex};

@@ -1,4 +1,4 @@
-//! OIDC Back-Channel Logout (draft specification).
+//! OIDC Back-Channel Logout 1.0.
 //!
 //! When a user logs out at the IdP, the IdP sends a POST request containing a
 //! `logout_token` JWT to the application's back-channel logout endpoint. This
@@ -28,26 +28,58 @@
 //!
 //! # Setup
 //!
-//! ```text
-//! use axess::BackChannelLogoutHandler;
-//! use axum::Router;
-//!
-//! // `new` returns None when no provider advertises both an issuer and a
-//! // client id, since there is then nothing a logout token could match.
-//! let handler = BackChannelLogoutHandler::new(
-//!     &providers,          // &[Arc<dyn OAuthProvider>]
-//!     registry,            // Arc<dyn SessionRevoker>
-//!     authn.sid_map(),     // the map AuthnService fills at login
-//!     clock,               // Arc<dyn Clock>
-//! )
-//! .expect("at least one provider with an issuer and a client id");
-//!
-//! let app = Router::new()
-//!     .route("/auth/backchannel-logout", axum::routing::post(
-//!         BackChannelLogoutHandler::handle_backchannel_logout,
-//!     ))
-//!     .with_state(handler);
 //! ```
+//! use axess_core::SessionRegistryAdapter;
+//! use axess_core::federation::backchannel_logout::BackChannelLogoutHandler;
+//! use axum::{Router, routing::post};
+//! use std::sync::Arc;
+//!
+//! # #[cfg(not(feature = "testing"))]
+//! # fn main() {}
+//! # #[cfg(feature = "testing")]
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use axess_core::{InMemoryBackend, MemorySessionRegistry, authn::AuthnService};
+//! # use axess_factors::oauth::MockOAuthProvider;
+//! # use axum::{body::Body, http::{Request, StatusCode}};
+//! # use tower::ServiceExt;
+//! # let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+//! # let registry = MemorySessionRegistry::new();
+//! # let idp = MockOAuthProvider::new("sso").with_clock(clock.clone());
+//! # let token = idp.mock_logout_token(Some("idp-alice"), None);
+//! # let authn = AuthnService::builder_from_backend(InMemoryBackend::new())
+//! #     .with_registry(registry.clone())
+//! #     .with_oauth_provider(idp)
+//! #     .build();
+//! // Follows the providers the service holds, a reloaded one included.
+//! let handler = BackChannelLogoutHandler::for_live_providers(
+//!     authn.live_oauth_providers(),               // the providers of `authn`
+//!     Arc::new(SessionRegistryAdapter(registry)), // the registry of `authn`
+//!     authn.sid_map(),                            // the map a login fills
+//!     clock,                                      // `Arc<dyn Clock>`
+//! )
+//! .with_audit(authn.backchannel_logout_audit());
+//!
+//! let app: Router = Router::new()
+//!     .route(
+//!         "/auth/backchannel-logout",
+//!         post(BackChannelLogoutHandler::handle_backchannel_logout),
+//!     )
+//!     .with_state(handler);
+//! # let send = async |token: &str| {
+//! #     let request = Request::post("/auth/backchannel-logout")
+//! #         .header("content-type", "application/x-www-form-urlencoded")
+//! #         .body(Body::from(format!("logout_token={token}")));
+//! #     app.clone().oneshot(request.map_err(axum::Error::new)?).await.map_err(axum::Error::new)
+//! # };
+//! # assert_eq!(send(&token).await?.status(), StatusCode::OK);
+//! # assert_eq!(send(&token).await?.status(), StatusCode::BAD_REQUEST, "a replay");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`for_tenants`](BackChannelLogoutHandler::for_tenants) shows a token end a
+//! session.
 //!
 //! # Tenant providers
 //!
@@ -78,9 +110,12 @@
 //! - `events` must contain the back-channel logout event URI
 //! - At least one of `sub` or `sid` must be present
 //! - `jti` must be present, and is single-use within the `iat` window
-//! - A token with a `sid` ends the one session that `sid` maps to; the
-//!   sessions of its `sub` are ended only when the token has no `sid`, or the
-//!   `sid` maps to no session (OIDC Back-Channel Logout 1.0 §2.4)
+//! - A token with a `sid` ends the session that `sid` maps to, and the older
+//!   logins of that `sid` its `sub` has on record; the other sessions of its
+//!   `sub` are ended only when the token has no `sid`, or the `sid` maps to no
+//!   session (OIDC Back-Channel Logout 1.0 §2.4). A `sid` on record for
+//!   another tenant ends the subject's logins that carried it or do not say
+//!   which they carried
 //! - A `sub` only ends the sessions that the same issuer established
 //! - Several providers may share an issuer: the one whose client id the
 //!   token's `aud` names verifies it. The `sid` map and the `jti` log are
@@ -118,6 +153,7 @@ use super::oauth_tenant::TenantOAuthProviders;
 use super::replay_log::{LogoutReplayLog, Recorded};
 use super::sid_store::SidStore;
 use crate::authn::ids::{TenantId, UserId};
+use crate::federation::oauth::LiveOAuthProviders;
 use crate::metrics::SessionMetrics;
 use crate::session::id::SessionKey;
 use crate::session::store::SessionRevoker;
@@ -127,8 +163,8 @@ use axess_factors::oidc::logout_token::{aud_contains, azp_satisfied};
 use axum::extract::{Form, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use global::GlobalProviders;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 // ── Handler ──────────────────────────────────────────────────────────────────
@@ -139,14 +175,14 @@ use std::sync::Arc;
 /// accepts `POST` requests with `Content-Type: application/x-www-form-urlencoded`
 /// containing a `logout_token` field.
 ///
-/// Construct with [`BackChannelLogoutHandler::new`], which returns `None`
-/// unless at least one provider advertises both an issuer and a client id.
+/// Construct with [`BackChannelLogoutHandler::for_live_providers`], which
+/// follows the providers of the service, or with
+/// [`BackChannelLogoutHandler::new`], which returns `None` unless at least one
+/// provider advertises both an issuer and a client id.
 #[derive(Clone)]
 pub struct BackChannelLogoutHandler {
-    /// Registered providers, keyed by issuer URL for O(1) lookup. Several
-    /// providers can share an issuer (one IdP, a client per application); the
-    /// token's `aud` picks the one that verifies it.
-    providers_by_issuer: Arc<HashMap<String, Vec<ProviderEntry>>>,
+    /// The global providers a token is matched to.
+    global: GlobalProviders,
     /// Session registry for invalidating sessions.
     registry: Arc<dyn SessionRevoker>,
     /// OIDC `(issuer, sid)` → local session mapping for `sid`-based logout,
@@ -189,10 +225,11 @@ enum Outcome {
 
 /// The pair of a token being acted on. [`finish`](Self::finish) settles it as
 /// spent, or forgets it when the action failed. Dropped without finishing (the
-/// request was cancelled), it repeats the chosen outcome on a task of its own:
-/// forgetting the pair while the token was still being acted on, so the
-/// resend is acted on; settling it once `finish` chose to, so a cancellation
-/// after the log committed cannot undo the settle and reopen the token.
+/// request was cancelled, or the log did not take the outcome), it repeats the
+/// chosen outcome once, on a task of its own: forgetting the pair while the
+/// token was still being acted on, so the resend is acted on; settling it once
+/// `finish` chose to, so a cancellation after the log committed cannot undo
+/// the settle and reopen the token.
 struct ActingOn {
     log: Arc<dyn LogoutReplayLog>,
     issuer: String,
@@ -217,7 +254,10 @@ impl ActingOn {
             Outcome::Settle => self.log.settle(&self.issuer, &self.jti).await,
             Outcome::Forget => self.log.forget(&self.issuer, &self.jti).await,
         };
-        self.done = true;
+        // An outcome the log did not take is given to it once more, by `Drop`
+        // on a task of its own: a settle that is lost would leave the pair in
+        // flight, a mark a shared log drops before the token goes stale.
+        self.done = result.is_ok();
         if let Err(e) = result {
             tracing::warn!(
                 iss = %loggable(&self.issuer),
@@ -314,50 +354,55 @@ pub struct LogoutTokenClaims {
 }
 
 impl BackChannelLogoutHandler {
-    /// Create a new handler from a set of OAuth providers and a session registry.
+    /// Create a new handler from a set of OAuth providers, and a session
+    /// registry.
     ///
-    /// `clock` is the injected time source used for the IAT-acceptance
-    /// window check and the per-handler JTI replay cache eviction.
-    /// Production wires `Arc::new(SystemClock)`; DST tests inject a
-    /// `MockClock` so the 5-minute window is exercisable.
+    /// The handler keeps the providers it is given. A service that reloads
+    /// its providers builds its handler with
+    /// [`for_live_providers`](Self::for_live_providers), or the tokens of a
+    /// provider installed later are refused.
+    ///
+    /// `clock` judges a token's five-minute `iat` window and the replay log:
+    /// `Arc::new(SystemClock)`, or a `MockClock` in a test.
     pub fn new(
         providers: &[Arc<dyn OAuthProvider>],
         registry: Arc<dyn SessionRevoker>,
         sid_map: SidMap,
         clock: Arc<dyn Clock>,
     ) -> Option<Self> {
-        let mut by_issuer: HashMap<String, Vec<ProviderEntry>> = HashMap::new();
+        let global = GlobalProviders::fixed(providers)?;
+        Some(Self::over(global, registry, sid_map, clock))
+    }
 
-        for provider in providers {
-            if let (Some(issuer), Some(client_id)) = (provider.issuer(), provider.client_id()) {
-                let entries = by_issuer.entry(issuer.to_string()).or_default();
-                // The same issuer AND client id twice cannot be told apart by
-                // any token, so the second is ignored rather than allowed to
-                // replace the first.
-                if let Some(first) = entries.iter().find(|e| e.client_id == client_id) {
-                    tracing::warn!(
-                        first = %first.name,
-                        duplicate = %provider.name(),
-                        "back-channel logout: two providers share an issuer and a client id; \
-                         the first one verifies, the duplicate is ignored"
-                    );
-                    continue;
-                }
-                entries.push(ProviderEntry {
-                    client_id: client_id.to_string(),
-                    name: provider.name().clone(),
-                    provider: provider.clone(),
-                    tenant: None,
-                });
-            }
-        }
+    /// A handler whose global providers are the ones the service holds when a
+    /// token arrives, so a provider a reload or a
+    /// [`ProviderSource`](crate::authn::service::ProviderSource) installs,
+    /// replaces or removes is followed without building the handler again.
+    /// Pass
+    /// [`AuthnService::live_oauth_providers`](crate::authn::service::AuthnService::live_oauth_providers).
+    ///
+    /// A token of a provider that has been removed, or that moved to another
+    /// issuer, is refused from then on, and ends no session. Unlike
+    /// [`new`](Self::new), this builds a handler for a service that has no
+    /// provider yet.
+    pub fn for_live_providers(
+        providers: LiveOAuthProviders,
+        registry: Arc<dyn SessionRevoker>,
+        sid_map: SidMap,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::over(GlobalProviders::Live(providers), registry, sid_map, clock)
+    }
 
-        if by_issuer.is_empty() {
-            return None;
-        }
-
-        Some(Self {
-            providers_by_issuer: Arc::new(by_issuer),
+    /// A handler over `global` with every setting at its default.
+    fn over(
+        global: GlobalProviders,
+        registry: Arc<dyn SessionRevoker>,
+        sid_map: SidMap,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            global,
             registry,
             sid_map: Arc::new(sid_map),
             replay: Arc::new(jti_log::JtiLog::new(JTI_CACHE_MAX)),
@@ -366,7 +411,7 @@ impl BackChannelLogoutHandler {
             clock,
             audit: None,
             tenants: None,
-        })
+        }
     }
 
     /// A handler whose providers are all tenants', from `source`.
@@ -376,23 +421,15 @@ impl BackChannelLogoutHandler {
     /// is a tenant's has none, and builds the handler here instead. Add the
     /// global providers too with [`new`](Self::new) and
     /// [`with_tenant_providers`](Self::with_tenant_providers).
+    ///
+    #[doc = include_str!("backchannel_logout/for_tenants.md")]
     pub fn for_tenants(
         source: Arc<dyn TenantOAuthProviders>,
         registry: Arc<dyn SessionRevoker>,
         sid_map: SidMap,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        Self {
-            providers_by_issuer: Arc::new(HashMap::new()),
-            registry,
-            sid_map: Arc::new(sid_map),
-            replay: Arc::new(jti_log::JtiLog::new(JTI_CACHE_MAX)),
-            metrics: None,
-            unknown_issuers: default_unknown_issuers(),
-            clock,
-            audit: None,
-            tenants: Some(source),
-        }
+        Self::over(GlobalProviders::none(), registry, sid_map, clock).with_tenant_providers(source)
     }
 
     /// Also verify tokens from the issuers of tenants' providers, found in
@@ -491,10 +528,15 @@ impl BackChannelLogoutHandler {
     /// Content-Type: application/x-www-form-urlencoded
     /// Body: `logout_token=<JWT>`
     ///
-    /// Returns 200 on success, 400 on invalid token, 503 when the replay log
-    /// is full or when the session registry could not end a session the
-    /// token names (the token is then left unspent, its mappings stay, and
-    /// the IdP's retry ends what is left). Every answer carries
+    /// Returns 200 on success, 400 on invalid token, and 503 when the endpoint
+    /// cannot say or cannot finish, so that the IdP sends the token again: when
+    /// the key that signed it is not known, also right after the key set was
+    /// fetched; when the providers of a tenant could not be read; when the
+    /// replay log is full or fails, or the same token is being handled; when the
+    /// `sid` store cannot be read or take the note of the logout; and when the
+    /// session registry could not end a session the token names (the token is
+    /// then left unspent, its mappings stay, and the IdP's retry ends what is
+    /// left). Every answer carries
     /// `Cache-Control: no-store`, as OIDC Back-Channel Logout 1.0 section 2.8
     /// asks of the logout endpoint.
     pub async fn handle_backchannel_logout(
@@ -552,23 +594,33 @@ impl BackChannelLogoutHandler {
         // If `sid` is present, invalidate the specific session mapped to this
         // OIDC session ID. Look up by `(issuer, sid)`; `sid` alone is not
         // unique across providers. When the `sid` maps to a session, that
-        // session alone ends: the token is a statement about one IdP
-        // session, and its `sub` (OIDC Back-Channel Logout 1.0 §2.4 asks for
+        // session ends, and older logins of the same `sid` below: the token
+        // is a statement about one IdP session, and its `sub` (OIDC Back-Channel Logout 1.0 §2.4 asks for
         // every session of the subject only when there is no `sid`) must not
         // widen it to the user's other sessions.
         //
-        // Each session is ended in the registry first; its mappings are
-        // dropped and its audit row written only once the registry confirmed.
+        // Each session is ended in the registry first; its records are
+        // dropped (all but the `sid` mapping of one ended by its `sid`) and
+        // its audit row written only once the registry confirmed.
         // A revocation the registry could not carry out leaves the session
-        // live, so its mappings stay for the retry, the `jti` is forgotten
+        // live, so its records stay for the retry, the `jti` is forgotten
         // (the resend is not a replay) and the answer is retryable: OIDC
         // Back-Channel Logout 1.0 section 2.8 has the OP retry on a non-200.
+        //
+        // The token is noted first, for a login the provider vouched for
+        // before it that records its session after this lookup.
+        let noted = handler.note(claims).await;
         let sid_outcome = handler.end_by_sid(claims).await;
 
         // End the sessions of the IdP subject that THIS issuer established
         // when the token has no `sid`, or its `sid` maps to nothing (the
         // mapping was dropped at capacity: the session may be live, and a
-        // logout that ends nothing is the worse failure). The sid map records
+        // logout that ends nothing is the worse failure). A `sid` that maps to
+        // a session that has ended already names that session alone, so the
+        // subject's others stay, but for older logins of the same `sid`,
+        // whose own mapping is gone. A `sid` that maps to a session of another
+        // tenant may be that of a login of this one as well: those of the
+        // subject that may have carried it end. The sid map records
         // `(issuer, sid)` and its subject registry records
         // `(issuer, sub) -> (local user, session)`, the latter for every OAuth
         // login including one whose ID token had no `sid`. `sub` is the IdP's
@@ -579,16 +631,22 @@ impl BackChannelLogoutHandler {
         // must not be able to log out users it never authenticated, nor end
         // sessions that came from another issuer or from a password or
         // passkey login.
-        let (failed, matched) = match sid_outcome {
-            SidOutcome::Ended => (false, true),
-            SidOutcome::Failed => (true, true),
-            SidOutcome::Unmapped => {
-                let by_sub = handler.end_by_sub(claims).await;
-                (by_sub.failed, by_sub.found > 0)
+        let named = match sid_outcome {
+            SidOutcome::Failed => None,
+            SidOutcome::Ended(mapped) | SidOutcome::Gone(mapped) => Some(Named::OthersOf(mapped)),
+            SidOutcome::Unmapped => Some(Named::All),
+            SidOutcome::OutOfScope => Some(Named::BySid),
+        };
+        let (failed, matched) = match named {
+            None => (true, true),
+            Some(named) => {
+                let by_sub = handler.end_by_sub(claims, named).await;
+                let matched = matches!(sid_outcome, SidOutcome::Ended(_)) || by_sub.found > 0;
+                (by_sub.failed, matched)
             }
         };
 
-        if failed {
+        if failed || !noted {
             // The token did its work only in part. Leave it unspent so the
             // IdP's resend acts on what is left; the sessions already ended
             // are out of the map and are not ended twice.
@@ -670,11 +728,12 @@ impl BackChannelLogoutHandler {
 }
 
 mod ending;
+mod global;
 mod jti_log;
 mod provider_lookup;
 mod unknown_issuers;
 mod verify;
-use ending::SidOutcome;
+use ending::{Named, SidOutcome};
 pub use provider_lookup::LogoutProviderError;
 
 #[cfg(test)]
@@ -683,6 +742,10 @@ mod audit_tests;
 mod failure_tests;
 #[cfg(test)]
 mod in_flight_tests;
+#[cfg(test)]
+mod keys_tests;
+#[cfg(test)]
+mod note_failure_tests;
 #[cfg(test)]
 mod scoping_tests;
 #[cfg(test)]

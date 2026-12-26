@@ -1,6 +1,7 @@
 //! Passkey ceremonies against one fixture: who may enrol and delete a
 //! passkey, what a registration and a deletion keep, the claim on a
-//! credential id, the user handle a registration carries, an attested
+//! credential id, the user handle a registration carries, the warning for a
+//! passkey no login begins with, an attested
 //! ceremony across a provider reload, and a step-up raced by another
 //! request. A software authenticator answers the registrations that
 //! `webauthn-rs` must verify.
@@ -16,6 +17,7 @@ mod enrolment_rules;
 mod factor_swap_contract;
 mod fixture;
 mod login_step_up_race;
+mod passwordless_warning;
 mod registration;
 mod registration_claims;
 mod soft_authenticator;

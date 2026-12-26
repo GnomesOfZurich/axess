@@ -18,6 +18,7 @@ async fn issue(
             tenant_id: &fixture_tenant(),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         config,
         store,
@@ -457,6 +458,7 @@ async fn rotated_once<S: RefreshTokenStore>(
             tenant_id: &fixture_tenant(),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         config,
         store,
@@ -536,6 +538,7 @@ async fn a_logout_with_a_token_revoked_on_purpose_writes_nothing() {
             tenant_id: &tenant,
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         };
         let (plaintext, mut revoked) = issue_refresh_token(request(), &config, &store, &rng, now())
             .await
@@ -593,6 +596,7 @@ async fn a_logout_racing_a_refresh_of_its_token_revokes_the_new_chain() {
             tenant_id: &tenant,
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         };
         let (plaintext, record) = issue_refresh_token(request(), &config, &spy, &rng, now())
             .await
@@ -699,4 +703,24 @@ async fn a_refresh_naming_another_tenants_token_warns_with_both_tenants() {
     );
     assert_names_both_tenants_and_no_secret(&lines, &record, &plaintext, &other);
     drop(lines);
+}
+
+/// An ordinary logout revokes its token and warns of nothing: the read after
+/// the write finds the logout's own revocation, which is not the rotation of
+/// a parallel refresh.
+#[tokio::test]
+async fn an_ordinary_logout_warns_of_nothing() {
+    let store = store();
+    let config = test_config();
+    let (plaintext, record) = issue(&store, &config, &MockRng::new(37), now()).await;
+
+    let lines = axess_testing::mock_tracing::LineCapture::install();
+    revoke_refresh_token(&plaintext, &store, &config, now())
+        .await
+        .expect("the logout is answered");
+    assert_eq!(warnings(&lines), Vec::<String>::new());
+    drop(lines);
+
+    let row = store.find_token(&record.token_hash).await.unwrap().unwrap();
+    assert!(row.revoked);
 }

@@ -27,7 +27,7 @@ pub use claims::{OAuthClaims, RefreshOutcome, UserInfoClaims};
 pub use client_credentials::ClientCredentialsToken;
 pub use device_flow::{DeviceAuthResponse, DeviceTokenOutcome};
 pub use dpop_algorithm::{DPOP_SIGNING_ALGS, DpopAlgorithm, DpopAlgorithms};
-pub use dpop_key::DpopKey;
+pub use dpop_key::{DpopKey, StoredDpopKeyError};
 pub use error::OAuthError;
 pub use fapi::{DpopProof, DpopSigner, FapiConfig, JarmResponse, ParResponse, SenderConstraint};
 pub use jwks_refresh::{JWKS_REFRESH_CONCURRENCY, refresh_providers_jwks, spawn_jwks_refresh};

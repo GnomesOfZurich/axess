@@ -33,6 +33,20 @@ pub trait SessionMetrics: Send + Sync + 'static {
     /// session store; a count that has risen does not fall back.
     fn session_row_refused(&self) {}
 
+    /// The session store refused a session for its size, and the session is
+    /// not stored as the request left it. The session layer also logs it at
+    /// `error`, with the row's size and the largest the store takes.
+    ///
+    /// This is a fault and not an outage: custom data is measured against
+    /// the store's row where it is set, and the assembly refuses a cap the
+    /// row cannot hold, so any count means the application's own names (an
+    /// authentication method's, a federated provider's tag, a workflow's)
+    /// are longer than the library counts with, that the row was stored
+    /// under a higher limit than the store has now, or that the store takes
+    /// less than it says
+    /// ([`SessionStore::max_row_bytes`](crate::session::store::SessionStore::max_row_bytes)).
+    fn session_row_too_large(&self) {}
+
     /// `count` entries of the back-channel `sid` map were dropped because the
     /// map was at its capacity (see
     #[cfg_attr(

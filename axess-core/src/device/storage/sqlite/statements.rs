@@ -3,12 +3,21 @@
 
 use sqlx::{Connection as _, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
-use crate::device::storage::sql_common::ops::{DeviceSql, SweepStage};
+use crate::device::storage::sql_common::ops::{DeviceSql, Listed, SweepStage};
+use crate::device::storage::sql_common::renew::{PAGE, StoredBindings};
 use crate::device::storage::sql_common::{
     BindingsSwap, DeviceRow, DeviceWrite, FAMILY_INSERT_CHUNK, GuardedTrustWrite, Reseal,
     SqlDeviceStoreError, SweepCutoffs, bind_device_write, push_family_rows, select_devices,
 };
 use crate::device::types::Device;
+
+/// One page of the rows of every tenant, after a tenant and a device id. The
+/// two columns are compared as one value, which the primary key answers from
+/// where the page begins; the same condition written with `OR` reads the
+/// tenant from its first row again for every page.
+pub(super) const BINDINGS_PAGE: &str = "SELECT tenant_id, id, bindings FROM devices \
+     WHERE (tenant_id, id) > (?1, ?2) \
+     ORDER BY tenant_id, id LIMIT ?3";
 
 /// The SQLite dialect of the device store.
 pub(super) struct SqliteSql;
@@ -157,6 +166,50 @@ impl DeviceSql for SqliteSql {
         .rows_affected())
     }
 
+    async fn rows_of_user(
+        pool: &SqlitePool,
+        tenant: &str,
+        user: &str,
+        listed: Listed,
+        limit: i64,
+    ) -> Result<Vec<DeviceRow>, sqlx::Error> {
+        let query = match listed {
+            Listed::All => select_devices!(
+                "WHERE tenant_id = ?1 AND user_id = ?2 \
+                 ORDER BY last_seen_at DESC, id ASC LIMIT ?3"
+            ),
+            Listed::Active => select_devices!(
+                "WHERE tenant_id = ?1 AND user_id = ?2 \
+                   AND trust_level <> 'Revoked' \
+                 ORDER BY last_seen_at DESC, id ASC LIMIT ?3"
+            ),
+        };
+        sqlx::query_as(query)
+            .bind(tenant)
+            .bind(user)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+    }
+
+    async fn family_ids(
+        pool: &SqlitePool,
+        tenant: &str,
+        family: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT d.id FROM devices d \
+             INNER JOIN device_bindings_refresh r \
+               ON d.tenant_id = r.tenant_id AND d.id = r.device_id \
+             WHERE r.tenant_id = ?1 AND r.family_id = ?2 \
+             ORDER BY d.last_seen_at DESC, d.id ASC",
+        )
+        .bind(tenant)
+        .bind(family)
+        .fetch_all(pool)
+        .await
+    }
+
     async fn trust_level(
         pool: &SqlitePool,
         tenant: &str,
@@ -255,6 +308,19 @@ impl DeviceSql for SqliteSql {
         .execute(pool)
         .await?
         .rows_affected())
+    }
+
+    async fn bindings_page(
+        pool: &SqlitePool,
+        tenant: &str,
+        device_id: &str,
+    ) -> Result<Vec<StoredBindings>, sqlx::Error> {
+        sqlx::query_as(BINDINGS_PAGE)
+            .bind(tenant)
+            .bind(device_id)
+            .bind(PAGE)
+            .fetch_all(pool)
+            .await
     }
 
     async fn sweep_stage(

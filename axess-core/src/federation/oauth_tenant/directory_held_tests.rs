@@ -92,3 +92,23 @@ async fn a_shared_directory_answers_as_the_directory_it_shares() {
     assert!(Arc::ptr_eq(&built[0], &acme));
     drop(server);
 }
+
+/// A record removed from the store itself, past the directory, is found gone
+/// when its name is asked for: the held provider is dropped, and the change
+/// is announced.
+#[tokio::test]
+async fn a_held_provider_whose_record_is_gone_is_dropped_and_announced() {
+    let (server, issuer) = idp().await;
+    let directory = two_tenants_on(&issuer).await;
+    resolved(&directory, "acme").await;
+    let before = directory.generation();
+
+    let store = directory.raw_store();
+    store.delete(&tenant("acme"), "sso").await.expect("delete");
+
+    let found = directory.provider(&tenant("acme"), "sso").await;
+    assert!(found.expect("the store answers").is_none());
+    assert!(directory.built_providers().is_empty());
+    assert_ne!(directory.generation(), before, "the change is announced");
+    drop(server);
+}

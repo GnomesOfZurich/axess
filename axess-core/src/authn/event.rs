@@ -90,19 +90,20 @@ impl From<crate::client_address::Source> for IpSource {
 pub const MAX_USER_AGENT_BYTES: usize = 512;
 
 /// `user_agent` limited to [`MAX_USER_AGENT_BYTES`] bytes, cut on a character
-/// boundary, with `...` appended when anything was cut so a reader can tell a
-/// truncated value from a short one.
+/// boundary, with `...` at the end, within the limit, when anything was cut
+/// so a reader can tell a truncated value from a short one.
 pub(crate) fn cap_user_agent(user_agent: String) -> String {
+    const CUT: &str = "...";
     if user_agent.len() <= MAX_USER_AGENT_BYTES {
         return user_agent;
     }
-    let mut end = MAX_USER_AGENT_BYTES;
+    let mut end = MAX_USER_AGENT_BYTES - CUT.len();
     while !user_agent.is_char_boundary(end) {
         end -= 1;
     }
     let mut capped = user_agent;
     capped.truncate(end);
-    capped.push_str("...");
+    capped.push_str(CUT);
     capped
 }
 
@@ -132,7 +133,9 @@ pub struct AuditContext {
     /// ([`Edge::supplied`](crate::stack::Edge::supplied)), which axess
     /// cannot check. A row that says `supplied` where the rest say
     /// `forwarded` is worth a question. [`IpSource::Unknown`] says the row
-    /// attributes no client.
+    /// attributes no client, or was written before 0.7.0, which recorded no
+    /// source.
+    #[serde(default)]
     pub ip_source: IpSource,
     /// `User-Agent` header value, capped at [`MAX_USER_AGENT_BYTES`] bytes
     /// when read from a request.
@@ -595,7 +598,8 @@ pub struct AuthEvent {
     /// in completion order. An event stored as a plain list of kinds reads
     /// each of them as verified at its `event_time`.
     ///
-    /// Set on `Authenticated` events. Distinguishes legitimate
+    /// Set on the `Authenticated` event of a login through `verify_factor`;
+    /// a federated login's names its provider in `factor_kind`. Distinguishes legitimate
     /// single-factor authentication (the tenant disabled TOTP, so
     /// password alone was always going to be sufficient) from a bypass
     /// attack (the user reached `Authenticated` without verifying TOTP
@@ -603,8 +607,9 @@ pub struct AuthEvent {
     ///
     /// Detection query: events where `event_type = 'authenticated'`
     /// and `factors_completed` is missing the kinds listed in the
-    /// tenant's currently configured `AuthMethod`. Empty for events
-    /// from sessions whose state predates the field, and for direct
+    /// tenant's currently configured `AuthMethod`. Empty for federated
+    /// logins, for events from sessions whose state predates the field, and
+    /// for direct
     /// authenticated transitions (impersonation, refresh-token
     /// rotation) that bypass the per-factor flow by design.
     pub factors_completed: Vec<(FactorKind, i64)>,
@@ -614,7 +619,8 @@ pub struct AuthEvent {
 /// the session key under its stored name, `session_id`, also as the session
 /// id an earlier release wrote there, read as the key of that id, and
 /// `factors_completed` also as the earlier plain list of kinds, which the
-/// conversion stamps with the event's own time.
+/// conversion stamps with the event's own time. A row of a release that
+/// recorded no `ip_source` reads as [`IpSource::Unknown`].
 #[derive(Deserialize)]
 struct AuthEventWire {
     user_id: Option<UserId>,
@@ -630,6 +636,7 @@ struct AuthEventWire {
     event_time: i64,
     factor_kind: Option<FactorKind>,
     ip_address: Option<std::net::IpAddr>,
+    #[serde(default)]
     ip_source: IpSource,
     trace_id: Option<String>,
     user_agent: Option<String>,

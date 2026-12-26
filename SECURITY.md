@@ -194,7 +194,7 @@ The security features, by area.
 | HOTP (RFC 4226) | Counter advancement, zeroized secrets, secret sealed at rest with a `FactorSecretCipher`, same algorithm options as TOTP. |
 | Email OTP | 8-digit default, Argon2-hashed codes at rest, TTL-bound, single-use. |
 | FIDO2 / WebAuthn | Registration + authentication + clone detection + discoverable / passwordless. The typed ceremony is chosen per operation (passkey, security key with UV preferred or discouraged, attested passkey against a named trust anchor), and what each factor proved (user verification, attestation trust anchor, synced or device-bound, age) reaches Cedar as `context.assurance`, so a policy can require it and a gate names the step-up a shortfall needs. See [Authentication assurance and ceremonies](docs/authorization/assurance.md). |
-| LDAP bind | Verifier over `ldap3` with TLS via rustls. Bind only; schema mapping is the application's responsibility. |
+| LDAP bind | Verifier over `ldap3` with TLS via rustls. A bind, and an optional group search whose names reach the session; mapping them to roles is the application's responsibility. |
 | mTLS factor | X.509 certificate verification against a configured trust anchor; SAN URI extraction for SPIFFE / regular identity binding. |
 | JWT bearer | Generic JWT verifier with JWKS rotation, `iss` / `aud` / `exp` / `nbf` checks and a `JwsPolicy` of algorithms and a smallest RSA key, clock-injected for DST. |
 | Multi-factor chains | Ordered factor pipeline (`FactorStep::AnyOf` for choice steps); the login flow accepts only the current step's factors, and a credential for any other factor fails as a wrong code does. |
@@ -221,7 +221,7 @@ The security features, by area.
 |---|---|
 | Three-stage trust ladder | `Unknown` → `Seen` → `Trusted` (plus terminal `Revoked`); retention sweep demotes idle devices and purges revoked rows past the grace window. |
 | Per-tenant fingerprint pepper | Stops cross-tenant fingerprint correlation; `TenantPepperResolver` is adopter-provided. |
-| Cascade revocation | Refresh-token family compromise revokes every device that carried that family's binding. |
+| Cascade revocation | Refresh-token family compromise revokes every device the family's tokens were issued to, with a `CascadingRefreshStore`. |
 | `CachedDeviceStore` decorator | LRU + clock-driven TTL eviction; revocation propagates through `set_trust_level`. |
 | Five `DeviceStore` backends | `Memory`, `SQLite`, `Postgres`, `MySQL` / MariaDB, `Valkey`; surface-equivalent across SQL dialects + Valkey hash storage, optional AES-256-GCM envelope on the bindings blob (SQL backends). |
 | Adopter-supplied store recipe | Documented contracts (tenant scoping, atomic save, hot-path sighting, required sweep) in [`docs/identity/device.md`](docs/identity/device.md) for adopters with non-shipped backends (DynamoDB, MongoDB, …). |
@@ -245,7 +245,7 @@ The security features, by area.
 |---|---|
 | Authorization Code + PKCE | Discovery, token exchange, nonce validation; HTTPS-enforced (localhost / `127.0.0.1` / `[::1]` exemption for dev). |
 | Client Credentials | Real HTTP token exchange via `OAuthProviderConfig`. |
-| Device Code (RFC 8628) | Real HTTP; device endpoint configured via `with_device_authorization_endpoint`. Nonce-bindable per RFC. |
+| Device Code (RFC 8628) | Real HTTP; device endpoint from the IdP's metadata, or `with_device_authorization_endpoint`. Nonce-bindable per RFC. |
 | Token refresh | Provider-delegated refresh with audit logging. |
 | FAPI 2.0 Baseline Profile | Pushed Authorization Requests (PAR, RFC 9126), DPoP (RFC 9449), JARM, RP-initiated logout. Strict `nbf` enforcement on ID tokens with clock-injected validation. |
 | Back-Channel Logout | JWT signature verified via cached JWKS; `sid`-based session invalidation. |
@@ -268,7 +268,7 @@ The security features, by area.
 | Cedar Policy engine | RBAC + ABAC + ReBAC. `AuthzStore` orchestrates evaluation; `ToCedarEntity` bridges principals, resources, and contexts. |
 | Layered policy bundle | Base + overlay; adopters drop additional `.cedar` and `.schema.cedar.json` files into an `overlay/` directory. |
 | Gates | `AuthGate::authenticated`, `live`, `partial` and `predicate`, and `require_authz!(gates, ..)`, which builds an authorization gate holding its `AuthzGates` handle: values attached with `.gate(..)` at a level inside the session, so a gate without what it decides with does not compile. `require_authz!` checks its resource template at compile time, and `route_gate!` checks a placeholder against its route's path. |
-| Entity caching | `EntityCache` (in-process, default), `MokaEntityCache`, `ValkeyEntityCache` (cross-node). Asymmetric defaults: cache authz, not authn. |
+| Entity caching | `EntityCache` (in-process, default), `ValkeyEntityCache` (cross-node). Asymmetric defaults: cache authz, not authn. |
 
 ### Middleware
 
@@ -284,7 +284,7 @@ The security features, by area.
 
 | Feature | Notes |
 |---|---|
-| `AuthEvent` regulatory audit trail | Every authn event and eight device-identity events (first seen, trust granted, revoked, purged, binding added, fingerprint mismatch, key registered, key proof refused). |
+| `AuthEvent` regulatory audit trail | Every authn event and nine device-identity events (first seen, trust granted, revoked, purged, binding added, fingerprint mismatch, key registered, key proof refused, session key bound). |
 | `AuthFlowMetrics`, `FactorMetrics`, `SessionMetrics`, `RotationMetrics`, `ProviderRegistryMetrics`, `RequestGuardMetrics`, `AuthzCacheMetrics`, `AuditMetrics` | One trait per concern, counters with no-op defaults, wired by `MetricSinks`. |
 | `AuditArchiver` + `AuditRetentionPolicy` | Hot / cold tiering with two-stage retention (90d / 7d defaults, the cold sink owns its own expiry). `FilesystemAuditArchiver` reference impl behind `audit-archive-fs`. |
 | `AuthnAnalyticsSink` + `RichAuthnEvent` | Denormalised analytics path parallel to the regulatory `AuthEvent`. serde + rkyv derives for Apache Iggy / ClickHouse / DuckDB / Snowflake. |

@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::device::types::{DeviceBinding, FingerprintHash};
+use crate::session::crypto::{BoundFormat, SessionCrypto, device_row_id_v1};
 use axess_clock::Timestamp;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 fn bindings() -> Vec<DeviceBinding> {
     let now = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
@@ -67,14 +69,34 @@ fn legacy_blob_decodes_and_the_next_encode_is_bound() {
     assert!(codec().decode("t1", "other", &resealed).is_err());
 }
 
+/// A blob that names a row-bound format opens only under the AAD of its row,
+/// also while legacy blobs are read: a body with no binding behind the marker
+/// is refused, not opened as a legacy blob.
 #[test]
 fn marked_blob_with_empty_aad_body_is_refused() {
-    let body = SessionCrypto::new(crate::testing::test_key(6))
-        .encrypt_unbound(&rmp_serde::to_vec_named(&bindings()).unwrap())
-        .unwrap();
-    let mut blob = b"AXD\x01".to_vec();
-    blob.extend_from_slice(&body);
-    assert!(codec().decode("t1", "d", &BASE64.encode(blob)).is_err());
+    let crypto = SessionCrypto::new(crate::testing::test_key(6));
+    let plaintext = rmp_serde::to_vec_named(&bindings()).unwrap();
+    let marked = |body: &[u8]| {
+        let mut blob = b"AXD\x01".to_vec();
+        blob.extend_from_slice(body);
+        BASE64.encode(blob)
+    };
+    let unbound = marked(&crypto.encrypt_unbound(&plaintext).unwrap());
+    for reader in [codec(), accepting_codec()] {
+        let decoded = reader.decode("t1", "d", &unbound);
+        assert!(
+            matches!(decoded, Err(SqlDeviceStoreError::Crypto(_))),
+            "{decoded:?}"
+        );
+    }
+
+    // Sealed under the AAD of its row, the same body opens.
+    let aad = BoundFormat::DEVICE_BINDINGS_V1.aad(&device_row_id_v1("t1", "d"));
+    let bound = marked(&crypto.seal_as_earlier_release(&aad, &plaintext).unwrap());
+    assert_eq!(
+        accepting_codec().decode("t1", "d", &bound).unwrap(),
+        bindings()
+    );
 }
 
 /// A guarded trust change that matched no row and finds the row at the
@@ -100,7 +122,6 @@ fn a_miss_that_finds_the_expected_level_is_retried_not_reported_applied() {
 /// encode writes the current format.
 #[test]
 fn a_blob_of_the_previous_format_decodes_and_is_replaced_on_encode() {
-    use crate::session::crypto::{BoundFormat, device_row_id_v1};
     let crypto = SessionCrypto::new(crate::testing::test_key(6));
     let body = crypto
         .seal_as_earlier_release(
@@ -175,7 +196,6 @@ fn rejecting_legacy_blobs_refuses_an_unmarked_bindings_blob() {
 /// re-sealed, as before.
 #[test]
 fn a_previous_format_blob_under_an_ambiguous_row_id_is_not_resealed_by_a_read() {
-    use crate::session::crypto::{BoundFormat, device_row_id_v1};
     let crypto = SessionCrypto::new(crate::testing::test_key(6));
     let stored_under = |tenant: &str, device: &str| {
         let body = crypto
@@ -206,4 +226,41 @@ fn a_previous_format_blob_under_an_ambiguous_row_id_is_not_resealed_by_a_read() 
         reseal,
         "an unambiguous earlier-format blob is still migrated"
     );
+}
+
+/// No write leaves the column empty, so an empty one was emptied by someone
+/// else or predates the column. A sealed store reads it as it does any blob
+/// that proves no row: only while legacy blobs are read.
+#[test]
+fn an_empty_column_is_refused_like_a_blob_without_a_binding() {
+    let sealed = codec();
+    assert!(matches!(
+        sealed.decode_checked("t1", "d", ""),
+        Err(SqlDeviceStoreError::Crypto(CryptoError::Failed))
+    ));
+    assert!(matches!(
+        sealed.renew("t1", "d", ""),
+        Err(SqlDeviceStoreError::Crypto(CryptoError::Failed))
+    ));
+
+    let accepting = accepting_codec();
+    let read = accepting.decode_checked("t1", "d", "").unwrap();
+    assert_eq!(read, (Vec::new(), false), "read, and left as it is");
+    assert!(matches!(
+        accepting.renew("t1", "d", ""),
+        Ok(Renewal::Legacy)
+    ));
+
+    let plaintext = BindingsCodec::plaintext();
+    let read = plaintext.decode_checked("t1", "d", "").unwrap();
+    assert_eq!(read, (Vec::new(), false));
+    assert!(matches!(
+        plaintext.renew("t1", "d", ""),
+        Ok(Renewal::Current)
+    ));
+
+    // A device without bindings is sealed as one.
+    let none = sealed.encode("t1", "d", &[]).unwrap();
+    assert_eq!(sealed.decode("t1", "d", &none).unwrap(), Vec::new());
+    assert!(sealed.decode("t1", "other", &none).is_err());
 }

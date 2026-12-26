@@ -86,6 +86,30 @@ where
     /// what the check saw. Call it from a change form before the account is
     /// touched, so a refused password changes nothing; `begin_signup`
     /// applies it to the password it is given.
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::authn::{AuthnService, NewPasswordError};
+    /// use axess_factors::BreachedPasswordList;
+    /// # use axess_core::authn::IdentityLookup;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let store = axess_core::InMemoryBackend::new().with_default_tenant("acme", "Acme Inc.");
+    /// # let tenant = store.default_tenant().await?;
+    /// let authn = AuthnService::builder_from_backend(store.clone())
+    ///     .with_breached_password_check(BreachedPasswordList::new(["Password1234"]))
+    ///     .build();
+    /// let rules = store.password_rules_for_tenant(&tenant.id).await?;
+    ///
+    /// let chosen = authn.check_chosen_password("short", &rules).await;
+    /// assert_eq!(chosen, Err(NewPasswordError::RulesNotMet));
+    /// let chosen = authn.check_chosen_password("Password1234", &rules).await;
+    /// assert_eq!(chosen, Err(NewPasswordError::Breached));
+    /// assert_eq!(authn.check_chosen_password("Sample2+Sample", &rules).await, Ok(()));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn check_chosen_password(
         &self,
         password: &str,

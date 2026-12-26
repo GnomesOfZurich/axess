@@ -108,7 +108,9 @@ check() {
     refuse "$tool: no advisory database at $clone. Run $tool once with network access, which clones it."
     return
   fi
-  date="$(git -C "$clone" log -1 --format=%cI "$head")"
+  # A format of its own: %cI writes a time in UTC as `Z` or as `+00:00`,
+  # by the release of git.
+  date="$(TZ=UTC0 git -C "$clone" log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$head")"
   updated="$(updated_at "$clone")"
   if [ -z "$updated" ]; then
     refuse "$tool: the advisory database at $clone, commit $head of $date, holds no record of when it was cloned or fetched (no FETCH_HEAD and no reflog of HEAD). Fetch it and run again."

@@ -30,7 +30,8 @@
 //!
 //! And in tests (requires the `testing` feature):
 //!
-//! ```rust,ignore
+#![cfg_attr(feature = "testing", doc = "```")]
+#![cfg_attr(not(feature = "testing"), doc = "```ignore")]
 //! use axess_rng::SecureRng;
 //! use axess_rng::testing::MockRng;
 //!

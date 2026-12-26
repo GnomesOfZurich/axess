@@ -221,7 +221,7 @@ async fn two_tenants_get_the_logout_url_of_their_own_issuer() {
 }
 
 #[tokio::test]
-async fn a_tenant_scope_never_reaches_another_tenants_provider_or_the_global_map() {
+async fn a_scope_without_a_provider_of_the_name_never_reaches_a_tenants() {
     let w = world().await;
     tenant_login(&w.authn, &w.acme, "acme", "alice").await;
     // A tenant with no provider of that name.
@@ -249,7 +249,6 @@ async fn a_tenant_scope_never_reaches_another_tenants_provider_or_the_global_map
 
 #[tokio::test]
 async fn a_session_with_no_tenant_login_reads_the_global_registration() {
-    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = super::world::frozen_clock();
     let idp = Idp::start("solo", "client-solo").await;
     let provider = axess_factors::oauth::OAuthProviderConfig::discover_screened(

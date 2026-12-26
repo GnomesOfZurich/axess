@@ -4,6 +4,7 @@
 use super::{
     BackChannelLogoutHandler, LogoutProviderError, LogoutTokenClaims, ProviderEntry, loggable,
 };
+use axess_factors::oauth::OAuthError;
 use axess_factors::oidc::logout_token::{
     IatCheck, aud_contains, azp_satisfied, check_iat, decode_jwt_payload, events_contains_logout,
 };
@@ -65,17 +66,24 @@ impl BackChannelLogoutHandler {
         //    variant rather than substring-matching the error message.
         let payload = match entry.provider.verify_logout_jwt(token) {
             Ok(p) => p,
-            Err(
-                e @ (axess_factors::oauth::OAuthError::UnknownKid(_)
-                | axess_factors::oauth::OAuthError::JwksExpired),
-            ) => {
+            Err(e @ (OAuthError::UnknownKid(_) | OAuthError::JwksExpired)) => {
                 tracing::info!(iss = %loggable(iss), reason = %e, "back-channel logout: JWKS unusable; refreshing");
                 if let Err(refresh_err) = entry.provider.refresh_jwks().await {
                     tracing::warn!(iss = %loggable(iss), error = %refresh_err, "JWKS refresh failed");
                 }
                 entry.provider.verify_logout_jwt(token).map_err(|e| {
                     tracing::warn!(iss = %loggable(iss), error = %e, "back-channel logout: JWT verification failed after JWKS refresh");
-                    StatusCode::BAD_REQUEST
+                    match e {
+                        // The key was never seen, so nothing is known of the
+                        // token: the fetch failed, or was left out because
+                        // the last one was moments ago, and the provider may
+                        // have rotated since. Retryable: the IdP sends it
+                        // again.
+                        OAuthError::UnknownKid(_) | OAuthError::JwksExpired => {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                        _ => StatusCode::BAD_REQUEST,
+                    }
                 })?
             }
             Err(e) => {
@@ -137,15 +145,21 @@ impl BackChannelLogoutHandler {
             return Err(StatusCode::BAD_REQUEST);
         }
 
-        // 5. Extract `sub` and/or `sid`.
-        let sub = payload
-            .get("sub")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let sid = payload
-            .get("sid")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        // 5. Extract `sub` and/or `sid`. A token without `sid` ends every
+        //    session of its subject, so a `sid` that is there and is no name
+        //    must not pass for one that is not.
+        let name = |claim: &str| match payload.get(claim) {
+            None => Ok(None),
+            Some(serde_json::Value::String(name)) if !name.is_empty() => Ok(Some(name.clone())),
+            Some(_) => {
+                tracing::warn!(
+                    claim,
+                    "back-channel logout: the claim is not a non-empty string"
+                );
+                Err(StatusCode::BAD_REQUEST)
+            }
+        };
+        let (sub, sid) = (name("sub")?, name("sid")?);
 
         if sub.is_none() && sid.is_none() {
             tracing::warn!("back-channel logout: neither sub nor sid present");

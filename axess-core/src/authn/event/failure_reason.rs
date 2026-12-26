@@ -85,7 +85,7 @@ pub enum AuthFailureReason {
     /// The callback's provider did not match the one the flow began with.
     ProviderMismatch,
     /// An impersonated session asked to change the user's credentials (issue a
-    /// refresh token, enrol or delete a factor), or to impersonate again, and
+    /// refresh token, enrol or delete a passkey), or to impersonate again, and
     /// the deployment does not allow it.
     Impersonated,
     /// A credential of one tenant was presented in another (a discoverable
@@ -106,8 +106,8 @@ pub enum AuthFailureReason {
     UnknownTarget,
     /// The user to impersonate could not be read from the store.
     TargetLookupFailed,
-    /// The impersonating session could not be registered with the session
-    /// registry, so it could not be ended with the user's other sessions.
+    /// The session registry did not take the session, or holds it no more: it
+    /// could not be ended with the user's other sessions, or has ended.
     SessionNotRegistered,
     /// A credential change came from a session that is neither authenticated
     /// as the user nor the user's own signup.
@@ -162,6 +162,15 @@ pub enum AuthFailureReason {
     /// profile does not permit, and refused before anything was sent: a
     /// caller fault, not an identity provider's verdict on the token.
     UserinfoDpopKeyMissing,
+    /// The session does not say which tenant, or that none, an OAuth login
+    /// was begun for, or says it of another login: the callback was refused
+    /// before its code was exchanged. A login begun on another release is
+    /// refused so, and one whose record two logins begun at once on the
+    /// session left in part. A login that another begun after it overtook is
+    /// refused as [`CsrfMismatch`](Self::CsrfMismatch), or as
+    /// [`ProviderMismatch`](Self::ProviderMismatch) when its answer is signed
+    /// (JARM) by another provider than the later login's.
+    CeremonyTenantUnknown,
 }
 
 impl PartialEq for AuthFailureReason {
@@ -220,6 +229,7 @@ impl AuthFailureReason {
             Self::PasswordHashUnusable => "password_hash_unusable",
             Self::UserHandleMismatch => "user_handle_mismatch",
             Self::UserinfoDpopKeyMissing => "userinfo_dpop_key_missing",
+            Self::CeremonyTenantUnknown => "ceremony_tenant_unknown",
             Self::Other(s) => s,
         }
     }
@@ -268,6 +278,7 @@ impl From<&str> for AuthFailureReason {
             "password_hash_unusable" => Self::PasswordHashUnusable,
             "user_handle_mismatch" => Self::UserHandleMismatch,
             "userinfo_dpop_key_missing" => Self::UserinfoDpopKeyMissing,
+            "ceremony_tenant_unknown" => Self::CeremonyTenantUnknown,
             other => Self::Other(other.to_owned()),
         }
     }

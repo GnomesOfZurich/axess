@@ -11,7 +11,7 @@ use axum::{
     extract::{OriginalUri, Request},
     http::{
         HeaderMap, Method, StatusCode,
-        header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue},
+        header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue},
     },
 };
 use hmac::Mac;
@@ -26,7 +26,9 @@ use std::{
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroizing;
 
+mod header;
 mod remembered;
+use header::{Scheme, declared_length, parse_header};
 use remembered::Remembered;
 
 /// The header a signed request carries: `x-axess-signature`.
@@ -321,8 +323,7 @@ impl SignedRequests {
     /// ([`ServiceSigner::sign_for`]), so a request signed for another service
     /// that shares the secret cannot be replayed here. Required:
     /// [`ServiceSecretCheck::signed`](super::ServiceSecretCheck::signed)
-    /// refuses a configuration with neither an audience nor an unaddressed
-    /// window.
+    /// refuses an empty audience, and none without an unaddressed window.
     #[must_use]
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
         self.audience = Some(audience.into());
@@ -356,10 +357,12 @@ impl SignedRequests {
         self
     }
 
-    /// Whether the configuration names an audience or an unaddressed window,
-    /// which is what a route needs to be built.
+    /// Whether the audience is not empty, or absent beside an unaddressed window.
     pub(super) fn is_addressed(&self) -> bool {
-        self.audience.is_some() || self.unaddressed_until.is_some()
+        self.audience.as_deref().map_or_else(
+            || self.unaddressed_until.is_some(),
+            |name| !name.trim().is_empty(),
+        )
     }
 
     /// The clock timestamps are checked against.
@@ -576,26 +579,13 @@ impl Verifier {
         // open. A header without a tag the route reads is malformed for this
         // route.
         let instant = self.config.clock.now();
-        let now = instant.unix_seconds();
-        let open = |until: Option<Timestamp>| until.is_some_and(|until| instant < until);
-        let (v1_open, v2_open) = (
-            open(self.config.unaddressed_until),
-            open(self.config.v2_until),
-        );
-        let addressed = self.config.audience.is_some();
-        let tag = if let (true, Some(v3)) = (addressed, tags.v3) {
-            Scheme::V3(v3)
-        } else if let (true, true, Some(v2)) = (addressed, v2_open, tags.v2) {
-            Scheme::V2(v2)
-        } else if let (true, Some(v1)) = (v1_open, tags.v1) {
-            Scheme::V1(v1)
-        } else {
-            return Err(Rejection::Malformed);
-        };
-        let tolerance = i64::try_from(self.config.tolerance.as_secs()).unwrap_or(i64::MAX);
-        if now.abs_diff(stamp) > tolerance.unsigned_abs() {
-            return Err(Rejection::StaleStamp);
-        }
+        let tag = tags
+            .into_iter()
+            .flatten()
+            .find(|scheme| self.reads(scheme, instant))
+            .ok_or(Rejection::Malformed)?;
+        // Before the body is read, so that a stale request costs no memory.
+        self.within_tolerance(stamp, instant)?;
         if declared_length(req.headers()).is_some_and(|len| len > self.config.max_body_bytes) {
             return Err(Rejection::TooLarge);
         }
@@ -612,6 +602,13 @@ impl Verifier {
         let body = axum::body::to_bytes(body, self.config.max_body_bytes)
             .await
             .map_err(|_| Rejection::TooLarge)?;
+        // And again now that it is here: the sender decides how long the
+        // body takes, and a request is as old as its last byte.
+        let instant = self.config.clock.now();
+        if !self.reads(&tag, instant) {
+            return Err(Rejection::Malformed);
+        }
+        let now = self.within_tolerance(stamp, instant)?;
 
         let caller = secrets
             .first_match(|secret: &ServiceSecret| {
@@ -646,7 +643,7 @@ impl Verifier {
             })
             .ok_or(Rejection::BadSignature)?;
 
-        let window = tolerance.unsigned_abs();
+        let window = self.tolerance_secs();
         // The request is remembered, not the tag it arrived with: a header
         // that carries several schemes, or the same request re-sent under
         // another scheme, is one request.
@@ -672,6 +669,31 @@ impl Verifier {
 
         parts.extensions.insert(caller);
         Ok(Request::from_parts(parts, Body::from(body)))
+    }
+
+    /// Whether the route reads `scheme` at `instant`.
+    fn reads(&self, scheme: &Scheme, instant: Timestamp) -> bool {
+        let addressed = self.config.audience.is_some();
+        let open = |until: Option<Timestamp>| until.is_some_and(|until| instant < until);
+        match scheme {
+            Scheme::V3(_) => addressed,
+            Scheme::V2(_) => addressed && open(self.config.v2_until),
+            Scheme::V1(_) => open(self.config.unaddressed_until),
+        }
+    }
+
+    /// `instant` in whole seconds, when `stamp` is within the tolerance of it.
+    fn within_tolerance(&self, stamp: i64, instant: Timestamp) -> Result<i64, Rejection> {
+        let now = instant.unix_seconds();
+        if now.abs_diff(stamp) > self.tolerance_secs() {
+            return Err(Rejection::StaleStamp);
+        }
+        Ok(now)
+    }
+
+    /// The tolerance in whole seconds.
+    fn tolerance_secs(&self) -> u64 {
+        self.config.tolerance.as_secs().min(i64::MAX.unsigned_abs())
     }
 
     /// Refuse the request `tag` stamped `stamp` when this process remembers
@@ -713,17 +735,6 @@ impl Verifier {
     }
 }
 
-fn declared_length(headers: &HeaderMap) -> Option<usize> {
-    headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
-}
-
-/// The signature a request is judged by, with the scheme it was made under.
-enum Scheme {
-    V1([u8; 32]),
-    V2([u8; 32]),
-    V3([u8; 32]),
-}
-
 /// What the replay cache remembers about an accepted request: a digest of the
 /// caller, the stamp, the method, the target and the body, none of which
 /// depends on the scheme that carried the signature. Each field is length
@@ -748,39 +759,4 @@ fn replay_key(
         digest.update(field);
     }
     digest.finalize().into()
-}
-
-/// The tags a header carried, by scheme.
-struct Tags {
-    v1: Option<[u8; 32]>,
-    v2: Option<[u8; 32]>,
-    v3: Option<[u8; 32]>,
-}
-
-/// `t=<seconds>` and one or more of `v1=<64 hex>`, `v2=<64 hex>`,
-/// `v3=<64 hex>`, in any order, other pairs ignored.
-fn parse_header(headers: &HeaderMap) -> Option<(i64, Tags)> {
-    let value = headers.get(SIGNATURE_HEADER)?.to_str().ok()?;
-    let mut stamp = None;
-    let mut tags = Tags {
-        v1: None,
-        v2: None,
-        v3: None,
-    };
-    for pair in value.split(',') {
-        match pair.trim().split_once('=')? {
-            ("t", digits) => stamp = Some(digits.parse::<i64>().ok()?),
-            ("v1", hex) => tags.v1 = Some(decode_hex(hex)?),
-            ("v2", hex) => tags.v2 = Some(decode_hex(hex)?),
-            ("v3", hex) => tags.v3 = Some(decode_hex(hex)?),
-            _ => {}
-        }
-    }
-    Some((stamp?, tags))
-}
-
-fn decode_hex(hex: &str) -> Option<[u8; 32]> {
-    let mut out = [0u8; 32];
-    axess_rng::hex::decode_to_slice(hex, &mut out).ok()?;
-    Some(out)
 }

@@ -93,6 +93,7 @@ mod tests {
         );
         let back: FactorSecret = serde_json::from_str("\"JBSWY3DPEHPK3PXP\"").unwrap();
         assert_eq!(back.plain(), Some("JBSWY3DPEHPK3PXP"));
+        assert!(!back.is_sealed(), "a bare string is not sealed");
     }
 
     #[test]

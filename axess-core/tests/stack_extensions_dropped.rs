@@ -2,21 +2,22 @@
 //! rebuilds the request without its extensions drops what the stack's
 //! layers leave on it. The readers that would find nothing then refuse the
 //! request with a 500 and an error line, each naming what it missed: the
-//! session, the principal and the audit record, which is never written
-//! without the address the edge resolved. A layer between the edge and the
+//! session, the principal, the CSRF token and the audit record, which is
+//! never written without the address the edge resolved. A layer between the edge and the
 //! session layer drops that address before a session binding reads it,
 //! and the session layer refuses the same way.
 
 #![cfg(all(feature = "memory", feature = "testing"))]
 
 use axess_core::authn::RequestAudit;
+use axess_core::middleware::csrf::{CsrfFormToken, CsrfTokenIssuer};
 use axess_core::principal::{AuthPrincipal, SessionPrincipals};
 use axess_core::session::UserAgentBinding;
 use axess_core::session::extractor::AuthSession;
 use axess_core::session::store::MemorySessionStore;
-use axess_core::stack::{AuthStack, SessionOnly, Stacked};
-use axess_core::testing::fixtures::{TEST_PEER, test_clock};
-use axess_core::testing::{test_edge, test_sessions};
+use axess_core::stack::{AuthStack, Guarded, SessionOnly, Stacked};
+use axess_core::testing::fixtures::{TEST_PEER, serve_guarded, test_clock};
+use axess_core::testing::{test_csrf, test_edge, test_sessions};
 use axess_testing::mock_tracing::{CapturedEvent, TracingCapture};
 use axum::Router;
 use axum::body::Body;
@@ -189,4 +190,46 @@ async fn a_session_binding_without_the_edge_s_address_answers_500_with_an_error_
         "{}",
         errors[0]
     );
+}
+
+/// Guarded routes behind a layer that drops the request's extensions: a
+/// handler that takes the CSRF token or its issuer does not run, and the
+/// request is answered with a 500 and an error line that names CSRF.
+#[tokio::test]
+async fn a_csrf_reader_without_the_csrf_step_answers_500_with_an_error_line() {
+    for path in ["/form", "/issuer"] {
+        let clock = test_clock();
+        let routes: Router<Stacked<Guarded>> = Router::new()
+            .route(
+                "/form",
+                get(|token: CsrfFormToken| async move { token.into_string() }),
+            )
+            .route(
+                "/issuer",
+                get(|issuer: CsrfTokenIssuer| async move { issuer.token().await.into_string() }),
+            )
+            .layer(MapRequestLayer::new(without_extensions));
+        let app = serve_guarded(
+            routes,
+            test_csrf(),
+            test_sessions(MemorySessionStore::new().with_clock(Arc::new(clock.clone())))
+                .with_clock(clock)
+                .with_secure(false),
+        );
+        let capture = TracingCapture::install();
+        let status = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert!(
+            capture.contains_at_level(
+                tracing::Level::ERROR,
+                "a CSRF extractor found no token from the CSRF step"
+            ),
+            "{path}: {:?}",
+            capture.events()
+        );
+    }
 }

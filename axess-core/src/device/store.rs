@@ -14,8 +14,12 @@ use std::future::Future;
 use std::time::Duration;
 
 mod memory;
+mod row_rules;
 
 pub use memory::{MemoryDeviceStore, MemoryDeviceStoreError};
+pub(crate) use row_rules::{
+    blocks_save, demotion_stamp, for_save, order_newest_first, shares_create_key, whole_second,
+};
 
 /// How many of a user's devices the default
 /// [`DeviceStore::find_by_fingerprint_for_user`] asks for first; it asks for
@@ -47,6 +51,15 @@ pub trait DeviceStore: Send + Sync + Clone + 'static {
         tenant_id: &TenantId,
         id: &DeviceId,
     ) -> impl Future<Output = Result<Option<Device>, Self::Error>> + Send;
+
+    /// Whether `error` says that the one row asked for cannot be read (it
+    /// does not open or decode), by a store that answers otherwise.
+    ///
+    /// A request that presents several devices is then judged by the others,
+    /// where an error of the store itself ends the lookup at once. A store
+    /// whose rows always read answers `false`. Required, so that a store
+    /// wrapped around another cannot answer for it without asking it.
+    fn is_unreadable_row(error: &Self::Error) -> bool;
 
     /// Load the device by id from the authoritative store, never from a
     /// cache.
@@ -118,6 +131,11 @@ pub trait DeviceStore: Send + Sync + Clone + 'static {
     /// device-management UI should filter to `trust_level != Revoked`, or
     /// use [`find_active_for_user`](Self::find_active_for_user) which
     /// applies that filter at the store layer.
+    ///
+    /// A device whose row cannot be read is left out and takes none of
+    /// `limit`: an implementation names it in a `warn` line, so that one such
+    /// row does not hide the user's other devices.
+    /// [`load`](Self::load) of it is an error.
     fn find_for_user(
         &self,
         tenant_id: &TenantId,
@@ -158,9 +176,9 @@ pub trait DeviceStore: Send + Sync + Clone + 'static {
 
     /// Find every device in `tenant` carrying a
     /// [`DeviceBinding::Refresh { family_id }`](crate::device::types::DeviceBinding::Refresh)
-    /// matching the supplied `family_id`. Used by the refresh-cascade
-    /// path to convert "this refresh-token family was compromised"
-    /// into the list of [`Device`]s to revoke.
+    /// matching the supplied `family_id`. A row that cannot be read is an
+    /// error. The refresh cascade, which must reach that device too, asks
+    /// [`find_ids_by_refresh_family`](Self::find_ids_by_refresh_family).
     ///
     /// Implementations MUST scope by `tenant_id` to prevent cross-
     /// tenant leakage and SHOULD scan or index on the `Refresh`
@@ -170,6 +188,23 @@ pub trait DeviceStore: Send + Sync + Clone + 'static {
         tenant_id: &TenantId,
         family_id: &str,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send;
+
+    /// The ids of the devices in `tenant` bound to the refresh family
+    /// `family_id`: what the refresh cascade revokes.
+    ///
+    /// A device whose row cannot be read is named with the rest, from an
+    /// index or a column beside the row: left out, it would stay live.
+    /// Required, with no provided body: the body the trait could offer reads
+    /// the devices through
+    /// [`find_by_refresh_family`](Self::find_by_refresh_family), so one such
+    /// row would keep a revocation from every device of the family. A store
+    /// whose rows always read takes the ids from there, and one wrapped
+    /// around another forwards the call.
+    fn find_ids_by_refresh_family(
+        &self,
+        tenant_id: &TenantId,
+        family_id: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send;
 
     /// Persist a new device row, or overwrite an existing one. Idempotent.
     ///
@@ -246,6 +281,8 @@ pub trait DeviceStore: Send + Sync + Clone + 'static {
     /// `revoked_at` so repeating a revocation does not restart the purge
     /// grace clock. A missing device is an error, as it is for
     /// [`record_sighting`](Self::record_sighting), and no row is written.
+    /// So is a revocation of a row the store can neither read nor revoke
+    /// unread: it never answers success for a device that is not revoked.
     fn set_trust_level(
         &self,
         tenant_id: &TenantId,
@@ -666,79 +703,6 @@ pub enum SweepConfigError {
         /// The field that carried the fraction.
         window: &'static str,
     },
-}
-
-/// `true` when `other` is a live row of the key
-/// [`DeviceStore::create_or_find`] creates under: `device`'s tenant,
-/// fingerprint and exact owner, and not revoked.
-pub(crate) fn shares_create_key(other: &Device, device: &Device) -> bool {
-    other.trust_level != DeviceTrustLevel::Revoked
-        && other.tenant_id == device.tenant_id
-        && other.fingerprint_hash == device.fingerprint_hash
-        && other.user_id == device.user_id
-}
-
-/// Newest-sighted first, ties broken by the smaller device id, so every
-/// backend returns the same device for equal `last_seen_at` whatever its
-/// iteration order. Sightings are compared as whole seconds, the precision
-/// every backend stores (see [`whole_second`]), so two instants within one
-/// second tie on every backend alike.
-pub(crate) fn order_newest_first(a: &Device, b: &Device) -> std::cmp::Ordering {
-    b.last_seen_at
-        .unix_seconds()
-        .cmp(&a.last_seen_at.unix_seconds())
-        .then_with(|| a.id.cmp(&b.id))
-}
-
-/// `dt` floored to the second: the precision every backend stores and
-/// compares timestamps at. The SQL stores keep Unix seconds, so the memory
-/// and Valkey stores floor on write too, and a decision taken on a row (the
-/// newest sighting, whether a sighting moves the clock, a sweep window) comes
-/// out the same whatever the backend.
-pub(crate) fn whole_second(dt: Timestamp) -> Timestamp {
-    Timestamp::from_unix_seconds(dt.unix_seconds()).unwrap_or(dt)
-}
-
-/// The row a [`DeviceStore::save`] stores for `device`: a revoked row with no
-/// `revoked_at` gets `now`, so it has a grace clock and can be purged, and
-/// every timestamp is a [`whole_second`].
-pub(crate) fn for_save(device: &Device, now: Timestamp) -> Device {
-    let mut row = device.clone();
-    if row.trust_level == DeviceTrustLevel::Revoked && row.revoked_at.is_none() {
-        row.revoked_at = Some(now);
-    }
-    row.first_seen_at = whole_second(row.first_seen_at);
-    row.last_seen_at = whole_second(row.last_seen_at);
-    row.revoked_at = row.revoked_at.map(whole_second);
-    row.demoted_at = row.demoted_at.map(whole_second);
-    row
-}
-
-/// `true` when a save must leave a stored row at `stored` alone: a save never un-revokes, and it never rewrites a revoked row
-/// either, so a stale copy of a revoked device (an older `revoked_at`, older
-/// bindings) cannot restart its purge grace clock or bring old state back.
-pub(crate) fn blocks_save(stored: DeviceTrustLevel) -> bool {
-    stored == DeviceTrustLevel::Revoked
-}
-
-/// The `demoted_at` a row carries after its trust level moves from `from`
-/// to `to` at `now`, given the value it carried before.
-///
-/// Moving `Trusted` to `Seen` stamps `now`; staying `Seen` (or moving to
-/// `Seen` from a level that was never trusted) keeps what the row had; every
-/// other target clears it, so a promotion to `Trusted` starts a fresh ladder.
-/// Every backend applies exactly this rule.
-pub(crate) fn demotion_stamp(
-    from: DeviceTrustLevel,
-    to: DeviceTrustLevel,
-    current: Option<Timestamp>,
-    now: Timestamp,
-) -> Option<Timestamp> {
-    match (from, to) {
-        (DeviceTrustLevel::Trusted, DeviceTrustLevel::Seen) => Some(now),
-        (_, DeviceTrustLevel::Seen) => current,
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ async fn issue(
             tenant_id: &fixture_tenant(),
             device_info: None,
             device_id: device,
+            tenant_provider: None,
         },
         config,
         store,

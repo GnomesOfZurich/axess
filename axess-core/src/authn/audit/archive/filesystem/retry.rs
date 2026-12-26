@@ -31,6 +31,62 @@ async fn the_same_batch_id_is_not_appended_twice() {
     assert_eq!((lines(&archiver, 19), lines(&archiver, 20)), (1, 1));
 }
 
+/// A batch id on record says that the events were written, not that they are
+/// still there. When a day file is gone and its sidecar is not, `Ok` would
+/// have the hot rows purged, which are then the only copy. The day that is
+/// gone is written again, and only that day.
+#[tokio::test]
+async fn a_batch_whose_day_file_is_gone_is_written_again() {
+    let tmp = tempdir();
+    let archiver = FilesystemAuditArchiver::new(tmp.path());
+    let events = [make_event(2026, 5, 19), make_event(2026, 5, 20)];
+    archiver.archive_batch(&bid("b"), &events).await.unwrap();
+    let gone = archiver.path_for_date(axess_clock::UtcDate::new(2026, 5, 19).unwrap());
+    std::fs::remove_file(gone).unwrap();
+
+    archiver.archive_batch(&bid("b"), &events).await.unwrap();
+    assert_eq!((lines(&archiver, 19), lines(&archiver, 20)), (1, 1));
+    archiver.archive_batch(&bid("b"), &events).await.unwrap();
+    assert_eq!((lines(&archiver, 19), lines(&archiver, 20)), (1, 1));
+}
+
+/// The first rewrite of a day file that is gone fails (a full disk) and
+/// leaves an empty file, which the next retry does not take for the events.
+#[tokio::test]
+async fn a_failed_rewrite_of_a_gone_day_is_not_answered_as_archived() {
+    let tmp = tempdir();
+    let archiver = FilesystemAuditArchiver::new(tmp.path());
+    let events = [make_event(2026, 5, 19)];
+    archiver.archive_batch(&bid("b"), &events).await.unwrap();
+    let gone = archiver.path_for_date(axess_clock::UtcDate::new(2026, 5, 19).unwrap());
+    std::fs::remove_file(gone).unwrap();
+
+    let full = Arc::new(|_| Err(std::io::Error::other("no space left")));
+    let refused = archiver.archive_with_hook(&bid("b"), &events, full).await;
+    refused.expect_err("the write fails");
+    archiver.archive_batch(&bid("b"), &events).await.unwrap();
+    assert_eq!(lines(&archiver, 19), 1);
+}
+
+/// Every batch of a day whose file is gone is written again, not the first
+/// alone, whose rewrite brings the file back.
+#[tokio::test]
+async fn every_batch_of_a_gone_day_is_written_again() {
+    let tmp = tempdir();
+    let archiver = FilesystemAuditArchiver::new(tmp.path());
+    let events = [make_event(2026, 5, 19)];
+    for batch in ["a", "b"] {
+        archiver.archive_batch(&bid(batch), &events).await.unwrap();
+    }
+    let gone = archiver.path_for_date(axess_clock::UtcDate::new(2026, 5, 19).unwrap());
+    std::fs::remove_file(gone).unwrap();
+
+    for batch in ["a", "b", "a"] {
+        archiver.archive_batch(&bid(batch), &events).await.unwrap();
+    }
+    assert_eq!(lines(&archiver, 19), 2);
+}
+
 #[test]
 fn batch_ids_follow_every_id_and_not_their_order() {
     let id = |ids: &[&str]| ArchiveBatchId::from_ids(ids.iter().copied());

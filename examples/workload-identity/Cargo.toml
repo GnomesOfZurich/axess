@@ -1,6 +1,6 @@
 [package]
 name = "axess-example-workload-identity"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 publish = false
@@ -42,9 +42,9 @@ workspace = true
 # `tests/cloud_aws.rs` and `tests/cloud_azure.rs`.
 # `spire` backs `--bin spire`, a workload that takes its SVIDs from a local
 # SPIRE agent.
-axess = { path = "../../axess", version = "=0.21.0", features = ["jwt-rust-crypto", "service-secret", "local-idp-rsa", "aws-sts", "azure-fic", "spire"] }
-axess-factors = { path = "../../axess-factors", version = "=0.21.0", features = ["jwt-rust-crypto"] }
-axess-identity = { path = "../../axess-identity", version = "=0.21.0" }
+axess = { path = "../../axess", version = "=0.22.0", features = ["jwt-rust-crypto", "service-secret", "local-idp-rsa", "aws-sts", "azure-fic", "spire"] }
+axess-factors = { path = "../../axess-factors", version = "=0.22.0", features = ["jwt-rust-crypto"] }
+axess-identity = { path = "../../axess-identity", version = "=0.22.0" }
 axum = { version = "0.8.9", features = ["json"] }
 # The system generator the development IdP's RSA keys are made from
 # (`SysRng`, the `rand_core` 0.10 source `rsa` takes).
@@ -61,14 +61,14 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 [dev-dependencies]
 # `testing` serves the stack to the tests without a listener
 # (`Served::into_test_router`).
-axess = { path = "../../axess", version = "=0.21.0", features = ["testing", "allow-testing-in-release"] }
+axess = { path = "../../axess", version = "=0.22.0", features = ["testing", "allow-testing-in-release"] }
 # `axess_identity::PrincipalResolver` is the trait the integration
 # tests call into; the workspace crate is already a runtime dep
 # above, so the dev-dep just adds nothing extra.
-axess-identity = { path = "../../axess-identity", version = "=0.21.0" }
+axess-identity = { path = "../../axess-identity", version = "=0.22.0" }
 # `MockClock` pins JwtVerifier's notion of "now" so the pinned JWT
 # timestamps validate deterministically under DST.
-axess-clock = { path = "../../axess-clock", version = "=0.21.0", features = ["testing", "allow-testing-in-release"] }
+axess-clock = { path = "../../axess-clock", version = "=0.22.0", features = ["testing", "allow-testing-in-release"] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 # `pkcs5` matches the workspace pin. The `pkcs1` *module* (used to

@@ -44,7 +44,7 @@ const SENDER_SHARES: usize = 2;
 /// at most a share for one sender: half the capacity, or what
 /// [`with_sender_capacity`](Self::with_sender_capacity) sets. The verifiers
 /// of axess name the sender by the token's issuer, a DPoP proof's key, and a
-/// device-key request proof's tenant and key.
+/// device-key request proof's key (no tenant is named).
 ///
 /// A share keeps apart only senders whose name the presenter cannot pick.
 /// One issuer, or one registered device, that floods the store is refused
@@ -57,10 +57,10 @@ const SENDER_SHARES: usize = 2;
 ///
 /// A record leaves at its expiry, in expiry order, so making room costs the
 /// records that have expired and never a pass over the live ones. A sender
-/// at its share, or a store at its capacity, is refused with
-/// [`JtiReplayError::Backend`], a store that cannot answer, and never
-/// forgets a live record to make room: the cost of a flood is availability
-/// for the length of the replay window, not a replay. Each such refusal is
+/// at its share is refused with [`JtiReplayError::SenderFull`], and a store
+/// at its capacity with [`JtiReplayError::Backend`], a store that cannot
+/// answer. Neither forgets a live record to make room: the cost of a flood
+/// is availability for the length of the replay window, not a replay. Each such refusal is
 /// counted ([`capacity_refusals`](Self::capacity_refusals)).
 #[derive(Clone)]
 pub struct MemoryJtiReplayStore {
@@ -206,10 +206,10 @@ impl MemoryJtiReplayStore {
             .min(self.capacity)
     }
 
-    /// A refusal for want of room, counted.
-    fn no_room(&self, why: &str) -> JtiReplayError {
+    /// `refusal`, for want of room, counted.
+    fn no_room(&self, refusal: JtiReplayError) -> JtiReplayError {
         self.refusals.fetch_add(1, Ordering::Relaxed);
-        JtiReplayError::Backend(why.to_owned())
+        refusal
     }
 }
 
@@ -254,11 +254,12 @@ impl JtiReplayStore for MemoryJtiReplayStore {
             ));
         }
         if records.held_by(&from) >= self.sender_share() {
-            return Err(self
-                .no_room("the in-process replay store holds this sender's share of its capacity"));
+            return Err(self.no_room(JtiReplayError::SenderFull));
         }
         if records.len() >= self.capacity {
-            return Err(self.no_room("the in-process replay store is at its capacity"));
+            return Err(self.no_room(JtiReplayError::Backend(
+                "the in-process replay store is at its capacity".to_owned(),
+            )));
         }
         records.insert(record, from, expires_at);
         Ok(())

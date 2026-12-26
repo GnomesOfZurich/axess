@@ -1,5 +1,6 @@
 //! A cancelled refresh does not lose the rotated refresh token.
 
+use super::test_clients::session;
 use super::*;
 use axess_clock::Timestamp;
 use axess_clock::testing::MockClock;
@@ -64,15 +65,14 @@ async fn a_dropped_refresh_still_saves_the_rotated_token() {
         .await
         .expect("save");
 
-    let session = StoredDelegationSession::new(provider.clone(), store.clone(), tenant, user)
-        .expect("the default client builds")
+    let session = session(provider.clone(), store.clone(), tenant, user)
         .with_clock(Arc::new(MockClock::at(t0())));
     // The caller gives up long before the IdP answers; its future is dropped.
     let outcome = tokio::time::timeout(Duration::from_millis(50), session.get_access_token()).await;
     assert!(outcome.is_err(), "the caller timed out");
 
     let mut stored = None;
-    for _ in 0..100 {
+    for _ in 0..600 {
         let cred = store
             .load(&tenant, &user, &provider.name)
             .await

@@ -66,6 +66,8 @@ mod revocation_tests;
 #[cfg(test)]
 mod status_check_tests;
 #[cfg(test)]
+mod tenant_provider_tests;
+#[cfg(test)]
 mod test_support;
 
 #[cfg(test)]

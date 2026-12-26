@@ -60,6 +60,9 @@ pub(crate) use super::slot::Lifetime;
 use super::slot::{Lost, Shared};
 use super::svid::{NOT_BEFORE_ALLOWANCE, has_started};
 use super::transport::{Message, Responses, TARGET};
+use held::Held;
+
+mod held;
 
 /// Stops the watcher when the last handle of its source is dropped.
 struct TaskGuard(JoinHandle<()>);
@@ -151,7 +154,8 @@ impl<T: Send + Sync + 'static> Handle<T> {
     }
 
     /// Whether the watcher task is still running. It runs until the last
-    /// handle is dropped; `false` means it panicked.
+    /// handle is dropped; `false` means that it panicked or that its runtime
+    /// has shut down.
     pub(crate) fn is_watching(&self) -> bool {
         !self.task.0.is_finished()
     }
@@ -181,7 +185,7 @@ struct Watcher<F: Feed> {
     stream: Option<Responses>,
     /// What the agent sent that is not valid yet by the clock, held until
     /// it is. `None` when nothing is held.
-    pending: Option<F::Item>,
+    pending: Option<Held<F::Item>>,
     /// Paces the asks after failures. Its steps are the failures in a row.
     failures: Backoff,
     /// Paces the asks after answers that brought nothing newer.
@@ -316,14 +320,15 @@ impl<F: Feed> Watcher<F> {
             .held()
             .and_then(|(held, _)| F::valid_now(&held, &item))
             .map_or(Change::Same, |valid| self.store(valid, now));
-        if self
+        if let Some(held) = self
             .pending
-            .as_ref()
-            .is_some_and(|held| F::unchanged(held, &item))
+            .as_mut()
+            .filter(|held| F::unchanged(&held.item, &item))
         {
+            held.sent_at = now;
+            held.failures = self.failures.steps();
             return taken;
         }
-        self.pending = Some(item);
         let error = SpireError::Refused(format!(
             "the {} is not valid until {}",
             F::KIND.as_str(),
@@ -332,6 +337,11 @@ impl<F: Feed> Watcher<F> {
         // Counted as a failure in the run, without a wait of its own: the
         // held item is taken by the clock.
         let _ = self.failures.next_wait(self.inner.rng.as_ref());
+        self.pending = Some(Held {
+            item,
+            sent_at: now,
+            failures: self.failures.steps(),
+        });
         let retry_in = starts_at
             .since(now)
             .checked_sub(NOT_BEFORE_ALLOWANCE)
@@ -362,22 +372,31 @@ impl<F: Feed> Watcher<F> {
     }
 
     /// Take the held item once it is valid by the clock. One that has
-    /// expired meanwhile is dropped.
+    /// expired meanwhile is dropped. The agent said nothing now, so what the
+    /// item carries was confirmed when the agent sent it, the next ask stays
+    /// as [`hold`](Self::hold) set it, and a run of failures since goes on.
     fn take_pending(&mut self) {
         let now = self.inner.clock.now();
-        let Some(starts_at) = self.pending.as_ref().and_then(F::starts_at) else {
+        let Some(starts_at) = self
+            .pending
+            .as_ref()
+            .and_then(|held| F::starts_at(&held.item))
+        else {
             return;
         };
         if !has_started(starts_at, now) {
             return;
         }
-        let Some(item) = self.pending.take() else {
+        let Some(held) = self.pending.take() else {
             return;
         };
-        if F::validity(&item).is_some_and(|(_, until)| until <= now) {
+        if F::validity(&held.item).is_some_and(|(_, until)| until <= now) {
             return;
         }
-        self.take(item, now);
+        if self.failures.steps() == held.failures {
+            self.failures.reset();
+        }
+        self.store(held.item, held.sent_at);
     }
 
     /// Put an item that is valid now in the slot, and set when to ask next.

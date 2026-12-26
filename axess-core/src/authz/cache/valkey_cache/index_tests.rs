@@ -66,28 +66,31 @@ fn doc_index() -> String {
 }
 
 /// Another pod loads a child document between two commands of the
-/// invalidation: its member must be deleted with its entry, or stay in the
-/// index, never be cached with no index naming it.
+/// invalidation, whichever two: its member must be deleted with its entry, or
+/// stay in the index, never be cached with no index naming it. The document is
+/// a new one, or the one being invalidated.
 #[tokio::test]
 async fn a_write_racing_the_invalidation_stays_indexed_or_is_gone() {
-    let fake = FakeValkey::default();
-    fake.sadd_now(INDEX, "p:entity:d1");
-    fake.set_now("p:entity:d1", "v1");
-    fake.after_next("SPOP", |other| {
-        other.sadd_now(INDEX, "p:entity:d2");
-        other.set_now("p:entity:d2", "v2");
-    });
+    for before in ["SRANDMEMBER", "DEL", "SREM"] {
+        for loaded in ["p:entity:d1", "p:entity:d2"] {
+            let fake = FakeValkey::default();
+            fake.sadd_now(INDEX, "p:entity:d1");
+            fake.set_now("p:entity:d1", "v1");
+            fake.after_next(before, move |other| {
+                other.sadd_now(INDEX, loaded);
+                other.set_now(loaded, "v2");
+            });
 
-    drain_index(&fake, INDEX).await.expect("drain");
+            drain_index(&fake, INDEX).await.expect("drain");
 
-    let indexed = fake.is_member(INDEX, "p:entity:d2");
-    let cached = fake.exists("p:entity:d2");
-    assert!(
-        indexed || !cached,
-        "d2 is cached with no index; commands: {:?}",
-        fake.commands()
-    );
-    assert!(!fake.exists("p:entity:d1"), "d1 outlived the invalidation");
+            assert!(
+                fake.is_member(INDEX, loaded) || !fake.exists(loaded),
+                "{loaded}, loaded after {before}, is cached with no index; commands: {:?}",
+                fake.commands()
+            );
+            assert!(!fake.exists("p:entity:d1"), "d1 outlived the invalidation");
+        }
+    }
 }
 
 /// A write that lands after the last read is indexed, so the next
@@ -173,4 +176,25 @@ async fn a_failed_first_index_write_stores_nothing() {
 
     assert!(stored.is_err());
     assert!(!fake.exists("p:entity:d"));
+}
+
+/// A command of an invalidation is not answered, whichever one: the caller is
+/// told, and invalidates again. The entries must still be found then.
+#[tokio::test]
+async fn an_invalidation_that_failed_finds_the_entries_again() {
+    for (command, skip) in [("SRANDMEMBER", 0), ("DEL", 0), ("SREM", 0), ("DEL", 1)] {
+        let fake = FakeValkey::default();
+        fake.sadd_now(INDEX, "p:entity:d1");
+        fake.set_now("p:entity:d1", "v1");
+        fake.fail_call(command, skip);
+
+        drain_index(&fake, INDEX).await.expect_err(command);
+        drain_index(&fake, INDEX).await.expect("Valkey answers");
+
+        assert!(
+            !fake.exists("p:entity:d1"),
+            "d1 outlived the invalidation that succeeded; commands: {:?}",
+            fake.commands()
+        );
+    }
 }

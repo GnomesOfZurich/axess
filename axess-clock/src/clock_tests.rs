@@ -44,6 +44,33 @@ fn system_clock_now_returns_recent_wall_clock_time() {
     assert!(after.since(read).unsigned_abs() < minute, "{read} {after}");
 }
 
+/// A fixed clock reads the one reading it was made at, however often it is
+/// read, in a constant, through a copy and behind a shared `dyn Clock`.
+#[test]
+fn a_fixed_clock_reads_the_reading_it_was_made_at() {
+    const CLOCK: FixedClock = FixedClock::at(FLOOR);
+    assert_eq!(CLOCK.now(), FLOOR);
+    assert_eq!(CLOCK.now(), CLOCK.now());
+
+    let clock = FixedClock::at(reference_and_a_quarter());
+    let copy = clock;
+    let shared: Arc<dyn Clock> = Arc::new(clock);
+    assert_eq!(shared.now(), reference_and_a_quarter());
+    assert_eq!(copy, clock);
+    assert_ne!(copy, CLOCK);
+    for end in [Timestamp::MIN, Timestamp::MAX] {
+        assert_eq!(FixedClock::at(end).now(), end);
+    }
+}
+
+/// The helpers over a clock read a fixed one as any other.
+#[test]
+fn the_helpers_read_a_fixed_clock() {
+    let clock = FixedClock::at(reference_and_a_quarter());
+    assert_eq!(now_epoch(&clock), 1_767_225_600);
+    assert_eq!(now_rfc3339(&clock), "2026-01-01T00:00:00.250+00:00");
+}
+
 #[test]
 fn a_system_time_inside_the_range_reads_as_itself() {
     let epoch = SystemTime::UNIX_EPOCH;
@@ -187,59 +214,43 @@ fn now_epoch_returns_recent_timestamp() {
     );
 }
 
-/// `parse_datetime_flexible` exercises every branch of `(txt, secs)`:
-/// - txt valid → returns parsed (uses txt path),
-/// - txt invalid + secs Some → falls through to secs,
-/// - txt valid + secs Some → txt wins (precedence),
-/// - txt invalid + secs None → None,
-/// - both None → None.
-///
-/// Pins the body replacements, and the `&& → ||` mutation on the let-chain
-/// (which would short-circuit to "valid txt" on any non-None txt regardless
-/// of parse success).
+/// The text is read when there is one, the seconds when there is none, and
+/// only a row with neither has no reading.
 #[test]
-fn parse_datetime_flexible_branches() {
-    let valid_rfc3339 = "2026-04-01T12:00:00Z";
-    let named = Timestamp::from_utc(2026, 4, 1, 12, 0, 0).expect("a day of the calendar");
-    assert_eq!(
-        parse_datetime_flexible(Some(valid_rfc3339), None),
-        Some(named)
-    );
-
-    // txt invalid → falls through to secs.
-    let from_secs = parse_datetime_flexible(Some("not-a-date"), Some(1_700_000_000))
-        .expect("invalid txt with valid secs must fall through to secs");
-    assert_eq!(from_secs.unix_seconds(), 1_700_000_000);
-
-    // txt valid + secs present → txt wins (precedence).
-    assert_eq!(
-        parse_datetime_flexible(Some(valid_rfc3339), Some(1)),
-        Some(named),
-        "&& → || would have used the secs fallback"
-    );
-
-    // txt missing → use secs.
-    assert_eq!(
-        parse_datetime_flexible(None, Some(0)),
-        Some(Timestamp::UNIX_EPOCH)
-    );
-
-    // txt invalid and no secs, and both None → None.
-    assert_eq!(parse_datetime_flexible(Some("not-a-date"), None), None);
-    assert_eq!(parse_datetime_flexible(None, None), None);
-
-    // A count of seconds outside the range is no reading.
-    assert_eq!(parse_datetime_flexible(None, Some(i64::MAX)), None);
-    assert_eq!(
-        parse_datetime_flexible(Some("not-a-date"), Some(8_210_266_876_800)),
-        None
-    );
-
+fn parse_datetime_flexible_reads_the_text_and_then_the_seconds() {
+    let text = Some("2026-04-01T12:00:00Z");
+    let named = Timestamp::from_utc(2026, 4, 1, 12, 0, 0);
+    assert!(named.is_some());
+    assert_eq!(parse_datetime_flexible(text, None), Ok(named));
+    assert_eq!(parse_datetime_flexible(text, Some(1)), Ok(named));
     // The text is read by the one reader, so its other forms read too.
-    assert_eq!(
-        parse_datetime_flexible(Some("2026-04-01T14:00:00+02:00"), None),
-        Some(named)
-    );
+    let offset = Some("2026-04-01T14:00:00+02:00");
+    assert_eq!(parse_datetime_flexible(offset, None), Ok(named));
+
+    let epoch = Some(Timestamp::UNIX_EPOCH);
+    assert_eq!(parse_datetime_flexible(None, Some(0)), Ok(epoch));
+    assert_eq!(parse_datetime_flexible(None, None), Ok(None));
+}
+
+/// A value that is there and is not read is an error, never the answer for a
+/// row without one, and the seconds do not stand in for a text that is not
+/// read.
+#[test]
+fn parse_datetime_flexible_never_takes_an_unread_value_for_an_absent_one() {
+    for secs in [None, Some(1_700_000_000)] {
+        for (text, error) in [
+            ("not-a-date", TimeError::Invalid),
+            ("", TimeError::TooShort),
+            ("2026-01-01T12:34:60Z", TimeError::OutOfRange),
+        ] {
+            let answer = parse_datetime_flexible(Some(text), secs);
+            assert_eq!(answer, Err(error), "{text:?} {secs:?}");
+        }
+    }
+    for secs in [i64::MIN, 8_210_266_876_800, i64::MAX] {
+        let answer = parse_datetime_flexible(None, Some(secs));
+        assert_eq!(answer, Err(TimeError::OutOfRange), "{secs}");
+    }
 }
 
 /// `epoch_to_rfc3339` writes the second with the numeric offset, and has no

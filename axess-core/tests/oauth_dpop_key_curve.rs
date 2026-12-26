@@ -1,7 +1,7 @@
 //! The DPoP key a login makes, and the one a caller asks the service for, is
 //! on the curve of the algorithm the provider signs its proofs with.
 //!
-//! Run with: `cargo test -p axess-core --features testing,oauth --test oauth_dpop_key_curve`
+//! Run with: `cargo test -p axess-core --features testing,oauth,jwt-aws-lc --test oauth_dpop_key_curve`
 
 #![cfg(all(feature = "testing", feature = "oauth"))]
 

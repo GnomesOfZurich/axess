@@ -2,8 +2,10 @@
 //! same whether or not the identifier exists.
 
 use crate::authn::error::AuthnError;
+use crate::authn::service::SessionUnverified;
 use crate::authn::store::{FactorStore, IdentityStore};
 use crate::session::extractor::AuthSession;
+use crate::session::store::SessionLiveness;
 
 impl<I, F> crate::authn::service::AuthnService<I, F>
 where
@@ -16,20 +18,30 @@ where
     /// ([`ReadOnlySession::registered_key`](crate::session::ReadOnlySession::registered_key)): after a rotation in the same
     /// handler (`rotate_session`, `regenerate`, a completed step-up) it
     /// still holds the key it held before, until the response is written.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionUnverified`] when the registry, or the session store at the
+    /// start of the request, did not answer.
     #[tracing::instrument(skip(self, session))]
-    pub async fn check_session(&self, session: &AuthSession) -> bool {
-        if !session.is_authenticated().await {
-            return false;
+    pub async fn check_session(&self, session: &AuthSession) -> Result<bool, SessionUnverified> {
+        if session.is_unverified().await {
+            return Err(SessionUnverified);
         }
-        let user_id = match session.user_id().await {
-            Some(id) => id,
-            None => return false,
+        if !session.is_authenticated().await {
+            return Ok(false);
+        }
+        let Some(user_id) = session.user_id().await else {
+            return Ok(false);
         };
         let sid = session.registered_key().await;
-        if let Some(reg) = &self.inner.registry {
-            reg.is_valid(&user_id, &sid).await
-        } else {
-            true
+        let Some(registry) = &self.inner.registry else {
+            return Ok(true);
+        };
+        match registry.liveness(&user_id, &sid).await {
+            SessionLiveness::Valid => Ok(true),
+            SessionLiveness::Gone => Ok(false),
+            SessionLiveness::Unknown => Err(SessionUnverified),
         }
     }
 

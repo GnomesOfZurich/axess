@@ -38,7 +38,7 @@ where
     /// into another flow.
     ///
     /// Only a response whose `state` is this ceremony's can end it. One that
-    /// does not verify, or verifies but carries another `state` (a signed
+    /// arrives while the provider does not resolve, that does not verify, or verifies but carries another `state` (a signed
     /// error response an attacker obtained for their own flow and replayed
     /// here), is refused and leaves the ceremony in place for the real
     /// response. A response that carries this ceremony's `state` and the
@@ -57,6 +57,83 @@ where
     /// when its `state` is not the ceremony's. Everything
     /// [`finish_oauth_login`](Self::finish_oauth_login)
     /// reports follows.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "testing"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "testing")]
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use axess_core::authn::service::OAuthCallbackRoute;
+    /// use axess_factors::oauth::{FapiConfig, OAuthLoginOptions};
+    /// # use axess_clock::{Clock, testing::MockClock};
+    /// # use axess_core::authn::{AuditContext, AuthnService, IdentityLookup, RequestAudit};
+    /// # use axess_core::testing::{oauth_provider::oauth_discover_provider, test_session};
+    /// # use axess_factors::client_assertion::ClientAssertionSigner;
+    /// # use axess_testing::oauth_wiremock::{oauth_discovery_document, oauth_generate_rsa_keypair, oauth_rsa_private_pem};
+    /// # use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    /// # use serde_json::{Value, json};
+    /// # use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    /// # let clock = MockClock::at_reference();
+    /// # let (idp, now) = (MockServer::start().await, clock.now().unix_seconds());
+    /// # let answer = async |at: &str, body: Value| {
+    /// #     let body = ResponseTemplate::new(200).set_body_json(body);
+    /// #     Mock::given(path(at)).respond_with(body).mount(&idp).await;
+    /// # };
+    /// # let (key, mut jwk, kid) = oauth_generate_rsa_keypair();
+    /// # jwk["alg"] = json!("PS256");
+    /// # let mut metadata = oauth_discovery_document(&idp.uri());
+    /// # metadata["id_token_signing_alg_values_supported"] = json!(["PS256"]);
+    /// # metadata["pushed_authorization_request_endpoint"] = json!(format!("{}/par", idp.uri()));
+    /// # answer("/.well-known/openid-configuration", metadata).await;
+    /// # answer("/jwks", json!({ "keys": [jwk] })).await;
+    /// # answer("/par", json!({ "request_uri": "urn:par:1", "expires_in": 60 })).await;
+    /// # let mut header = Header::new(Algorithm::PS256);
+    /// # header.kid = Some(kid);
+    /// # let sign = |mut claims: Value| {
+    /// #     (claims["iss"], claims["aud"]) = (json!(idp.uri()), json!("test-client-id"));
+    /// #     (claims["iat"], claims["exp"]) = (json!(now), json!(now + 60));
+    /// #     axess_factors::jwt::encode(&header, &claims, &EncodingKey::from_rsa_der(&key))
+    /// # };
+    /// # let signer = ClientAssertionSigner::from_pem("test-client-id", &oauth_rsa_private_pem(&key), Algorithm::PS256)?;
+    /// # let provider = oauth_discover_provider(&idp.uri()).await.with_clock(std::sync::Arc::new(clock.clone()));
+    /// # let backend = axess_core::InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme Inc.")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// // `provider` is the builder discovery returned.
+    /// let fapi = FapiConfig { require_jarm: true, ..FapiConfig::default() };
+    /// let provider = provider.with_private_key_jwt(signer).with_fapi(fapi).build()?;
+    /// # let authn = AuthnService::builder_from_backend(backend.clone())
+    /// #     .with_clock(clock)
+    /// #     .with_oauth_provider(provider)
+    /// #     .build();
+    /// # // In a handler: `authn.with_audit_context(audit)`, `audit` its extractor.
+    /// # let service = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let session = test_session();
+    ///
+    /// let options = OAuthLoginOptions::default();
+    /// let (idp_url, state) = service.begin_oauth_login("test", &options, &session).await?;
+    /// # assert!(idp_url.as_str().contains("request_uri=urn"), "{idp_url}");
+    /// # let nonce = session.get_custom("axess.oauth.nonce").await;
+    /// # let id_token = sign(json!({ "sub": "idp-alice", "nonce": nonce }))?;
+    /// # answer("/token", json!({ "access_token": "at-1", "token_type": "DPoP", "id_token": id_token })).await;
+    /// # let response = sign(json!({ "code": "code-1", "state": state }))?;
+    ///
+    /// // The callback, `/callback/test?response=..`, in the same session:
+    /// let route = OAuthCallbackRoute::global("test");
+    /// let claims = service.finish_oauth_login_jarm(route, &response, &session).await?;
+    /// assert_eq!(claims.subject, "idp-alice");
+    ///
+    /// // The application finds its user by issuer and subject.
+    /// # let tenant = backend.default_tenant().await?.id;
+    /// # let user = backend.find_user("alice", &tenant).await?.ok_or("a user")?;
+    /// service.complete_oauth_login(&user, &claims, &session).await?;
+    /// assert_eq!(session.user_id().await, Some(user.id));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(
         skip(self, route, response, session),
         fields(
@@ -72,6 +149,7 @@ where
     ) -> Result<axess_factors::oauth::OAuthClaims, axess_factors::oauth::OAuthError> {
         use axess_factors::oauth::{OAuthError, keys as oauth_keys};
 
+        session.require_checked().await?;
         if response.len() > MAX_JARM_RESPONSE_BYTES
             || route.provider().len() > crate::validation::MAX_OAUTH_PARAM_BYTES
         {
@@ -87,7 +165,32 @@ where
             .await
             .and_then(|v| v.as_str().map(str::to_string))
             .ok_or(OAuthError::NoFlow)?;
-        let provider = self.finish_provider(&provider_name, session).await?;
+        let binding = self
+            .ceremony_binding(&stored_csrf, &provider_name, session)
+            .await?;
+        // The ceremony stays when its provider does not resolve: nothing has
+        // been verified yet, so the response may be anyone's.
+        let resolved = match self
+            .ceremony_provider(binding, &provider_name, session)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                tracing::warn!(
+                    provider = %super::super::logged_provider_name(&provider_name),
+                    error = %e,
+                    "the provider of a signed authorization response does not resolve"
+                );
+                self.record_oauth_failure(
+                    AuthFailureReason::ProviderUnavailable,
+                    &provider_name,
+                    session,
+                )
+                .await?;
+                return Err(e);
+            }
+        };
+        let provider = &resolved.provider;
 
         let verified = match provider.verify_authorization_response_jwt(response) {
             Err(OAuthError::UnknownKid(_) | OAuthError::JwksExpired) => {
@@ -172,7 +275,7 @@ where
                 iss: Some(&verified.iss),
                 form: ResponseForm::Jarm,
             },
-            Some(provider),
+            Some(resolved),
             session,
         )
         .await

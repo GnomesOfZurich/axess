@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tracing::{info, warn};
 
+use super::unrecorded::Unrecorded;
 use super::{BuiltProvider, ProviderChange, ProviderChangeKind, ProviderKey, ProviderReloadError};
 use crate::authn::factor::FactorKind;
 use crate::authn::service::AuthnService;
@@ -35,7 +36,12 @@ pub(super) enum Previous {
         provider: Option<crate::federation::oauth::HeldProvider>,
     },
     #[cfg(feature = "fido2")]
-    Fido2(Option<Arc<Arc<dyn axess_factors::fido2::Fido2Provider>>>),
+    Fido2 {
+        /// What the slot held.
+        provider: Option<Arc<Arc<dyn axess_factors::fido2::Fido2Provider>>>,
+        /// The relying-party id the swap changed, and what it changed to.
+        id_change: Option<(String, String)>,
+    },
     #[cfg(feature = "ldap")]
     Ldap(Option<Arc<Arc<dyn axess_factors::ldap::LdapProvider>>>),
 }
@@ -46,7 +52,7 @@ impl Previous {
             #[cfg(feature = "oauth")]
             Self::OAuth { provider, .. } => provider.is_some(),
             #[cfg(feature = "fido2")]
-            Self::Fido2(p) => p.is_some(),
+            Self::Fido2 { provider, .. } => provider.is_some(),
             #[cfg(feature = "ldap")]
             Self::Ldap(p) => p.is_some(),
         }
@@ -67,7 +73,7 @@ impl Previous {
                     }),
             ),
             #[cfg(feature = "fido2")]
-            Self::Fido2(_) => FactorKind::Fido2,
+            Self::Fido2 { .. } => FactorKind::Fido2,
             #[cfg(feature = "ldap")]
             Self::Ldap(_) => FactorKind::LdapBind,
         }
@@ -100,6 +106,25 @@ where
                 reason: e.to_string(),
             }),
             Ok(Ok(built)) => Ok(built),
+        }
+    }
+
+    /// Count and log the change of the FIDO2 relying-party id that a swap
+    /// made, if it made one: for a swap that stands.
+    #[cfg(feature = "fido2")]
+    pub(super) fn note_id_change(&self, replaced: &Previous) {
+        if let Previous::Fido2 {
+            id_change: Some((from, to)),
+            ..
+        } = replaced
+        {
+            self.inner.metrics.registry.fido2_rp_id_changed();
+            warn!(
+                target: TARGET,
+                from = %from,
+                to = %to,
+                "the FIDO2 relying-party id changed by acknowledgement; passkeys registered under the old id no longer verify",
+            );
         }
     }
 
@@ -169,7 +194,7 @@ where
         key: &ProviderKey,
         kind: crate::authn::factor::FederatedProvider,
         candidate: impl std::future::Future<Output = Result<P, E>>,
-    ) -> Result<Swapped, ProviderReloadError>
+    ) -> Result<Unrecorded<I, F>, ProviderReloadError>
     where
         P: axess_factors::oauth::OAuthProvider,
         E: std::fmt::Display,
@@ -178,7 +203,8 @@ where
             .candidate(key, candidate)
             .await
             .map(|p| Arc::new(p) as Arc<dyn axess_factors::oauth::OAuthProvider>)?;
-        self.install_oauth(key, provider, kind)
+        let turn = self.turn().await;
+        self.unrecorded(turn, key, self.install_oauth(key, provider, kind))
     }
 
     /// Build the FIDO2 candidate under the deadline and swap it in.
@@ -188,7 +214,7 @@ where
         key: &ProviderKey,
         candidate: impl std::future::Future<Output = Result<P, E>>,
         options: super::ReloadFido2,
-    ) -> Result<Swapped, ProviderReloadError>
+    ) -> Result<Unrecorded<I, F>, ProviderReloadError>
     where
         P: axess_factors::fido2::Fido2Provider,
         E: std::fmt::Display,
@@ -197,7 +223,8 @@ where
             .candidate(key, candidate)
             .await
             .map(|p| Arc::new(p) as Arc<dyn axess_factors::fido2::Fido2Provider>)?;
-        self.install_fido2(key, provider, options)
+        let turn = self.turn().await;
+        self.unrecorded(turn, key, self.install_fido2(key, provider, options))
     }
 
     /// Build the LDAP candidate under the deadline, ask its directory, and
@@ -207,7 +234,7 @@ where
         &self,
         key: &ProviderKey,
         candidate: impl std::future::Future<Output = Result<P, E>>,
-    ) -> Result<Swapped, ProviderReloadError>
+    ) -> Result<Unrecorded<I, F>, ProviderReloadError>
     where
         P: axess_factors::ldap::LdapProvider,
         E: std::fmt::Display,
@@ -217,12 +244,14 @@ where
             .await
             .map(|p| Arc::new(p) as Arc<dyn axess_factors::ldap::LdapProvider>)?;
         let checked = self.check_ldap(provider).await?;
-        self.install_ldap(key, checked)
+        let turn = self.turn().await;
+        self.unrecorded(turn, key, self.install_ldap(key, checked))
     }
 
     /// Put back what a swap replaced: for a change whose audit row could not
-    /// be written. A concurrent reload of the same key between the swap and
-    /// this call is overwritten too, which its own audit row reports.
+    /// be written. The change still holds the turn
+    /// ([`Turn`](super::unrecorded::Turn)), so the slot holds what the swap
+    /// put there.
     pub(super) fn undo(&self, previous: Previous) {
         match previous {
             #[cfg(feature = "oauth")]
@@ -263,8 +292,8 @@ where
                 }
             },
             #[cfg(feature = "fido2")]
-            Previous::Fido2(previous) => {
-                self.inner.fido2.swap(previous);
+            Previous::Fido2 { provider, .. } => {
+                self.inner.fido2.swap(provider);
             }
             #[cfg(feature = "ldap")]
             Previous::Ldap(previous) => {
@@ -352,7 +381,17 @@ where
 
     /// Take the provider `key` names out of its slot.
     #[cfg(any(feature = "oauth", feature = "fido2", feature = "ldap"))]
-    pub(super) fn remove_key(&self, key: &ProviderKey) -> Result<Swapped, ProviderReloadError> {
+    pub(super) async fn remove_key(
+        &self,
+        key: &ProviderKey,
+    ) -> Result<Unrecorded<I, F>, ProviderReloadError> {
+        let turn = self.turn().await;
+        self.unrecorded(turn, key, self.take_out(key))
+    }
+
+    /// Empty the slot `key` names.
+    #[cfg(any(feature = "oauth", feature = "fido2", feature = "ldap"))]
+    fn take_out(&self, key: &ProviderKey) -> Result<Swapped, ProviderReloadError> {
         let previous = match key {
             #[cfg(feature = "oauth")]
             ProviderKey::OAuth { tenant: None, name } => Previous::OAuth {
@@ -377,7 +416,10 @@ where
                     .map(|(was, kind)| (was, Some(kind))),
             },
             #[cfg(feature = "fido2")]
-            ProviderKey::Fido2 => Previous::Fido2(self.inner.fido2.swap(None)),
+            ProviderKey::Fido2 => Previous::Fido2 {
+                provider: self.inner.fido2.swap(None),
+                id_change: None,
+            },
             #[cfg(feature = "ldap")]
             ProviderKey::Ldap => Previous::Ldap(self.inner.ldap.swap(None)),
         };
@@ -395,7 +437,7 @@ where
     ///
     /// A provider whose relying-party id differs from the one it replaces is
     /// refused unless `ack` allows the change; an allowed change is counted
-    /// and logged with both ids.
+    /// and logged with both ids once it stands.
     #[cfg(feature = "fido2")]
     pub(super) fn install_fido2(
         &self,
@@ -411,8 +453,8 @@ where
         }
         let candidate_id = provider.relying_party_id().to_string();
         let next = Arc::new(provider);
-        // `rcu` may run the closure again when another reload landed first;
-        // each pass decides afresh against the provider it saw.
+        // `rcu` may run the closure more than once; each pass decides afresh
+        // against the provider it saw.
         type Held = Option<Arc<Arc<dyn axess_factors::fido2::Fido2Provider>>>;
         let mut verdict: Result<Held, ProviderReloadError> = Ok(None);
         self.inner.fido2.rcu(|current| match current {
@@ -438,20 +480,17 @@ where
             }
         });
         let previous = verdict?;
-        if let Some(previous_provider) = &previous
-            && previous_provider.relying_party_id() != candidate_id
-        {
-            self.inner.metrics.registry.fido2_rp_id_changed();
-            warn!(
-                target: TARGET,
-                from = %previous_provider.relying_party_id(),
-                to = %candidate_id,
-                "the FIDO2 relying-party id changed by acknowledgement; passkeys registered under the old id no longer verify",
-            );
-        }
+        let id_change = previous
+            .as_ref()
+            .map(|replaced| replaced.relying_party_id().to_string())
+            .filter(|from| *from != candidate_id)
+            .map(|from| (from, candidate_id));
         Ok(Swapped {
             kind: kind(previous.is_some()),
-            previous: Previous::Fido2(previous),
+            previous: Previous::Fido2 {
+                provider: previous,
+                id_change,
+            },
         })
     }
 
@@ -500,8 +539,19 @@ where
         &self,
         key: &ProviderKey,
         built: BuiltProvider,
-    ) -> Result<Swapped, ProviderReloadError> {
-        match built {
+    ) -> Result<Unrecorded<I, F>, ProviderReloadError> {
+        #[cfg(feature = "ldap")]
+        match &built {
+            BuiltProvider::Ldap(provider) => {
+                self.check_ldap(provider.clone()).await?;
+            }
+            #[cfg(feature = "oauth")]
+            BuiltProvider::OAuth { .. } => {}
+            #[cfg(feature = "fido2")]
+            BuiltProvider::Fido2(_) | BuiltProvider::Fido2AllowingRpIdChange(_) => {}
+        }
+        let turn = self.turn().await;
+        let swapped = match built {
             #[cfg(feature = "oauth")]
             BuiltProvider::OAuth { provider, kind } => self.install_oauth(key, provider, kind),
             #[cfg(feature = "fido2")]
@@ -513,10 +563,8 @@ where
                 self.install_fido2(key, provider, super::ReloadFido2::allow_rp_id_change())
             }
             #[cfg(feature = "ldap")]
-            BuiltProvider::Ldap(provider) => {
-                let provider = self.check_ldap(provider).await?;
-                self.install_ldap(key, provider)
-            }
-        }
+            BuiltProvider::Ldap(provider) => self.install_ldap(key, provider),
+        };
+        self.unrecorded(turn, key, swapped)
     }
 }

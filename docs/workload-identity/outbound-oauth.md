@@ -39,12 +39,15 @@ With none installed, the constructor returns `ClientBuild` naming the
 missing provider.
 The configuration:
 
-```rust,ignore
-use axess_core::ZeroizedString;
-use axess_core::workload::outbound::oauth_client::{
+```rust
+use axess::authn::ZeroizedString;
+use axess::workload::outbound::oauth_client::{
     ClientAuthMethod, OutboundOAuthClient,
 };
 
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let secret = "example-secret";
 let client = OutboundOAuthClient::new(
     "https://idp.example.com/oauth/token".parse()?,
     ClientAuthMethod::ClientSecretBasic {
@@ -53,6 +56,9 @@ let client = OutboundOAuthClient::new(
     },
 )?
 .with_scopes(["https://api.downstream.example/.default"]);
+# drop(client);
+# Ok(())
+# }
 ```
 
 `new` returns an error for a token URL that is not HTTPS, since the
@@ -80,12 +86,18 @@ discovery document names it.
 
 The client authenticates to that endpoint with a `ClientAuthMethod`:
 
-```rust,ignore
+```rust
+# use axess::{authn::ZeroizedString, workload::outbound::oauth_client::ClientAssertionSigner};
 pub enum ClientAuthMethod {
     ClientSecretBasic { client_id: String, client_secret: ZeroizedString },
     ClientSecretPost  { client_id: String, client_secret: ZeroizedString },
     PrivateKeyJwt(Box<ClientAssertionSigner>),
 }
+# axess_check_book::same_enum!(axess::workload::outbound::oauth_client::ClientAuthMethod => ClientAuthMethod {
+#     ClientSecretBasic { client_id, client_secret },
+#     ClientSecretPost { client_id, client_secret },
+#     PrivateKeyJwt(signer),
+# });
 ```
 
 `ClientSecretBasic` puts `client_id` and `client_secret` in an
@@ -110,11 +122,48 @@ RSA key under 2048 bits there; [Authenticating the
 client](../factors/oauth.md#authenticating-the-client) gives what `new`
 refuses on each backend.
 
-```rust,ignore
-let signer = ClientAssertionSigner::from_pem(client_id, &private_key_pem, Algorithm::PS256)?
-    .with_x5t_s256(certificate_thumbprint);
-let client = OutboundOAuthClient::new(token_url, ClientAuthMethod::PrivateKeyJwt(Box::new(signer)))?;
+```rust
+use axess::workload::outbound::oauth_client::{
+    Algorithm, ClientAssertionSigner, ClientAuthMethod, EgressPolicy, OAuthClientError,
+    OutboundOAuthClient,
+};
+
+/// The client that signs with the EC key `private_key_pem`, under `egress`.
+fn signing_client(
+    token_url: &str,
+    client_id: &str,
+    private_key_pem: &str,
+    egress: EgressPolicy,
+) -> Result<OutboundOAuthClient, Box<dyn std::error::Error>> {
+    let signer = ClientAssertionSigner::from_pem(client_id, private_key_pem, Algorithm::ES256)?
+        .with_key_id("2026-10");
+    let method = ClientAuthMethod::PrivateKeyJwt(Box::new(signer));
+    let client = OutboundOAuthClient::new_screened(token_url.parse()?, method, egress)?;
+    Ok(client.with_scopes(["https://api.downstream.example/.default"]))
+}
+
+# use axess_check_book::setup::workload::downstream::{Downstream, client_key};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let ((registered, key), (_, other_key)) = (client_key()?, client_key()?);
+# let token_url = Downstream::start(Some(&registered)).await?.token_url;
+// The token endpoint of this example is on loopback. In production the policy
+// is `EgressPolicy::screened()`, the one of `OutboundOAuthClient::new`.
+let egress = EgressPolicy::screened_allowing_loopback_http();
+let client = signing_client(&token_url, "billing-api-prod", &key, egress.clone())?;
+assert!(client.get_access_token().await.is_ok());
+
+// A key the IdP does not hold for this client.
+let client = signing_client(&token_url, "billing-api-prod", &other_key, egress)?;
+let refused = client.get_access_token().await;
+assert!(matches!(refused, Err(OAuthClientError::TokenEndpoint { status: 401, .. })));
+# Ok(())
+# }
 ```
+
+`Algorithm` is the type of `jsonwebtoken` 12. For Microsoft Entra, sign with an RSA key and `Algorithm::PS256`, and name the certificate with
+`with_x5t_s256(thumbprint)` in place of the key id.
 
 An RSA key (`RS*`, `PS*`) signs on either backend, in the `jsonwebtoken`
 crypto provider in place: in aws-lc-rs on `jwt-aws-lc`, where axess
@@ -145,21 +194,53 @@ example), express it through `with_scopes`.
 `get_access_token` returns the current token as a `String`, fetching
 one if the cache has nothing fresh:
 
-```rust,ignore
-async fn call_downstream(
+```rust
+use axess::workload::outbound::oauth_client::{OAuthClientError, OutboundOAuthClient};
+
+/// The downstream's report. `api` is the base of its URLs.
+async fn report(
     client: &OutboundOAuthClient,
     http: &reqwest::Client,
-) -> Result<(), Error> {
+    api: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     let token = client.get_access_token().await?;
 
     let response = http
-        .get("https://api.downstream.example/data")
+        .get(format!("{api}/data"))
         .bearer_auth(&token)
         .send()
-        .await?;
-    Ok(())
+        .await?
+        .error_for_status()?;
+    Ok(response.text().await?)
 }
+
+# use axess::workload::outbound::oauth_client::{ClientAuthMethod, EgressPolicy};
+# use axess_check_book::setup::workload::downstream::Downstream;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let Downstream { token_url, api } = Downstream::start(None).await?;
+# let http = reqwest::Client::new();
+# let with_secret = |secret: &str| {
+#     let (client_id, client_secret) = ("billing-api-prod".into(), secret.to_owned().into());
+#     let method = ClientAuthMethod::ClientSecretBasic { client_id, client_secret };
+#     let egress = EgressPolicy::screened_allowing_loopback_http();
+#     let client = OutboundOAuthClient::new_screened(token_url.parse()?, method, egress)?;
+#     let client = client.with_scopes(["https://api.downstream.example/.default"]);
+#     Ok::<_, Box<dyn std::error::Error>>(client)
+# };
+let client = with_secret("example-secret")?;
+assert_eq!(report(&client, &http, &api).await?, "the report");
+
+// With a secret the IdP does not know there is no token to call with.
+let refused = with_secret("another-secret")?.get_access_token().await;
+assert!(matches!(refused, Err(OAuthClientError::TokenEndpoint { status: 401, .. })));
+# Ok(())
+# }
 ```
+
+`with_secret` builds the client of *Configuration* for a token endpoint on
+loopback.
 
 `OutboundOAuthClient` always caches the token itself; there is no wrapper to
 add. The first call
@@ -190,27 +271,39 @@ when the outbound call is on behalf of an inbound principal
 credential to a token-exchange-capable IdP and receives a token
 bound to the downstream audience.
 
-```rust,ignore
-use axess_core::ZeroizedString;
-use axess_core::delegated::exchange::{TokenExchangeClient, TokenExchangeRequest};
+```rust
+use axess::authn::ZeroizedString;
+use axess::delegated::exchange::{TokenExchangeClient, TokenExchangeRequest, token_types};
 
+# use axess_check_book::setup::identity::delegated_obo::Downstream;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let token_endpoint = Downstream::start().await?.token_endpoint.parse()?;
+# let (client_secret, inbound_token) = ("example-secret", "session-credential");
 let client = TokenExchangeClient::new(
     token_endpoint,
-    "billing-api-prod",
+    "example-api",
     Some(ZeroizedString::new(client_secret)),
 )?;
 
 let token = client
     .exchange(
-        &TokenExchangeRequest::new(
-            inbound_token,
-            "urn:ietf:params:oauth:token-type:jwt",
-        )
-        .with_audience("https://api.downstream.example")
-        .with_scopes(["read:data"]),
+        &TokenExchangeRequest::new(inbound_token, token_types::ACCESS_TOKEN)
+            .with_audience("https://api.example.org")
+            .with_scopes(["read:data"]),
     )
     .await?;
+# assert_eq!(&*token.access_token, "downstream-token");
+# let foreign = TokenExchangeRequest::new("another-token", token_types::ACCESS_TOKEN)
+#     .with_audience("https://api.example.org");
+# assert!(client.exchange(&foreign).await.is_err());
+# Ok(())
+# }
 ```
+
+For a subject token that is a JWT, such as an inbound workload token, the
+type is `token_types::JWT`.
 
 The client secret is optional. Pass `None` where the authorization
 server authenticates axess through mTLS at the transport layer

@@ -45,9 +45,8 @@ impl Timestamp {
     /// Reads RFC 3339 text as the reading in UTC it names.
     ///
     /// The compatible reader, for text the application stored or wrote
-    /// itself. It takes many spellings of one reading, and a second of 60 in
-    /// any minute. Read text another party wrote with
-    /// [`Timestamp::parse_rfc3339_strict`].
+    /// itself. It takes many spellings of one reading. Read text another
+    /// party wrote with [`Timestamp::parse_rfc3339_strict`].
     ///
     /// # Accepted forms
     ///
@@ -70,10 +69,12 @@ impl Timestamp {
     /// - A month, day, hour, minute and second of one digit or of two.
     /// - White space before each number, before each `-` and `:` separator,
     ///   before the offset and at either end.
-    /// - A second of 60, the way RFC 3339 writes a leap second. It reads as
-    ///   the last nanosecond of second 59 of its minute, whatever its
-    ///   fraction: it orders after every other reading of that second and
-    ///   before the next, and is written back as `:59.999999999`.
+    /// - A second of 60 where RFC 3339 places a leap second, and nowhere
+    ///   else: 23:59:60 in UTC on the last day of a month, after the offset
+    ///   is applied, so `2017-01-01T00:59:60+01:00` is one. It reads as the
+    ///   last nanosecond of second 59, whatever its fraction: it orders
+    ///   after every other reading of that second and before the next, and
+    ///   is written back as `:59.999999999`.
     ///
     /// # Errors
     ///
@@ -83,8 +84,9 @@ impl Timestamp {
     /// [`TimeError::TrailingText`] for text after the offset, and
     /// [`TimeError::OutOfRange`] for a field outside its range (a month 13,
     /// an hour 24, an offset of `+24:00`), a day the calendar does not have
-    /// (30 February), or a reading outside the range of a `Timestamp`, in
-    /// the local time written or after its conversion to UTC.
+    /// (30 February), a second of 60 anywhere but at a leap second, or a
+    /// reading outside the range of a `Timestamp`, in the local time written
+    /// or after its conversion to UTC.
     ///
     /// ```
     /// use axess_clock::{TimeError, Timestamp};
@@ -94,6 +96,11 @@ impl Timestamp {
     /// assert_eq!(
     ///     Timestamp::parse_rfc3339("2026-01-01T00:00:00"),
     ///     Err(TimeError::TooShort)
+    /// );
+    /// assert!(Timestamp::parse_rfc3339("2016-12-31T23:59:60Z").is_ok());
+    /// assert_eq!(
+    ///     Timestamp::parse_rfc3339("2026-01-01T12:34:60Z"),
+    ///     Err(TimeError::OutOfRange)
     /// );
     /// # Ok::<(), TimeError>(())
     /// ```
@@ -212,7 +219,7 @@ fn read(text: &str, grammar: Grammar) -> Result<Timestamp, TimeError> {
         + i64::from(minute) * 60
         + i64::from(second)
         - offset;
-    if leap && grammar == Grammar::Strict && !ends_a_month(seconds) {
+    if leap && !ends_a_month(seconds) {
         return Err(TimeError::OutOfRange);
     }
     Timestamp::new(seconds, nanos).ok_or(TimeError::OutOfRange)
@@ -223,7 +230,7 @@ fn read(text: &str, grammar: Grammar) -> Result<Timestamp, TimeError> {
 fn ends_a_month(seconds: i64) -> bool {
     let day = seconds.div_euclid(SECONDS_PER_DAY);
     seconds.rem_euclid(SECONDS_PER_DAY) == SECONDS_PER_DAY - 1
-        && UtcDate::from_days_since_epoch(day + 1).is_some_and(|next| next.day() == 1)
+        && UtcDate::from_days_since_epoch(day).is_some_and(UtcDate::is_last_of_month)
 }
 
 /// The text still to read, and the grammar it is read in.

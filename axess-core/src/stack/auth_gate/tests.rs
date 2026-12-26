@@ -77,7 +77,7 @@ async fn a_predicate_gate_answers_its_own_refusal() {
         answer(&gate, Some(&session)).await.status(),
         StatusCode::FORBIDDEN
     );
-    session.set_custom("beta", serde_json::json!(true)).await;
+    assert!(session.set_custom("beta", serde_json::json!(true)).await);
     assert_eq!(answer(&gate, Some(&session)).await.status(), StatusCode::OK);
 }
 
@@ -99,6 +99,13 @@ async fn a_gate_with_a_redirect_sends_the_refused_request_to_the_login() {
         let location = response.headers()[header::LOCATION].to_str().unwrap();
         assert_eq!(location, "/login?next=%2Fpage%3Fx%3D1");
     }
+}
+
+/// A login URL no browser can be sent to is refused where the gate is built.
+#[test]
+#[should_panic(expected = "neither a path nor a URL")]
+fn a_login_url_that_names_no_page_is_refused_when_the_gate_is_built() {
+    drop(AuthGate::authenticated().redirect_to("login", "next"));
 }
 
 /// A request that reaches a gate without the session the stack's session

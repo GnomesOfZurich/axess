@@ -59,10 +59,6 @@ WATCHES = {
     # RUSTSEC-2026-0543 says chrono is unmaintained: no chrono release fixes
     # it. Each dependent that drops chrono comes off the advisory's `allow`
     # list in deny.toml, and the ignore goes once none is left.
-    "cedar-policy-core-chrono": (
-        "RUSTSEC-2026-0543", "cedar-policy-core", "chrono", None,
-        "cedar-policy-core leaves the advisory's `allow` list once the workspace takes that release",
-    ),
     "oauth2-chrono": (
         "RUSTSEC-2026-0543", "oauth2", "chrono", None,
         "oauth2 leaves the advisory's `allow` list once the workspace takes that release",

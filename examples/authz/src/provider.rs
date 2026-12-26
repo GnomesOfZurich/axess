@@ -3,7 +3,7 @@
 //! In a real application this would query a database. Here the data is
 //! hardcoded to keep the example focused on Cedar authorization concepts.
 
-use axess::authorization::{AuthzEntityProvider, AuthzError, make_entity_uid};
+use axess::authorization::{AuthzEntityProvider, AuthzError, ProviderError, make_entity_uid};
 use cedar_policy::{Entities, Entity, EntityUid, RestrictedExpression, Schema};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -97,9 +97,9 @@ impl DocEntityProvider {
     }
 }
 
-/// Provider error.
+/// What can go wrong while the entities are built.
 #[derive(Debug, thiserror::Error)]
-pub enum ProviderError {
+pub enum DocError {
     #[error("document not found: {0}")]
     NotFound(String),
 
@@ -114,42 +114,46 @@ pub enum ProviderError {
 // `?` rather than a `map_err` closure at each of the nine fallible calls
 // below. The conversions are uninteresting and repeating them inline buries
 // the part worth reading, which is which entities get built and why.
-impl From<AuthzError> for ProviderError {
+impl From<AuthzError> for DocError {
     fn from(e: AuthzError) -> Self {
         Self::Build(e.to_string())
     }
 }
 
-impl From<cedar_policy::EntityAttrEvaluationError> for ProviderError {
+impl From<cedar_policy::EntityAttrEvaluationError> for DocError {
     fn from(e: cedar_policy::EntityAttrEvaluationError) -> Self {
         Self::Build(format!("{e:?}"))
     }
 }
 
-impl From<cedar_policy::entities_errors::EntitiesError> for ProviderError {
+impl From<cedar_policy::entities_errors::EntitiesError> for DocError {
     fn from(e: cedar_policy::entities_errors::EntitiesError) -> Self {
         Self::Build(format!("{e:?}"))
     }
 }
 
 // ANCHOR: provider
-impl AuthzEntityProvider for DocEntityProvider {
-    /// Resources are identified by document ID string.
-    type ResourceId = String;
-    type Error = ProviderError;
+/// The one place that says which error is a denial. A document that does not
+/// exist and a tenant this application does not have are refused (403). An
+/// entity that cannot be built is a check that was not made (503): nobody
+/// said no. A database error belongs there too.
+impl From<DocError> for ProviderError {
+    fn from(e: DocError) -> Self {
+        match e {
+            DocError::NotFound(_) | DocError::TenantUnsupported(_) => Self::deny(e.to_string()),
+            DocError::Build(_) => Self::undecided(e),
+        }
+    }
+}
 
+impl DocEntityProvider {
     /// Build the Cedar entity set for a single authorization check.
     ///
     /// Returns:
     /// - The User entity with its Role parents
     /// - The Role entities
     /// - The Document entity with its `owner` attribute
-    async fn entities_for(
-        &self,
-        principal: &EntityUid,
-        resource_id: &String,
-        _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    fn entity_graph(&self, principal: &EntityUid, doc_id: &str) -> Result<Entities, DocError> {
         let mut entities = Vec::new();
 
         // 1. Extract user ID from the principal UID.
@@ -183,8 +187,8 @@ impl AuthzEntityProvider for DocEntityProvider {
         let doc = self
             .data
             .documents
-            .get(resource_id.as_str())
-            .ok_or_else(|| ProviderError::NotFound(resource_id.to_string()))?;
+            .get(doc_id)
+            .ok_or_else(|| DocError::NotFound(doc_id.to_string()))?;
 
         let doc_uid = self.make_uid("Document", &doc.id)?;
 
@@ -221,21 +225,35 @@ impl AuthzEntityProvider for DocEntityProvider {
 
         Ok(Entities::from_entities(entities, self.schema.get())?)
     }
+}
+
+impl AuthzEntityProvider for DocEntityProvider {
+    /// Resources are identified by document ID string.
+    type ResourceId = String;
+
+    async fn entities_for(
+        &self,
+        principal: &EntityUid,
+        resource_id: &String,
+        _: &EntityUid,
+    ) -> Result<Entities, ProviderError> {
+        Ok(self.entity_graph(principal, resource_id)?)
+    }
 
     /// This example has no tenants: a check without one is answered by
-    /// `entities_for`, and a check made in a tenant is refused (the session
-    /// treats the error as a denial) rather than answered from data that is
-    /// not tenant scoped.
+    /// `entities_for`, and a check made in a tenant is refused (a denial, as
+    /// the conversion of `DocError` says) rather than answered from data that
+    /// is not tenant scoped.
     async fn entities_for_tenant(
         &self,
         principal: &EntityUid,
         tenant: Option<&str>,
         resource_id: &String,
         action: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         match tenant {
             None => self.entities_for(principal, resource_id, action).await,
-            Some(tenant) => Err(ProviderError::TenantUnsupported(tenant.to_string())),
+            Some(tenant) => Err(DocError::TenantUnsupported(tenant.to_string()).into()),
         }
     }
 

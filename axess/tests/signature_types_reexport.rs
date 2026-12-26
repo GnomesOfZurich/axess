@@ -156,3 +156,18 @@ fn the_strict_tls_provider_and_its_installer_come_with_the_tls_module() {
         "the provider installed first stays, and the call says so"
     );
 }
+
+#[cfg(feature = "local-idp")]
+#[test]
+fn the_lifetime_fault_of_a_refused_mint_is_reachable_from_the_facade() {
+    use axess::local_idp::{IssuanceError, LifetimeFault, MemoryLocalIdpKeyStoreError};
+
+    fn fault(refused: &IssuanceError<MemoryLocalIdpKeyStoreError>) -> Option<LifetimeFault> {
+        match refused {
+            IssuanceError::InvalidLifetime(fault) => Some(*fault),
+            _ => None,
+        }
+    }
+    let refused = IssuanceError::InvalidLifetime(LifetimeFault::AlreadyExpired);
+    assert_eq!(fault(&refused), Some(LifetimeFault::AlreadyExpired));
+}

@@ -52,19 +52,22 @@ async fn settle(
             arrived: keys.arrived,
             new: keys.new,
             held,
+            pending: Vec::new(),
+            limit: None,
             anchor: None,
         }),
-        released: Vec::new(),
+        row: RowFate::Stands(keys.new),
     };
     let handle = registry.clone().handle();
     let cookie = settle_registry(
         &store,
-        Some(&*handle),
+        Some(&handle),
         (UnknownLiveness::Reject, &sink),
         (MockClock::reference_time(), TTL),
         &outcome,
     )
-    .await;
+    .await
+    .keeps_cookie();
     (cookie, sink, store)
 }
 

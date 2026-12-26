@@ -175,14 +175,14 @@ fn valid_bearer_token_produces_workload_identity() {
     let identity = result.expect("should produce identity");
 
     assert_eq!(
-        identity.subject,
+        identity.subject(),
         "spiffe://cluster.local/ns/default/sa/worker"
     );
-    assert_eq!(identity.issuer, "https://accounts.example.com");
-    assert_eq!(identity.audiences, vec!["my-service"]);
+    assert_eq!(identity.issuer(), "https://accounts.example.com");
+    assert_eq!(identity.audiences(), ["my-service"]);
     assert_eq!(
-        identity.claims.get("namespace"),
-        Some(&"production".to_string())
+        identity.claims(),
+        HashMap::from([("namespace".to_string(), "production".to_string())])
     );
 }
 
@@ -1003,4 +1003,51 @@ fn cnsa_transition_refuses_es256_and_a_2048_bit_rs384_key() {
         &JwsPolicy::cnsa_transition()
     );
     assert_eq!(issuer().policy(), &JwsPolicy::default());
+}
+
+/// Every way to add an issuer without an audience pin is named in the log
+/// with the issuer, and a pinned one is not.
+#[test]
+fn an_issuer_without_an_audience_pin_is_named_in_the_log() {
+    let keys = || Arc::new(JwkSet { keys: vec![] });
+    let pinned = BearerIssuerConfig::new("https://pinned.example.com", "my-service", keys());
+    let any = |issuer: &str| BearerIssuerConfig::any_audience_dangerous(issuer, keys());
+
+    let log = axess_testing::mock_tracing::TracingCapture::install();
+    let config = BearerConfig::new(vec![pinned.clone()]);
+    assert!(log.events().is_empty(), "a pinned issuer is not warned of");
+
+    let config = config.with_issuer(any("https://added.example.com"));
+    let constructed = BearerConfig::new(vec![pinned, any("https://first.example.com")]);
+    let warned: Vec<String> = log.events().into_iter().map(|e| e.message).collect();
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    for (line, issuer) in warned.iter().zip(["added", "first"]) {
+        assert!(line.contains("no audience pin"), "{line}");
+        assert!(
+            line.contains(&format!("https://{issuer}.example.com")),
+            "{line}"
+        );
+    }
+
+    // What the log names, the configuration's own rendering shows too.
+    for (config, issuer) in [(config, "added"), (constructed, "first")] {
+        let rendered = format!("{config:?}");
+        assert!(rendered.starts_with("BearerConfig"), "{rendered}");
+        assert!(
+            rendered.contains(issuer) && rendered.contains("pinned"),
+            "{rendered}"
+        );
+    }
+}
+
+/// A request without a token is challenged for one and told of no error.
+#[test]
+fn a_missing_token_is_challenged_without_an_error() {
+    use axum::response::IntoResponse as _;
+    let answer = MissingBearerToken.into_response();
+    assert_eq!(answer.status(), axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        answer.headers()[axum::http::header::WWW_AUTHENTICATE],
+        "Bearer"
+    );
 }

@@ -8,24 +8,6 @@ fn cache() -> MemoryJtiCache {
 }
 
 #[test]
-fn malformed_proof_is_rejected() {
-    let cache = cache();
-    let res = verify_dpop_proof(
-        DpopVerifyRequest {
-            proof_jwt: "not.a.real.jwt",
-            htm: "POST",
-            htu: "https://api.example.com/foo",
-            access_token: None,
-            max_iat_skew: Duration::from_secs(60),
-            jti_cache: &cache,
-            algorithms: DpopAlgorithms::default(),
-        },
-        axess_clock::testing::MockClock::reference_time(),
-    );
-    assert!(res.is_err(), "malformed JWT must be rejected");
-}
-
-#[test]
 fn jti_cache_evicts_expired_entries() {
     let cache = MemoryJtiCache::new().with_clock(std::sync::Arc::new(
         axess_clock::testing::MockClock::at_reference(),
@@ -383,6 +365,31 @@ mod verify_dpop_proof_tests {
             },
             now,
         )
+    }
+
+    /// A proof has exactly three segments: a valid one with a segment added
+    /// or its signature left off is refused for its shape, before any
+    /// segment is read. The same proof with three segments verifies.
+    #[test]
+    fn a_proof_that_does_not_have_three_segments_is_refused() {
+        let now = axess_clock::testing::MockClock::reference_time();
+        let built = build(Builder::default(), now);
+        let (unsigned, signature) = built.proof.rsplit_once('.').expect("three segments");
+
+        for proof in [
+            format!("{}.{signature}", built.proof),
+            format!("{}.", built.proof),
+            unsigned.to_string(),
+        ] {
+            let err = verify(&proof, now).expect_err("not three segments");
+            assert!(
+                err.to_string()
+                    .contains("DPoP proof must have 3 JWS segments"),
+                "{proof}: {err}"
+            );
+        }
+        let verified = verify(&built.proof, now).expect("three segments verify");
+        assert_eq!(verified.thumbprint, built.expected_thumbprint);
     }
 
     /// The signature covers header and payload: editing the payload

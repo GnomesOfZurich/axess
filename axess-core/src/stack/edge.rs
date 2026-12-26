@@ -159,8 +159,8 @@ impl Edge {
     ///
     /// A request the proxy did not label is answered 400 before anything
     /// else runs, with a body that names the missing header: the proxy in
-    /// front is misconfigured. The edge's first such refusal logs one
-    /// `error!` naming the nginx line for `X-Forwarded-For`, and the
+    /// front is misconfigured. The edge's first such refusal for each reason
+    /// logs one `error!` naming the nginx line for `X-Forwarded-For`, and the
     /// alternative, an overwritten `X-Real-IP`
     /// with `TrustedProxies::private_transport().proxy_overwrites_real_ip()`;
     /// later ones log at `debug!`.

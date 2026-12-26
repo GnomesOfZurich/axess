@@ -13,9 +13,11 @@ use axess_core::session::{
     extractor::AuthSession,
     layer::Sessions,
     store::{
-        MemorySessionRegistry, MemorySessionStore, SessionRegistryAdapter, SessionRegistryHandle,
+        MemorySessionRegistry, MemorySessionStore, SessionRegistry, SessionRegistryAdapter,
+        SessionRegistryHandle,
     },
 };
+use axess_core::stack::{AuthGate, prelude::*};
 use axess_core::testing::AuthSessionTestExt;
 use axess_core::testing::MockClock;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
@@ -45,6 +47,18 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_checked_by(CheckedBy::Layer)
+}
+
+/// Who asks the registry whether a session still stands.
+enum CheckedBy {
+    /// The session layer, on every request.
+    Layer,
+    /// `AuthGate::live` on the routes, under a layer without a registry.
+    Gate,
+}
+
+fn rig_checked_by(who: CheckedBy) -> Rig {
     let clock = test_clock();
     let admin = test_user("admin", "ops");
     let target = test_user("u2", "bob");
@@ -61,16 +75,30 @@ fn rig() -> Rig {
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let handle: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(reg.clone()));
     let store = MemorySessionStore::new().with_clock(Arc::new(clock.clone()));
-    let layer = Sessions::new(
-        store,
-        axess_core::session::SigningKey::try_from(KEY).unwrap(),
-        handle.clone(),
-        axess_core::session::UnrecordedSessionEnds::insecure(),
-    )
-    .with_clock(clock.clone())
+    let key = axess_core::session::SigningKey::try_from(KEY).unwrap();
+    let ends = axess_core::session::UnrecordedSessionEnds::insecure();
+    let layer = match who {
+        CheckedBy::Layer => {
+            Sessions::new(store, key, handle.clone(), ends).with_clock(clock.clone())
+        }
+        CheckedBy::Gate => {
+            Sessions::without_registry_insecure(store, key, ends).with_clock(clock.clone())
+        }
+    }
     .with_secure(false);
     let (login_admin, login_reg, login_clock) = (admin.clone(), handle, clock.clone());
     let (imp_svc, imp_admin, imp_target) = (svc.clone(), admin.clone(), target);
+    let whoami = get(|s: AuthSession| async move {
+        match (s.user_id().await, s.impersonator().await) {
+            (Some(_), Some(_)) => "impersonated",
+            (Some(_), None) => "user",
+            _ => "guest",
+        }
+    });
+    let whoami = match who {
+        CheckedBy::Layer => whoami,
+        CheckedBy::Gate => whoami.gate(AuthGate::live(svc.session_validator())),
+    };
     let app = axess_core::testing::fixtures::serve_session_only(
         Router::new()
             .route(
@@ -100,16 +128,7 @@ fn rig() -> Rig {
                     }
                 }),
             )
-            .route(
-                "/whoami",
-                get(|s: AuthSession| async move {
-                    match (s.user_id().await, s.impersonator().await) {
-                        (Some(_), Some(_)) => "impersonated",
-                        (Some(_), None) => "user",
-                        _ => "guest",
-                    }
-                }),
-            ),
+            .route("/whoami", whoami),
         layer,
     );
     Rig {
@@ -172,6 +191,26 @@ async fn suspending_the_administrator_ends_the_impersonation() {
     );
 }
 
+/// `AuthGate::live` stands in for a layer without a registry, and judges an
+/// impersonation as that layer would have: by the administrator too.
+#[tokio::test]
+async fn the_live_gate_ends_the_impersonation_of_a_suspended_administrator() {
+    let r = rig_checked_by(CheckedBy::Gate);
+    let mut jar = impersonating(&r).await;
+    let detail = StatusDetail::administrative("compromised", r.clock.now());
+    r.svc
+        .suspend_user(Actor::System, &r.admin.id, &r.admin.tenant_id, detail)
+        .await
+        .unwrap();
+    for request in ["the next request", "the one after"] {
+        assert_ne!(
+            call(&r.app, &mut jar, "/whoami").await,
+            "impersonated",
+            "{request}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn deleting_the_administrator_ends_the_impersonation() {
     let r = rig();
@@ -199,4 +238,23 @@ async fn ending_the_administrators_sessions_ends_the_impersonation() {
         "guest",
         "impersonation session survived the end of the administrator's sessions"
     );
+}
+
+/// The live gate under a layer without a registry ends the impersonation in
+/// the registry it asked: the session is no longer listed for the user it
+/// signed in as, nor counted by the session limit.
+#[tokio::test]
+async fn an_impersonation_the_live_gate_ended_leaves_no_entry() {
+    let r = rig_checked_by(CheckedBy::Gate);
+    let mut jar = impersonating(&r).await;
+    let target = common::uid("u2");
+    let held = r.reg.active_sessions(&target).await.unwrap();
+    assert_eq!(held.len(), 1);
+    let detail = StatusDetail::administrative("compromised", r.clock.now());
+    r.svc
+        .suspend_user(Actor::System, &r.admin.id, &r.admin.tenant_id, detail)
+        .await
+        .unwrap();
+    assert_ne!(call(&r.app, &mut jar, "/whoami").await, "impersonated");
+    assert_eq!(r.reg.active_sessions(&target).await.unwrap(), vec![]);
 }

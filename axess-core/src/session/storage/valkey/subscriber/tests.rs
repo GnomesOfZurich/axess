@@ -104,14 +104,40 @@ async fn a_closed_connection_is_rechecked_after_the_reconnect() {
     assert_eq!(b.slot.next().await, Event::Closed);
     assert!(shared.lock().lost);
 
-    shared.finish_reconnect();
+    shared.finish_reconnect(1);
     assert_eq!(a.slot.next().await, Event::Recheck);
     assert_eq!(b.slot.next().await, Event::Recheck);
     assert!(!shared.lock().lost);
 
     // A reconnect with nothing lost flags nobody.
-    shared.finish_reconnect();
+    shared.finish_reconnect(1);
     assert_eq!(wakeups(&a), 2);
+}
+
+/// The client ends the message channel and the error channel in no fixed
+/// order. Whichever closes first, the watchers are told that nothing will be
+/// pushed to them any more.
+#[tokio::test]
+async fn the_end_of_either_channel_tells_the_watchers() {
+    for errors_end in [true, false] {
+        let shared = SharedSubscriber::new();
+        let waiting = shared.register(channels(1));
+        let (messages, message_rx) = tokio::sync::broadcast::channel(1);
+        let (errors, error_rx) = tokio::sync::broadcast::channel(1);
+        let still_open: Box<dyn std::any::Any> = if errors_end {
+            drop(errors);
+            Box::new(messages)
+        } else {
+            drop(messages);
+            Box::new(errors)
+        };
+
+        dispatch(message_rx, error_rx, Arc::downgrade(&shared), 0).await;
+
+        drop(still_open);
+        assert!(shared.lock().lost, "errors end first: {errors_end}");
+        assert_eq!(waiting.slot.next().await, Event::Closed);
+    }
 }
 
 /// A dead connection that is replaced and whose replacement cannot be opened
@@ -123,48 +149,49 @@ async fn a_failed_replacement_tells_the_waiting_watchers() {
     shared.connection_lost();
     assert_eq!(waiting.slot.next().await, Event::Closed);
     assert!(shared.lock().lost);
-    shared.finish_reconnect();
+    shared.finish_reconnect(1);
     assert_eq!(waiting.slot.next().await, Event::Recheck);
 }
 
-/// Reconnection attempts are spaced on the monotonic clock, doubling to a
-/// cap.
-#[tokio::test(start_paused = true)]
-async fn failed_attempts_back_off_doubling_to_a_cap() {
-    let secs = |n: u64| std::time::Duration::from_secs(n);
-    let mut backoff = Backoff::default();
-    assert!(backoff.ready());
-    backoff.failed();
-    assert!(!backoff.ready());
-    tokio::time::advance(secs(1)).await;
-    assert!(backoff.ready(), "the first interval is a second");
-    backoff.failed();
-    tokio::time::advance(secs(1)).await;
-    assert!(!backoff.ready());
-    tokio::time::advance(secs(1)).await;
-    assert!(backoff.ready(), "the second is two");
-    for _ in 0..40 {
-        backoff.failed();
-    }
-    tokio::time::advance(secs(BACKOFF_MAX_SECS - 1)).await;
-    assert!(!backoff.ready());
-    tokio::time::advance(secs(1)).await;
-    assert!(backoff.ready(), "it never exceeds the cap");
+/// A loss recorded after the connection was heard is not cleared with those
+/// before it: the watchers go on polling until the next connection is heard.
+#[tokio::test]
+async fn a_loss_after_the_connection_was_heard_stands() {
+    let shared = SharedSubscriber::new();
+    let waiting = shared.register(channels(1));
+    let heard_after = shared.lose_if_current(0).expect("a loss");
+    shared.connection_lost();
+
+    shared.finish_reconnect(heard_after);
+    assert!(shared.lock().lost);
+    assert_eq!(waiting.slot.next().await, Event::Closed);
+    assert_eq!(wakeups(&waiting), 2, "no recheck was asked for");
 }
 
-/// The spacing of reconnection attempts is measured on the monotonic clock:
-/// once the longest backoff has elapsed the next attempt is due, whatever
-/// happened to the wall clock meanwhile (the registry's injected clock,
-/// which the backoff no longer reads, can be stepped back or frozen).
+/// A client that did not connect in time is let go: the quit that would close
+/// it is not waited for without end, and nothing of the client is left.
 #[tokio::test(start_paused = true)]
-async fn a_wall_clock_step_back_does_not_hold_off_the_reconnect() {
-    let mut backoff = Backoff::default();
-    backoff.failed();
-    tokio::time::advance(std::time::Duration::from_secs(BACKOFF_MAX_SECS + 1)).await;
-    assert!(
-        backoff.ready(),
-        "the backoff has elapsed; the wall clock's step back must not hold the attempt off"
-    );
+async fn a_client_that_never_connected_leaves_no_task_behind() {
+    // The system takes the connection and nobody answers on it.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let config = Config::from_url(&format!("redis://127.0.0.1:{port}")).expect("a valid url");
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
+    {
+        let client = Client::new(config, None, None, None);
+        let pending = QuitOnDrop(Some(client.clone()));
+        let connected = tokio::time::timeout(SETUP_TIMEOUT, client.init()).await;
+        assert!(connected.is_err(), "the silent host answered");
+        drop(pending);
+    }
+    // Longer than the client waits for its connection.
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    assert_eq!(tasks(), before);
 }
 
 /// A connection of the given generation that was never initialised, with
@@ -253,7 +280,7 @@ async fn a_stale_reconnectors_reconnect_leaves_the_new_connection_alone() {
 
     let resubscribe = on_reconnect(&shared, 1);
 
-    assert!(!resubscribe, "a stale reconnector resubscribed");
+    assert_eq!(resubscribe, None, "a stale reconnector resubscribed");
     assert_eq!(wakeups(&watcher), 0, "a stale reconnect woke a watcher");
     assert!(!shared.lock().lost, "a stale reconnect recorded a loss");
     assert_eq!(
@@ -279,13 +306,10 @@ async fn a_current_reconnectors_reconnect_tells_the_watchers() {
         state.connection = Some(connection);
     }
 
-    assert!(
-        on_reconnect(&shared, 2),
-        "the current reconnector resubscribes"
-    );
+    let losses = on_reconnect(&shared, 2).expect("the current reconnector resubscribes");
     assert_eq!(watcher.slot.next().await, Event::Closed);
     assert!(shared.lock().lost);
-    shared.finish_reconnect();
+    shared.finish_reconnect(losses);
     assert_eq!(watcher.slot.next().await, Event::Recheck);
 }
 
@@ -303,4 +327,104 @@ fn the_connection_name_spells_the_prefix_in_printable_ascii() {
         "axess-revocations:a%20b%0A%25%C3%A9%7F"
     );
     assert_ne!(connection_name("a b"), connection_name("a%20b"));
+}
+
+/// A connection that was opened and not handed on, as when the watcher that
+/// opened it was aborted, is closed when its guard is dropped: the client
+/// would otherwise keep it open, and each such watcher would leave one.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn a_connection_whose_setup_was_given_up_is_closed() {
+    use super::super::registry_tests::connect;
+    use super::super::watch_tests::{eventually, subscriber_connections};
+    let admin = connect().await;
+    let sweep = crate::testing::valkey_sweep::on_node("given_up");
+    let name = connection_name(sweep.prefix());
+    let subscriber = connect().await;
+    name_connection(&subscriber, &name).await;
+    subscriber
+        .psubscribe(format!("{}:*", sweep.prefix()))
+        .await
+        .expect("PSUBSCRIBE");
+    let pending = QuitOnDrop(Some(subscriber));
+    eventually("the connection is subscribed", || async {
+        subscriber_connections(&admin, &name).await == 1
+    })
+    .await;
+    drop(pending);
+    eventually("the connection is closed", || async {
+        subscriber_connections(&admin, &name).await == 0
+    })
+    .await;
+}
+
+/// Of two watchers of one session, the one that leaves takes its own slot
+/// and no other: a revocation still wakes the one that stays.
+#[test]
+fn a_watcher_that_leaves_does_not_take_another_ones_place() {
+    let shared = SharedSubscriber::new();
+    let (leaves, stays) = (shared.register(channels(1)), shared.register(channels(1)));
+    drop(leaves);
+    let [_, session] = channels(1);
+    shared.dispatch_message(&session);
+    assert_eq!(wakeups(&stays), 1);
+}
+
+/// A connection answers a `PING` while it is open and not once it is quit.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn an_open_connection_answers_a_ping_and_a_closed_one_does_not() {
+    let client = super::super::registry_tests::connect().await;
+    assert!(answers_ping(&client).await);
+    client.quit().await.expect("QUIT");
+    assert!(!answers_ping(&client).await);
+}
+
+/// Only a server that refuses the name is said to have left a connection
+/// without one.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn a_connection_that_took_its_name_is_not_reported_as_unnamed() {
+    use super::super::registry_tests::{client_denied, connect};
+    const UNNAMED: &str = "could not be named";
+    let admin = connect().await;
+    let sweep = crate::testing::valkey_sweep::on_node("unnamed");
+    let name = connection_name(sweep.prefix());
+    let user = format!(
+        "noname{}",
+        crate::authn::ids::UserId::new(&axess_rng::SystemRng)
+    )
+    .replace('-', "");
+    let (user, restricted) = client_denied(&admin, &user, "-client").await;
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    name_connection(&admin, &name).await;
+    assert!(!capture.contains_at_level(tracing::Level::DEBUG, UNNAMED));
+    name_connection(&restricted, &name).await;
+    assert!(capture.contains_at_level(tracing::Level::DEBUG, UNNAMED));
+    drop(capture);
+    user.remove(&admin).await;
+}
+
+/// Each connection a watcher opens is numbered after the one before it, so the
+/// late end of a replaced connection leaves the live one alone.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn a_replaced_connections_late_end_leaves_the_one_opened_after_it() {
+    let base = super::super::registry_tests::connect().await;
+    let sweep = crate::testing::valkey_sweep::on_node("late_end");
+    let shared = SharedSubscriber::new();
+    let current = || shared.current_connection().map(|(_, number)| number);
+
+    let first = shared.register(channels(1));
+    assert!(shared.connect(&base, sweep.prefix()).await);
+    let replaced = current().expect("the first watcher opened a connection");
+    shared.dispatch_closed(replaced);
+    assert_eq!(current(), None);
+
+    let second = shared.register(channels(2));
+    assert!(shared.connect(&base, sweep.prefix()).await);
+    let live = current().expect("the second watcher opened a connection");
+    shared.dispatch_closed(replaced);
+    assert_eq!(current(), Some(live));
+    drop((first, second));
 }

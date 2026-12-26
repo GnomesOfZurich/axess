@@ -56,3 +56,6 @@
 *.dll binary
 *.duckdb binary
 *.db binary
+
+# A fuzz seed is bytes: a line ending in one is part of the input.
+fuzz/seeds/** binary

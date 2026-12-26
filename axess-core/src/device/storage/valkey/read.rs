@@ -6,12 +6,14 @@
 
 use fred::prelude::*;
 
+use super::row::{family_index_key, user_index_key};
 use super::scripts::{
     PRUNE_ABSENT, PRUNE_MISMATCH, RESEAL_ROW, ScriptStatus, pair_replies, prune_args,
     prune_mismatch_args, reseal_args, row_keys,
 };
 use super::{MGET_CHUNK, ValkeyDeviceStore, ValkeyDeviceStoreError, device_key};
-use crate::device::types::Device;
+use crate::authn::ids::{DeviceId, UserId};
+use crate::device::types::{Device, DeviceBinding};
 
 /// A decoded row with the exact bytes it was read as.
 pub(super) struct StoredRow {
@@ -48,7 +50,41 @@ pub(super) struct RowsRead {
     pub(super) undecodable: Vec<(String, ValkeyDeviceStoreError)>,
 }
 
+impl ValkeyDeviceStoreError {
+    /// Whether the error is that of one stored row which does not open or
+    /// decode.
+    pub(super) fn is_of_one_row(&self) -> bool {
+        match self {
+            Self::Decode(_) | Self::Crypto(_) | Self::NotRevoked { .. } => true,
+            Self::Connection(_)
+            | Self::Encode(_)
+            | Self::NotFound { .. }
+            | Self::Contended { .. }
+            | Self::UnexpectedScriptReply(_)
+            | Self::PrefixWithoutHashTag { .. } => false,
+        }
+    }
+}
+
 impl ValkeyDeviceStore {
+    /// The device `(tenant, id)`, in one `GET`; a row in an older form is
+    /// re-sealed.
+    pub(super) async fn get_device(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<Device>, ValkeyDeviceStoreError> {
+        match self.get_row_checked(tenant, id).await? {
+            Some((device, raw, stale)) => {
+                if stale {
+                    self.reseal_row(&device, &raw).await;
+                }
+                Ok(Some(device))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Read the row `(tenant, id)` with the bytes it was decoded from.
     pub(super) async fn get_row(
         &self,
@@ -59,6 +95,24 @@ impl ValkeyDeviceStore {
             .get_row_checked(tenant, id)
             .await?
             .map(|(device, raw, _)| (device, raw)))
+    }
+
+    /// [`get_row`](Self::get_row) in every form that is still read (see
+    /// [`decode_any_form`](Self::decode_any_form)).
+    pub(super) async fn get_row_in_any_form(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<(Device, Vec<u8>)>, ValkeyDeviceStoreError> {
+        let raw: Option<Vec<u8>> = self
+            .client
+            .get(device_key(&self.prefix, tenant, id))
+            .await?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let (device, _) = self.decode_any_form(tenant, id, &raw)?;
+        Ok(Some((device, raw)))
     }
 
     /// Read the row `(tenant, id)` for a write that replaces it: bytes that
@@ -249,8 +303,21 @@ impl ValkeyDeviceStore {
         if let Some((_, e)) = read.undecodable.into_iter().next() {
             return Err(e);
         }
+        Ok(self.settle(index_keys, tenant, read.live, belongs).await)
+    }
+
+    /// The devices of the rows in `live` that satisfy `belongs`: the others
+    /// are taken out of every index in `index_keys`, and a kept row in an
+    /// older form is re-sealed.
+    async fn settle(
+        &self,
+        index_keys: &[&str],
+        tenant: &str,
+        live: Vec<StoredRow>,
+        belongs: impl Fn(&Device) -> bool,
+    ) -> Vec<Device> {
         let (kept, stale): (Vec<StoredRow>, Vec<StoredRow>) =
-            read.live.into_iter().partition(|r| belongs(&r.device));
+            live.into_iter().partition(|r| belongs(&r.device));
         let judged: Vec<(String, Vec<u8>)> = stale.into_iter().map(|r| (r.id, r.raw)).collect();
         for key in index_keys {
             self.prune_mismatched(key, tenant, &judged).await;
@@ -258,6 +325,70 @@ impl ValkeyDeviceStore {
         for row in kept.iter().filter(|r| r.stale) {
             self.reseal_row(&row.device, &row.raw).await;
         }
-        Ok(kept.into_iter().map(|r| r.device).collect())
+        kept.into_iter().map(|r| r.device).collect()
     }
+
+    /// The devices of `user`, in no particular order. A row that does not
+    /// decode is named in a warning and left out, so that it hides none of
+    /// the user's other devices; nothing else in it says whose it is.
+    pub(super) async fn user_devices(
+        &self,
+        tenant: &str,
+        user: &UserId,
+    ) -> Result<Vec<Device>, ValkeyDeviceStoreError> {
+        let idx = user_index_key(&self.prefix, tenant, &user.to_string());
+        let members: Vec<String> = self.client.smembers(&idx).await?;
+        let read = self.read_rows(tenant, &members).await?;
+        self.prune_absent(&idx, tenant, &read.gone).await;
+        for (id, error) in &read.undecodable {
+            tracing::warn!(%tenant, device = %id, %error, "a device of a user cannot be decoded and is left out of the user's devices");
+        }
+        let owned = |d: &Device| d.user_id.as_ref() == Some(user);
+        Ok(self.settle(&[&idx], tenant, read.live, owned).await)
+    }
+
+    /// The devices bound to refresh family `family`, in no particular order.
+    pub(super) async fn family_devices(
+        &self,
+        tenant: &str,
+        family: &str,
+    ) -> Result<Vec<Device>, ValkeyDeviceStoreError> {
+        let idx = family_index_key(&self.prefix, tenant, family);
+        self.read_index(&idx, tenant, |d| is_in_family(d, family))
+            .await
+    }
+
+    /// The ids of the devices bound to refresh family `family`, in no
+    /// particular order, for the cascade that revokes them. A row that does
+    /// not decode is named all the same: the index lists it, and leaving it
+    /// out would leave its device live.
+    pub(super) async fn family_ids(
+        &self,
+        tenant: &str,
+        family: &str,
+    ) -> Result<Vec<DeviceId>, ValkeyDeviceStoreError> {
+        let idx = family_index_key(&self.prefix, tenant, family);
+        let members: Vec<String> = self.client.smembers(&idx).await?;
+        let read = self.read_rows(tenant, &members).await?;
+        self.prune_absent(&idx, tenant, &read.gone).await;
+        let mut ids: Vec<DeviceId> = read
+            .live
+            .iter()
+            .filter(|row| is_in_family(&row.device, family))
+            .map(|row| row.device.id)
+            .collect();
+        for (id, error) in &read.undecodable {
+            tracing::warn!(%tenant, device = %id, %error, "a device of a refresh family cannot be decoded; it is named by the index alone");
+            ids.extend(DeviceId::try_new(id).ok());
+        }
+        Ok(ids)
+    }
+}
+
+/// Whether `device` is bound to refresh family `family`.
+fn is_in_family(device: &Device, family: &str) -> bool {
+    device
+        .bindings
+        .iter()
+        .any(|b| matches!(b, DeviceBinding::Refresh { family_id, .. } if family_id == family))
 }

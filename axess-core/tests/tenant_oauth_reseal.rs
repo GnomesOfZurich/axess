@@ -272,3 +272,38 @@ async fn a_directory_that_was_not_started_resolves_nothing_while_its_pass_fails(
     let resolved = directory.provider(&tenant("t2"), "sso").await.unwrap();
     assert!(resolved.is_none(), "no record, no provider");
 }
+
+/// A write at a revision the record has moved past, or for a record that is
+/// not there, answers nothing and changes nothing; at the current revision it
+/// writes and moves the revision on. The re-seal rests on this to never put
+/// an older record back over a newer one.
+#[tokio::test]
+async fn a_write_at_a_stale_revision_leaves_the_newer_record() {
+    let store = MemoryTenantOAuthProviderStore::new();
+    let older = store.put(record("t1", "c1")).await.unwrap();
+    let mut newer = older.clone();
+    newer.redirect_url = "https://app.example.org/callback".into();
+    let newer = store.put(newer).await.unwrap();
+    assert_ne!(newer.revision, older.revision);
+
+    let stale = store
+        .put_if_revision(older.clone(), older.revision)
+        .await
+        .unwrap();
+    assert!(stale.is_none(), "a stale write was taken");
+    let absent = store
+        .put_if_revision(record("t2", "c2"), older.revision)
+        .await
+        .unwrap();
+    assert!(absent.is_none(), "a record that is not there was written");
+    let held = store.get(&tenant("t1"), "sso").await.unwrap().unwrap();
+    assert_eq!(held.redirect_url, newer.redirect_url);
+    assert_eq!(held.revision, newer.revision);
+
+    let written = store
+        .put_if_revision(held, newer.revision)
+        .await
+        .unwrap()
+        .expect("the current revision is written");
+    assert_eq!(written.revision, newer.revision + 1);
+}

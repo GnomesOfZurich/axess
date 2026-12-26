@@ -38,32 +38,52 @@
 //! | `principal` | string (`Display` of `cedar_policy::EntityUid`) | e.g. `App::User::"alice"` |
 //! | `action` | string (`Display` of `cedar_policy::EntityUid`) | e.g. `App::Action::"ViewLedger"` |
 //! | `resource` | string (`Display` of `cedar_policy::EntityUid`) | e.g. `App::Ledger::"ledger-1"` |
-//! | `decision` | string | `"allow"` or `"deny"` |
+//! | `decision` | string | `"allow"`, `"deny"` or `"undecided"` |
 //! | `reasons` | `Debug` of `Vec<String>` | Cedar `PolicyId`s that produced the decision; empty for default-deny |
 //! | `latency_us` | u64 | Cedar evaluation latency in microseconds |
 //! | `reason` (optional) | string | Set when the decision is forced by a non-policy condition (e.g. `"request_validation_failed"`) |
 //!
 //! A denial that happens before Cedar is asked also emits the event, with
 //! `decision = "deny"`, no `reasons` or `latency_us`, and one of these
-//! `reason` values: `invalid_action`, `invalid_resource`,
-//! `invalid_principal` (a UID could not be built; `principal`, `action` and
-//! `resource` are then the strings it would have been built from),
-//! `entity_provider_error` (the provider failed or timed out),
-//! `context_error` (the request context could not be built),
-//! `context_required` (a session begun without a context met a policy set
-//! that reads `context`, after a reload). A request
+//! `reason` values: `invalid_action`, `invalid_resource` (a UID could not
+//! be built; `action` and `resource` are then the strings it would have been
+//! built from), `principal_entity_conflict` (the provider supplied another
+//! entity under the principal's UID), `principal_entity_merge_failed` (the
+//! principal's entity could not be added to the provider's),
+//! `entity_provider_denied` and `context_denied` (the provider refused the
+//! request, [`ProviderError::Deny`](super::ProviderError::Deny)). A request
 //! rejected for having no authenticated session (401) is not an
 //! authorization decision and emits nothing here.
 //!
+//! A check that could not be made emits the event with `decision =
+//! "undecided"`, so that a count of denials counts denials. The request was
+//! not let through, and nothing said no. It has no `reasons` or `latency_us`
+//! either, and one of these `reason` values: `session_unverified` (the
+//! gate's session check got no answer from a store), `entity_provider_error`
+//! and `context_error` (the provider could not answer,
+//! [`ProviderError::Undecided`](super::ProviderError::Undecided); axess puts
+//! no time limit on it, so one that never answers holds the request and
+//! records nothing until a timeout of its own answers an error), and
+//! `context_required` (a session begun without a context met a policy set
+//! that reads `context`, after a reload). For `session_unverified` no name
+//! is built yet: `principal` is the bare user id, empty when the session
+//! itself could not be read, `action` the action as the gate names it, and
+//! `resource` the gate's resource template. Alert on the two decisions
+//! apart: a rise of `deny` is a policy set or an attacker, a rise of
+//! `undecided` an outage.
+//!
 //! # Example: route audit to a file via tracing-subscriber
 //!
-//! ```ignore
-//! use tracing_subscriber::{filter::Targets, layer::SubscriberExt, prelude::*};
+//! ```
+//! use tracing_subscriber::{filter::Targets, prelude::*};
+//! # use axess_core::authz::{PolicyEvaluator, PolicyStore, make_action_uid, make_entity_uid};
+//! # use cedar_policy::{Context, Entities};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let directory = tempfile::tempdir()?;
+//! # let audit_log = directory.path().join("audit.log");
 //!
-//! let audit_layer = tracing_subscriber::fmt::layer()
-//!     .json()
-//!     .with_writer(std::fs::File::create("audit.log").unwrap());
-//!
+//! let audit_file = std::fs::OpenOptions::new().create(true).append(true).open(&audit_log)?;
+//! let audit_layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(audit_file);
 //! let audit_filter = Targets::new().with_target(
 //!     axess_core::authz::audit::DECISION_TARGET,
 //!     tracing::Level::INFO,
@@ -72,7 +92,22 @@
 //! tracing_subscriber::registry()
 //!     .with(tracing_subscriber::fmt::layer())                  // app logs
 //!     .with(audit_layer.with_filter(audit_filter))             // audit -> file
-//!     .init();
+//!     .try_init()?;
+//! # let schema = r#"{ "MyApp": {
+//! #     "entityTypes": { "User": {} },
+//! #     "actions": { "View": { "appliesTo": {
+//! #         "principalTypes": ["User"], "resourceTypes": ["User"]
+//! #     } } }
+//! # } }"#;
+//! # let alice = make_entity_uid("MyApp", "User", "alice")?;
+//! # tracing::info!("not a decision");
+//! # PolicyStore::from_text("permit (principal, action, resource);", schema)?.is_authorized(
+//! #     &Entities::empty(), alice.clone(), make_action_uid("MyApp", "View")?, alice, Context::empty());
+//! # let logged = std::fs::read_to_string(&audit_log)?;
+//! # assert_eq!(logged.lines().count(), 1, "{logged}");
+//! # assert!(logged.contains("allow") && logged.contains("alice"), "{logged}");
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Example: route audit to Iggy (or Kafka, etc.)
@@ -91,13 +126,13 @@ pub const DECISION_TARGET: &str = "axess::authz::decision";
 /// Emit the decision event for a request that was denied before Cedar was
 /// asked, so the audit trail has a denial for it.
 ///
-/// A malformed action or resource, an entity provider that failed and a
-/// request context that could not be built all end in a denial that never
-/// reaches the policy evaluator, which is where the ordinary decision event
-/// is emitted. Each of those sites calls this helper so the event has the
-/// same target and the same `decision = "deny"` field, with `reason` naming
-/// the early exit. Strings that are not known at the exit (no resource UID
-/// could be built yet) are passed as an empty string.
+/// A malformed action or resource and a provider that refuses the request
+/// end in a denial that never reaches the policy evaluator, which is where
+/// the ordinary decision event is emitted. Each of those sites calls this
+/// helper so the event has the same target and the same `decision = "deny"`
+/// field, with `reason` naming the early exit. Strings that are not known at
+/// the exit (no resource UID could be built yet) are passed as an empty
+/// string.
 pub fn emit_early_deny(principal: &str, action: &str, resource: &str, reason: &str) {
     tracing::info!(
         target: DECISION_TARGET,
@@ -109,12 +144,46 @@ pub fn emit_early_deny(principal: &str, action: &str, resource: &str, reason: &s
     );
 }
 
+/// Emit the decision event for a check that could not be made, with
+/// `decision = "undecided"` and `reason` naming what did not answer: a count
+/// of denials then counts denials. Strings that are not known are passed as
+/// for [`emit_early_deny`].
+pub fn emit_undecided(principal: &str, action: &str, resource: &str, reason: &str) {
+    tracing::info!(
+        target: DECISION_TARGET,
+        principal = %principal,
+        action = %action,
+        resource = %resource,
+        decision = "undecided",
+        reason = %reason,
+    );
+}
+
 /// Returns true if `metadata` describes an axess authorization-decision
 /// event. Use as a custom filter:
 ///
-/// ```ignore
-/// use tracing_subscriber::filter::filter_fn;
-/// let audit_only = filter_fn(|m| axess_core::authz::audit::is_decision_event(m));
+/// ```
+/// use axess_core::authz::audit::{emit_early_deny, is_decision_event};
+/// use tracing_subscriber::{filter::filter_fn, prelude::*};
+/// # // A layer that counts what the filter lets through, in place of the
+/// # // one that writes the audit rows.
+/// # #[derive(Clone, Default)]
+/// # struct Counted(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+/// # impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Counted {
+/// #     fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+/// #         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+/// #     }
+/// # }
+/// # let audit_layer = Counted::default();
+/// # let counted = audit_layer.clone();
+///
+/// let audit_only = filter_fn(|event| is_decision_event(event));
+/// let subscriber = tracing_subscriber::registry().with(audit_layer.with_filter(audit_only));
+/// # tracing::subscriber::with_default(subscriber, || {
+/// #     tracing::info!("not a decision");
+/// #     emit_early_deny("alice", "View", "report", "entity_provider_error");
+/// # });
+/// # assert_eq!(counted.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 /// ```
 pub fn is_decision_event(metadata: &tracing::Metadata<'_>) -> bool {
     metadata.target() == DECISION_TARGET

@@ -37,7 +37,7 @@ async fn a_panicked_registry_call_keeps_the_session_and_the_warning_names_it() {
         .register(&user, &aged, crate::Admission::immediate())
         .await
         .unwrap();
-    map.register_subject_session(ISS, "idp-sub", None, user, aged);
+    map.register_subject_session(ISS, "idp-sub", None, None, user, aged);
 
     let handle: Arc<dyn SessionRegistryHandle> = registry.clone().handle();
     let mut pending = PendingEnds::new(Some(handle), Arc::new(map.clone()), OwedEnds::default());

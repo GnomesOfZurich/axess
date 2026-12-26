@@ -39,6 +39,75 @@ fn the_range_is_the_one_earlier_releases_stored() {
     assert_eq!(size_of::<Timestamp>(), 16);
 }
 
+/// Inside the range `new_saturating` is `new`; outside it, the nearer end;
+/// and a fraction of a whole second or more is the last nanosecond of its
+/// second, never the next second.
+#[test]
+fn new_saturating_takes_the_nearest_reading() {
+    const PAST_THE_END: Timestamp = Timestamp::new_saturating(i64::MAX, 0);
+    assert_eq!(PAST_THE_END, Timestamp::MAX);
+    let cases = [
+        // Inside the range, both ends included.
+        ((REFERENCE, 250_000_000), (REFERENCE, 250_000_000)),
+        ((-1, 999_999_999), (-1, 999_999_999)),
+        ((MIN_SECONDS, 0), (MIN_SECONDS, 0)),
+        ((MIN_SECONDS, 1), (MIN_SECONDS, 1)),
+        ((MAX_SECONDS, 0), (MAX_SECONDS, 0)),
+        ((MAX_SECONDS, 999_999_999), (MAX_SECONDS, 999_999_999)),
+        // Before it and after it, whatever the fraction.
+        ((MIN_SECONDS - 1, 0), (MIN_SECONDS, 0)),
+        ((MIN_SECONDS - 1, 999_999_999), (MIN_SECONDS, 0)),
+        ((MIN_SECONDS - 1, u32::MAX), (MIN_SECONDS, 0)),
+        ((i64::MIN, 5), (MIN_SECONDS, 0)),
+        ((MAX_SECONDS + 1, 0), (MAX_SECONDS, 999_999_999)),
+        ((i64::MAX, u32::MAX), (MAX_SECONDS, 999_999_999)),
+        // A fraction that is no fraction stays in its second.
+        ((REFERENCE, 1_000_000_000), (REFERENCE, 999_999_999)),
+        ((REFERENCE, u32::MAX), (REFERENCE, 999_999_999)),
+        ((MIN_SECONDS, u32::MAX), (MIN_SECONDS, 999_999_999)),
+        ((MAX_SECONDS, 1_000_000_000), (MAX_SECONDS, 999_999_999)),
+    ];
+    for ((secs, nanos), expected) in cases {
+        assert_eq!(
+            parts(Timestamp::new_saturating(secs, nanos)),
+            expected,
+            "{secs} {nanos}"
+        );
+    }
+}
+
+/// Over generated parts, `new_saturating` agrees with `new` wherever `new`
+/// answers, and keeps the order of its parts everywhere.
+#[test]
+fn new_saturating_agrees_with_new_and_keeps_the_order() {
+    let mut generator = Generator::new(0x5EED_0011);
+    let mut earlier = ((i64::MIN, 0), Timestamp::MIN);
+    for _ in 0..20_000 {
+        let word = generator.word();
+        let secs = match word % 3 {
+            0 => generator.word() as i64,
+            1 => MIN_SECONDS + (generator.word() % 5) as i64 - 2,
+            _ => MAX_SECONDS + (generator.word() % 5) as i64 - 2,
+        };
+        let nanos = match word % 2 {
+            0 => generator.nanos(),
+            _ => generator.word() as u32,
+        };
+        let read = Timestamp::new_saturating(secs, nanos);
+        assert!((Timestamp::MIN..=Timestamp::MAX).contains(&read));
+        if let Some(exact) = Timestamp::new(secs, nanos) {
+            assert_eq!(read, exact, "{secs} {nanos}");
+        }
+        let (parts, before) = earlier;
+        if parts <= (secs, nanos) {
+            assert!(before <= read, "{parts:?} {secs} {nanos}");
+        } else {
+            assert!(read <= before, "{parts:?} {secs} {nanos}");
+        }
+        earlier = ((secs, nanos), read);
+    }
+}
+
 #[test]
 fn a_reading_outside_the_range_is_refused_by_every_constructor() {
     assert_eq!(Timestamp::new(MIN_SECONDS, 0), Some(Timestamp::MIN));

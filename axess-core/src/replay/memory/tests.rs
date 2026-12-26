@@ -94,7 +94,7 @@ async fn one_sender_filling_its_share_leaves_another_able_to_record() {
     }
     assert!(matches!(
         store.check_and_record("flood:", "8", TTL).await,
-        Err(JtiReplayError::Backend(_))
+        Err(JtiReplayError::SenderFull)
     ));
     assert!(store.check_and_record("other:", "0", TTL).await.is_ok());
     // Its records expire, and the sender records again.
@@ -205,4 +205,34 @@ async fn a_window_past_the_end_of_time_is_a_fault() {
             .await,
         Err(JtiReplayError::Backend(_))
     ));
+}
+
+/// A record that expires gives its sender back one place, not its whole
+/// share, and a sender whose last record expired is no longer counted.
+#[tokio::test]
+async fn an_expired_record_gives_its_sender_one_place_back() {
+    let clock = MockClock::at_reference();
+    // One sender's share is half the capacity: two records.
+    let store = store(&clock).with_capacity(4);
+    let short = Duration::from_secs(5);
+    assert!(store.check_and_record("s:", "short", short).await.is_ok());
+    assert!(store.check_and_record("s:", "long", TTL).await.is_ok());
+
+    clock.advance_secs(5);
+    assert!(store.check_and_record("s:", "next", TTL).await.is_ok());
+    assert!(
+        matches!(
+            store.check_and_record("s:", "over", TTL).await,
+            Err(JtiReplayError::SenderFull)
+        ),
+        "the sender holds its share again"
+    );
+
+    clock.advance_secs(30);
+    let mut records = store.live.lock().unwrap();
+    records.sweep(clock.now());
+    assert!(
+        records.per_sender.is_empty(),
+        "a sender with no live record is still counted"
+    );
 }

@@ -28,7 +28,8 @@ pub const MAX_EMAIL_OTP_TTL: Duration = Duration::from_secs(1800);
 pub struct EmailOtpConfig {
     /// Destination email address for code delivery.
     pub email: Arc<str>,
-    /// Length of the generated numeric code (typically 6 to 8 digits).
+    /// Length of the generated numeric code (4 to 8 digits; the login
+    /// service refuses to issue a code of another length).
     pub code_length: u8,
     /// Time-to-live for an issued code: a whole number of seconds, at least
     /// [`MIN_EMAIL_OTP_TTL`] and at most [`MAX_EMAIL_OTP_TTL`], outside which
@@ -36,7 +37,7 @@ pub struct EmailOtpConfig {
     /// seconds under `ttl_secs`, as before.
     #[serde(rename = "ttl_secs", with = "crate::whole_seconds::u32_seconds")]
     pub ttl: Duration,
-    /// SHA-256 hash of the currently pending code, or `None` when no code is outstanding.
+    /// Argon2id hash of the currently pending code, or `None` when no code is outstanding.
     pub pending_hash: Option<ZeroizedString>,
     /// When the pending code ends: it is considered expired after this.
     /// Computed from the time of issue and a lifetime, so it is an

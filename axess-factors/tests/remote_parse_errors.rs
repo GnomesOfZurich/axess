@@ -216,11 +216,12 @@ async fn an_outbound_token_response_that_does_not_parse_is_reported_bounded() {
     assert_bounded("outbound token", err.to_string());
 }
 
-/// The social provider's userinfo answer of 60 KiB that is not JSON is
+/// The social provider's token answer that is one JSON string of 60 KiB,
+/// which serde quotes, and its userinfo answer of 60 KiB that is not JSON are
 /// refused bounded.
 #[cfg(feature = "social")]
 #[tokio::test]
-async fn a_social_userinfo_answer_that_does_not_parse_is_reported_bounded() {
+async fn a_social_answer_that_does_not_parse_is_reported_bounded() {
     install_provider();
     use axess_factors::social::{SocialClaims, SocialError, SocialProvider, SocialProviderConfig};
     let server = MockServer::start().await;
@@ -229,6 +230,7 @@ async fn a_social_userinfo_answer_that_does_not_parse_is_reported_bounded() {
         .respond_with(ResponseTemplate::new(200).set_body_raw(long_text(), "application/json"))
         .mount(&server)
         .await;
+    answer(&server, "POST", "/token", json!(long_text())).await;
     let mapper = |_: &serde_json::Value| -> Result<SocialClaims, SocialError> {
         Err(SocialError::ClaimMapping("not reached".into()))
     };
@@ -247,6 +249,17 @@ async fn a_social_userinfo_answer_that_does_not_parse_is_reported_bounded() {
         EgressPolicy::screened_allowing_loopback_http(),
     )
     .expect("provider");
+
+    let err = provider
+        .exchange_code("state", "state", "code", &"v".repeat(43))
+        .await
+        .expect_err("a string is not a token response");
+    let message = err.to_string();
+    assert!(
+        message.contains("did not return JSON access_token: invalid type: string"),
+        "serde quotes the value it refused: {message}"
+    );
+    assert_bounded("social token", message);
 
     let err = provider
         .fetch_userinfo("access")

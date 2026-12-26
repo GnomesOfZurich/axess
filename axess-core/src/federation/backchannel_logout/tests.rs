@@ -352,11 +352,19 @@ async fn sid_only_logout_invalidates_session() {
     assert!(claims.sub.is_none());
     assert_eq!(claims.sid.as_deref(), Some("oidc-sid-abc"));
 
-    assert_eq!(handler.end_by_sid(&claims).await, SidOutcome::Ended);
+    assert_eq!(
+        handler.end_by_sid(&claims).await,
+        SidOutcome::Ended(session_id)
+    );
 
-    // Session should be invalidated, and its mapping gone.
+    // The session has ended. The sid still names it, so that another token
+    // for it is not taken for one about the subject.
     assert!(!registry.is_valid(&user_id, &session_id).await.unwrap());
-    assert!(handler.sid_map.get(&key, None).await.unwrap().is_none());
+    assert!(handler.sid_map.get(&key, None).await.unwrap().is_some());
+    assert_eq!(
+        handler.end_by_sid(&claims).await,
+        SidOutcome::Gone(session_id)
+    );
 }
 
 /// Oversized JWT is rejected before parsing (R2-4: DoS prevention).
@@ -712,10 +720,7 @@ async fn jti_is_remembered_for_the_whole_span_a_token_stays_acceptable() {
         Arc::new(clock.clone()),
     )
     .expect("handler");
-    assert_eq!(
-        JTI_RETENTION,
-        std::time::Duration::from_secs(300) + MAX_IAT_FUTURE
-    );
+    assert!(JTI_RETENTION > std::time::Duration::from_secs(300) + MAX_IAT_FUTURE);
 
     let iat = clock.now().unix_seconds() + i64::try_from(MAX_IAT_FUTURE.as_secs()).unwrap();
     let token = raw_token(serde_json::json!({ "sid": "s", "jti": "edge", "iat": iat }));
@@ -733,4 +738,62 @@ async fn jti_is_remembered_for_the_whole_span_a_token_stays_acceptable() {
     // Once the iat itself is stale the token is refused on age instead.
     clock.advance_secs(100);
     assert_eq!(post(&handler, token).await, Err(StatusCode::BAD_REQUEST));
+}
+
+/// The age of an `iat` is judged in whole seconds, so a token stays
+/// acceptable through the whole of its last second, and its `jti` is
+/// remembered as long.
+#[tokio::test]
+async fn jti_is_remembered_through_the_last_second_a_token_is_acceptable() {
+    use axess_clock::testing::MockClock;
+
+    let clock = MockClock::at_reference();
+    let providers: Vec<Arc<dyn OAuthProvider>> = vec![Arc::new(
+        MockOAuthProvider::new("test-idp").with_clock(Arc::new(clock.clone())),
+    )];
+    let handler = BackChannelLogoutHandler::new(
+        &providers,
+        Arc::new(SessionRegistryAdapter(MemorySessionRegistry::new())),
+        SidMap::new(),
+        Arc::new(clock.clone()),
+    )
+    .expect("handler");
+    let iat = clock.now().unix_seconds() + 60;
+    let token = raw_token(serde_json::json!({ "sid": "s", "jti": "edge", "iat": iat }));
+    assert_eq!(post(&handler, token.clone()).await, Ok(StatusCode::OK));
+
+    clock.advance(axess_clock::SignedDuration::milliseconds(360_500));
+
+    assert_eq!(post(&handler, token).await, Err(StatusCode::BAD_REQUEST));
+}
+
+/// Forgetting a pair removes that pair's place in the arrival order and no
+/// other. Recorded again, it stays a replay for its own window, and the
+/// pairs beside it (another `jti` of the issuer, the same `jti` of another
+/// issuer) still age out.
+#[test]
+fn forgetting_a_pair_leaves_every_other_pair_its_place_in_the_order() {
+    const OTHER_ISS: &str = "https://other-idp.example.com";
+    let at = |secs: i64| {
+        axess_clock::Timestamp::from_unix_seconds(1_700_000_000 + secs).expect("a valid instant")
+    };
+    let log = jti_log::JtiLog::new(16);
+    for (iss, jti) in [(ISS, "j1"), (ISS, "j2"), (OTHER_ISS, "j1")] {
+        assert_eq!(log.record(iss, jti, at(0), at(-300)), Recorded::New);
+        log.settle(iss, jti);
+    }
+
+    assert!(log.forget(ISS, "j1"));
+    assert_eq!(log.record(ISS, "j1", at(10), at(-300)), Recorded::New);
+    log.settle(ISS, "j1");
+
+    // The three pairs of the first instant are past the cutoff, and `j1` as
+    // recorded again is not.
+    assert_eq!(log.record(ISS, "fresh", at(20), at(5)), Recorded::New);
+    assert_eq!(
+        log.record(ISS, "j1", at(21), at(5)),
+        Recorded::Replay,
+        "the pair recorded again aged out with its first record"
+    );
+    assert_eq!(log.len(), 2, "the pairs beside it did not age out");
 }

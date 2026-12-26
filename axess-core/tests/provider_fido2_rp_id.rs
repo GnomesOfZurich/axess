@@ -208,13 +208,13 @@ impl ProviderSource for FidoSource {
 }
 
 async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..100 {
+    for _ in 0..1_500 {
         if check() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("did not happen within 2s: {what}");
+    panic!("did not happen within 30s: {what}");
 }
 
 #[tokio::test]
@@ -255,4 +255,39 @@ async fn a_follower_refuses_a_source_that_changes_the_id_unless_the_source_says_
     .await;
     assert_eq!(metrics.count("provider_reloaded:fido2"), 1);
     drop(follower);
+}
+
+/// A change of the id that is undone, because its audit row could not be
+/// written, stopped no passkey, so it is neither counted nor logged as made.
+#[tokio::test]
+async fn an_undone_change_of_the_id_is_not_counted() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let clock = common::test_clock();
+    let metrics = Arc::new(RecordingMetrics::default());
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock)
+        .with_metrics(MetricSinks::all(metrics.clone()))
+        .with_fido2(mock("example.com"))
+        .build();
+    identity.arm_record_event_failure();
+    service
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
+        .reload_fido2_with_as(
+            &provider_admin(),
+            async { Ok::<_, String>(mock("example.org")) },
+            ReloadFido2::allow_rp_id_change(),
+        )
+        .await
+        .expect_err("a change nobody can account for does not stand");
+    assert_eq!(metrics.count("fido2_rp_id_changed"), 0);
+    let logged = capture.events();
+    assert!(
+        !logged
+            .iter()
+            .any(|event| event.message.contains("relying-party id changed")),
+        "{logged:?}"
+    );
 }

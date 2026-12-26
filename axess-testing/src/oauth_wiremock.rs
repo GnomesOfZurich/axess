@@ -12,16 +12,28 @@
 //!
 //! ## Typical usage
 //!
-//! ```ignore
+//! ```
 //! use axess_testing::oauth_wiremock::{
 //!     oauth_generate_rsa_keypair, oauth_mount_oidc_endpoints,
 //! };
 //! use wiremock::MockServer;
 //!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> std::io::Result<()> {
 //! let server = MockServer::start().await;
 //! let (_, jwk, _) = oauth_generate_rsa_keypair();
 //! oauth_mount_oidc_endpoints(&server, &jwk).await;
-//! // ... point a provider at server.uri() and drive begin_oauth_login ...
+//! // Point a provider at `server.uri()` and drive `begin_oauth_login`.
+//! # use std::io::{Read, Write};
+//! # let mut client = std::net::TcpStream::connect(server.address())?;
+//! # client.write_all(
+//! #     b"GET /.well-known/openid-configuration HTTP/1.1\r\nhost: idp\r\nconnection: close\r\n\r\n",
+//! # )?;
+//! # let mut discovery = String::new();
+//! # client.read_to_string(&mut discovery)?;
+//! # assert!(discovery.contains(&format!("{}/token", server.uri())));
+//! # Ok(())
+//! # }
 //! ```
 
 /// Build an OIDC discovery document for the given issuer. The shape covers

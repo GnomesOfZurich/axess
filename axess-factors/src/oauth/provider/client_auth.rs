@@ -84,3 +84,6 @@ impl OAuthProviderConfig {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(super) mod tests;

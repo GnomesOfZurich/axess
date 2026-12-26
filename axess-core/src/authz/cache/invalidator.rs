@@ -72,7 +72,8 @@ pub trait CacheInvalidator: Send + Sync + 'static {
     ///
     /// Call from role-change, account-suspension, and token-revoke
     /// paths so the next request sees the new authorization state
-    /// without waiting for the TTL.
+    /// without waiting for the TTL. It reaches this cache alone: of two
+    /// stacked caches, invalidate the wrapped one first, then the outer.
     fn invalidate_principal(
         &self,
         principal: &EntityUid,

@@ -29,9 +29,9 @@
 //! - **GitHub Actions**: `id-token: write` permission produces a
 //!   token usable with `AssumeRoleWithWebIdentity` against an IAM
 //!   identity provider configured for `token.actions.githubusercontent.com`.
-//! - **Kubernetes**: a projected service-account token with the
-//!   target AWS account's STS URL as the audience and IAM-IRSA
-//!   wiring at the cluster.
+//! - **Kubernetes**: a projected service-account token for the audience
+//!   `sts.amazonaws.com`, with the cluster's issuer registered as an IAM
+//!   identity provider (IAM roles for service accounts on EKS).
 //!
 //! # Endpoint choice
 //!
@@ -42,12 +42,31 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use axess::workload::outbound::cloud_sts::aws::{
-//!     AssumeRoleWithWebIdentityRequest, AwsStsClient,
+//! ```rust
+//! use axess_core::workload::outbound::cloud_sts::aws::{
+//!     AssumeRoleWithWebIdentityRequest, AwsStsClient, AwsStsError,
 //! };
 //!
+//! # use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_string_contains};
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # axess_core::tls::install_default_provider()?;
+//! # let sts = MockServer::start().await;
+//! # let assumed = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>\
+//! #     <SubjectFromWebIdentityToken>worker</SubjectFromWebIdentityToken><AssumedRoleUser>\
+//! #     <Arn>arn:aws:sts::123456789012:assumed-role/axess-worker/axess-session-001</Arn>\
+//! #     <AssumedRoleId>EXAMPLE:axess-session-001</AssumedRoleId></AssumedRoleUser>\
+//! #     <Credentials><AccessKeyId>EXAMPLEKEY</AccessKeyId><SecretAccessKey>s</SecretAccessKey>\
+//! #     <SessionToken>t</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration></Credentials>\
+//! #     </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>";
+//! # let refused = "<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>";
+//! # Mock::given(body_string_contains("WebIdentityToken=worker-token"))
+//! #     .respond_with(ResponseTemplate::new(200).set_body_string(assumed)).mount(&sts).await;
+//! # Mock::given(body_string_contains("WebIdentityToken=another-token"))
+//! #     .respond_with(ResponseTemplate::new(403).set_body_string(refused)).mount(&sts).await;
+//! # let web_identity_token = "worker-token";
 //! let client = AwsStsClient::new()?;
+//! # let client = client.with_endpoint(sts.uri().parse()?);
 //! let req = AssumeRoleWithWebIdentityRequest::new(
 //!     "arn:aws:iam::123456789012:role/axess-worker",
 //!     "axess-session-001",
@@ -56,6 +75,14 @@
 //! .with_duration(std::time::Duration::from_secs(900))?;
 //! let resp = client.assume_role_with_web_identity(&req).await?;
 //! // resp.credentials.{access_key_id, secret_access_key, session_token}
+//! # assert_eq!(&*resp.credentials.access_key_id, "EXAMPLEKEY");
+//!
+//! // A token the role's trust policy does not admit.
+//! let req = AssumeRoleWithWebIdentityRequest::new(req.role_arn, "axess-session-002", "another-token");
+//! let refused = client.assume_role_with_web_identity(&req).await;
+//! assert!(matches!(refused, Err(AwsStsError::StsError { code, .. }) if code == "AccessDenied"));
+//! # Ok(())
+//! # }
 //! ```
 
 use std::borrow::Cow;
@@ -92,12 +119,26 @@ fn default_endpoint() -> Url {
 
 /// `AssumeRoleWithWebIdentity` request inputs. Builder-style:
 ///
-/// ```rust,ignore
+/// ```rust
+/// use std::time::Duration;
+///
+/// use axess_core::workload::outbound::cloud_sts::aws::{AssumeRoleWithWebIdentityRequest, AwsStsError};
+///
+/// # fn main() -> Result<(), AwsStsError> {
+/// # let token = "worker-token";
 /// let req = AssumeRoleWithWebIdentityRequest::new(
-///     "arn:aws:iam::123:role/r", "session-name", token,
+///     "arn:aws:iam::123456789012:role/axess-worker", "session-name", token,
 /// )
 /// .with_duration(Duration::from_secs(900))?
-/// .with_policy(r#"{"Version":"2012-10-17","Statement":[…]}"#);
+/// .with_policy(r#"{"Version":"2012-10-17","Statement":[
+///     {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::reports/*"}]}"#);
+/// assert_eq!(req.duration(), Some(Duration::from_secs(900)));
+///
+/// // AWS takes no less than 15 minutes.
+/// let refused = req.with_duration(Duration::from_secs(60));
+/// assert!(matches!(refused, Err(AwsStsError::InvalidDuration(_))));
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// The web-identity token is held in a [`ZeroizedString`], whose buffer is
@@ -334,7 +375,7 @@ impl AwsStsClient {
     ///
     /// [`AwsStsError::ClientBuild`] when the default HTTP client cannot be built: the
     /// process installed no rustls crypto provider, or the operating system's
-    /// trust store holds no certificate (a Linux host or container with no CA
+    /// trust store cannot be read or holds no certificate (a Linux host or container with no CA
     /// bundle; [`new_with_trust_anchors`](Self::new_with_trust_anchors) names
     /// other anchors). No client with the protections missing is built in its
     /// place.
@@ -353,7 +394,7 @@ impl AwsStsClient {
     ///
     /// [`AwsStsError::ClientBuild`] when the HTTP client cannot be built: the
     /// process installed no rustls crypto provider, or `trust_anchors` are
-    /// the operating system's and its store holds no certificate.
+    /// the operating system's and its store cannot be read or holds no certificate.
     pub fn new_with_trust_anchors(trust_anchors: TrustAnchors) -> Result<Self, AwsStsError> {
         let http = crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?;
         Ok(Self {
@@ -539,7 +580,7 @@ struct StsAssumedRoleUserXml {
     assumed_role_id: String,
 }
 
-fn parse_success(body: &str) -> Result<AssumeRoleWithWebIdentityResponse, AwsStsError> {
+pub(crate) fn parse_success(body: &str) -> Result<AssumeRoleWithWebIdentityResponse, AwsStsError> {
     let parsed: StsSuccessEnvelope = quick_xml::de::from_str(body).map_err(|e| {
         AwsStsError::MalformedResponse(format!(
             "XML decode: {}",
@@ -581,11 +622,11 @@ fn parse_success(body: &str) -> Result<AssumeRoleWithWebIdentityResponse, AwsSts
 /// the root's `Error`, and the root's request id element. Raw: each passes
 /// through `log_safe` before it reaches an error.
 #[derive(Debug, Default)]
-struct StsErrorFields {
-    fault_type: Option<String>,
-    code: Option<String>,
-    message: Option<String>,
-    request_id: Option<String>,
+pub(crate) struct StsErrorFields {
+    pub(crate) fault_type: Option<String>,
+    pub(crate) code: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) request_id: Option<String>,
 }
 
 impl StsErrorFields {
@@ -603,7 +644,7 @@ impl StsErrorFields {
     /// the first of its name, and of each no more than one character past
     /// [`MAX_MESSAGE_BYTES`] ([`add_text`]), so the work is linear in the
     /// body, however deep its elements nest.
-    fn read(body: &str) -> Self {
+    pub(crate) fn read(body: &str) -> Self {
         use quick_xml::events::Event;
 
         let mut reader = quick_xml::Reader::from_str(body);

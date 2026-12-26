@@ -437,13 +437,11 @@ impl AuthState {
         matches!(self, AuthState::Authenticated { .. })
     }
 
-    /// The administrator impersonating the authenticated user and when the
-    /// impersonation began, or `None` for every other session.
+    /// The administrator impersonating the signed-in user and when the
+    /// impersonation began, also while the session waits for the factor of a
+    /// step-up; `None` for every other session.
     pub fn impersonation(&self) -> Option<Impersonation> {
-        match self {
-            AuthState::Authenticated { impersonator, .. } => *impersonator,
-            _ => None,
-        }
+        self.signed_in()?.impersonator.copied()
     }
 
     /// The groups the directory returned for the LDAP bind of an
@@ -545,7 +543,7 @@ impl AuthState {
             tenant_id: *tenant_id,
             method_name: Arc::from(STEP_UP_LABEL),
             remaining: steps,
-            completed: std::mem::take(factors_completed),
+            completed: latest_of_each(std::mem::take(factors_completed)),
             attempt_count: 0,
             last_attempt: None,
             // The groups of the login stay with the session; an LDAP bind
@@ -745,6 +743,7 @@ pub(crate) enum AdvanceOutcome {
 
 mod flow;
 pub use flow::AuthFlow;
+use flow::latest_of_each;
 pub(crate) use flow::{STEP_UP_LABEL, SignedIn};
 mod device;
 mod impersonation;
@@ -762,14 +761,29 @@ mod version;
 ))]
 pub(crate) use version::stored_version;
 mod merge;
+pub(crate) use merge::{Merged, merge_concurrent_within, merge_rotating_within};
+#[cfg(test)]
 pub(crate) use merge::{merge_concurrent, merge_rotating};
 mod claim;
 pub use claim::{ENDING_CLAIM_LEASE, EndingClaim};
+mod login_claim;
+mod moved;
+pub(crate) use login_claim::LoginClaim;
+pub(crate) use moved::MovedTo;
 mod custom;
 pub(crate) use custom::{
-    CHOSEN_FACTOR_KEY, LOGIN_FLOW_KEY, STEP_UP_CEREMONY_KEY, cap_custom, json_byte_len,
+    CHOSEN_FACTOR_KEY, LOGIN_FLOW_KEY, STEP_STATE_KEYS, STEP_UP_CEREMONY_KEY, carry_records,
+    drop_step_state, is_kept_record, json_byte_len, keep_flow, keeping_records,
     retain_across_login,
 };
+#[cfg(feature = "fido2")]
+pub(crate) use custom::{FIDO2_AUTH_STARTED_KEY, FIDO2_AUTH_STATE_KEY};
+mod limits;
+#[cfg(feature = "oauth")]
+pub(crate) use custom::{login_tenant_record, read_login_tenant, set_login_tenant};
+pub(crate) use limits::CustomLimits;
+#[cfg(all(test, feature = "ldap"))]
+pub(crate) use limits::LIBRARY_ROW_BYTES;
 
 #[cfg(test)]
 mod assurance_tests;

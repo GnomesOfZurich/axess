@@ -462,6 +462,10 @@ jobs:
         run: ./scripts/check-ignore-reasons-tests.sh
       - name: Every ignored test gives its reason
         run: ./scripts/check-ignore-reasons.sh
+      - name: Crafted cases for the uncompiled-example check
+        run: ./scripts/check-uncompiled-examples-tests.sh
+      - name: Every Rust block nothing compiles gives its reason
+        run: ./scripts/check-uncompiled-examples.sh
       - name: Crafted cases for the member lint check
         run: ./scripts/check-member-lints-tests.sh
       - name: Every member takes the workspace lint table
@@ -508,6 +512,8 @@ jobs:
         run: ./scripts/check-release-branch-tests.sh
       - name: Crafted cases for the width of the mutation sweep
         run: ./scripts/check-mutants-width-tests.sh
+      - name: Crafted cases for the judgement the crafted-case scripts share
+        run: ./scripts/case-harness-tests.sh
       - name: Crafted cases for the scope of the mutation sweep
         run: ./scripts/mutants-scope-tests.sh
 
@@ -555,8 +561,8 @@ jobs:
         run: mdbook-mermaid install docs
       - name: Build book
         run: mdbook build docs
-      # The script builds the crates the book's examples import and puts
-      # the directories cargo names for them on mdbook's search path.
+      # Each Rust block of the book is a doctest of `checks/book`, compiled
+      # against the facade and run unless it is marked `no_run`.
       - name: Test book code
         run: ./scripts/book-test.sh
 
@@ -1238,6 +1244,28 @@ jobs:
       - name: Run every validation helper in axess-core with no feature on
         run: cargo run --locked -p axess-check-validation-no-dev-deps
 
+  # The browser front-end of the device keys, run by the Chrome of the runner
+  # image. Every other test of them signs with a software key and speaks the
+  # wire format as this repository wrote it down from the draft; here a
+  # browser reads it. The case names and the browser's version are in the log.
+  device_keys_browser:
+    name: Device Keys In A Browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Register, refresh and end device keys in a real browser
+        env:
+          AXESS_CHROMIUM: /usr/bin/google-chrome
+        run: cargo run --locked -p axess-check-device-keys-browser
+
   # Check that examples compile
   examples:
     name: Examples
@@ -1268,7 +1296,7 @@ jobs:
   fuzz:
     name: Fuzz Smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1303,7 +1331,8 @@ jobs:
           set -eu
           for target in $(cargo fuzz list); do
             echo "::group::fuzz $target"
-            cargo fuzz run "$target" -- -max_total_time=30
+            mkdir -p "corpus/$target" "seeds/$target"
+            cargo fuzz run "$target" "corpus/$target" "seeds/$target" -- -max_total_time=30
             echo "::endgroup::"
           done
       - name: Upload crash artifacts
@@ -1721,6 +1750,7 @@ jobs:
       - factor_isolation
       - crate_feature_sets
       - validation_no_dev_deps
+      - device_keys_browser
       - examples
       - fuzz
       - bench

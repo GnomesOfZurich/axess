@@ -74,14 +74,21 @@ pub struct StoredDelegation {
 
 impl StoredDelegation {
     /// Whether `other` holds the same registration, tokens, expiry, scopes
-    /// and token type. The provider name is the row's key and is compared by
-    /// the caller.
+    /// and token type. Scopes are a set: neither their order nor a repeated
+    /// one tells two credentials apart. The provider name is the row's key
+    /// and is compared by the caller.
     pub fn same_as(&self, other: &StoredDelegation) -> bool {
+        let scopes = |c: &StoredDelegation| {
+            c.scopes
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<String>>()
+        };
         self.registration == other.registration
             && *self.access_token == *other.access_token
             && self.refresh_token.as_deref() == other.refresh_token.as_deref()
             && self.expires_at == other.expires_at
-            && self.scopes == other.scopes
+            && scopes(self) == scopes(other)
             && self.token_type == other.token_type
     }
 
@@ -173,6 +180,22 @@ pub trait DelegatedCredentialStore: Send + Sync + 'static {
         expected: &StoredDelegation,
         replacement: StoredDelegation,
     ) -> impl std::future::Future<Output = Result<CredentialSwap, String>> + Send;
+
+    /// Whether the store could save a credential now: `Err` says why not.
+    ///
+    /// A refresh asks before it sends the refresh token. A provider that
+    /// rotates refresh tokens spends the old one when it answers, so an
+    /// answer that cannot be saved costs the user the connection. The refresh
+    /// of a store that answers `Err` ends with
+    /// [`DelegatedError::Store`] and the token stays good.
+    ///
+    /// The default says yes. A store that can know better overrides it: one
+    /// that needs a key to write asks for the key, and one that wraps another
+    /// store asks that store too. It need not promise that the save which
+    /// follows succeeds.
+    fn can_save(&self) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
 
     /// Remove the credential for `(tenant, user, provider)`. Idempotent
     /// removing a non-existent record returns `Ok(())`. Adopters

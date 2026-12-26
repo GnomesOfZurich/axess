@@ -12,10 +12,12 @@
 use std::sync::Arc;
 
 use axess_clock::{SignedDuration, Timestamp};
+use axess_factors::mtls::{refuse_other_spellings, signing_power};
 use axess_identity::{TrustDomain, WorkloadId};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use x509_parser::extensions::GeneralName;
+use x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zeroize::Zeroizing;
 
@@ -158,15 +160,11 @@ impl X509Svid {
         &self.hint
     }
 
-    /// Read and check one SVID of a response, with the bundle that came
-    /// with it, read at `now`, its private key checked by `key_check`. The
-    /// SVID's trust domain and expiry are the caller's to check, with
-    /// [`admit_x509`].
-    fn from_raw(
-        raw: RawX509Svid,
-        key_check: &KeyCheck,
-        now: Timestamp,
-    ) -> Result<(Self, X509Bundle), SpireError> {
+    /// Read and check one SVID of a response, its private key checked by
+    /// `key_check`, and hand on the bundle that came with it as it was sent.
+    /// The bundle, and the SVID's trust domain and expiry, are the caller's
+    /// to check, with [`admit_x509`].
+    fn from_raw(raw: RawX509Svid, key_check: &KeyCheck) -> Result<(Self, Vec<u8>), SpireError> {
         let spiffe_id = WorkloadId::parse(&raw.spiffe_id).map_err(|_| {
             SpireError::refused("the SVID's SPIFFE ID is not valid", &raw.spiffe_id)
         })?;
@@ -195,7 +193,6 @@ impl X509Svid {
             ));
         }
         check_private_key(&raw.private_key, &facts.public_key, key_check)?;
-        let bundle = X509Bundle::from_der(trust_domain.clone(), &raw.bundle, now)?;
         let svid = Self {
             spiffe_id,
             trust_domain,
@@ -205,7 +202,7 @@ impl X509Svid {
             not_after: facts.not_after,
             hint: raw.hint,
         };
-        Ok((svid, bundle))
+        Ok((svid, raw.bundle))
     }
 }
 
@@ -351,7 +348,7 @@ pub(crate) fn admit_x509(
             SvidSelector::Hint(hint) => *hint == raw_svid.hint,
         };
         let chosen = chosen && selected.is_none();
-        let (svid, bundle) = X509Svid::from_raw(raw_svid, key_check, now)?;
+        let (svid, bundle) = X509Svid::from_raw(raw_svid, key_check)?;
         if svid.trust_domain != *trust_domain {
             if chosen {
                 return Err(SpireError::TrustDomainMismatch {
@@ -359,8 +356,11 @@ pub(crate) fn admit_x509(
                     presented: remote_text(svid.trust_domain.as_str()),
                 });
             }
+            // Its bundle is not read: a partner's that does not hold up is no
+            // reason to refuse the workload's own SVID.
             continue;
         }
+        let bundle = X509Bundle::from_der(svid.trust_domain.clone(), &bundle, now)?;
         if svid.not_after <= now {
             if chosen {
                 return Err(SpireError::Refused(format!(
@@ -416,7 +416,8 @@ pub(crate) struct LeafFacts {
 
 /// Read the leaf of an X.509 SVID. The X.509-SVID profile gives a leaf
 /// exactly one URI name, the SPIFFE ID, and forbids it to be a certificate
-/// authority; a certificate that breaks either rule is refused.
+/// authority; a certificate that breaks either rule is refused, and one whose
+/// URI name, basic constraints or key usage is not in the encoding of DER.
 pub(crate) fn read_leaf(leaf: &CertificateDer<'_>) -> Result<LeafFacts, SpireError> {
     fn parse_failed(error: &dyn std::fmt::Display) -> SpireError {
         SpireError::refused("the leaf certificate does not parse", &error.to_string())
@@ -429,6 +430,12 @@ pub(crate) fn read_leaf(leaf: &CertificateDer<'_>) -> Result<LeafFacts, SpireErr
         .ok_or_else(|| {
             SpireError::Refused("the leaf certificate has no subject alternative name".to_owned())
         })?;
+    let written = certificate
+        .get_extension_unique(&OID_X509_EXT_SUBJECT_ALT_NAME)
+        .map_err(|error| parse_failed(&error))?;
+    if let Some(written) = written {
+        refuse_other_spellings(written.value).map_err(|error| parse_failed(&error))?;
+    }
     let mut uris = names
         .value
         .general_names
@@ -461,21 +468,10 @@ pub(crate) fn read_leaf(leaf: &CertificateDer<'_>) -> Result<LeafFacts, SpireErr
             spiffe_id,
         ));
     }
-    let constraints = certificate
-        .basic_constraints()
-        .map_err(|error| parse_failed(&error))?;
-    if constraints.is_some_and(|constraints| constraints.value.ca) {
-        return Err(SpireError::Refused(
-            "the leaf certificate is a certificate authority".to_owned(),
-        ));
-    }
-    let usage = certificate
-        .key_usage()
-        .map_err(|error| parse_failed(&error))?;
-    if usage.is_some_and(|usage| usage.value.key_cert_sign() || usage.value.crl_sign()) {
-        return Err(SpireError::Refused(
-            "the leaf certificate may sign certificates or revocation lists".to_owned(),
-        ));
+    if let Some(what) = signing_power(&certificate).map_err(|error| parse_failed(&error))? {
+        return Err(SpireError::Refused(format!(
+            "the leaf certificate may sign certificates or revocation lists ({what})"
+        )));
     }
     let validity = certificate.validity();
     let instant = |seconds: i64| {

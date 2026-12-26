@@ -276,9 +276,15 @@ impl TrustedProxies {
     /// returns the rightmost: the address the platform's ingress appended,
     /// which is the client. Where you can name a further hop, compose:
     ///
-    /// ```ignore
+    /// ```
+    /// # use axess_core::client_address::TrustedProxies;
     /// // Unpinnable platform ingress, in front of it a CDN you can name.
-    /// TrustedProxies::private_transport().with_cidrs(["203.0.113.0/24"])?
+    /// let trusted = TrustedProxies::private_transport().with_cidrs(["203.0.113.0/24"])?;
+    /// # let mut headers = axum::http::HeaderMap::new();
+    /// # headers.insert("x-forwarded-for", "192.0.2.5, 198.51.100.7, 203.0.113.9".parse()?);
+    /// # let client = trusted.resolve(&headers, Some("10.0.0.3".parse()?));
+    /// # assert_eq!(client.map(|(address, _)| address), Some("198.51.100.7".parse()?));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
     /// # Precondition
@@ -469,7 +475,8 @@ fn client_from_chain(
     headers: &axum::http::HeaderMap,
     trusted: &TrustedProxies,
 ) -> Result<IpAddr, NoAddress> {
-    // Every `X-Forwarded-For` field line, in order, not just the first.
+    // Every `X-Forwarded-For` field line, from the last to the first, not
+    // just one.
     //
     // RFC 9110 §5.3 makes repeated field lines equivalent to one
     // comma-joined list, but `HeaderMap::get` returns only the first.
@@ -478,20 +485,16 @@ fn client_from_chain(
     // otherwise have the whole walk run over attacker-chosen entries,
     // with the real address sitting in a line never read: defeating
     // this function entirely.
-    let mut lines = headers.get_all("X-Forwarded-For").iter().peekable();
+    let mut lines = headers.get_all("X-Forwarded-For").iter().rev().peekable();
     if lines.peek().is_some() {
-        let mut entries: Vec<&str> = Vec::new();
-        for value in lines {
-            // A line that is not valid UTF-8 cannot be reasoned about, and
-            // skipping it would silently shorten the chain.
-            let Ok(text) = value.to_str() else {
-                warn_unreadable_chain();
-                return Err(NoAddress::UnreadableChain);
-            };
-            entries.extend(text.split(','));
-        }
-        for entry in entries.iter().rev() {
-            match forwarded_entry_address(entry).map(|addr| addr.to_canonical()) {
+        // An entry is read only when the walk reaches it: what the client
+        // wrote stands to the left of what the proxies appended, and its
+        // bytes, text or not, decide nothing about the entries after it.
+        for entry in lines.flat_map(|line| line.as_bytes().rsplit(|&byte| byte == b',')) {
+            let address = std::str::from_utf8(entry)
+                .ok()
+                .and_then(forwarded_entry_address);
+            match address.map(|addr| addr.to_canonical()) {
                 Some(addr) if trusted.trusts_hop(addr) => continue,
                 Some(addr) => return Ok(addr),
                 None => {

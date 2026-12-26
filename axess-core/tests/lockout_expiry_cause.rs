@@ -113,3 +113,16 @@ async fn a_lock_that_never_ends_sends_no_retry_after_and_states_its_end() {
         );
     }
 }
+
+/// The text of the refusal names neither the reason nor the end a state
+/// carries: an application may show it to the caller.
+#[test]
+fn the_text_of_an_inactive_account_is_the_same_for_every_state() {
+    let ends = at().plus(SignedDuration::hours(1));
+    for (name, detail, _) in causes() {
+        let err: AuthnError<Never> = AuthnError::NotActive(EntityState::Suspended(
+            detail.with_until(Some(axess_clock::Until::At(ends))),
+        ));
+        assert_eq!(err.to_string(), "account not active", "{name}");
+    }
+}

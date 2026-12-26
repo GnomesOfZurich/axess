@@ -1,8 +1,15 @@
 //! The OIDC `sid` map: which local session a logout from the IdP ends.
 //!
 //! Populated by `complete_oauth_login` for every login whose ID token carries
-//! a `sid`, read by the back-channel and front-channel logout handlers, which
-//! drop a session's mappings once the session registry has ended it.
+//! a `sid`, read by the back-channel and front-channel logout handlers.
+//!
+//! A session a logout ended, by its `sid` or by its `sub`, leaves its
+//! subject's record and keeps its `sid` entry until that ages out
+//! ([`DEFAULT_SID_TTL`]) or a login takes the `sid` over. So does one found
+//! gone from the session registry. The provider sends a token to each of its
+//! clients and again to one that did not answer, and a `sid` that maps to
+//! nothing is taken for a token about the whole subject: it would end a login
+//! made since.
 //!
 //! # Why the key is the issuer and not the client
 //!
@@ -25,9 +32,10 @@
 //!   scan of the map;
 //! - the entries ordered by insertion time, so ageing out the oldest costs
 //!   the number of entries aged out, not the size of the map. The order is by
-//!   the TIME each entry carries and not by arrival: after the clock steps
+//!   the TIME each entry carries (when it was inserted, or last renewed
+//!   because its session is in use) and not by arrival: after the clock steps
 //!   back, an entry stamped before its predecessors still sorts to the front
-//!   and ages out on schedule, instead of waiting behind a newer one.
+//!   and is due on schedule, instead of waiting behind a newer one.
 //!
 //! Subjects are the IdP's own `sub` values, as the verified ID token carried
 //! them, and are never the local user id: after account linking the two
@@ -61,9 +69,9 @@
 //! provider (`None`) is invisible to a tenant scope, as that provider's
 //! tokens are not a tenant's.
 //!
-//! The ordered set holds exactly one item per entry: an entry that is removed
-//! or replaced takes its item with it, so the set is never larger than the
-//! map.
+//! Two ordered sets, of the entries whose session has ended and of the rest,
+//! hold exactly one item per entry between them: an entry that is removed or
+//! replaced takes its item with it, so they are never larger than the map.
 //!
 //! A last structure holds the sessions owed an end: a session whose mapping
 //! the login path's store displaced ([`SidStore::insert_displacing`]) stays
@@ -71,16 +79,26 @@
 //! or its mapping is put back. See
 //! [`SidStore::owed_ends_before`](crate::federation::sid_store::SidStore::owed_ends_before).
 //!
+//! Beside them the map keeps whom the logouts of the last hour named, for a
+//! login that was not complete when its logout arrived. See
+//! [`SidStore::note_logout`](crate::federation::sid_store::SidStore::note_logout).
+//!
 //! No registry call happens under the lock. Eviction returns what it removed
 //! and the caller decides what to do with the sessions.
 //!
 //! [`SidStore::insert_displacing`]: crate::federation::sid_store::SidStore::insert_displacing
 
+use super::logout_note::{NoteKey, Notes};
 use crate::authn::ids::{TenantId, UserId};
 use crate::session::id::SessionKey;
 use axess_clock::Timestamp;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+mod answers;
+mod ended;
+pub use answers::{DisplacedSid, RestoreOutcome, SidLookup, SubjectSession};
+pub use ended::DEFAULT_SID_TTL;
 
 /// Key of the `sid` map: `(issuer, sid)`.
 ///
@@ -92,40 +110,8 @@ pub type SidKey = (String, String);
 
 /// What a `sid` maps to: the local user, their session named by its
 /// [`SessionKey`] (never by the id a cookie carries), and when the mapping
-/// was inserted.
+/// was inserted, or last renewed.
 pub type SidEntry = (UserId, SessionKey, Timestamp);
-
-/// What an [`insert`](SidMap::insert_displacing) took out of the map: a `sid`
-/// mapping in full, so the caller can put it back if the login that displaced
-/// it is refused.
-#[derive(Debug, Clone)]
-pub struct DisplacedSid {
-    /// The IdP subject the displaced mapping belonged to.
-    pub subject: String,
-    /// The tenant the displaced mapping was recorded for, if any.
-    pub tenant: Option<TenantId>,
-    /// The local user of the displaced session.
-    pub user: UserId,
-    /// The displaced session, by its key.
-    pub session: SessionKey,
-    /// When the displaced mapping was inserted.
-    pub inserted_at: Timestamp,
-}
-
-/// What [`restore_if_vacant`](SidMap::restore_if_vacant) found for a mapping
-/// that a refused login had displaced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreOutcome {
-    /// The mapping is back, with its original insertion time.
-    Restored,
-    /// Another login has mapped the key since, and its mapping stays. The
-    /// displaced session is now out of reach of every logout for its `sid`,
-    /// so the caller ends it.
-    Taken,
-    /// The displaced session has left the subject registry: it has ended,
-    /// and a mapping for it would only accumulate.
-    Gone,
-}
 
 /// Shared map from `(issuer, sid)` to the local session.
 ///
@@ -163,6 +149,7 @@ struct Owed {
 struct SubjectOf {
     issuer: String,
     subject: String,
+    sid: Option<String>,
     tenant: Option<TenantId>,
     user: UserId,
 }
@@ -175,9 +162,11 @@ struct SidState {
     keys_of_session: HashMap<SessionKey, HashSet<SidKey>>,
     /// `(issuer, subject)` -> the `sid`s of that subject under that issuer.
     by_subject: HashMap<(String, String), HashSet<String>>,
-    /// One item per entry, ordered by the entry's insertion time, oldest
-    /// first (ties by key).
+    /// One item per entry whose session is not known to have ended, ordered
+    /// by the entry's insertion time, oldest first (ties by key).
     order: BTreeSet<(Timestamp, SidKey)>,
+    /// The same of the entries whose session has ended.
+    ended: BTreeSet<(Timestamp, SidKey)>,
     /// `(issuer, subject)` -> sessions their OAuth logins established, each
     /// with the local user it belongs to.
     subjects: HashMap<(String, String), HashSet<(UserId, SessionKey)>>,
@@ -191,6 +180,8 @@ struct SidState {
     owed: HashMap<SessionKey, Owed>,
     /// One item per owed session, by the time it became owed, oldest first.
     owed_order: BTreeSet<(Timestamp, SessionKey)>,
+    /// Whom the logouts of the last hour named.
+    notes: Notes,
 }
 
 /// Compact the subject sweep queue once it exceeds this many items beyond
@@ -208,7 +199,7 @@ impl SidState {
                 self.unindex(&key.0, &old.subject, &key.1);
             }
             self.unlink_session(&old.session, &key);
-            self.order.remove(&(old.at, key.clone()));
+            self.unorder(old.at, &key);
         }
         self.keys_of_session
             .entry(session)
@@ -226,6 +217,7 @@ impl SidState {
         &mut self,
         issuer: &str,
         subject: &str,
+        sid: Option<&str>,
         tenant: Option<TenantId>,
         user: UserId,
         session: SessionKey,
@@ -233,6 +225,7 @@ impl SidState {
         if let Some(held) = self.subject_of.get(&session) {
             if held.issuer == issuer
                 && held.subject == subject
+                && held.sid.as_deref() == sid
                 && held.tenant == tenant
                 && held.user == user
             {
@@ -252,6 +245,7 @@ impl SidState {
             SubjectOf {
                 issuer: issuer.to_string(),
                 subject: subject.to_string(),
+                sid: sid.map(str::to_owned),
                 tenant,
                 user,
             },
@@ -335,26 +329,18 @@ impl SidState {
 
     fn remove(&mut self, key: &SidKey) -> Option<Stored> {
         let stored = self.entries.remove(key)?;
-        self.order.remove(&(stored.at, key.clone()));
+        self.unorder(stored.at, key);
         self.unindex(&key.0, &stored.subject, &key.1);
         self.unlink_session(&stored.session, key);
         Some(stored)
     }
 
-    /// Remove up to `max` entries from the front of the time order while
-    /// `due` holds for the entry's insertion time. Each removal costs a
-    /// logarithm of the map's size, and a call costs the entries it removes.
-    fn evict_front(
-        &mut self,
-        max: usize,
-        due: impl Fn(Timestamp) -> bool,
-    ) -> Vec<(SidKey, SidEntry)> {
+    /// Remove up to `max` entries from the front of the time order. Each
+    /// removal costs a logarithm of the map's size, and a call costs the
+    /// entries it removes.
+    fn evict_front(&mut self, max: usize) -> Vec<(SidKey, SidEntry)> {
         let mut evicted = Vec::new();
         while evicted.len() < max {
-            match self.order.first() {
-                Some((at, _)) if due(*at) => {}
-                _ => break,
-            }
             let Some((_, key)) = self.order.pop_first() else {
                 break;
             };
@@ -368,6 +354,7 @@ impl SidState {
 
 /// Put `stored` under `key`, returning the mapping it displaced in full.
 fn displace(state: &mut SidState, key: SidKey, stored: Stored) -> Option<DisplacedSid> {
+    state.drop_outlived(stored.at);
     state.insert(key, stored).map(|old| DisplacedSid {
         subject: old.subject,
         tenant: old.tenant,
@@ -504,30 +491,23 @@ impl SidMap {
     /// Put back a mapping that [`insert_displacing`](Self::insert_displacing)
     /// took out, with its original insertion time, because the login that
     /// displaced it was refused. Does nothing when the key has been mapped
-    /// again since ([`Taken`](RestoreOutcome::Taken): the newer mapping wins)
-    /// or when the displaced session has left the subject registry
-    /// ([`Gone`](RestoreOutcome::Gone)). A mapping put back is no longer
-    /// owed an end.
+    /// again since ([`Taken`](RestoreOutcome::Taken): the newer mapping wins).
+    /// A session put back is no longer owed an end; the mapping of one that
+    /// has left the subject registry is back as that of an ended session
+    /// ([`Gone`](RestoreOutcome::Gone)).
     pub fn restore_if_vacant(&self, key: SidKey, displaced: DisplacedSid) -> RestoreOutcome {
         let mut state = self.lock();
         if state.entries.contains_key(&key) {
             return RestoreOutcome::Taken;
         }
-        if !state.subject_of.contains_key(&displaced.session) {
-            return RestoreOutcome::Gone;
+        let (issuer, user, session) = (key.0.clone(), displaced.user, displaced.session);
+        state.insert(key, displaced.into());
+        if state.subject_of.contains_key(&session) {
+            state.settle_owed(&session);
+            return RestoreOutcome::Restored;
         }
-        state.settle_owed(&displaced.session);
-        state.insert(
-            key,
-            Stored {
-                subject: displaced.subject,
-                tenant: displaced.tenant,
-                user: displaced.user,
-                session: displaced.session,
-                at: displaced.inserted_at,
-            },
-        );
-        RestoreOutcome::Restored
+        state.end_mappings(&issuer, &user, &session);
+        RestoreOutcome::Gone
     }
 
     /// The entry for `key`, if any.
@@ -543,6 +523,16 @@ impl SidMap {
             .get(key)
             .filter(|s| in_scope(s.tenant.as_ref(), scope))
             .map(Stored::entry)
+    }
+
+    /// What `key` maps to for `scope`: [`get_in`](Self::get_in) that tells a
+    /// mapping outside the scope from none.
+    pub fn look_up_in(&self, key: &SidKey, scope: Option<&TenantId>) -> SidLookup {
+        match self.lock().entries.get(key) {
+            None => SidLookup::Unmapped,
+            Some(s) if in_scope(s.tenant.as_ref(), scope) => SidLookup::Mapped(s.entry()),
+            Some(_) => SidLookup::OutOfScope,
+        }
     }
 
     /// Whether `key` is mapped.
@@ -573,29 +563,35 @@ impl SidMap {
     /// Record that `session` was established for the local `user`, who logged
     /// in under `issuer` as the IdP subject `subject`, whether or not the
     /// login has a `sid` mapping. A `sub`-only logout reaches the session
-    /// through [`subject_sessions`](Self::subject_sessions). `tenant` is as
-    /// for [`insert`](Self::insert).
+    /// through [`subject_sessions`](Self::subject_sessions). `sid` is the one
+    /// the login carried, `None` when it carried none or one too long to map;
+    /// `tenant` is as for [`insert`](Self::insert).
     pub fn register_subject_session(
         &self,
         issuer: &str,
         subject: &str,
+        sid: Option<&str>,
         tenant: Option<TenantId>,
         user: UserId,
         session: SessionKey,
     ) {
         self.lock()
-            .register_subject(issuer, subject, tenant, user, session);
+            .register_subject(issuer, subject, sid, tenant, user, session);
     }
 
     /// Drop one session from the subject registry; returns whether it was
-    /// there. Called once the session is known to have ended.
+    /// there. Called once the session is known to have ended: its `sid`
+    /// entries stay as those of a session that is gone, which is no session
+    /// of the subject any more.
     pub fn forget_subject_session(
         &self,
         issuer: &str,
         user: &UserId,
         session: &SessionKey,
     ) -> bool {
-        self.lock().forget_subject(issuer, user, session)
+        let mut state = self.lock();
+        state.end_mappings(issuer, user, session);
+        state.forget_subject(issuer, user, session)
     }
 
     /// Every session of the IdP subject `subject` under `issuer`, each with
@@ -603,8 +599,8 @@ impl SidMap {
     /// the `sid` entries that map to the same subject and issuer. Other
     /// issuers and other subjects are not included, and nothing is removed.
     /// A caller ends each session in the session registry first and then
-    /// calls [`remove_session`](Self::remove_session) for it, so a session
-    /// the registry could not end stays reachable for a retry.
+    /// calls [`forget_subject_session`](Self::forget_subject_session) for it,
+    /// so a session the registry could not end stays reachable for a retry.
     pub fn subject_sessions(&self, issuer: &str, subject: &str) -> Vec<(UserId, SessionKey)> {
         self.subject_sessions_in(issuer, subject, None)
     }
@@ -618,36 +614,48 @@ impl SidMap {
         subject: &str,
         scope: Option<&TenantId>,
     ) -> Vec<(UserId, SessionKey)> {
+        self.subject_records_in(issuer, subject, scope)
+            .into_iter()
+            .map(|held| (held.user, held.session))
+            .collect()
+    }
+
+    /// [`subject_sessions_in`](Self::subject_sessions_in), each session with
+    /// the `sid` its login carried.
+    pub fn subject_records_in(
+        &self,
+        issuer: &str,
+        subject: &str,
+        scope: Option<&TenantId>,
+    ) -> Vec<SubjectSession> {
         let state = self.lock();
         let slot = (issuer.to_string(), subject.to_string());
-        let mut out: Vec<(UserId, SessionKey)> = state
-            .subjects
-            .get(&slot)
-            .map(|set| {
-                set.iter()
-                    .filter(|(_, session)| {
-                        let tenant = state
-                            .subject_of
-                            .get(session)
-                            .and_then(|s| s.tenant.as_ref());
-                        in_scope(tenant, scope)
-                    })
-                    .copied()
-                    .collect()
+        let registered = state.subjects.get(&slot).into_iter().flatten();
+        let mut out: Vec<SubjectSession> = registered
+            .filter_map(|(user, session)| {
+                let held = state.subject_of.get(session)?;
+                in_scope(held.tenant.as_ref(), scope).then(|| SubjectSession {
+                    user: *user,
+                    session: *session,
+                    sid: held.sid.clone(),
+                })
             })
-            .unwrap_or_default();
-        if let Some(sids) = state.by_subject.get(&slot) {
-            for sid in sids {
-                if let Some(stored) = state
-                    .entries
-                    .get(&(issuer.to_string(), sid.clone()))
-                    .filter(|s| in_scope(s.tenant.as_ref(), scope))
-                {
-                    let pair = (stored.user, stored.session);
-                    if !out.contains(&pair) {
-                        out.push(pair);
-                    }
-                }
+            .collect();
+        for sid in state.by_subject.get(&slot).into_iter().flatten() {
+            if let Some(stored) = state
+                .entries
+                .get(&(issuer.to_string(), sid.clone()))
+                .filter(|s| in_scope(s.tenant.as_ref(), scope))
+                && !state.has_ended(stored.at, &(issuer.to_string(), sid.clone()))
+                && !out
+                    .iter()
+                    .any(|held| (held.user, held.session) == (stored.user, stored.session))
+            {
+                out.push(SubjectSession {
+                    user: stored.user,
+                    session: stored.session,
+                    sid: Some(sid.clone()),
+                });
             }
         }
         out.sort_unstable();
@@ -704,17 +712,62 @@ impl SidMap {
         removed
     }
 
-    /// Remove up to `max` entries inserted before `cutoff`, oldest first.
-    pub fn evict_inserted_before(&self, cutoff: Timestamp, max: usize) -> Vec<(SidKey, SidEntry)> {
-        self.lock().evict_front(max, |at| at < cutoff)
+    /// Up to `max` entries inserted or renewed before `cutoff`, oldest first,
+    /// without those of a session known to have ended.
+    /// Nothing is removed: which of their sessions have ended is for the
+    /// session registry to say. The caller renews ([`renew`](Self::renew))
+    /// each, or forgets its session
+    /// ([`forget_subject_session`](Self::forget_subject_session)).
+    pub fn mappings_before(&self, cutoff: Timestamp, max: usize) -> Vec<(SidKey, SidEntry)> {
+        let state = self.lock();
+        state
+            .order
+            .iter()
+            .take_while(|(at, _)| *at < cutoff)
+            .take(max)
+            .filter_map(|(_, key)| Some((key.clone(), state.entries.get(key)?.entry())))
+            .collect()
     }
 
-    /// Remove up to `max` of the oldest entries.
+    /// Stamp the entry for `key` with `at`, only if it still maps to
+    /// `session`: the session is in use, so its mapping stays. Whether it was
+    /// stamped; the entry of a session known to have ended is not.
+    pub fn renew(&self, key: &SidKey, session: &SessionKey, at: Timestamp) -> bool {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let Some(stored) = state
+            .entries
+            .get_mut(key)
+            .filter(|stored| stored.session == *session)
+        else {
+            return false;
+        };
+        let was = (stored.at, key.clone());
+        if !state.order.remove(&was) {
+            return false;
+        }
+        stored.at = at;
+        state.order.insert((at, was.1));
+        true
+    }
+
+    /// Remove up to `max` of the oldest entries whose session is not known to
+    /// have ended.
     pub fn evict_oldest(&self, max: usize) -> Vec<(SidKey, SidEntry)> {
-        self.lock().evict_front(max, |_| true)
+        self.lock().evict_front(max)
     }
 
-    /// Number of mapped `sid`s.
+    /// Note a logout at `at` under `keys`.
+    pub(crate) fn note(&self, keys: &[NoteKey], at: Timestamp) {
+        self.lock().notes.note(keys, at);
+    }
+
+    /// Whether a logout later than `after` is noted under one of `keys`.
+    pub(crate) fn noted_after(&self, keys: &[NoteKey], after: Timestamp) -> bool {
+        self.lock().notes.any_after(keys, after)
+    }
+
+    /// Number of mapped `sid`s, those of ended sessions included.
     pub fn len(&self) -> usize {
         self.lock().entries.len()
     }

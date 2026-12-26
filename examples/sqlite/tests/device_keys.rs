@@ -26,10 +26,12 @@ const PROOF: &str = "__Host-axess_device_proof";
 
 /// What a browser holds: its cookies and the registration it was offered as
 /// `(path, offer)`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Browser {
     cookies: BTreeMap<String, String>,
     offered: Option<(String, String)>,
+    /// The identifier of its registration.
+    identifier: Option<String>,
 }
 
 struct Page {
@@ -99,8 +101,13 @@ async fn send(
             browser.cookies.insert(name.to_owned(), value.to_owned());
         }
     }
+    if let Some(value) = response.headers().get(draft::CHALLENGE_HEADER) {
+        // `"<challenge>";id="<identifier>"`
+        let text = value.to_str().expect("challenge");
+        browser.identifier = text.split('"').nth(3).map(str::to_owned);
+    }
     if let Some(value) = response.headers().get(draft::REGISTRATION_HEADER) {
-        // `(ES256);path="<path>";challenge="<offer>"`
+        // `(<algorithms>);path="<path>";challenge="<offer>"`
         let parts: Vec<&str> = value.to_str().expect("offer").split('"').collect();
         browser.offered = Some((parts[1].to_owned(), parts[3].to_owned()));
     }
@@ -205,7 +212,7 @@ async fn a_copied_session_cookie_without_the_key_opens_nothing() {
             .filter(|(name, _)| !name.starts_with(PROOF))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
-        offered: None,
+        ..Browser::default()
     };
     let stolen = get(&router, &mut thief, "/dashboard").await;
     assert!(stolen.status.is_redirection(), "{}", stolen.body);
@@ -220,6 +227,118 @@ async fn a_copied_session_cookie_without_the_key_opens_nothing() {
 
     let own = get(&router, &mut owner, "/dashboard").await;
     assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+}
+
+/// Every page that shows a form to a guest, as an address to open.
+const FORM_PAGES: [&str; 5] = [
+    "/login?next=%2Fdashboard",
+    "/signup",
+    "/totp",
+    "/forgot-password",
+    "/reset-password?user_id=u&tenant_id=t&token=a%26b",
+];
+
+/// A request that came without the proof is asked to try again on every page
+/// that has a form, whether the browser says why (the refresh path was down)
+/// or not (another site started the request). It keeps the cookie of its
+/// session, which the form's token would have replaced, and is served once
+/// it has its proof again. A browser that never will asks for the login form.
+#[tokio::test]
+async fn a_request_without_its_proof_keeps_its_session_on_every_form_page() {
+    let router = app().await;
+    let mut owner = signed_in(&router).await;
+    let key = SoftwareKey::from_seed([5; 32]);
+    assert_eq!(register(&router, &mut owner, &key).await, StatusCode::OK);
+    let (proof_name, proof) = owner
+        .cookies
+        .iter()
+        .find(|(name, _)| name.starts_with(PROOF))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .expect("a proof cookie");
+    let identifier = owner.identifier.clone().expect("a challenge names it");
+    owner.cookies.remove(&proof_name);
+    let before = owner.cookies.clone();
+
+    let mut said = vec![None];
+    for token in ["unreachable", "server_error", "quota_exceeded"] {
+        said.push(Some(format!(
+            "{token};{}=\"{identifier}\"",
+            draft::SKIPPED_ID_PARAM
+        )));
+    }
+    for reason in &said {
+        let ask = |uri: &str| match reason {
+            Some(reason) => Request::get(uri).header(draft::SKIPPED_HEADER, reason),
+            None => Request::get(uri),
+        };
+        let page = send(&router, &mut owner, ask("/dashboard"), Body::empty()).await;
+        assert!(page.status.is_redirection(), "{}", page.body);
+        for uri in FORM_PAGES {
+            let page = send(&router, &mut owner, ask(uri), Body::empty()).await;
+            assert_eq!(owner.cookies, before, "{uri} {reason:?} sets a cookie");
+            assert_eq!(
+                page.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{uri} {reason:?}"
+            );
+            assert!(!page.body.contains("<form"), "{}", page.body);
+            assert_eq!(
+                page.body.contains("could not confirm"),
+                reason.is_some(),
+                "the reason words the page: {}",
+                page.body
+            );
+        }
+        // The link of a mail names what it is for, so it is opened again.
+        let page = send(&router, &mut owner, ask(FORM_PAGES[4]), Body::empty()).await;
+        assert!(
+            page.body
+                .contains("href=\"/reset-password?user_id=u&amp;tenant_id=t&amp;token=a%26b\""),
+            "{}",
+            page.body
+        );
+    }
+
+    owner.cookies.insert(proof_name.clone(), proof);
+    let page = get(&router, &mut owner, "/dashboard").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+
+    // A browser that never can refresh, or whose device was revoked, signs
+    // in anew: the form's session takes the place of the bound one, and the
+    // other forms are there from then on.
+    owner.cookies.remove(&proof_name);
+    let again = |site: Option<&str>| match site {
+        Some(site) => Request::get("/login?again").header("sec-fetch-site", site),
+        None => Request::get("/login?again"),
+    };
+    for elsewhere in [None, Some("cross-site"), Some("same-site")] {
+        let cookies = owner.cookies.clone();
+        let page = send(&router, &mut owner, again(elsewhere), Body::empty()).await;
+        assert_eq!(
+            page.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{elsewhere:?}"
+        );
+        assert_eq!(owner.cookies, cookies, "{elsewhere:?} signs nobody out");
+    }
+    let page = send(
+        &router,
+        &mut owner,
+        again(Some("same-origin")),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("<form"), "{}", page.body);
+    assert_ne!(
+        owner.cookies.get("__Host-axess.sid"),
+        before.get("__Host-axess.sid"),
+        "the login page's form has a session of its own"
+    );
+    for uri in FORM_PAGES {
+        let page = get(&router, &mut owner, uri).await;
+        assert!(page.body.contains("<form"), "{uri}: {}", page.body);
+    }
 }
 
 /// A browser that never registers a key signs in as before: the policy

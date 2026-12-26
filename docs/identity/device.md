@@ -50,7 +50,10 @@ credentials and factors.
 
 ### The device record
 
-```rust,ignore
+```rust
+# use axess::Timestamp;
+# use axess::authn::{DeviceId, TenantId, UserId};
+# use axess::device::{DeviceBinding, DeviceTrustLevel, FingerprintHash};
 pub struct Device {
     pub id: DeviceId,
     pub tenant_id: TenantId,
@@ -63,6 +66,10 @@ pub struct Device {
     pub demoted_at: Option<Timestamp>,    // set by a move from Trusted to Seen
     pub bindings: Vec<DeviceBinding>,     // Cookie | WebAuthn | Refresh | Key
 }
+# axess_check_book::same_struct!(axess::device::Device => Device {
+#     id, tenant_id, user_id, trust_level, fingerprint_hash, first_seen_at, last_seen_at,
+#     revoked_at, demoted_at, bindings,
+# });
 ```
 
 - `id` is minted when the device is created. Refresh tokens bind to it,
@@ -74,7 +81,11 @@ pub struct Device {
 - `bindings` tie the row to authentication artefacts: `Cookie` holds the
   SHA-256 digest of the device token, `WebAuthn` a passkey registered on
   the device, `Refresh` a refresh-token family, and `Key` the public half
-  of the device's key (see [Device keys](#device-keys)).
+  of the device's key (see [Device keys](#device-keys)). The library writes
+  no `Refresh` binding: a refresh token names its device itself. Record one
+  if you revoke by family with
+  `cascade_revoke_by_refresh_family_and_tokens`, which finds nothing
+  without it.
 
 The record holds no name, address or user agent. A display name and any
 other identifying detail go in a `DevicePiiMapping` (see
@@ -129,21 +140,49 @@ of the user's other devices still refresh. `DeviceStore::set_trust_level`
 alone touches no token.
 
 Neither call ends sessions already issued. A session ends at its expiry
-or through the session store. The exception is a session bound to a
-device key: a revoked device gets no fresh proof, so the session stops
-when its last proof expires.
+or through the session registry, so end the user's sessions with it when a
+device is lost. The exception is a session bound to a device key: a revoked
+device gets no fresh proof, so the session stops when its last proof expires.
+Do not rely on a check of the session's device instead:
+`LifecycleDeviceResolver` does not recognise a revoked device, and gives the
+session's next request a new `Unknown` one, or none when the request has no
+fingerprint. An instance that holds the device in a `CachedDeviceStore`
+recognises it until that copy expires.
 
 ### Checking the device on refresh
 
 Every refresh states how it treats the token's device. A `Refresh` given
 neither the device store nor an opt-out has no `run` and does not compile.
 
-```rust,ignore
+```rust
+use axess::session::Refresh;
+
+# use axess::authn::UserId;
+# use axess::device::{DeviceStore, DeviceTrustLevel};
+# use axess::session::RefreshError;
+# use axess_check_book::setup::identity::device::DeviceToken;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let fingerprint = "5f0c";
+# let DeviceToken { plaintext, tenant, device, devices, refresh_store, config, rng, now } =
+#     DeviceToken::issue(fingerprint).await?;
+# let status_check = |_: &UserId| async { true };
 let (session, rotated) = Refresh::new(&plaintext, &tenant, status_check)
     .device_info(Some(fingerprint))
     .device_store(&devices)
     .run(&refresh_store, &config, &rng, now)
     .await?;
+# assert_eq!(session.device_id, Some(device));
+# let (plaintext, _) = rotated.ok_or("rotation is on")?;
+# devices.set_trust_level(&tenant, &device, DeviceTrustLevel::Revoked, now).await?;
+# let refused = Refresh::new(&plaintext, &tenant, status_check)
+#     .device_info(Some(fingerprint))
+#     .device_store(&devices)
+#     .run(&refresh_store, &config, &rng, now)
+#     .await;
+# assert!(matches!(refused, Err(RefreshError::DeviceRevoked)));
+# Ok(())
+# }
 ```
 
 With `Refresh::device_store`, before anything rotates:
@@ -262,7 +301,9 @@ Consequences:
 - A guest with no valid device cookie has no device; no row is written for
   a visitor who never signs in.
 - A request whose device store fails proves no device: a guest has none,
-  and a signed-in session keeps its device, unproven.
+  and a signed-in session keeps its device, unproven. One presented device
+  whose row cannot be read is passed over with a warning, and counts so only
+  when the request proves no other and its session keeps none.
 - Judge a request with no device with `decide_step_up_for_optional(None, ..)`,
   which applies the `unknown` factors.
 - The address is the one the stack's edge resolved. A request that did
@@ -299,7 +340,9 @@ Unknown devices per user are bounded:
   `DeviceLifecycleService::with_max_unknown_devices_per_user` sets.
 - After a new device is written, the user's least recently seen `Unknown`
   devices beyond the bound are deleted (by last sighting, then id), never
-  the new one. `Seen` and `Trusted` devices are never deleted this way.
+  the new one. `Seen` and `Trusted` devices are not deleted this way, except
+  one that is promoted between the read of the list and the delete: its
+  browser is then an unknown device again.
 - Concurrent creates can exceed the bound by one device per request in
   flight, until they finish.
 - A failed delete is logged at `warn` and does not fail the request; the
@@ -327,7 +370,8 @@ Cookie behaviour:
   device.
 - A device row with no `Cookie` binding has no token to prove it. Its
   browser gets a new device and cookie at its next authenticated request,
-  and the old row ages out through the sweep.
+  and the old row ages out through the sweep, or, while it is `Unknown`,
+  through the bound on unknown devices per user.
 - Clearing cookies makes the browser a new device.
 - One browser profile used by several accounts holds one device per
   account. The cookie holds one entry per device, newest first, joined by
@@ -344,7 +388,8 @@ a key your app holds), and carries the limits above.
 
 The `DeviceResolver` trait maps a request to its device:
 
-```rust,ignore
+```rust
+# use axess::device::{BoundDevice, ResolveContext};
 pub trait DeviceResolver: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -353,11 +398,21 @@ pub trait DeviceResolver: Send + Sync + 'static {
         cx: &ResolveContext<'_>,
     ) -> impl Future<Output = Result<Option<BoundDevice>, Self::Error>> + Send;
 }
+# axess_check_book::same_device_resolver!(DeviceResolver);
+```
 
+What it answers says how the device was found:
+
+```rust
+# use axess::authn::DeviceId;
+# use axess::device::ProvenDevice;
 pub enum BoundDevice {
     Proven(ProvenDevice), // the request presented the device's token
     Unproven(DeviceId),   // found by other means: a label, not a proof
 }
+# axess_check_book::same_enum!(axess::device::BoundDevice => BoundDevice {
+#     Proven(device), Unproven(id),
+# });
 ```
 
 **The context.** Only the session layer builds a `ResolveContext`. It
@@ -458,22 +513,38 @@ Three setters cover the rest:
   the resolver's RNG (`with_rng`, default `SystemRng`). A seeded RNG makes
   ids reproducible.
 
-```rust,ignore
+```rust
+use axess::SystemClock;
+use axess::device::{DefaultFingerprintExtractor, LifecycleDeviceResolver, TenantSource};
+
+# use axess::device::{DeviceLifecycleService, TenantPepperResolver};
+# use axess_check_book::setup::identity::device::{Tenants, creates_a_device};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let pepper: TenantPepperResolver = std::sync::Arc::new(|_| [1; 32]);
+# let lifecycle = DeviceLifecycleService::new(axess::backends::memory::DeviceStore::new());
+# let (tenant, tenants) = (axess::testing::tenant("acme"), Tenants);
 // The tenant of the signed-in user. The first authenticated request gets a device cookie.
-let resolver =
-    LifecycleDeviceResolver::new(extractor, lifecycle, SystemClock, TenantSource::Session);
+let resolver = LifecycleDeviceResolver::new(
+    DefaultFingerprintExtractor::new(pepper.clone()),
+    lifecycle.clone(),
+    SystemClock,
+    TenantSource::Session,
+);
+# assert!(creates_a_device(&resolver, "acme.example.com").await?);
 
 // One tenant for the whole deployment, guests included.
 let resolver = LifecycleDeviceResolver::new(
-    extractor,
-    lifecycle,
+    DefaultFingerprintExtractor::new(pepper.clone()),
+    lifecycle.clone(),
     SystemClock,
     TenantSource::from_fn(move |_| Box::pin(async move { Some(tenant) })),
 );
+# assert!(creates_a_device(&resolver, "acme.example.com").await?);
 
-// The tenant of the host name.
+// The tenant of the host name. `tenants` is the application's own lookup.
 let resolver = LifecycleDeviceResolver::new(
-    extractor,
+    DefaultFingerprintExtractor::new(pepper),
     lifecycle,
     SystemClock,
     TenantSource::from_fn(move |cx| {
@@ -481,6 +552,10 @@ let resolver = LifecycleDeviceResolver::new(
         Box::pin(async move { tenants.for_host(cx.headers()).await })
     }),
 );
+# assert!(creates_a_device(&resolver, "acme.example.com").await?);
+# assert!(creates_a_device(&resolver, "other.example.com").await.is_err());
+# Ok(())
+# }
 ```
 
 Under `TenantSource::Session` a request has no device until sign-in. To
@@ -534,7 +609,9 @@ row outright and leaves no evidence the device was ever trusted, so prefer
 write for a known device whose `last_seen_at` is less than the sighting
 granularity before `now`: five minutes by default,
 `with_sighting_granularity`; zero records every sighting. `last_seen_at`
-lags real use by up to the granularity.
+lags real use by up to the granularity. A sighting through
+`CachedDeviceStore` drops the cached row like every other write, so the next
+request reads the new time and writes no second sighting in that window.
 
 `DeviceStore::record_sighting` returns the level the row had when the
 sighting applied. A device revoked between its load and its sighting is
@@ -577,7 +654,8 @@ device with the fingerprint, which may be another user's.
 
   MariaDB before 10.8 ignores the direction and sorts.
 - A store that does not override the method scans the user's 100 most
-  recently seen devices.
+  recently seen devices, then twice as many, until it finds the device or
+  the user has no more.
 - Valkey keeps a set per (tenant, fingerprint, user). A device missing
   from it is found once through the user's index and added.
 
@@ -593,13 +671,16 @@ timestamps can reveal working patterns. Two defences:
 
 `DeviceStore::sweep(tenant_id, now)` returns a `SweepCounts`:
 
-```rust,ignore
+```rust
 pub struct SweepCounts {
     pub trusted_to_seen: u64,
     pub seen_to_revoked: u64,
     pub revoked_purged: u64,
     pub skipped: u64,
 }
+# axess_check_book::same_struct!(axess::device::SweepCounts => SweepCounts {
+#     trusted_to_seen, seen_to_revoked, revoked_purged, skipped,
+# });
 ```
 
 The thresholds are a `SweepConfig`: `trusted_idle` (90 days), `seen_idle`
@@ -657,7 +738,8 @@ write is one script over several keys. `with_prefix` refuses a prefix
 without one (`try_with_prefix` returns
 `ValkeyDeviceStoreError::PrefixWithoutHashTag`), and a store on the
 default prefix refuses its writes with the same error, which its health
-check reports.
+check reports. A Valkey user restricted by command needs
+[the rights of the store](../sessions/backends.md#what-the-valkey-user-needs).
 
 ### Writing your own store
 
@@ -717,7 +799,7 @@ signatures.
 The device token is a bearer value in the same cookie store as the session
 cookie: whoever copies one copies both. With the `device-keys` feature a
 device can hold a key pair whose private half the client can use but not
-read: P-256 from a browser, P-384 or P-256 from an app. The row keeps the
+read, on P-384 or P-256. The row keeps the
 public half and its curve as a `Key` binding, beside the `Cookie` binding.
 
 - **A keyed device is proven only by its key**, under a session layer that
@@ -782,11 +864,26 @@ user and tenant its session is authenticated as.
 session on a request that proved a device, so call it after the handler
 authenticates:
 
-```rust,ignore
+```rust
+# use axess::device::DeviceTrustLevel::{Seen, Unknown};
+# use axess::{App, AuthSession, authn::RequestAudit};
+# use axess_check_book::setup::identity::device::{BegunLogin, LoginFault, Logins, sign_in_twice};
+# async fn finish_login(
+#     App(logins): App<Logins>, audit: RequestAudit, session: AuthSession,
+# ) -> Result<(), LoginFault> {
+# let BegunLogin { authn, credential, lifecycle, now } = logins.begin(audit, &session).await?;
 let outcome = authn.verify_factor(&credential, &session).await?;
 if let Some(device) = session.user_device().await {
     lifecycle.promote_if_authenticated(&outcome, &device, now).await?;
 }
+# Ok(())
+# }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+#     let levels = sign_in_twice(axum::routing::post(finish_login)).await?;
+#     assert_eq!(levels, [Some(Unknown), Some(Seen)]);
+#     Ok(())
+# }
 ```
 
 - A device found by `ensure_device`, or only kept by a session, yields no

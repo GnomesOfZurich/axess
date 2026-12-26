@@ -160,3 +160,66 @@ async fn a_delete_and_a_fingerprint_change_move_the_entry() {
     s.delete(&d.tenant_id, &d.id).await.unwrap();
     assert!(members(&s, &owned_key(&s, &changed)).await.is_empty());
 }
+
+/// The set only says where to look: a device it lists answers the lookup
+/// only while its row has both the user and the fingerprint. One of another
+/// user, or one of this user under another fingerprint, is not returned and
+/// leaves the set.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn a_listed_device_of_another_user_or_fingerprint_is_not_returned() {
+    let s = store("foreign").await;
+    let user = axess_identity::testing::user("somebody");
+    let mut wanted = shared::device("wanted", 0x36, DeviceTrustLevel::Seen, at(0));
+    wanted.user_id = Some(user);
+    let mut other_print = shared::device("other-print", 0x37, DeviceTrustLevel::Seen, at(0));
+    other_print.user_id = Some(user);
+    let mut other_user = shared::device("other-user", 0x36, DeviceTrustLevel::Seen, at(0));
+    other_user.user_id = Some(axess_identity::testing::user("somebody-else"));
+
+    for listed in [&other_user, &other_print] {
+        s.save(listed, at(0)).await.unwrap();
+        let key = owned_key(&s, &wanted);
+        let _: i64 = s.client.sadd(&key, listed.id.to_string()).await.unwrap();
+        let found = s
+            .find_by_fingerprint_for_user(&tenant(), &user, &wanted.fingerprint_hash)
+            .await
+            .unwrap();
+        assert_eq!(found.map(|d| d.id), None, "{:?}", listed.id);
+        assert!(members(&s, &key).await.is_empty(), "{:?}", listed.id);
+    }
+}
+
+/// A row that expired is still listed in the indexes, which have no expiry
+/// of their own. Whatever reads an index removes such an entry from it and
+/// keeps the others.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn an_entry_whose_row_is_gone_leaves_the_index_that_is_read() {
+    use super::super::row::{tenant_index_key, user_index_key};
+    let s = store("gone").await;
+    let gone = shared::device("gone", 0x38, DeviceTrustLevel::Seen, at(0));
+    let kept = shared::device("kept", 0x38, DeviceTrustLevel::Seen, at(0));
+    s.save(&gone, at(0)).await.unwrap();
+    s.save(&kept, at(0)).await.unwrap();
+    let t = tenant().to_string();
+    let row = device_key(&s.prefix, &t, &gone.id.to_string());
+    let _: i64 = s.client.del(row).await.unwrap();
+
+    let user = gone.user_id.unwrap();
+    let of_print = owned_key(&s, &gone);
+    let of_user = user_index_key(&s.prefix, &t, &user.to_string());
+    let of_tenant = tenant_index_key(&s.prefix, &t);
+    for index in [&of_print, &of_user, &of_tenant] {
+        assert_eq!(members(&s, index).await.len(), 2, "{index}");
+    }
+
+    s.find_by_fingerprint_for_user(&tenant(), &user, &gone.fingerprint_hash)
+        .await
+        .unwrap();
+    s.find_for_user(&tenant(), &user, 10).await.unwrap();
+    s.sweep(&tenant(), at(0)).await.unwrap();
+    for index in [&of_print, &of_user, &of_tenant] {
+        assert_eq!(members(&s, index).await, [kept.id.to_string()], "{index}");
+    }
+}

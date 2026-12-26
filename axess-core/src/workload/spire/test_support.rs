@@ -3,6 +3,7 @@
 //! watchers report, and a world that puts a fake agent, a mock clock and a
 //! client together.
 
+use axess_testing::signing_leaf_forms::{ExtensionForm, KEY_USAGE};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -101,14 +102,64 @@ impl TestCa {
         until: Day,
         spiffe_id: &str,
     ) -> Minted {
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
+        params.subject_alt_names = names;
+        params.is_ca = is_ca;
+        self.sign(params, true, from, until, spiffe_id)
+    }
+
+    /// The leaf of the workload `spiffe_id` whose one name is `name`, the
+    /// bytes of its tag, length and text as they are.
+    pub(crate) fn svid_written(&self, name: &[u8], spiffe_id: &str) -> Minted {
+        let length = u8::try_from(name.len()).expect("a short name");
+        assert!(length < 0x80, "a length of one byte");
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
+        params.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 17],
+            [&[0x30, length], name].concat(),
+        )];
+        self.sign(params, true, Day(1), Day(2), spiffe_id)
+    }
+
+    /// The leaf of the workload `spiffe_id` that holds the extension `form` as
+    /// it is.
+    pub(crate) fn svid_with(&self, form: &ExtensionForm, spiffe_id: &str) -> Minted {
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
+        params.subject_alt_names = vec![uri(spiffe_id)];
+        params.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(
+            &form.oid,
+            form.value.to_vec(),
+        )];
+        self.sign(params, true, Day(1), Day(2), spiffe_id)
+    }
+
+    /// The leaf of the workload `spiffe_id` with neither basic constraints nor
+    /// a key usage.
+    pub(crate) fn svid_without_usages(&self, spiffe_id: &str) -> Minted {
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("leaf params");
+        params.subject_alt_names = vec![uri(spiffe_id)];
+        self.sign(params, false, Day(1), Day(2), spiffe_id)
+    }
+
+    /// Sign `params` as a workload's certificate with a key of its own, for
+    /// digital signatures if `usages` asks for a key usage and `params` holds
+    /// none.
+    fn sign(
+        &self,
+        mut params: CertificateParams,
+        usages: bool,
+        from: Day,
+        until: Day,
+        spiffe_id: &str,
+    ) -> Minted {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
         params
             .distinguished_name
             .push(DnType::CommonName, "workload");
-        params.subject_alt_names = names;
-        params.is_ca = is_ca;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let mut written = params.custom_extensions.iter();
+        if usages && written.all(|extension| extension.oid_components().ne(KEY_USAGE)) {
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        }
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -198,8 +249,12 @@ impl Default for Recorder {
 impl crate::workload::spire::WorkloadApiListener for Recorder {
     fn on_event(&self, event: &crate::workload::spire::WorkloadApiEvent<'_>) {
         let line = match event {
-            crate::workload::spire::WorkloadApiEvent::Rotated { kind, .. } => {
-                format!("rotated:{}", kind.as_str())
+            crate::workload::spire::WorkloadApiEvent::Rotated {
+                kind,
+                trust_domains,
+                ..
+            } => {
+                format!("rotated:{}:domains={trust_domains}", kind.as_str())
             }
             crate::workload::spire::WorkloadApiEvent::RefreshFailed {
                 kind,

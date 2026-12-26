@@ -75,7 +75,7 @@ async fn an_unknown_name_reaches_the_error_escaped_and_cut() {
         .expect_err("nothing is registered");
     assert_carried_safely("dpop key", &unknown_name("dpop key", err));
 
-    let key = axess_factors::oauth::DpopKey::from_seed([1; 32]);
+    let key = axess_factors::oauth::DpopKey::generate(&axess_rng::testing::MockRng::new(1));
     let err = authn
         .oauth_global()
         .generate_dpop_proof(&name, &key, "GET", "https://api.example/", None)

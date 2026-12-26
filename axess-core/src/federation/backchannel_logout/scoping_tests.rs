@@ -81,7 +81,7 @@ async fn a_token_with_sub_and_sid_ends_only_the_sid_session() {
             .register(&user, s, crate::Admission::immediate())
             .await
             .unwrap();
-        sid_map.register_subject_session(ISS, sub, None, user, *s);
+        sid_map.register_subject_session(ISS, sub, None, None, user, *s);
     }
     sid_map.insert(
         (ISS.to_string(), "sid-x".to_string()),
@@ -105,6 +105,125 @@ async fn a_token_with_sub_and_sid_ends_only_the_sid_session() {
     let t = token("client-a", serde_json::json!({ "sub": sub, "jti": "j2" }));
     assert_eq!(post(&h, t).await, Ok(StatusCode::OK));
     assert!(!registry.is_valid(&user, &y).await.unwrap());
+}
+
+/// A `sid` whose session has ended already still names that one session: the
+/// person signed out here first and the provider's notice comes after. The
+/// token ends nothing more, whatever `sub` it carries.
+#[tokio::test]
+async fn a_sid_whose_session_ended_already_ends_no_other_session() {
+    let registry = MemorySessionRegistry::new();
+    let sid_map = SidMap::new();
+    let h = handler(&registry, sid_map.clone());
+    let rng = MockRng::new(3);
+    let (x, y) = (
+        SessionKey::of(&SessionId::new(&rng)),
+        SessionKey::of(&SessionId::new(&rng)),
+    );
+    let user = axess_identity::testing::user("user-1");
+    let sub = "idp-subject-s";
+    for s in [&x, &y] {
+        registry
+            .register(&user, s, crate::Admission::immediate())
+            .await
+            .unwrap();
+        sid_map.register_subject_session(ISS, sub, None, None, user, *s);
+    }
+    sid_map.insert(
+        (ISS.to_string(), "sid-x".to_string()),
+        sub,
+        None,
+        user,
+        x,
+        axess_clock::testing::MockClock::reference_time(),
+    );
+    registry.invalidate_session(&user, &x).await.unwrap();
+
+    let t = token(
+        "client-a",
+        serde_json::json!({ "sub": sub, "sid": "sid-x", "jti": "j1" }),
+    );
+    assert_eq!(post(&h, t).await, Ok(StatusCode::OK));
+
+    assert!(registry.is_valid(&user, &y).await.unwrap(), "Y survives");
+}
+
+/// Sessions X, under `sid-x`, and Y of one subject, registered and on record.
+async fn two_sessions_of_one_subject(
+    registry: &MemorySessionRegistry,
+    sid_map: &SidMap,
+) -> (crate::authn::ids::UserId, SessionKey, SessionKey) {
+    let rng = MockRng::new(3);
+    let (x, y) = (
+        SessionKey::of(&SessionId::new(&rng)),
+        SessionKey::of(&SessionId::new(&rng)),
+    );
+    let user = axess_identity::testing::user("user-1");
+    for s in [&x, &y] {
+        registry
+            .register(&user, s, crate::Admission::immediate())
+            .await
+            .unwrap();
+        sid_map.register_subject_session(ISS, "idp-subject-s", None, None, user, *s);
+    }
+    sid_map.insert(
+        (ISS.to_string(), "sid-x".to_string()),
+        "idp-subject-s",
+        None,
+        user,
+        x,
+        axess_clock::testing::MockClock::reference_time(),
+    );
+    (user, x, y)
+}
+
+/// The provider tells every client of the ended session, and sends a notice
+/// it got no answer to again under a new `jti`. Every one of them is about
+/// the same session, so none after the first widens to the subject.
+#[tokio::test]
+async fn a_second_token_for_an_ended_sid_ends_no_other_session() {
+    let registry = MemorySessionRegistry::new();
+    let sid_map = SidMap::new();
+    let h = handler(&registry, sid_map.clone());
+    let (user, x, y) = two_sessions_of_one_subject(&registry, &sid_map).await;
+
+    for (client, jti) in [("client-a", "j1"), ("client-b", "j2"), ("client-a", "j3")] {
+        let t = token(
+            client,
+            serde_json::json!({ "sub": "idp-subject-s", "sid": "sid-x", "jti": jti }),
+        );
+        assert_eq!(post(&h, t).await, Ok(StatusCode::OK));
+        assert!(!registry.is_valid(&user, &x).await.unwrap(), "X ended");
+        assert!(
+            registry.is_valid(&user, &y).await.unwrap(),
+            "Y survives {jti}"
+        );
+    }
+}
+
+/// The front channel ends the session in the person's browser, and the back
+/// channel's token for the same session follows.
+#[tokio::test]
+async fn a_token_after_the_front_channel_ended_its_sid_ends_no_other_session() {
+    let registry = MemorySessionRegistry::new();
+    let sid_map = SidMap::new();
+    let h = handler(&registry, sid_map.clone());
+    let (user, x, y) = two_sessions_of_one_subject(&registry, &sid_map).await;
+    crate::federation::frontchannel_logout::FrontChannelLogoutHandler::new_unbound(
+        sid_map.clone(),
+        Arc::new(SessionRegistryAdapter(registry.clone())),
+        [ISS.to_string()].into_iter().collect(),
+    )
+    .end_by_sid(ISS, "sid-x", None)
+    .await;
+    assert!(!registry.is_valid(&user, &x).await.unwrap(), "X ended");
+
+    let t = token(
+        "client-a",
+        serde_json::json!({ "sub": "idp-subject-s", "sid": "sid-x", "jti": "j1" }),
+    );
+    assert_eq!(post(&h, t).await, Ok(StatusCode::OK));
+    assert!(registry.is_valid(&user, &y).await.unwrap(), "Y survives");
 }
 
 /// Two providers of one issuer both verify tokens addressed to their own

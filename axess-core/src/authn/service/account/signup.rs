@@ -93,6 +93,10 @@ where
     /// which is `Some` in both cases. Send the verification mail only for a
     /// `Some` payload, and never let the response differ between the two.
     ///
+    /// Only this session takes the secret, so the call requires it to be
+    /// stored ([`AuthSession::must_persist`]): when the session layer cannot
+    /// store it, the response is a 500.
+    ///
     /// # Errors
     ///
     /// [`AuthnError::InvalidAssertion`] for an identifier, a display name or
@@ -112,6 +116,8 @@ where
         session: &AuthSession,
     ) -> Result<SignupOutcome, AuthnError<I::Error>> {
         use crate::validation::{MAX_DISPLAY_NAME_BYTES, MAX_IDENTIFIER_BYTES, is_printable};
+
+        session.require_checked().await?;
 
         // 0. Reject oversized or invalid inputs before hitting the database.
         // These bounds are also what bounds the pending record the session
@@ -210,18 +216,22 @@ where
             if let Some(resumed) = self.resume_earlier_signup(&existing_user, session).await? {
                 return Ok(resumed);
             }
+            // Hidden, the conflict changes the session before the row is
+            // written, as a free identifier does: a row that fails leaves both
+            // sessions alike.
+            let answer = if self.inner.reveal_signup_conflicts {
+                SignupOutcome::AlreadyExists
+            } else {
+                self.answer_taken_identifier(session, user, &tenant.id, password)
+                    .await
+            };
             self.refuse_signup(
                 Some(&existing_user.id),
                 Some(&existing_user.tenant_id),
                 "already_exists",
             )
             .await?;
-            if self.inner.reveal_signup_conflicts {
-                return Ok(SignupOutcome::AlreadyExists);
-            }
-            return Ok(self
-                .answer_taken_identifier(session, user, &tenant.id, password)
-                .await);
+            return Ok(answer);
         }
 
         // 5. Keep the account to create in the tenant that was just
@@ -270,7 +280,8 @@ where
     /// # Errors
     ///
     /// [`AuthnError::Store`] when the store fails, or the audit error when a
-    /// row cannot be written; the users deleted before it stay deleted.
+    /// row cannot be written: the whole batch stays deleted, and the users
+    /// after the one whose row failed get none.
     pub async fn purge_expired_candidates(
         &self,
         limit: usize,
@@ -313,7 +324,16 @@ where
     /// Mint the secret that completes this signup, keep its digest and
     /// expiry with the pending record in the session's workflow, and return
     /// the secret. Setting the pending workflow rotates the session id.
-    async fn arm_signup(&self, session: &AuthSession, signup: PendingSignup) -> SignupVerification {
+    ///
+    /// The status the caller gave is not kept, since the completion sets it: a
+    /// suspension carries a reason of any length, for which the session's row
+    /// has no room.
+    async fn arm_signup(
+        &self,
+        session: &AuthSession,
+        mut signup: PendingSignup,
+    ) -> SignupVerification {
+        signup.user.status = crate::authn::types::EntityState::Active;
         let (user_id, tenant_id) = (signup.user.id, signup.user.tenant_id);
         self.arm_verification(session, user_id, tenant_id, Some(signup))
             .await
@@ -321,7 +341,9 @@ where
 
     /// Mint a verification secret, keep its digest and expiry in the
     /// session's pending signup workflow for `user_id` in `tenant_id`, with
-    /// the pending record when there is one, and return the secret.
+    /// the pending record when there is one, and return the secret. Custom data
+    /// stored under a higher cap is cleared first, as every write clears it, so
+    /// that the write required here is not failed for it.
     async fn arm_verification(
         &self,
         session: &AuthSession,
@@ -341,9 +363,15 @@ where
         let mut workflow = WorkflowState::new(WorkflowKind::Signup, 1, now)
             .with_verification(secret_digest(&secret), expires_at);
         workflow.signup = signup;
+        session.clear_custom_past_cap().await;
+        self.name_registry(session).await;
         session
             .set_pending_workflow(user_id, tenant_id, workflow)
             .await;
+        // The secret goes out by mail, and only this session takes it. Asked
+        // on every path, a taken identifier's too, so the answer of a store
+        // that fails does not tell them apart.
+        session.must_persist().await;
         SignupVerification { secret, expires_at }
     }
 

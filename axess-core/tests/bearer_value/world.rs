@@ -27,6 +27,7 @@ use axess_core::stack::{SessionOnly, Stacked};
 use axess_core::testing::RecordingMetrics;
 use axess_core::testing::fixtures as common;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
+use axess_core::testing::oauth_provider::{BegunFor, FinishedLogin, leave_finished_login};
 use axess_core::{
     DefaultFingerprintExtractor, DeviceLifecycleService, LifecycleDeviceResolver, MemoryDeviceStore,
 };
@@ -202,28 +203,6 @@ pub fn claims(sid: &str) -> OAuthClaims {
     }
 }
 
-/// The claim lock the ceremony's finish stores, as it computes it.
-async fn stash_claim_lock(session: &AuthSession, claims: &OAuthClaims) {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-    let key = session.session_key().await;
-    let mut hasher = Sha256::new();
-    for field in [
-        claims.provider.as_bytes(),
-        claims.subject.as_bytes(),
-        key.as_bytes(),
-    ] {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field);
-    }
-    session
-        .set_custom(
-            "axess.oauth.claim_lock",
-            serde_json::Value::String(URL_SAFE_NO_PAD.encode(hasher.finalize())),
-        )
-        .await;
-}
-
 /// The service every route answers with, under the audit context its
 /// request carries: what the audit rows of a route name is what the
 /// request's own context held.
@@ -303,14 +282,21 @@ fn routes(service: &Arc<Service>, clock: &MockClock) -> Router<Stacked<SessionOn
         }
     };
     let oauth = {
-        let service = service.clone();
+        let (service, clock) = (service.clone(), clock.clone());
         move |audit: RequestAudit,
               session: AuthSession,
               axum::extract::Path(sid): axum::extract::Path<String>| {
-            let authn = service.with_audit_context(audit);
+            let (authn, clock) = (service.with_audit_context(audit), clock.clone());
             async move {
                 let claims = claims(&sid);
-                stash_claim_lock(&session, &claims).await;
+                let login = FinishedLogin {
+                    claims: &claims,
+                    at: clock.now(),
+                    issuer: Some(ISSUER),
+                    kind: axess_core::authn::FederatedProvider::Custom(claims.provider.to_string()),
+                    begun_for: BegunFor::NoTenant,
+                };
+                leave_finished_login(&session, login).await;
                 authn
                     .complete_oauth_login(&test_user("u1", "alice"), &claims, &session)
                     .await
@@ -333,7 +319,7 @@ fn routes(service: &Arc<Service>, clock: &MockClock) -> Router<Stacked<SessionOn
         .route(
             "/guest",
             get(|session: AuthSession| async move {
-                session.set_custom("visit", serde_json::json!(1)).await;
+                assert!(session.set_custom("visit", serde_json::json!(1)).await);
                 "guest"
             }),
         )
@@ -422,7 +408,7 @@ impl World {
             }
         }
         if let Some(value) = response.headers().get(draft::REGISTRATION_HEADER) {
-            // `(ES256);path="<path>";challenge="<offer>"`
+            // `(<algorithms>);path="<path>";challenge="<offer>"`
             browser.offer = value.to_str().unwrap().split('"').nth(3).map(str::to_owned);
         }
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)

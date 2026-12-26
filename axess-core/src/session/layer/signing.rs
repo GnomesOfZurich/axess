@@ -6,8 +6,11 @@
 //! cannot be replayed against another (e.g. fingerprint binding). The
 //! master and every sub-key of a `SigningKeys` bundle are held in buffers
 //! that are zeroed on drop, and a sub-key leaves its derivation in such a
-//! buffer too.
+//! buffer too. The two sub-keys a request signs with are kept as keyed HMAC
+//! states, which wipe themselves likewise: a tag then costs the hash of its
+//! message and not of its key.
 
+use crate::session::hmac::{HmacSha256, new_signer};
 use crate::session::id::{SessionId, SessionKey};
 use axess_rng::SecureRng;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -179,8 +182,8 @@ const HKDF_INFO_FINGERPRINT: &[u8] = b"axess.v1.session.fingerprint.hmac";
 /// Bundle of HKDF-derived sub-keys, one per HMAC use site.
 /// Each sub-key is independent of the others, so a compromise on one
 /// path (oracle, side-channel) cannot be replayed against the others.
-/// The master and both sub-keys are each held in a `Zeroizing` buffer,
-/// which is zeroed on drop.
+/// The master is held in a `Zeroizing` buffer and each sub-key as the HMAC
+/// state keyed with it; both are zeroed on drop.
 ///
 /// Kept as an internal implementation detail of the signing module:
 /// external callers reach the HMAC operations via [`SigningKeyRing`]
@@ -191,8 +194,8 @@ pub(super) struct SigningKeys {
     /// Master key: kept around so applications can derive *additional*
     /// sub-keys for domain-specific HMAC uses (CSRF, push tokens, etc.).
     master: Zeroizing<[u8; 32]>,
-    cookie: Zeroizing<[u8; 32]>,
-    fingerprint: Zeroizing<[u8; 32]>,
+    cookie: HmacSha256,
+    fingerprint: HmacSha256,
 }
 
 impl SigningKeys {
@@ -200,8 +203,8 @@ impl SigningKeys {
     /// the one in the bundle's own buffer.
     fn from_master(master: &[u8; 32]) -> Self {
         Self {
-            cookie: hkdf_expand_subkey(master, HKDF_INFO_COOKIE),
-            fingerprint: hkdf_expand_subkey(master, HKDF_INFO_FINGERPRINT),
+            cookie: new_signer(&*hkdf_expand_subkey(master, HKDF_INFO_COOKIE)),
+            fingerprint: new_signer(&*hkdf_expand_subkey(master, HKDF_INFO_FINGERPRINT)),
             master: Zeroizing::new(*master),
         }
     }
@@ -277,9 +280,12 @@ impl SigningKeyRing {
     /// regardless of rotation state; the previous key is used only on
     /// verify.
     pub(crate) fn sign_cookie(&self, session: &CookieSession) -> String {
-        let id_enc = URL_SAFE_NO_PAD.encode(session.id.as_bytes());
-        let mac = sign_bytes(session.id.as_bytes(), &self.current.cookie);
-        format!("{id_enc}.{mac}")
+        let mut value = String::with_capacity(COOKIE_VALUE_CHARS);
+        URL_SAFE_NO_PAD.encode_string(session.id.as_bytes(), &mut value);
+        value.push('.');
+        let tag = hmac_bytes(session.id.as_bytes(), &self.current.cookie);
+        URL_SAFE_NO_PAD.encode_string(tag, &mut value);
+        value
     }
 
     /// Verify a signed session-id cookie against the current cookie
@@ -378,35 +384,32 @@ impl SigningKeyRing {
     /// window is open, so a rotation does not cost every client a failed
     /// request.
     pub(crate) fn device_key_cookie_keys(&self) -> crate::device_key::cookie::KeyCookieKeys {
-        // Each sub-key is copied out of the wiping buffer it was derived
-        // into, which is wiped as it drops, into a struct that wipes itself
-        // on drop.
-        crate::device_key::cookie::KeyCookieKeys {
-            current: *hkdf_expand_subkey(&self.current.master, HKDF_INFO_DEVICE_KEY),
-            previous: self
-                .previous
-                .as_ref()
-                .map(|keys| *hkdf_expand_subkey(&keys.master, HKDF_INFO_DEVICE_KEY)),
-        }
+        let derived = |keys: &SigningKeys| hkdf_expand_subkey(&keys.master, HKDF_INFO_DEVICE_KEY);
+        crate::device_key::cookie::KeyCookieKeys::new(
+            &derived(&self.current),
+            self.previous.as_ref().map(derived).as_deref(),
+        )
     }
 }
 
-/// Compute HMAC-SHA256 of `bytes` under `key`; return the raw 32-byte
-/// tag. Verify paths compare against this directly to avoid a
+/// Characters of a signed cookie value: the 16 bytes of an id and the 32 of
+/// its tag in unpadded base64, and the dot between them.
+const COOKIE_VALUE_CHARS: usize = 22 + 1 + 43;
+
+/// Compute HMAC-SHA256 of `bytes` under the key `keyed` holds; return the raw
+/// 32-byte tag. Verify paths compare against this directly to avoid a
 /// pointless base64 round-trip.
-pub(super) fn hmac_bytes(bytes: &[u8], key: &[u8; 32]) -> [u8; 32] {
-    let mut mac = crate::hmac::new_signer(key);
+pub(super) fn hmac_bytes(bytes: &[u8], keyed: &HmacSha256) -> [u8; 32] {
+    let mut mac = keyed.clone();
     mac.update(bytes);
     mac.finalize().into_bytes().into()
 }
 
-/// Compute HMAC-SHA256 of `bytes` under `key`, return URL-safe
-/// base64 (no padding). Shared between the cookie sign path
-/// ([`SigningKeyRing::sign_cookie`]) and the fingerprint compute path
-/// ([`SigningKeyRing::compute_binding_fingerprints`]). `pub(super)`
-/// so tests can exercise it directly.
-pub(super) fn sign_bytes(bytes: &[u8], key: &[u8; 32]) -> String {
-    URL_SAFE_NO_PAD.encode(hmac_bytes(bytes, key))
+/// The tag [`hmac_bytes`] computes, in URL-safe base64 (no padding): the
+/// form a fingerprint is stored in. `pub(super)` so tests can exercise it
+/// directly.
+pub(super) fn sign_bytes(bytes: &[u8], keyed: &HmacSha256) -> String {
+    URL_SAFE_NO_PAD.encode(hmac_bytes(bytes, keyed))
 }
 
 /// Outcome of a rotation-aware cookie verification.
@@ -432,233 +435,27 @@ pub(crate) struct VerifiedCookie {
 ///
 /// The session's key is computed here, once, and only for an id whose
 /// signature verified: a forged cookie costs no hash and names no key.
-pub(super) fn decode_cookie_with_key(value: &str, key: &[u8; 32]) -> Option<CookieSession> {
+pub(super) fn decode_cookie_with_key(value: &str, keyed: &HmacSha256) -> Option<CookieSession> {
     let (id_enc, mac_enc) = value.split_once('.')?;
-
-    let id_bytes = URL_SAFE_NO_PAD.decode(id_enc).ok()?;
-    if id_bytes.len() != 16 {
-        return None;
-    }
-
-    let mac_bytes = URL_SAFE_NO_PAD.decode(mac_enc).ok()?;
-    let expected = hmac_bytes(&id_bytes, key);
-
-    // Reject truncated or oversized tags before constant-time comparison.
-    if mac_bytes.len() != expected.len() {
-        return None;
-    }
-
+    let id = decode_exactly::<18, 16>(id_enc)?;
+    let presented = decode_exactly::<33, 32>(mac_enc)?;
     // Constant-time comparison prevents timing side-channels.
-    if mac_bytes.ct_eq(&expected).into() {
-        let arr: [u8; 16] = id_bytes.try_into().ok()?;
-        Some(CookieSession::holding(SessionId::from_bytes(arr)))
-    } else {
-        None
-    }
+    bool::from(presented.ct_eq(&hmac_bytes(&id, keyed)))
+        .then(|| CookieSession::holding(SessionId::from_bytes(id)))
 }
 
-// HKDF sub-key derivation depends on the master key and on the info
-// label. A `hkdf_expand_subkey` or `derive_subkey` that answered a
-// constant (`[0; 32]`, `[1; 32]`) would give every deployment the same
-// cookie sub-keys and make every session forgeable; these tests fail on
-// either.
+/// The `N` bytes `text` encodes in unpadded base64, or `None` when it encodes
+/// any other number of them or is not base64. `ROOM` is `N` rounded up to
+/// whole groups of three, which is what the decoder asks for: a longer text
+/// does not fit and is refused unread.
+fn decode_exactly<const ROOM: usize, const N: usize>(text: &str) -> Option<[u8; N]> {
+    let mut decoded = [0u8; ROOM];
+    let len = URL_SAFE_NO_PAD.decode_slice(text, &mut decoded).ok()?;
+    decoded[..len].try_into().ok()
+}
+
 #[cfg(test)]
-mod subkey_derivation_tests {
-    use super::*;
-    use crate::session::layer::Sessions;
-    use crate::session::store::MemorySessionStore;
-
-    /// Different master keys MUST produce different sub-keys for the
-    /// same info label. Kills the `replace ... -> [0; 32]` and
-    /// `replace ... -> [1; 32]` mutants on both `hkdf_expand_subkey`
-    /// and `derive_subkey`.
-    #[test]
-    fn different_masters_yield_different_subkeys() {
-        let layer_a = Sessions::new(
-            MemorySessionStore::new(),
-            crate::testing::test_signing_key(0xAA),
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
-        );
-        let layer_b = Sessions::new(
-            MemorySessionStore::new(),
-            crate::testing::test_signing_key(0xBB),
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
-        );
-
-        let info = b"axess.test.v1";
-        let key_a = layer_a.derive_subkey(info);
-        let key_b = layer_b.derive_subkey(info);
-
-        assert_ne!(
-            *key_a, *key_b,
-            "derive_subkey must depend on the master key; \
-             two layers with different masters produced the same sub-key"
-        );
-        // Each constant is also refused by name, so a derivation that
-        // answers one fails on that property alone.
-        assert_ne!(
-            *key_a, [0u8; 32],
-            "derive_subkey returned the [0;32] mutant value"
-        );
-        assert_ne!(
-            *key_a, [1u8; 32],
-            "derive_subkey returned the [1;32] mutant value"
-        );
-        assert_ne!(*key_b, [0u8; 32]);
-        assert_ne!(*key_b, [1u8; 32]);
-    }
-
-    /// The labels the session layer itself derives its keys under are not
-    /// available to an application: asking for one must not return the key
-    /// that signs cookies or binds fingerprints.
-    #[test]
-    fn reserved_labels_do_not_return_the_layers_own_keys() {
-        let layer = Sessions::new(
-            MemorySessionStore::new(),
-            crate::testing::test_signing_key(0x42),
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
-        );
-        let cookie_key = *layer.signing_keys.current.cookie;
-        let fingerprint_key = *layer.signing_keys.current.fingerprint;
-
-        let asked_cookie = layer.derive_subkey(b"axess.v1.session.cookie.hmac");
-        let asked_fingerprint = layer.derive_subkey(b"axess.v1.session.fingerprint.hmac");
-
-        assert_ne!(
-            *asked_cookie, cookie_key,
-            "the cookie HMAC key was handed out"
-        );
-        assert_ne!(*asked_fingerprint, fingerprint_key);
-        assert_ne!(*asked_cookie, *asked_fingerprint);
-    }
-
-    /// The reserved labels are remapped into a namespace of their own; a label
-    /// that starts with that namespace's prefix would collide with the remap
-    /// of another label, so it is refused.
-    #[test]
-    fn a_label_in_the_reserved_namespace_is_refused() {
-        let layer = Sessions::new(
-            MemorySessionStore::new(),
-            crate::testing::test_signing_key(0x42),
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
-        );
-        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            layer.derive_subkey(b"axess.v1.reserved-label.axess.v1.session.cookie.hmac")
-        }));
-        assert!(
-            refused.is_err(),
-            "a label in the reserved namespace shares a key with another label"
-        );
-        // A label that merely resembles the prefix is still allowed.
-        let _ = layer.derive_subkey(b"axess.v1.reserved-label");
-        let _ = layer.derive_subkey(b"my-app.axess.v1.reserved-label.x");
-    }
-
-    /// Different info labels MUST produce different sub-keys for the
-    /// same master. This is the domain-separation property:
-    /// a side-channel on the cookie path cannot replay against the
-    /// fingerprint path because the keys are unrelated.
-    #[test]
-    fn different_info_labels_yield_different_subkeys() {
-        let layer = Sessions::new(
-            MemorySessionStore::new(),
-            crate::testing::test_signing_key(0x42),
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
-        );
-        let key_cookie = layer.derive_subkey(b"axess.v1.session.cookie.hmac");
-        let key_csrf = layer.derive_subkey(b"axess.v1.csrf");
-        let key_push = layer.derive_subkey(b"axess.v1.push");
-
-        assert_ne!(key_cookie, key_csrf);
-        assert_ne!(key_cookie, key_push);
-        assert_ne!(key_csrf, key_push);
-    }
-
-    /// Same master + same info MUST produce a stable sub-key. Kills
-    /// any future mutant that would inject randomness or a counter
-    /// into the derivation, and confirms the determinism that a
-    /// session cookie's HMAC depends on across requests.
-    #[test]
-    fn subkey_is_deterministic_under_same_inputs() {
-        let layer = Sessions::new(
-            MemorySessionStore::new(),
-            crate::testing::test_signing_key(0x77),
-            crate::MemorySessionRegistry::new().handle(),
-            std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
-        );
-        let info = b"axess.v1.session.cookie.hmac";
-        let k1 = layer.derive_subkey(info);
-        let k2 = layer.derive_subkey(info);
-        assert_eq!(
-            k1, k2,
-            "derive_subkey is not deterministic; \
-                            two calls with identical inputs produced different keys"
-        );
-    }
-
-    /// The internal `SigningKeys::from_master` MUST produce a non-zero
-    /// `cookie` sub-key. Kills the `hkdf_expand_subkey -> [0;32]`
-    /// mutation on the call sites inside `from_master` (the public
-    /// `derive_subkey` only covers one call site; this asserts the
-    /// other two).
-    #[test]
-    fn signing_keys_cookie_subkey_is_non_constant() {
-        let keys_a = SigningKeys::from_master(&[0xAA; 32]);
-        let keys_b = SigningKeys::from_master(&[0xBB; 32]);
-        assert_ne!(*keys_a.cookie, [0u8; 32]);
-        assert_ne!(*keys_a.cookie, [1u8; 32]);
-        assert_ne!(*keys_a.fingerprint, [0u8; 32]);
-        assert_ne!(*keys_a.fingerprint, [1u8; 32]);
-        // Different masters → different cookie sub-keys.
-        assert_ne!(
-            keys_a.cookie, keys_b.cookie,
-            "two different masters produced the same cookie sub-key"
-        );
-        assert_ne!(
-            keys_a.fingerprint, keys_b.fingerprint,
-            "two different masters produced the same fingerprint sub-key"
-        );
-        // Cookie and fingerprint sub-keys MUST differ inside one
-        // SigningKeys (different info labels, domain separation).
-        assert_ne!(
-            keys_a.cookie, keys_a.fingerprint,
-            "cookie and fingerprint sub-keys collapsed to the same value"
-        );
-    }
-
-    /// The master and each sub-key are `Zeroizing` buffers, which wipe
-    /// themselves when the bundle is dropped. The bundle has no `Drop` of
-    /// its own to keep in step with its fields: taking them out of it
-    /// compiles only while it has none, and only while every field is named.
-    #[test]
-    fn every_signing_key_is_held_in_a_zeroizing_buffer() {
-        let SigningKeys {
-            master,
-            cookie,
-            fingerprint,
-        } = SigningKeys::from_master(&[0xAA; 32]);
-        let held: [Zeroizing<[u8; 32]>; 3] = [master, cookie, fingerprint];
-        assert_eq!(*held[0], [0xAA; 32]);
-        assert_ne!(held[1], held[2]);
-    }
-
-    /// A sub-key leaves both derivations in a buffer that wipes itself, so
-    /// no plain copy of it stays behind where the derivation ran. The ring
-    /// derives an application's label from the current master as it is.
-    #[test]
-    fn a_derived_subkey_is_returned_in_a_zeroizing_buffer() {
-        let expanded: Zeroizing<[u8; 32]> = hkdf_expand_subkey(&[0xAA; 32], b"axess.test.v1");
-        let ring = SigningKeyRing::from_master(&[0xAA; 32]);
-        let derived: Zeroizing<[u8; 32]> = ring.derive_subkey(b"axess.test.v1");
-        assert_eq!(expanded, derived);
-        assert_ne!(*expanded, [0u8; 32]);
-    }
-}
+mod subkey_derivation_tests;
 
 #[cfg(test)]
 mod signing_helpers_tests {
@@ -668,8 +465,8 @@ mod signing_helpers_tests {
     use super::*;
     use axess_rng::testing::MockRng;
 
-    fn fixture_key() -> [u8; 32] {
-        [0xA5; 32]
+    fn fixture_key() -> HmacSha256 {
+        new_signer(&[0xA5; 32])
     }
 
     /// Kills the mutant `replace -> String::new()`: HMAC output is
@@ -698,8 +495,8 @@ mod signing_helpers_tests {
     /// function against ignoring the `key` argument.
     #[test]
     fn sign_bytes_depends_on_key() {
-        let sig_a = sign_bytes(b"same-input", &[0xAA; 32]);
-        let sig_b = sign_bytes(b"same-input", &[0xBB; 32]);
+        let sig_a = sign_bytes(b"same-input", &new_signer(&[0xAA; 32]));
+        let sig_b = sign_bytes(b"same-input", &new_signer(&[0xBB; 32]));
         assert_ne!(sig_a, sig_b, "different keys must yield different HMACs");
     }
 
@@ -719,10 +516,9 @@ mod signing_helpers_tests {
         assert_eq!(decoded.id, id);
     }
 
-    /// Kills the mutant `!= → ==` on the id-length guard. With the
-    /// mutation, `id_bytes.len() == 16` returns None (and only
-    /// non-16-byte ids pass). Construct a valid 16-byte id, encode
-    /// + sign; mutation rejects (None), original accepts (Some).
+    /// An id of the 16 bytes a session id has, under its own tag, is read.
+    /// The two tests after this one change one length each, so a refusal
+    /// there is for the length.
     #[test]
     fn decode_cookie_accepts_16_byte_id() {
         let key = fixture_key();
@@ -732,15 +528,11 @@ mod signing_helpers_tests {
         let cookie = format!("{id_enc}.{mac_enc}");
 
         let decoded = decode_cookie_with_key(&cookie, &key);
-        assert!(
-            decoded.is_some(),
-            "16-byte id must decode; `!= → ==` mutant would reject"
-        );
+        assert!(decoded.is_some(), "a 16-byte id under its tag must decode");
     }
 
-    /// Companion to the previous test: a NON-16-byte id must be
-    /// rejected. Forces the original guard's reject path; mutation
-    /// `==` would accept here.
+    /// An id of 15 bytes is refused although its tag is the tag of those 15
+    /// bytes: the decoded text must fill the id exactly.
     #[test]
     fn decode_cookie_rejects_wrong_length_id() {
         let key = fixture_key();
@@ -751,16 +543,11 @@ mod signing_helpers_tests {
         let cookie = format!("{id_enc}.{mac_enc}");
 
         let decoded = decode_cookie_with_key(&cookie, &key);
-        assert!(
-            decoded.is_none(),
-            "15-byte id must reject; `!= → ==` mutant would accept"
-        );
+        assert!(decoded.is_none(), "a 15-byte id must be refused");
     }
 
-    /// Kills the mutant `!= → ==` on the MAC-length guard. A truncated
-    /// MAC must be rejected. With the mutation, only mismatched
-    /// lengths would pass; and there's no path that reaches
-    /// constant-time comparison with a same-length MAC.
+    /// The first half of a cookie's own tag is refused: the decoded text
+    /// must fill the tag exactly, so the comparison never sees part of one.
     #[test]
     fn decode_cookie_rejects_truncated_mac() {
         let key = fixture_key();
@@ -775,10 +562,7 @@ mod signing_helpers_tests {
         let cookie = format!("{id_enc}.{truncated_mac_enc}");
 
         let decoded = decode_cookie_with_key(&cookie, &key);
-        assert!(
-            decoded.is_none(),
-            "truncated MAC must reject; `!= → ==` mutant on length guard would invert this"
-        );
+        assert!(decoded.is_none(), "half a tag must be refused");
     }
 }
 

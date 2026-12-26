@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
 use super::ProviderKey;
+use super::audited::ChangeRow;
 use crate::authn::service::AuthnService;
 use crate::authn::store::{FactorStore, IdentityStore};
 use crate::reload::{CoordinationError, ReloadFuture, ReloadReceiver};
@@ -189,10 +190,12 @@ where
     /// row with no administrator and the reason
     /// [`PROVIDER_SOURCE_REASON`](super::PROVIDER_SOURCE_REASON); a change
     /// whose row cannot be written is undone and tried again at the next
-    /// notice or poll. Providers the source never named, such as
-    /// those registered at construction, are left alone. A source that cannot
-    /// be read, or a build or check that fails, is logged and counted and
-    /// retried at the next notice or poll, with the previous provider serving.
+    /// notice or poll, and one whose row the store sheds stands. Providers the
+    /// source never named, such as those registered at construction, are left
+    /// alone. A source that cannot be read or does not answer within the
+    /// validation timeout, is logged; a build or check that fails is logged
+    /// and counted. Either is tried again at the next notice or poll, with the
+    /// previous provider serving.
     ///
     /// The task holds a handle to the service, so the service lives as long
     /// as the follower; drop the [`ProviderFollower`] to release it.
@@ -276,9 +279,23 @@ where
         source: &dyn ProviderSource,
         applied: &mut HashMap<ProviderKey, String>,
     ) {
-        let desired = match source.desired().await {
-            Ok(desired) => desired,
-            Err(e) => {
+        // Under the validation deadline, as the build is: one loop answers
+        // the notices and the polls, and a read that never ends would stop
+        // both.
+        let after = self.inner.provider_reload.validation_timeout;
+        let read = tokio::time::timeout(after, source.desired()).await;
+        let desired = match read {
+            Ok(Ok(desired)) => desired,
+            Err(_) => {
+                warn!(
+                    target: TARGET,
+                    after_ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+                    "the provider source did not answer in time; the previous providers stay in \
+                     force",
+                );
+                return;
+            }
+            Ok(Err(e)) => {
                 warn!(
                     target: TARGET,
                     error = %e,
@@ -323,13 +340,10 @@ where
         };
         let installed = match swapped {
             Ok((swapped, factor)) => {
-                if !self
-                    .recorded_or_undone(key, false, factor, swapped.previous)
-                    .await
-                {
+                let Some(kind) = self.recorded_or_undone(key, false, factor, swapped).await else {
                     return false;
-                }
-                Ok(swapped.kind)
+                };
+                Ok(kind)
             }
             Err(e) => Err(e),
         };
@@ -338,7 +352,7 @@ where
 
     /// The source stopped listing `key`; `true` when the provider is gone.
     async fn withdraw(&self, key: &ProviderKey) -> bool {
-        match self.remove_key(key) {
+        match self.remove_key(key).await {
             // A provider already gone is the state the source asks for.
             Err(super::ProviderReloadError::NotFound { .. }) => true,
             Err(refused) => {
@@ -346,46 +360,46 @@ where
                 false
             }
             Ok(swapped) => {
-                let factor = swapped.previous.removed_factor();
-                if !self
-                    .recorded_or_undone(key, true, factor, swapped.previous)
-                    .await
-                {
+                let factor = swapped
+                    .removed_factor()
+                    .unwrap_or_else(|| key.factor_kind());
+                let Some(kind) = self.recorded_or_undone(key, true, factor, swapped).await else {
                     return false;
-                }
-                self.settle(key, Ok(swapped.kind), false).await.is_ok()
+                };
+                self.settle(key, Ok(kind), false).await.is_ok()
             }
         }
     }
 
     /// Record a change the follower made, as the source's, with `factor` as
     /// the row's factor; when the row cannot be written, put back what the
-    /// slot held and answer `false`, so the change is tried again at the
+    /// slot held and answer `None`, so the change is tried again at the
     /// next read.
     async fn recorded_or_undone(
         &self,
         key: &ProviderKey,
         removal: bool,
         factor: crate::authn::factor::FactorKind,
-        previous: super::install::Previous,
-    ) -> bool {
+        swapped: super::unrecorded::Unrecorded<I, F>,
+    ) -> Option<super::ProviderChangeKind> {
         // The change has no request behind it, so its row attributes no
         // client.
-        let recorded = self
-            .without_client()
-            .record_provider_change(None, key, removal, factor, Ok(()))
-            .await;
-        match recorded {
-            Ok(()) => true,
+        let row = ChangeRow {
+            actor: None,
+            key: key.clone(),
+            removal,
+            factor,
+        };
+        match swapped.recorded(self.without_client(), row).await {
+            Ok(kind) => Some(kind),
             Err(reason) => {
-                self.undo(previous);
                 error!(
                     target: TARGET,
                     provider = %crate::authn::service::log_text::logged_request_text(&key.label()),
                     error = %reason,
                     "a change from the provider source was undone: its audit row could not be written",
                 );
-                false
+                None
             }
         }
     }

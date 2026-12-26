@@ -34,6 +34,10 @@ async fn fire(slot: &Mutex<Option<Hook>>) {
 impl DeviceStore for HookedStore {
     type Error = <MemoryDeviceStore as DeviceStore>::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        MemoryDeviceStore::is_unreadable_row(error)
+    }
+
     async fn load_fresh(&self, t: &TenantId, id: &DeviceId) -> Result<Option<Device>, Self::Error> {
         self.inner.load_fresh(t, id).await
     }
@@ -57,6 +61,13 @@ impl DeviceStore for HookedStore {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
         self.inner.find_for_user(t, u, limit)
+    }
+    fn find_ids_by_refresh_family(
+        &self,
+        t: &TenantId,
+        f: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        self.inner.find_ids_by_refresh_family(t, f)
     }
     fn find_by_refresh_family(
         &self,

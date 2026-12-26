@@ -109,7 +109,13 @@ pub(super) fn generate_token_value(rng: &impl SecureRng) -> String {
 /// use axess_core::session::refresh::IssueRequest;
 ///
 /// fn request<'a>(user_id: &'a UserId, tenant_id: &'a TenantId) -> IssueRequest<'a> {
-///     IssueRequest { user_id, tenant_id, device_info: None, device_id: None }
+///     IssueRequest {
+///         user_id,
+///         tenant_id,
+///         device_info: None,
+///         device_id: None,
+///         tenant_provider: None,
+///     }
 /// }
 /// ```
 ///
@@ -122,7 +128,14 @@ pub(super) fn generate_token_value(rng: &impl SecureRng) -> String {
 ///     tenant_id: &'a TenantId,
 ///     family_id: Option<TokenFamilyId>,
 /// ) -> IssueRequest<'a> {
-///     IssueRequest { user_id, tenant_id, device_info: None, family_id, device_id: None }
+///     IssueRequest {
+///         user_id,
+///         tenant_id,
+///         device_info: None,
+///         family_id,
+///         device_id: None,
+///         tenant_provider: None,
+///     }
 /// }
 /// ```
 pub struct IssueRequest<'a> {
@@ -143,6 +156,12 @@ pub struct IssueRequest<'a> {
     #[cfg_attr(not(feature = "device"), doc = "`cascade_revoke_devices_and_tokens`.")]
     /// Inherited unchanged across rotation.
     pub device_id: Option<DeviceId>,
+    /// The name of the tenant's own identity provider the user signed in
+    /// through, `None` for any other login. Kept in
+    /// [`RefreshToken::tenant_provider`], which says what reads it.
+    /// `RequestAuthnService::issue_refresh_token` takes it from the session;
+    /// a caller of the free functions states it.
+    pub tenant_provider: Option<String>,
 }
 
 /// What a record is built from: the issue request, and the family the token
@@ -162,6 +181,10 @@ pub(super) struct Minting<'a> {
 /// The token is anchored at `now`: use this at the moment of a login. A token
 /// issued from a session that authenticated earlier is issued with
 /// [`issue_refresh_token_from_login`], which anchors it at that login.
+///
+/// No session registry is asked: a user whose sessions ended while the call
+/// ran still gets the token. `RequestAuthnService::issue_refresh_token`
+/// checks that.
 ///
 /// If the user already has `config.max_per_user` active tokens, the oldest ones
 /// are revoked to make room, atomically with the insert
@@ -331,15 +354,33 @@ async fn revoke_compromised_family<S: RefreshTokenStore>(
     // family BEFORE revoke_family runs, so the cascade primitive stays
     // backend-agnostic.
     let compromised_devices = collect_family_device_targets(store, &fid, record).await;
-    let revoked = store.revoke_family(&record.user_id, &fid).await;
-    if let Err(e) = &revoked {
+    // A token from before families is the head of its family and its row does
+    // not say so: the family revocation finds what descends from it, and not
+    // the token. It is revoked first, so a rotation of it that lands between
+    // the two leaves a descendant the family revocation finds, or fails.
+    let head = match record.family_id {
+        None if !record.revoked => store.revoke_token(&record.id).await,
+        _ => Ok(()),
+    };
+    if let Err(e) = &head {
+        tracing::error!(
+            error = %e,
+            token_id = %record.id,
+            user_id = %record.user_id,
+            "a compromised refresh token could not be revoked; running the compromise hook anyway"
+        );
+    }
+    let family = store.revoke_family(&record.user_id, &fid).await;
+    if let Err(e) = &family {
         tracing::error!(
             error = %e,
             family_id = %fid,
             user_id = %record.user_id,
-            "revoke_family failed after a refresh token reuse; running the compromise hook anyway"
+            "the family of a compromised refresh token could not be revoked; running the \
+             compromise hook anyway"
         );
     }
+    let revoked = head.and(family);
     store
         .on_token_compromise(&record.user_id, &fid, &compromised_devices)
         .await;
@@ -481,6 +522,7 @@ fn build_refresh_token_for(
         authn_time,
         revoked_reason: None,
         revoked_at: None,
+        tenant_provider: req.tenant_provider,
     };
 
     (plaintext, record)
@@ -630,3 +672,6 @@ async fn revoke_after_revoked<S: RefreshTokenStore>(
     );
     revoke_compromised_family(record, store).await
 }
+
+#[cfg(test)]
+mod head_tests;

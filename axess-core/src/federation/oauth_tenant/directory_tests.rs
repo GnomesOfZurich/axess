@@ -569,10 +569,11 @@ pub(super) fn refused_text(result: Result<TenantOAuthProviderRecord, OAuthError>
 }
 
 /// A store that counts the writes asked of it, over a memory store, and
-/// cannot hand a pair from one record to another in one step.
-struct CountingPuts {
-    inner: MemoryTenantOAuthProviderStore,
-    puts: std::sync::atomic::AtomicUsize,
+/// cannot hand a pair from one record to another in one step. Each write lets
+/// the other tasks run before it lands.
+pub(super) struct CountingPuts {
+    pub(super) inner: MemoryTenantOAuthProviderStore,
+    pub(super) puts: std::sync::atomic::AtomicUsize,
 }
 
 impl TenantOAuthProviderStore for CountingPuts {
@@ -588,6 +589,7 @@ impl TenantOAuthProviderStore for CountingPuts {
         record: TenantOAuthProviderRecord,
     ) -> Result<TenantOAuthProviderRecord, TenantOAuthProviderStoreError> {
         self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::task::yield_now().await;
         self.inner.put(record).await
     }
     async fn put_if_revision(
@@ -706,4 +708,53 @@ async fn a_store_that_cannot_reassign_a_pair_refuses_and_changes_nothing() {
             .unwrap(),
         Some((tenant("squatter"), "borrowed".to_string()))
     );
+}
+
+/// A provider held for the very revision the store lists is served as it is:
+/// the record is not read a second time, so a store that fails that read does
+/// not turn a working provider into a broken one.
+#[tokio::test]
+async fn a_provider_held_for_the_listed_revision_is_served_without_a_second_read() {
+    let (server, issuer) = idp().await;
+    let directory = StoredTenantOAuthProviders::new_unencrypted(
+        StaleListing {
+            inner: MemoryTenantOAuthProviderStore::new(),
+            stale: std::sync::Mutex::new(None),
+            fail_get: std::sync::atomic::AtomicBool::new(false),
+        },
+        crate::testing::oauth_tenant::ownership_assumed(),
+    )
+    .with_egress_policy(axess_factors::egress::EgressPolicy::screened_allowing_loopback_http());
+    let stored = directory
+        .upsert(record("acme", &issuer, "client-a", secret()))
+        .await
+        .unwrap();
+    *directory.raw_store().stale.lock().unwrap() = Some(stored);
+    directory
+        .provider(&tenant("acme"), "sso")
+        .await
+        .unwrap()
+        .expect("built and held");
+
+    directory
+        .raw_store()
+        .fail_get
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let found = directory.providers_for_issuer(&issuer).await.unwrap();
+
+    assert!(found.broken.is_empty(), "the record was read again");
+    assert_eq!(found.providers.len(), 1);
+    drop(server);
+}
+
+/// A name no record has changes nothing the directory answers, so its
+/// generation stays: a caller that asks for made-up names does not void what
+/// the logout route remembers of unknown issuers.
+#[tokio::test]
+async fn asking_for_a_name_nobody_has_does_not_move_the_generation() {
+    let directory = directory();
+    let before = directory.generation();
+    let found = directory.provider(&tenant("acme"), "nobody").await.unwrap();
+    assert!(found.is_none());
+    assert_eq!(directory.generation(), before);
 }

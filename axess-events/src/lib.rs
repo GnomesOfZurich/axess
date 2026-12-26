@@ -71,8 +71,8 @@ pub mod status;
 pub mod subject;
 pub mod trace;
 
-// Re-exported because `KeyId`'s field is public: naming or destructuring it
-// would otherwise require a direct `axess-strings` dependency held at this
+// Re-exported because `EventSubject::Other` holds one: building it would
+// otherwise require a direct `axess-strings` dependency held at this
 // workspace's exact internal pin.
 pub use axess_strings::ShortString;
 
@@ -192,7 +192,7 @@ mod tests {
     }
 
     /// 2026-05-08T12:00:00Z in epoch microseconds.
-    const SAMPLE_TIME_MICROS: i64 = 1_778_500_800_000_000;
+    const SAMPLE_TIME_MICROS: i64 = 1_778_241_600_000_000;
 
     fn sample_event() -> Event<TestPayload> {
         let payload = TestPayload::LoginAttempt { user: UserId::NIL };

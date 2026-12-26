@@ -49,6 +49,7 @@ async fn world() -> World {
             tenant_id: &common::tid("t1"),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &config(),
         &refresh,
@@ -114,7 +115,9 @@ async fn refresh_and_register(w: &World, ending: Ending) -> (bool, bool) {
     let key = SessionKey::of(&SessionId::new(&MockRng::new(9)));
     let admission = Admission::since(checked_at, w.clock.now());
     let registered = w.registry.register(&user, &key, admission).await;
-    (registered, w.registry.is_valid(&user, &key).await)
+    let live = w.registry.liveness(&user, &key).await
+        == axess_core::session::store::SessionLiveness::Valid;
+    (registered, live)
 }
 
 /// A refresh with no ending around it registers its session.

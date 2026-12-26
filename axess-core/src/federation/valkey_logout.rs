@@ -18,15 +18,21 @@
 //! [`SessionKey`], 64 hexadecimal characters.
 //!
 //! - `{<prefix>}:v2:sid:<issuer>:<sid>`: the mapping, one JSON record that
-//!   names its session by the key, expiring after the `sid` time to live.
+//!   names its session by the key, expiring after the `sid` time to live, and
+//!   under the same name with `:displaced` the record it took the place of,
+//!   for ten minutes.
 //! - `{<prefix>}:v2:sub:<issuer>:<subject>`: a hash from session key to
-//!   `{user, tenant}`, the subject registry.
+//!   `{user, tenant, sid}`, the subject registry. A registration drops entries
+//!   whose session record has expired.
 //! - `{<prefix>}:v2:ses:<key>`: the session's subject record, and
 //!   `{<prefix>}:v2:ses:<key>:sids`: the set of mapping keys that name it.
 //! - `{<prefix>}:v2:owed`: the sessions owed an end, a sorted set of keys
 //!   scored by the microsecond each became owed, and `{<prefix>}:v2:owed:who`:
 //!   a hash from session key to the issuer and user to end it under. Both
 //!   expire after the subject time to live, renewed by every write.
+//! - `{<prefix>}:v2:out:<digest>`: when a logout token was last received
+//!   that named one `sid` or subject, in microseconds, for an hour. The
+//!   digest is of the issuer, the tenant and the name.
 //! - `<prefix>:jti:<issuer>:<jti>`: one replay-log pair, under the replay
 //!   log's own prefix.
 //!
@@ -39,19 +45,21 @@
 use std::time::Duration;
 
 use axess_clock::Timestamp;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use fred::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::logout_note::{self, NoteKey};
 use super::replay_log::{LogoutReplayLog, Recorded, ReplayFuture, ReplayLogError};
-use super::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey};
+use super::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidLookup, SubjectSession};
 use super::sid_store::{SidFuture, SidStore, SidStoreError};
 use crate::authn::ids::{TenantId, UserId};
 use crate::session::id::SessionKey;
+use crate::valkey_once::{ANSWER_KEPT_SECS, call_mark};
 use axess_factors::oidc::logout_token::JTI_RETENTION;
+use axess_rng::SystemRng;
 
-/// Default time to live of a `sid` mapping: a day and an hour, past the
-/// in-process map's 24 hour prune.
-pub const DEFAULT_SID_TTL: Duration = Duration::from_secs(25 * 3600);
+pub use super::sid_map::DEFAULT_SID_TTL;
 
 /// Default time to live of a subject record: thirty days. A session that
 /// outlives it is no longer found by a `sub` logout.
@@ -78,8 +86,8 @@ pub struct SidPrefixError {
 
 mod scripts;
 use scripts::{
-    FORGET, INSERT, OWED_BEFORE, RECORD_JTI, REGISTER, REMOVE_IF, REMOVE_SESSION, RESTORE,
-    SETTLE_OWED,
+    FORGET, INSERT, NOTE, NOTED, OWED_BEFORE, RECORD_JTI, REGISTER, REMOVE_IF, REMOVE_SESSION,
+    RESTORE, SETTLE_OWED,
 };
 
 /// One `sid` mapping as stored.
@@ -120,8 +128,13 @@ struct OwedRecord {
 /// One subject-registry value as stored.
 #[derive(Serialize, Deserialize)]
 struct SubjectValue {
+    /// Local user.
     u: String,
+    /// Tenant, when the login was recorded for one.
     t: Option<String>,
+    /// The `sid` the login carried. 0.21.0 left it out.
+    #[serde(default)]
+    sid: Option<String>,
 }
 
 /// A part of a key that came from a token: length-prefixed, so two different
@@ -208,7 +221,15 @@ impl ValkeySidStore {
         Ok(self)
     }
 
-    /// Time to live of a `sid` mapping (default [`DEFAULT_SID_TTL`]).
+    /// Time to live of a `sid` mapping (default [`DEFAULT_SID_TTL`]), counted
+    /// from the login. Nothing renews it, so a session that outlives it is no
+    /// longer found by a logout token that names the `sid` alone, and a token
+    /// for the `sid` of one that ended is taken for one about the subject.
+    /// Set it past
+    /// [`max_authenticated_age`](crate::session::SessionConfig::max_authenticated_age)
+    /// where that is longer than its default or off, and with a cap past
+    /// [`DEFAULT_SUBJECT_TTL`] raise
+    /// [`with_subject_ttl`](Self::with_subject_ttl) too.
     #[must_use]
     pub fn with_sid_ttl(mut self, ttl: Duration) -> Self {
         self.sid_ttl = ttl;
@@ -245,6 +266,11 @@ impl ValkeySidStore {
             format!("{}:owed", self.stem),
             format!("{}:owed:who", self.stem),
         ]
+    }
+
+    /// The key of a noted logout.
+    fn note_key(&self, key: &NoteKey) -> String {
+        format!("{}:out:{}", self.stem, URL_SAFE_NO_PAD.encode(key))
     }
 
     /// The stem the scripts append `<key>:sids` to.
@@ -305,7 +331,13 @@ impl ValkeySidStore {
         let old: Option<String> = self
             .run(
                 INSERT,
-                vec![self.sid_key(key), self.sids_key(&session), owed, owed_who],
+                vec![
+                    self.sid_key(key),
+                    self.sids_key(&session),
+                    owed,
+                    owed_who,
+                    format!("{}:displaced", self.sid_key(key)),
+                ],
                 vec![
                     json,
                     secs(self.sid_ttl),
@@ -314,6 +346,7 @@ impl ValkeySidStore {
                     micros(at).to_string(),
                     key.0.clone(),
                     secs(self.subject_ttl),
+                    ANSWER_KEPT_SECS.to_owned(),
                 ],
             )
             .await?;
@@ -433,13 +466,28 @@ impl SidStore for ValkeySidStore {
         scope: Option<&'a TenantId>,
     ) -> SidFuture<'a, Option<SidEntry>> {
         Box::pin(async move {
+            Ok(match self.look_up(key, scope).await? {
+                SidLookup::Mapped(entry) => Some(entry),
+                SidLookup::Unmapped | SidLookup::OutOfScope => None,
+            })
+        })
+    }
+
+    fn look_up<'a>(
+        &'a self,
+        key: &'a SidKey,
+        scope: Option<&'a TenantId>,
+    ) -> SidFuture<'a, SidLookup> {
+        Box::pin(async move {
             let raw: Option<String> = self.client.get(self.sid_key(key)).await.map_err(fail)?;
-            let Some(raw) = raw else { return Ok(None) };
+            let Some(raw) = raw else {
+                return Ok(SidLookup::Unmapped);
+            };
             let record: SidRecord = serde_json::from_str(&raw).map_err(fail)?;
             if !Self::visible(record.t.as_deref(), scope) {
-                return Ok(None);
+                return Ok(SidLookup::OutOfScope);
             }
-            Self::entry(&record).map(Some)
+            Self::entry(&record).map(SidLookup::Mapped)
         })
     }
 
@@ -469,6 +517,7 @@ impl SidStore for ValkeySidStore {
         &'a self,
         issuer: &'a str,
         subject: &'a str,
+        sid: Option<&'a str>,
         tenant: Option<TenantId>,
         user: UserId,
         session: SessionKey,
@@ -485,13 +534,20 @@ impl SidStore for ValkeySidStore {
             let value = serde_json::to_string(&SubjectValue {
                 u: user.to_string(),
                 t: tenant.map(|t| t.to_string()),
+                sid: sid.map(str::to_owned),
             })
             .map_err(fail)?;
             let _: i64 = self
                 .run(
                     REGISTER,
                     vec![record_key, subject_key],
-                    vec![record, value, session.to_string(), secs(self.subject_ttl)],
+                    vec![
+                        record,
+                        value,
+                        session.to_string(),
+                        secs(self.subject_ttl),
+                        self.sessions_stem(),
+                    ],
                 )
                 .await?;
             Ok(())
@@ -521,7 +577,7 @@ impl SidStore for ValkeySidStore {
         issuer: &'a str,
         subject: &'a str,
         scope: Option<&'a TenantId>,
-    ) -> SidFuture<'a, Vec<(UserId, SessionKey)>> {
+    ) -> SidFuture<'a, Vec<SubjectSession>> {
         Box::pin(async move {
             let flat: Vec<String> = self
                 .client
@@ -535,10 +591,11 @@ impl SidStore for ValkeySidStore {
                 if !Self::visible(value.t.as_deref(), scope) {
                     continue;
                 }
-                out.push((
-                    value.u.parse::<UserId>().map_err(fail)?,
-                    session.parse::<SessionKey>().map_err(fail)?,
-                ));
+                out.push(SubjectSession {
+                    user: value.u.parse::<UserId>().map_err(fail)?,
+                    session: session.parse::<SessionKey>().map_err(fail)?,
+                    sid: value.sid,
+                });
             }
             out.sort_unstable();
             Ok(out)
@@ -566,12 +623,17 @@ impl SidStore for ValkeySidStore {
         })
     }
 
-    fn evict_inserted_before(
-        &self,
-        _: Timestamp,
-        _: usize,
-    ) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
+    fn mappings_before(&self, _: Timestamp, _: usize) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn renew_mapping<'a>(
+        &'a self,
+        _: &'a SidKey,
+        _: &'a SessionKey,
+        _: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
     }
 
     fn evict_oldest(&self, _: usize) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
@@ -580,6 +642,49 @@ impl SidStore for ValkeySidStore {
 
     fn mapping_count(&self) -> SidFuture<'_, usize> {
         Box::pin(async { Ok(0) })
+    }
+
+    fn note_logout<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: Option<&'a str>,
+        scope: Option<&'a TenantId>,
+        at: Timestamp,
+    ) -> SidFuture<'a, ()> {
+        Box::pin(async move {
+            let keys = logout_note::keys_of_logout(issuer, sid, subject, scope);
+            let kept = logout_note::RETENTION.whole_seconds().to_string();
+            let _: i64 = self
+                .run(
+                    NOTE,
+                    keys.iter().map(|key| self.note_key(key)).collect(),
+                    vec![micros(at).to_string(), kept],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn logout_noted_after<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: &'a str,
+        tenant: Option<&'a TenantId>,
+        after: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        Box::pin(async move {
+            let keys = logout_note::keys_of_login(issuer, sid, subject, tenant);
+            let noted: Vec<Option<i64>> = self
+                .run(
+                    NOTED,
+                    keys.iter().map(|key| self.note_key(key)).collect(),
+                    Vec::new(),
+                )
+                .await?;
+            Ok(noted.into_iter().flatten().any(|at| at > micros(after)))
+        })
     }
 }
 
@@ -628,7 +733,7 @@ impl LogoutReplayLog for ValkeyReplayLog {
                 .eval(
                     RECORD_JTI,
                     vec![self.key(issuer, jti)],
-                    vec![IN_FLIGHT_SECS.to_string()],
+                    vec![IN_FLIGHT_SECS.to_string(), call_mark(&SystemRng)],
                 )
                 .await
                 .map_err(replay_fail)?;
@@ -680,3 +785,6 @@ mod name_tests;
 
 #[cfg(test)]
 mod prefix_tests;
+
+#[cfg(test)]
+mod rights_tests;

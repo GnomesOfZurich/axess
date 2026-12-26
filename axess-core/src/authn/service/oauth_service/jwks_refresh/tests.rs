@@ -27,6 +27,9 @@ impl OAuthProvider for Counting {
     fn name(&self) -> &Arc<str> {
         &self.name
     }
+    fn issuer(&self) -> Option<&str> {
+        Some("https://idp.example.com")
+    }
     fn scopes(&self) -> &[String] {
         &[]
     }
@@ -162,6 +165,32 @@ async fn an_interval_below_the_floor_runs_at_the_floors_rate() {
         capture.events()
     );
     refresh_loop.abort();
+}
+
+/// The floor itself is an interval the caller may ask for, without a warning.
+#[tokio::test(start_paused = true)]
+async fn an_interval_at_the_floor_is_taken_without_a_warning() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let floor = axess_factors::oidc::MIN_JWKS_REFRESH_INTERVAL;
+    spawn_refresh_loop(Vec::new, floor).abort();
+    assert!(capture.events().is_empty(), "{:?}", capture.events());
+}
+
+/// The task a service owns ends with it: once dropped, no pass follows.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_task_refreshes_no_more() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let provider = counting("sso", &runs);
+    let interval = axess_factors::oidc::MIN_JWKS_REFRESH_INTERVAL;
+    let task = super::JwksRefreshTask::start(move || vec![provider.clone()], interval)
+        .expect("a runtime is running");
+    tokio::time::sleep(interval + Duration::from_millis(1)).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    drop(task);
+
+    tokio::time::sleep(interval * 3).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
 /// A provider whose refreshes are counted in `runs` and never block.

@@ -1,6 +1,8 @@
-//! What a verified JARM response shows when it is printed.
+//! What the values of a login show when they are printed.
 
-use super::fapi::JarmResponse;
+use super::dpop_key::DpopKey;
+use super::fapi::{DpopSigner, JarmResponse};
+use super::provider::AuthUrlResult;
 
 /// The authorization code redeems for tokens and the `state` is the
 /// ceremony's CSRF value: neither reaches a log through `{:?}`.
@@ -30,5 +32,41 @@ fn the_debug_output_of_a_jarm_response_redacts_the_code_and_the_state() {
     assert!(
         printed.contains("access_denied") && printed.contains("None"),
         "{printed}"
+    );
+}
+
+/// The PKCE verifier is the one value of the ceremony that is not in the
+/// URL; it is named and not shown.
+#[test]
+fn the_debug_output_of_an_authorization_url_redacts_the_pkce_verifier() {
+    let begun = AuthUrlResult {
+        url: "https://idp.example/authorize".parse().expect("a URL"),
+        csrf_state: "state-1".into(),
+        nonce: "nonce-1".into(),
+        pkce_verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".into(),
+    };
+    let printed = format!("{begun:?}");
+    assert!(!printed.contains("dBjftJeZ4CVP"), "{printed}");
+    for shown in [
+        "idp.example",
+        "state-1",
+        "nonce-1",
+        r#"pkce_verifier: "[redacted]""#,
+    ] {
+        assert!(printed.contains(shown), "{shown}: {printed}");
+    }
+}
+
+/// A signer prints as its key does, which shows no private part.
+#[test]
+fn the_debug_output_of_a_dpop_signer_is_that_of_its_key() {
+    let key = DpopKey::generate(&axess_rng::testing::MockRng::new(1));
+    let signer = DpopSigner {
+        key: &key,
+        rng: &axess_rng::SystemRng,
+    };
+    assert_eq!(
+        format!("{signer:?}"),
+        format!("DpopSigner {{ key: {key:?}, .. }}")
     );
 }

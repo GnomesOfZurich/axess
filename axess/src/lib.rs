@@ -29,44 +29,9 @@ compile_error!(
      `allow-testing-in-release` to keep it on purpose."
 );
 
-/// Identity test fixture builders (`tenant`, `user`, `device`, ...) plus
-/// [`MockResolver`](crate::testing::MockResolver). Re-exported from `axess-identity` under the `testing`
-/// feature.
 #[cfg(feature = "testing")]
 #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
-pub mod testing {
-    /// Conformance checks for a session registry of your own: the one-step
-    /// move of a session, the key a session is under now, an ending by a
-    /// former key and the cut-off of a user's other sessions.
-    pub use axess_core::testing::registry_contract;
-    /// A session registry that records every call and takes a hook before
-    /// and after each.
-    pub use axess_core::testing::registry_double;
-    /// Conformance checks for a store of your own: a session store's
-    /// conditional write, a factor store's passkey credential-id claim.
-    pub use axess_core::testing::store_contract;
-    #[cfg(feature = "memory")]
-    pub use axess_core::testing::test_sessions;
-    pub use axess_core::testing::{
-        AuthSessionTestExt, Shift, TEST_SESSION_KEY_SEED, test_csrf, test_edge, test_key,
-        test_signing_key,
-    };
-    pub use axess_core::{
-        BreachCheckOutage, MockClock, MockFactorStore, MockIdentityStore, MockRng,
-    };
-    pub use axess_identity::testing::*;
-
-    /// An in-process SPIRE agent for tests of the `spire` client.
-    #[cfg(all(feature = "spire", unix))]
-    pub use axess_core::testing::spire_agent;
-
-    #[cfg(feature = "ldap")]
-    pub use axess_core::MockLdapProvider;
-    #[cfg(feature = "oauth")]
-    pub use axess_core::MockOAuthProvider;
-    #[cfg(feature = "fido2")]
-    pub use axess_factors::fido2::MockFido2Provider;
-}
+pub mod testing;
 
 // Session layer. Kept at the root because `Sessions` and the core
 // session types are common facade entry points.
@@ -76,7 +41,7 @@ pub use axess_core::{
     SESSION_KEY_DOMAIN, SameSite, SessionBinding, SessionConfig, SessionConfigBuilder, SessionData,
     SessionId, SessionKey, SessionKeyError, SessionKeyPrefix, SessionRegistry,
     SessionRegistryAdapter, SessionRegistryHandle, SessionRevoker, SessionStore, Sessions,
-    SigningKey, SigningKeyError, UserAgentBinding,
+    SigningKey, SigningKeyError, StandOutcome, UserAgentBinding,
 };
 #[cfg(feature = "memory")]
 pub use axess_core::{MemorySessionRegistry, MemorySessionStore};
@@ -87,9 +52,13 @@ pub use axess_core::principal::{
     HeadersOnly, NeedsCertificates, Presented, SessionPrincipals, WorkloadSteps,
 };
 
+pub mod principal;
+
 /// Session sub-module re-exports (crypto, refresh tokens, etc.).
 pub mod session {
     pub use axess_core::session::LegacyBlobs;
+    // What an application compares a stored `SessionData::version` with.
+    pub use axess_core::session::data::SESSION_DATA_VERSION;
     // Whether a `Sessions` has a device resolver, which a session assembly
     // held to device keys asks for.
     #[cfg(feature = "device")]
@@ -109,7 +78,7 @@ pub mod session {
         feature = "mysql",
         feature = "valkey"
     ))]
-    pub use axess_core::session::{CryptoError, SessionCrypto};
+    pub use axess_core::session::{CryptoError, RowResealReport, SessionCrypto};
     pub use axess_core::session::{
         CycleOutcome, DeviceTokenRevocation, PreviousPepper, PreviousSigningKeyError, RefreshToken,
         RefreshTokenConfig, RefreshTokenStore, RotationOutcome, WeakKeyError,
@@ -127,7 +96,15 @@ pub mod session {
     pub use axess_core::session::{
         EndingClaim, LayerSessionEnded, SessionEndAudit, SessionEndReason, UnrecordedSessionEnds,
     };
+    // What `Sessions::with_unknown_liveness` takes, and the session a sign-out
+    // could not end, which `end_unchecked_session` takes.
+    pub use axess_core::session::{UncheckedSession, UnknownLiveness};
+    // What `AuthSession::set_pending_workflow` takes and
+    // `AuthState::PendingWorkflow` holds.
+    pub use axess_core::session::{WorkflowKind, WorkflowState};
 }
+
+pub mod store;
 
 /// Where password hashing runs: [`KdfExecutor`](blocking::KdfExecutor) and its
 /// error.
@@ -171,11 +148,26 @@ pub mod authn {
     /// The reason on the failed `SignupCompleted` audit row written when the
     /// session of a signup being completed could not be registered.
     pub use axess_core::authn::service::SIGNUP_SESSION_NOT_REGISTERED_REASON;
+    /// Changing a provider on a running service: the change and why one is
+    /// refused, and the source a follower builds providers from. Re-exports
+    /// [`axess_core::authn::service::provider_reload`].
+    #[cfg(any(feature = "oauth", feature = "fido2", feature = "ldap"))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(feature = "oauth", feature = "fido2", feature = "ldap")))
+    )]
+    pub use axess_core::authn::service::provider_reload;
     /// What `RequestAuthnService::invalidate_other_sessions` reports when
     /// it did not leave the kept session as the user's only one, and the
     /// reasons on its failed audit rows.
     pub use axess_core::authn::service::{
         OTHER_SESSIONS_NOT_ENDED_REASON, OtherSessionsError, REFRESH_TOKENS_NOT_REVOKED_REASON,
+    };
+    // The analytics stream beside the audit record: the log that hands each
+    // event on, its worker, and what an application's sink implements.
+    pub use axess_core::authn::{
+        AnalyticsClosed, AnalyticsWorker, AuditLogWithAnalytics, AuthnAnalyticsSink,
+        NoopAuthnAnalyticsSink, RichAuthnEvent, UserAgentSummary,
     };
     pub use axess_core::authn::{
         ArchiveBatchId, AuditArchiver, AuditRetentionLoop, AuditRetentionPolicy,
@@ -197,20 +189,24 @@ pub mod authn {
         IdentityPasswordReset, IdentityStore, IpPolicy, LdapBindFactorConfig, LockoutPolicy,
         LockoutPolicyError, LoginOutcome, NoSessionRegistryError, NoopAuthnLog, OtpAlgorithm,
         PasswordConfig, PasswordRules, PrepareOutcome, ProvisioningError, RequestAudit,
-        RequestAuthnService, ResolvedFactor, SealedFactorSecret, SessionValidator, SignupOutcome,
-        SignupVerification, StatusCause, StatusDetail, Tenant, TenantBootstrap, TenantId, Throttle,
-        ThrottleKey, ThrottleState, ThrottleSubject, TotpConfig, UnreadableReason, UnreadableRows,
-        User, UserId, ZeroizedString, create_tenant, default_catalog,
+        RequestAuthnService, ResolvedFactor, SealedFactorSecret, SessionUnverified,
+        SessionValidator, SignupOutcome, SignupVerification, StatusCause, StatusDetail, Tenant,
+        TenantBootstrap, TenantId, Throttle, ThrottleKey, ThrottleState, ThrottleSubject,
+        TotpConfig, UnreadableReason, UnreadableRows, User, UserId, ZeroizedString, create_tenant,
+        default_catalog,
     };
+    // What `UserId::try_new` refuses with, and the guard a store's
+    // `create_user` calls.
+    pub use axess_core::authn::ids::{IdError, ensure_user_id_not_reserved};
     pub use axess_factors::{
-        GeneratedRecoveryCodes, HOTP_LENGTH, HotpAlgorithm, HotpThrottle, NewPasswordError,
-        PepperTooShort, RECOVERY_CODE_COUNT, RecoveryCodePepper, RecoveryCodesConfig,
-        StoredRecoveryCode, TOTP_LENGTH, TOTP_PERIOD, TotpAlgorithm, TotpVerifyParams,
-        build_totp_uri, check_password_breached, count_in_range, generate_password_hash,
-        generate_password_hash_with_rng, generate_recovery_codes, generate_recovery_codes_peppered,
-        generate_totp_secret, hash_new_password, hash_new_password_checked,
-        normalize_recovery_code, range_prefix, verify_hotp, verify_password, verify_recovery_code,
-        verify_totp,
+        Argon2Cost, Argon2CostError, GeneratedRecoveryCodes, HOTP_LENGTH, HotpAlgorithm,
+        HotpThrottle, NewPasswordError, PepperTooShort, RECOVERY_CODE_COUNT, RecoveryCodePepper,
+        RecoveryCodesConfig, StoredRecoveryCode, TOTP_LENGTH, TOTP_PERIOD, TotpAlgorithm,
+        TotpVerifyParams, build_totp_uri, check_password_breached, count_in_range,
+        generate_password_hash, generate_password_hash_with_rng, generate_recovery_codes,
+        generate_recovery_codes_peppered, generate_totp_secret, hash_new_password,
+        hash_new_password_checked, normalize_recovery_code, range_prefix, verify_hotp,
+        verify_password, verify_recovery_code, verify_totp,
     };
 }
 
@@ -233,9 +229,9 @@ pub mod authorization {
 // keep these at the root for compatibility and low-friction migration.
 #[cfg(feature = "authz")]
 pub use authz::{
-    AuthzDecision, AuthzDenied, AuthzEntityProvider, AuthzError, AuthzSession, AuthzStore,
-    BuildRequestContext, NoContext, PolicyEvaluator, PolicyStore, StandardRequestContext,
-    make_action_uid, make_entity_uid,
+    AuthzDecision, AuthzDenied, AuthzEntityProvider, AuthzError, AuthzRefusal, AuthzSession,
+    AuthzStore, AuthzUndecided, BuildRequestContext, NoContext, PolicyEvaluator, PolicyStore,
+    ProviderError, StandardRequestContext, make_action_uid, make_entity_uid,
 };
 
 /// Request ID middleware. Re-exports [`axess_core::middleware::request_id`].
@@ -282,22 +278,32 @@ pub mod backends;
 /// tokenisation. Re-exports [`axess_core::device`].
 #[cfg(feature = "device")]
 pub mod device {
+    /// Revokes the devices of a compromised token family and their tokens,
+    /// for a refresh store with a compromise hook of its own.
+    pub use axess_core::device::cascade_revoke_devices_and_tokens;
     /// Writes device and device-key audit rows through an identity store's
     /// `record_event`.
     pub use axess_core::device::events::IdentityStoreEventSink;
+    /// The default bound on a user's `Unknown` devices, the most entries of
+    /// a device cookie that are read, and the cookie value of a device's
+    /// token.
+    pub use axess_core::device::{
+        DEFAULT_MAX_UNKNOWN_DEVICES_PER_USER, MAX_DEVICE_COOKIE_ENTRIES, cookie_value,
+    };
     pub use axess_core::{
         AttestationClass, BindingsUpdate, BoundDevice, CachedDeviceStore, CascadingRefreshStore,
         DefaultFingerprintExtractor, Device, DeviceBinding, DeviceCookieConfig, DeviceEventSink,
         DeviceFingerprintExtractor, DeviceLifecycleService, DevicePiiCategory, DevicePiiMapping,
-        DevicePiiResolver, DevicePiiStore, DeviceResolver, DeviceStore, DeviceTrustLevel,
-        FingerprintHash, LifecycleDeviceResolver, LifecycleResolveError, MemoryDevicePiiStore,
-        MemoryDevicePiiStoreError, MemoryDeviceStore, MemoryDeviceStoreError, NoopDeviceEventSink,
-        NoopDeviceResolver, OwnerClaim, PiiToken, ProvenDevice, REDACTED_PLACEHOLDER,
-        RedactedResolver, ResolveContext, RevokeDeviceError, StepUpPolicy, StepUpPolicyBuilder,
-        SweepConfig, SweepConfigBuilder, SweepConfigError, SweepCounts, TenantLookup,
-        TenantPepperResolver, TenantSource, TrustTransition, UserDevice,
-        cascade_revoke_by_refresh_family_and_tokens, cascade_revoke_devices,
-        decide_step_up_for_optional, decide_step_up_for_user, revoke_device,
+        DevicePiiResolver, DevicePiiStore, DeviceRequest, DeviceResolver, DeviceStore, DeviceToken,
+        DeviceTrustLevel, FingerprintHash, LifecycleDeviceResolver, LifecycleResolveError,
+        MemoryDevicePiiStore, MemoryDevicePiiStoreError, MemoryDeviceStore, MemoryDeviceStoreError,
+        NoopDeviceEventSink, NoopDeviceResolver, OwnerClaim, PiiToken, PresentedDevice,
+        ProvenDevice, REDACTED_PLACEHOLDER, RedactedResolver, ResolveContext, ResolvedDevice,
+        ResolvedOrKept, RevokeDeviceError, StepUpPolicy, StepUpPolicyBuilder, SweepConfig,
+        SweepConfigBuilder, SweepConfigError, SweepCounts, TenantLookup, TenantPepperResolver,
+        TenantSource, TrustTransition, UserDevice, cascade_revoke_by_refresh_family_and_tokens,
+        cascade_revoke_devices, decide_step_up_for_optional, decide_step_up_for_user,
+        revoke_device,
     };
 }
 
@@ -320,9 +326,9 @@ pub mod device_key {
 // (and `DeviceStoreError`); see the `backends` module above.
 
 // DST utilities. Clock + RNG abstractions for deterministic-simulation
-// testing. Production `Clock`/`SecureRng`/`SystemClock`/`SystemRng`
+// testing. Production `Clock`/`FixedClock`/`SecureRng`/`SystemClock`/`SystemRng`
 // are unconditional; the mock counterparts are gated behind `testing`.
-pub use axess_core::{Clock, SecureRng, SystemClock, SystemRng};
+pub use axess_core::{Clock, FixedClock, SecureRng, SystemClock, SystemRng};
 
 // The time types every `now`, stamp and expiry of the API is written in, so
 // an adopter names them through the facade.
@@ -343,9 +349,11 @@ pub use axess_core::{SignedDuration, TimeError, Timestamp, Until, UtcDate};
 #[cfg(feature = "local-idp")]
 pub mod local_idp {
     pub use axess_core::local_idp::{
-        IssuanceError, LoadedKeys, LocalIdp, LocalIdpKeyStore, LocalIdpMetadata,
+        IssuanceError, LifetimeFault, LoadedKeys, LocalIdp, LocalIdpKeyStore, LocalIdpMetadata,
         MemoryLocalIdpKeyStore, MemoryLocalIdpKeyStoreError,
     };
+    /// What a signing key is made for.
+    pub use axess_factors::jwt::Algorithm;
     /// RFC 8414 discovery document + axum handler functions.
     pub mod discovery {
         pub use axess_core::local_idp::discovery::{LocalIdpMetadata, handlers};
@@ -433,6 +441,11 @@ pub mod prelude {
     pub use axess_core::stack::{HandlerGates as _, MethodGates as _, RouterGates as _};
 }
 
+/// Notices between the instances of a deployment that something was
+/// reloaded: the policies (`authz`) or a provider
+/// (`AuthnServiceBuilder::with_provider_coordinator`).
+pub use axess_core::reload;
+
 /// Input validation helpers (`is_valid_password`, `meets_password_rules`,
 /// `is_valid_email`, ...). Re-exports [`axess_core::validation`].
 pub use axess_core::validation;
@@ -469,7 +482,8 @@ pub mod jwt {
     #[cfg(feature = "jwt-svid")]
     pub use axess_factors::jwt::svid;
     pub use axess_factors::jwt::{
-        claims, decode, encode, ensure_crypto_provider, policy, sign, validation, verifier, verify,
+        Algorithm, claims, decode, encode, ensure_crypto_provider, policy, sign, validation,
+        verifier, verify,
     };
 }
 
@@ -503,101 +517,7 @@ pub mod federation {
     /// OAuth 2.0 / OIDC providers, including the FAPI 2.0 profile (`fapi`
     /// is an alias for `oauth`).
     #[cfg(feature = "oauth")]
-    pub mod oauth {
-        pub use axess_core::{
-            AuthUrlResult, ClientAssertionError, ClientAssertionSigner, OAuthClaims, OAuthError,
-            OAuthLoginOptions, OAuthProvider, OAuthProviderBuilder, OAuthProviderConfig,
-            ResponseMode, SignerSpec, UserInfoClaims, spawn_jwks_refresh,
-        };
-        /// The key DPoP-bound tokens are tied to, the algorithm it signs
-        /// with, what a request needs to sign a proof with it, and the
-        /// proof. A provider binds its tokens to one by default when the IdP
-        /// advertises DPoP; keep the key beside the refresh token
-        /// (`DpopKey::to_bytes`, `DpopKey::from_bytes`).
-        pub use axess_core::{DpopAlgorithm, DpopKey, DpopProof, DpopSigner};
-        /// What the server may fetch for a URL a tenant supplied: the screen
-        /// `StoredTenantOAuthProviders` applies, and its named opt-outs; what
-        /// the policy's builders take and return; the bounds a client that
-        /// carries credentials is held to; and the errors of openidconnect's
-        /// requests sent through the client. Whom its clients believe is
-        /// `axess::tls::TrustAnchors`.
-        pub use axess_factors::egress::{
-            ClientBuildError, ClientSettings, EgressClient, EgressPolicy, EgressRefusal,
-            EgressRequestError, MAX_CLIENT_ANSWER_BYTES, MAX_CREDENTIAL_CONNECT_TIMEOUT,
-            MAX_CREDENTIAL_REQUEST_TIMEOUT, ReservedRange,
-        };
-        /// The curve a DPoP key sits on, which `DpopAlgorithm::curve` names.
-        pub use axess_factors::jwk_ec::EcCurve;
-
-        /// The reason on the audit row of an operator's attestation that a
-        /// tenant owns an OAuth client.
-        pub use axess_core::authn::service::CLIENT_OWNERSHIP_ATTESTED_REASON;
-        /// The reason on the row a scoped token revocation writes before
-        /// the provider is asked.
-        pub use axess_core::authn::service::OAUTH_REVOCATION_REQUESTED_REASON;
-        /// The route a callback arrived on, which `finish_oauth_login`
-        /// compares with the registration the login began with.
-        pub use axess_core::authn::service::OAuthCallbackRoute;
-        /// The by-name helpers (refresh, userinfo, revocation, logout URL)
-        /// resolved by a session's or a tenant's provider.
-        pub use axess_core::authn::service::ScopedOAuth;
-        /// The reasons on the rows of an operator's hand-over of a client's
-        /// issuer and client id: the request, and each record removed.
-        pub use axess_core::authn::service::{
-            CLIENT_PAIR_HAND_OVER_REQUESTED_REASON, CLIENT_PAIR_HANDED_OVER_REASON,
-        };
-        #[cfg(any(feature = "sqlite", feature = "sqlite-unbundled"))]
-        pub use axess_core::federation::oauth_tenant::SqliteTenantOAuthProviderStore;
-        /// Bring your own IdP: providers resolved by `(tenant, name)` from
-        /// a store at request time.
-        pub use axess_core::federation::oauth_tenant::{
-            BrokenTenantProvider, IssuerProviders, MemoryTenantOAuthProviderStore, ReassignedPair,
-            Reproved, StoredTenantOAuthProviders, TenantClientCredential, TenantDpop,
-            TenantIdTokens, TenantOAuthProviderRecord, TenantOAuthProviderStore,
-            TenantOAuthProviderStoreError, TenantOAuthProviders, TenantOAuthRecords,
-            TenantProvider,
-        };
-        /// Proof that a tenant owns the client it registers, which the
-        /// directory asks before it stores a record.
-        pub use axess_core::federation::oauth_tenant::{
-            ClientOwnershipProof, DEFAULT_OWNERSHIP_PROBE_TIMEOUT, OperatorAttestation,
-            OwnershipAttestation, OwnershipClaim, OwnershipFuture, OwnershipProofs,
-            OwnershipProven, OwnershipPurpose, OwnershipRefused, TokenEndpointProbe,
-        };
-        // IdP-initiated logout: mount the back-channel handler as a route,
-        // and pass `AuthnService::backchannel_logout_audit` to `with_audit`
-        // so the sessions it ends are audited.
-        pub use axess_core::federation::backchannel_logout::{
-            BackChannelLogoutHandler, IdpSessionEnded, LogoutAudit, LogoutProviderError,
-        };
-        // The `sid` map and the replay log behind a trait, so instances can
-        // share them (`ValkeySidStore` and `ValkeyReplayLog` with `valkey`).
-        pub use axess_core::federation::replay_log::{
-            LogoutReplayLog, Recorded, ReplayFuture, ReplayLogError,
-        };
-        pub use axess_core::federation::sid_map::{
-            DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidMap,
-        };
-        pub use axess_core::federation::sid_store::{SidFuture, SidStore, SidStoreError};
-        #[cfg(feature = "valkey")]
-        pub use axess_core::federation::valkey_logout::{
-            SidPrefixError, ValkeyReplayLog, ValkeySidStore,
-        };
-        // The front-channel handler, and the bound form `new` returns, which
-        // ends a session only when it is the request's own and is mounted
-        // behind the session layer (`new_unbound` makes the plain handler).
-        pub use axess_core::federation::frontchannel_logout::{
-            BoundFrontChannelLogoutHandler, FrontChannelLogoutHandler, FrontChannelLogoutParams,
-        };
-
-        pub use axess_core::{FapiConfig, ParResponse, SenderConstraint};
-        /// The JWS policy that `FapiConfig::jws_policy`,
-        /// `OAuthProviderBuilder::with_id_token_policy` and
-        /// `TenantIdTokens::policy` carry, and why one is refused. The same
-        /// type as `axess::jwt::policy::JwsPolicy`, here so that `oauth`
-        /// names it whichever crate chose the JWT backend.
-        pub use axess_factors::jwt::policy::{JwsPolicy, JwsPolicyError};
-    }
+    pub mod oauth;
 
     /// mTLS workload-identity resolution via SPIFFE X509-SVID.
     #[cfg(feature = "mtls")]
@@ -657,6 +577,12 @@ pub mod workload {
     /// The cause inside the STS errors' `ClientBuild` variant.
     #[cfg(any(feature = "aws-sts", feature = "azure-fic", feature = "gcp-wif"))]
     pub use axess_core::ClientBuildError;
+    /// The names a workload resolver is built from and answers with, and the
+    /// extractor a handler takes the result by.
+    pub use axess_core::principal::{
+        AuthWorkloadPrincipal, IdentityError, Issuer, PrincipalResolver, TrustDomain, WorkloadId,
+        WorkloadPrincipal,
+    };
     pub use axess_core::workload::*;
 }
 

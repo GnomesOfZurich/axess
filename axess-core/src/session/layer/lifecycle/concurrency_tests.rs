@@ -4,8 +4,9 @@
 
 use super::*;
 use crate::authn::ids::testing as ids;
-use crate::session::data::SessionData;
+use crate::session::data::{CustomLimits, MovedTo, SessionData};
 use crate::session::id::{SessionId, SessionKey};
+use crate::session::layer::entries::EntryLedger;
 use crate::session::layer::handle::{ConsumeTarget, SessionHandle, SessionInner};
 use crate::session::store::{ConditionalUpdate, CycleOutcome, MemorySessionStore, SessionStore};
 use crate::testing::mock_random::MockRng;
@@ -32,17 +33,14 @@ pub(super) fn request_holding(
 ) -> SessionInner {
     SessionInner {
         session: CookieSession::of_id(id),
-        data: loaded.clone(),
+        data: loaded.clone().into(),
         // A loaded signed-in row is registered under the key it arrived with.
-        registered: loaded
-            .auth_state
-            .signed_in()
-            .map(|signed_in| (*signed_in.user_id, SessionKey::of(&id))),
-        max_custom_bytes: 0,
+        entries: EntryLedger::of(entries_left(loaded, SessionKey::of(&id)), None),
+        custom_limits: CustomLimits::cap(0),
         consume: Some(ConsumeTarget {
             store: Arc::new(store.clone()),
             ttl: TTL,
-            loaded: Some(loaded.clone()),
+            loaded: Some(loaded.clone().into()),
         }),
         ..SessionInner::detached(Arc::new(MockRng::new(1)))
     }
@@ -75,9 +73,24 @@ where
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
     let cfg = SessionConfig::builder().ttl(TTL).build();
+    finalize_under(&cfg, store, inner, existing, audit).await
+}
+
+/// The finalize stage under `cfg`.
+async fn finalize_under<S>(
+    cfg: &SessionConfig,
+    store: &S,
+    inner: SessionInner,
+    existing: Option<SessionId>,
+    audit: &dyn SessionEndAudit,
+) -> FinalizeOutcome
+where
+    S: SessionStore + Send + Sync + 'static,
+    S::Error: std::fmt::Display + Send + Sync + 'static,
+{
     finalize_session(
         store,
-        &cfg,
+        cfg,
         Reporting {
             metrics: None,
             audit,
@@ -196,6 +209,60 @@ async fn concurrent_write(store: &MemorySessionStore, key: &SessionKey, custom: 
     );
 }
 
+/// A request that only read a session half its lifetime old re-arms its
+/// row, and another request wrote the row first. That write re-armed it, so
+/// this one leaves it as it is, and still sends the cookie, whose lifetime
+/// is renewed with the row's.
+#[tokio::test]
+async fn an_idle_refresh_that_meets_another_write_still_renews_the_cookie() {
+    let store = MemorySessionStore::new();
+    let id = SessionId::new(&MockRng::new(31));
+    // No refresh stamp: the refresh is due at once.
+    let loaded = SessionData {
+        custom: serde_json::json!({"cart": 0}),
+        ..SessionData::default()
+    };
+    let key = SessionKey::of(&id);
+    store.save(&key, &loaded, TTL).await.unwrap();
+    let reader = request_holding(&store, id, &loaded);
+    concurrent_write(&store, &key, serde_json::json!({"cart": 1})).await;
+
+    let outcome = finalize(&store, reader, Some(id)).await;
+
+    assert!(outcome.session_changed, "the cookie is sent");
+    assert_eq!(*outcome.session.key(), key);
+    let stored = store.load(&key).await.unwrap().unwrap();
+    assert_eq!(stored.revision, 1, "the other request's write stands");
+    assert_eq!(stored.custom["cart"], 1);
+}
+
+/// A rotation no other request raced writes what its request left, a value
+/// an application stored whole in place of its keys included: nothing is
+/// merged where nothing was written meanwhile.
+#[tokio::test]
+async fn a_rotation_without_a_concurrent_write_stores_the_value_as_left() {
+    let store = MemorySessionStore::new();
+    let id = SessionId::new(&MockRng::new(32));
+    let loaded = SessionData {
+        custom: serde_json::json!({"cart": 0}),
+        ..SessionData::default()
+    };
+    store
+        .save(&SessionKey::of(&id), &loaded, TTL)
+        .await
+        .unwrap();
+    let mut request = request_holding(&store, id, &loaded);
+    request.data.custom = serde_json::json!("whole");
+    request.modified = true;
+    request.rotate_id();
+    let new_key = *request.session.key();
+
+    finalize(&store, request, Some(id)).await;
+
+    let stored = store.load(&new_key).await.unwrap().unwrap();
+    assert_eq!(stored.custom, serde_json::json!("whole"));
+}
+
 /// A login clears what the visitor held and rotates the id. A key a
 /// concurrent request wrote to the old row meanwhile (planted before the
 /// login) must not reappear in the authenticated session under the new id.
@@ -212,7 +279,7 @@ async fn a_login_does_not_take_in_keys_a_concurrent_request_planted() {
         .await
         .unwrap();
     let mut login = request_holding(&store, id, &loaded);
-    login.data = authenticated();
+    login.data = authenticated().into();
     login.data.custom = serde_json::json!({"flow": "s"});
     login.modified = true;
     login.rotate_id();
@@ -285,6 +352,10 @@ struct WritesAfterFirstRead {
 
 impl SessionStore for WritesAfterFirstRead {
     type Error = std::convert::Infallible;
+
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
     async fn find_sessions_for_user(
         &self,
         _: &crate::authn::ids::UserId,
@@ -385,12 +456,17 @@ async fn a_retry_does_not_count_a_merged_in_value_as_this_requests_change() {
     assert_eq!(stored.custom["cart"], serde_json::json!(1));
 }
 
-/// A store whose reads fail; its writes reach the wrapped store.
+/// A store whose reads fail; its writes reach the wrapped store, the
+/// rotation that checks the revision in one step included.
 #[derive(Clone)]
 struct FailingReads(MemorySessionStore);
 
 impl SessionStore for FailingReads {
     type Error = std::io::Error;
+
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
     async fn find_sessions_for_user(
         &self,
         _: &crate::authn::ids::UserId,
@@ -445,28 +521,45 @@ impl SessionStore for FailingReads {
     ) -> Result<CycleOutcome, Self::Error> {
         Ok(self.0.cycle(old, new, d, ttl, require_old).await.unwrap())
     }
+    async fn cycle_if_revision(
+        &self,
+        old: &SessionKey,
+        new: &SessionKey,
+        d: &SessionData,
+        ttl: Duration,
+        require_old: bool,
+        expected: u64,
+    ) -> Result<CycleOutcome, Self::Error> {
+        Ok(self
+            .0
+            .cycle_if_revision(old, new, d, ttl, require_old, expected)
+            .await
+            .unwrap())
+    }
     async fn prune_expired(&self) -> Result<u64, Self::Error> {
         Ok(0)
     }
 }
 
-/// A rotation that cannot read the row it retires cannot tell whether a
-/// concurrent request changed it, so it fails closed: the new id carries no
-/// login and no rotation is reported.
-#[tokio::test]
-async fn a_rotation_that_cannot_read_the_old_row_fails_closed() {
-    let store = FailingReads(MemorySessionStore::new());
+/// Saves a guest's row in `rows` and finishes, on `store`, a request that
+/// held it and signed in under a new id. Returns the outcome, the retired
+/// key and the new one.
+async fn finish_a_login_on<S>(
+    store: &S,
+    rows: &MemorySessionStore,
+) -> (FinalizeOutcome, SessionKey, SessionKey)
+where
+    S: SessionStore + Send + Sync + 'static,
+    S::Error: std::fmt::Display + Send + Sync + 'static,
+{
     let id = SessionId::new(&MockRng::new(31));
+    let old_key = SessionKey::of(&id);
     let loaded = SessionData {
         custom: serde_json::json!({"ceremony": "state"}),
         ..SessionData::default()
     };
-    store
-        .0
-        .save(&SessionKey::of(&id), &loaded, TTL)
-        .await
-        .unwrap();
-    let mut b = request_holding(&store.0, id, &loaded);
+    rows.save(&old_key, &loaded, TTL).await.unwrap();
+    let mut b = request_holding(rows, id, &loaded);
     b.data.auth_state.set_authenticated(
         ids::user("u"),
         ids::tenant("t"),
@@ -475,8 +568,19 @@ async fn a_rotation_that_cannot_read_the_old_row_fails_closed() {
     b.modified = true;
     b.rotate_id();
     let new_key = *b.session.key();
+    (finalize(store, b, Some(id)).await, old_key, new_key)
+}
 
-    let outcome = finalize(&store, b, Some(id)).await;
+/// A rotation that cannot read the row it retires cannot tell whether a
+/// concurrent request changed it, so it fails closed: the new id carries no
+/// login and no rotation is reported. The same request rotates on a store
+/// that answers the read.
+#[tokio::test]
+async fn a_rotation_that_cannot_read_the_old_row_fails_closed() {
+    let clock = axess_clock::testing::MockClock::at_reference();
+    let rows = || MemorySessionStore::new().with_clock(Arc::new(clock.clone()));
+    let store = FailingReads(rows());
+    let (outcome, old_key, new_key) = finish_a_login_on(&store, &store.0).await;
 
     assert!(outcome.rotation.is_none(), "no rotation is reported");
     let carried = store.0.load(&new_key).await.unwrap();
@@ -485,9 +589,15 @@ async fn a_rotation_that_cannot_read_the_old_row_fails_closed() {
         "the login must not reach the new id"
     );
     assert!(
-        store.0.load(&SessionKey::of(&id)).await.unwrap().is_none(),
+        store.0.load(&old_key).await.unwrap().is_none(),
         "the retired row is deleted"
     );
+
+    let readable = rows();
+    let (outcome, _, new_key) = finish_a_login_on(&readable, &readable).await;
+    assert!(outcome.rotation.is_some(), "the rotation is reported");
+    let carried = readable.load(&new_key).await.unwrap();
+    assert!(carried.is_some_and(|row| row.auth_state.is_authenticated()));
 }
 
 /// Without the loaded row to merge from, a request whose write finds the row
@@ -537,6 +647,10 @@ struct FailingWrites(MemorySessionStore);
 
 impl SessionStore for FailingWrites {
     type Error = std::io::Error;
+
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
     async fn find_sessions_for_user(
         &self,
         _: &crate::authn::ids::UserId,
@@ -677,6 +791,10 @@ impl WritesBeforeCycle {
 
 impl SessionStore for WritesBeforeCycle {
     type Error = std::convert::Infallible;
+
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
         self.inner.load(key).await
     }
@@ -713,6 +831,10 @@ impl SessionStore for WritesBeforeCycle {
         d: &SessionData,
         ttl: Duration,
     ) -> Result<ConditionalUpdate, Self::Error> {
+        // The step that rotates a session under a layer without a registry.
+        if MovedTo::on(d).is_some() {
+            self.interpose(key).await;
+        }
         self.inner.update_if_revision(key, expected, d, ttl).await
     }
     async fn cycle(
@@ -743,6 +865,46 @@ impl SessionStore for WritesBeforeCycle {
     async fn prune_expired(&self) -> Result<u64, Self::Error> {
         self.inner.prune_expired().await
     }
+}
+
+/// The first round of a rotation clears a bag past the cap, and meets a
+/// write that put a value within the cap in its place. The next round merges
+/// that write into the bag as loaded, so the value stays.
+#[tokio::test]
+async fn a_rotation_tried_again_keeps_what_was_stored_past_its_clearing() {
+    let store = WritesBeforeCycle {
+        inner: MemorySessionStore::new(),
+        then_write: Arc::new(Mutex::new(vec![serde_json::json!({"cart": "small"})])),
+    };
+    let id = SessionId::new(&MockRng::new(42));
+    let loaded = SessionData {
+        custom: serde_json::json!({"cart": "c".repeat(500)}),
+        ..SessionData::default()
+    };
+    store
+        .save(&SessionKey::of(&id), &loaded, TTL)
+        .await
+        .unwrap();
+    let mut b = request_holding(&store.inner, id, &loaded);
+    b.modified = true;
+    b.rotate_id();
+    let new_key = *b.session.key();
+
+    let cfg = SessionConfig::builder()
+        .ttl(TTL)
+        .max_custom_bytes(100)
+        .build();
+    finalize_under(
+        &cfg,
+        &store,
+        b,
+        Some(id),
+        &crate::session::UnrecordedSessionEnds::quiet(),
+    )
+    .await;
+
+    let stored = store.load(&new_key).await.unwrap().unwrap();
+    assert_eq!(stored.custom, serde_json::json!({"cart": "small"}));
 }
 
 /// Another request takes the one-shot ceremony value after this rotation has

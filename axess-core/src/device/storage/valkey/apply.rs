@@ -27,6 +27,16 @@ pub(super) enum Step {
     Remove,
 }
 
+/// The forms [`ValkeyDeviceStore::apply_at`] reads the row in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadIn {
+    /// Those a request is served from.
+    ServedForms,
+    /// Every form that is still read: what a revocation reads, so that a
+    /// row waiting for the re-seal does not keep its device out of reach.
+    AnyForm,
+}
+
 /// What [`ValkeyDeviceStore::apply`] did.
 pub(super) enum Applied {
     /// The row does not exist (or vanished before the write).
@@ -87,7 +97,47 @@ impl ValkeyDeviceStore {
     where
         F: Fn(&Device) -> Step,
     {
-        self.apply_at(tenant, id, Some(now), decide).await
+        self.apply_at(tenant, id, Some(now), ReadIn::ServedForms, decide)
+            .await
+    }
+
+    /// [`apply`](Self::apply) for a change of the trust level to `level`.
+    ///
+    /// A revocation reads the row in every form that is still read, the form
+    /// 0.20.0 sealed among them, and its write stores the row in the current
+    /// one. A device is so revoked whether or not its row was carried over,
+    /// and carrying it over later finds it revoked. Any other change is
+    /// refused on such a row, as every read of it is. A row no form of which
+    /// opens cannot be written with a new level, and the revocation is
+    /// refused as [`ValkeyDeviceStoreError::NotRevoked`], which says what
+    /// ends the device instead.
+    pub(super) async fn apply_level<F>(
+        &self,
+        tenant: &str,
+        id: &str,
+        now: Timestamp,
+        level: DeviceTrustLevel,
+        decide: F,
+    ) -> Result<Applied, ValkeyDeviceStoreError>
+    where
+        F: Fn(&Device) -> Step,
+    {
+        if level != DeviceTrustLevel::Revoked {
+            return self.apply(tenant, id, now, decide).await;
+        }
+        self.apply_at(tenant, id, Some(now), ReadIn::AnyForm, decide)
+            .await
+            .map_err(|error| {
+                if error.is_of_one_row() {
+                    ValkeyDeviceStoreError::NotRevoked {
+                        tenant_id: tenant.to_string(),
+                        device_id: id.to_string(),
+                        reason: Box::new(error),
+                    }
+                } else {
+                    error
+                }
+            })
     }
 
     /// Delete a row with its fingerprint entry and index entries in one
@@ -111,7 +161,9 @@ impl ValkeyDeviceStore {
             let StoredRowState::Undecodable(raw, error) =
                 self.get_row_for_write(tenant, id).await?
             else {
-                return self.apply_at(tenant, id, None, |_| Step::Remove).await;
+                return self
+                    .apply_at(tenant, id, None, ReadIn::ServedForms, |_| Step::Remove)
+                    .await;
             };
             tracing::warn!(%tenant, device = %id, %error, "deleting a device row that cannot be decoded");
             let hex = fingerprint_hex(&FingerprintHash::from_bytes([0; 32]));
@@ -139,24 +191,42 @@ impl ValkeyDeviceStore {
         tenant: &str,
         id: &str,
         now: Option<Timestamp>,
+        read: ReadIn,
         decide: F,
     ) -> Result<Applied, ValkeyDeviceStoreError>
     where
         F: Fn(&Device) -> Step,
     {
         let row_key = device_key(&self.prefix, tenant, id);
+        // The write of the attempt before, whose answer was a conflict.
+        let mut tried: Option<(Vec<u8>, Device)> = None;
         for _ in 0..MAX_ATTEMPTS {
-            let Some((device, raw)) = self.get_row(tenant, id).await? else {
+            let found = match read {
+                ReadIn::ServedForms => self.get_row(tenant, id).await?,
+                ReadIn::AnyForm => self.get_row_in_any_form(tenant, id).await?,
+            };
+            let Some((device, raw)) = found else {
                 return Ok(Applied::Missing);
             };
+            // The client may have sent that write twice, and its second run
+            // found the row its first run wrote. Each sealing of a row is
+            // different, so the same bytes are this call's.
+            if let Some((written, before)) = tried.take()
+                && self.crypto.is_some()
+                && written == raw
+            {
+                return Ok(Applied::Written { before });
+            }
             let step = decide(&device);
+            let mut sealed = None;
             let status = match &step {
                 Step::Skip => return Ok(Applied::Skipped(device)),
                 Step::Write(new) => {
                     let plan = plan_indexes(&self.prefix, Some(&device), Some(new));
+                    let row = self.encode_row(new)?;
                     let args = write_row_args(
                         Some(&raw),
-                        &self.encode_row(new)?,
+                        &row,
                         now.and_then(|now| self.ttl_seconds_for(new, now)),
                         id,
                         new.last_seen_at.unix_seconds(),
@@ -166,7 +236,9 @@ impl ValkeyDeviceStore {
                         .into_iter()
                         .chain(self.fingerprint_keys(tenant, new))
                         .chain(plan.keys());
-                    self.run_script(WRITE_ROW, keys.collect(), args).await?
+                    let status = self.run_script(WRITE_ROW, keys.collect(), args).await?;
+                    sealed = Some(row);
+                    status
                 }
                 Step::Remove => {
                     let plan = plan_indexes(&self.prefix, Some(&device), None);
@@ -182,7 +254,7 @@ impl ValkeyDeviceStore {
                 (ScriptStatus::Ok, Step::Remove) => return Ok(Applied::Removed),
                 (ScriptStatus::Ok, _) => return Ok(Applied::Written { before: device }),
                 (ScriptStatus::Missing, _) => return Ok(Applied::Missing),
-                (ScriptStatus::Conflict, _) => continue,
+                (ScriptStatus::Conflict, _) => tried = sealed.map(|row| (row, device)),
             }
         }
         Err(Self::contended(tenant, id))

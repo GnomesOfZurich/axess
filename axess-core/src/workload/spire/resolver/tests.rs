@@ -75,11 +75,11 @@ async fn a_token_the_agent_refuses_is_not_authenticated() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_agent_that_cannot_be_reached_is_not_authenticated() {
+async fn an_agent_that_cannot_be_reached_leaves_the_token_unjudged() {
     let world = World::new();
     assert!(matches!(
         within(resolver(&world, "example.org").resolve()).await,
-        Err(IdentityError::NotAuthenticated)
+        Err(IdentityError::Unavailable(_))
     ));
 }
 

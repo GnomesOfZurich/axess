@@ -54,12 +54,34 @@
 //!
 //! Then pass the sinks to the component:
 //!
-//! ```rust,ignore
+//! ```rust
+//! # #[cfg(not(feature = "testing"))]
+//! # fn main() {}
+//! # #[cfg(feature = "testing")]
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use axess_core::authn::{AuditContext, AuthnService, RequestAudit};
+//! # use axess_core::testing::{RecordingMetrics, test_session, test_signing_key};
+//! # use axess_core::{InMemoryBackend, MemorySessionRegistry, MemorySessionStore};
+//! # use axess_core::metrics::MetricSinks;
+//! # let backend = InMemoryBackend::new()
+//! #     .with_default_tenant("acme", "Acme Inc.")
+//! #     .with_user_password("alice", "acme", "Sample2+");
+//! # let (identity, factors) = (backend.clone(), backend);
+//! # let (registry, store, key) =
+//! #     (MemorySessionRegistry::new(), MemorySessionStore::new(), test_signing_key(1));
+//! # let counting = std::sync::Arc::new(RecordingMetrics::default());
+//! # let sinks = MetricSinks::all(counting.clone());
 //! let authn = AuthnService::builder(identity, factors)
+//!     .with_registry(registry)
 //!     .with_metrics(sinks.clone())
 //!     .build();
-//! let sessions =
-//!     Sessions::new(store, key, registry, authn.session_end_audit()).with_metrics(sinks);
+//! let sessions = authn.sessions(store, key)?.with_metrics(sinks);
+//! # let service = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+//! # service.login_with_password("alice", "acme", "Sample2+", &test_session()).await?;
+//! # assert_eq!(counting.count("auth_attempt"), 1);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! The rules for what is a metric, the naming scheme and the labels an

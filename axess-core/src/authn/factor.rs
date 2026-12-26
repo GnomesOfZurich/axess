@@ -245,6 +245,24 @@ impl FactorConfig {
             FactorConfig::RecoveryCodes(_) => FactorKind::RecoveryCode,
         }
     }
+
+    /// Whether the configuration holds something a person can be asked to
+    /// prove. A tenant's template of a factor holds nothing, nor does a
+    /// passkey row whose last passkey was deleted. An LDAP bind is proven at
+    /// the directory, so it needs nothing here.
+    pub(crate) fn holds_credential(&self) -> bool {
+        // A sealed secret is one: only a secret in the clear can be empty.
+        let secret = |secret: &FactorSecret| secret.plain().is_none_or(|text| !text.is_empty());
+        match self {
+            FactorConfig::Password(password) => !password.hash.is_empty(),
+            FactorConfig::Totp(totp) => secret(&totp.secret),
+            FactorConfig::Hotp(hotp) => secret(&hotp.secret),
+            FactorConfig::EmailOtp(otp) => !otp.email.is_empty(),
+            FactorConfig::Fido2(fido2) => !fido2.credentials.is_empty(),
+            FactorConfig::LdapBind(_) => true,
+            FactorConfig::RecoveryCodes(codes) => codes.remaining() > 0,
+        }
+    }
 }
 
 // ── LdapBindFactorConfig ────────────────────────────────────────────────────

@@ -1,6 +1,7 @@
 //! Axum handlers, one per authorization API:
 //!
-//! - `require()`: a 403 on denial, for mutations;
+//! - `require()`: a 403 on denial, a 503 when the check could not be made,
+//!   for mutations;
 //! - `is_permitted()`: a boolean, for UI capability hints;
 //! - `batch_check()`: several checks in one call, for list views.
 //!
@@ -16,7 +17,9 @@
 //! authenticated, and reads the MFA fact from the session's verified factors.
 
 use crate::AppState;
-use axess::authorization::{AuthzDenied, AuthzError, StandardRequestContext};
+use axess::authorization::{
+    AuthzDecision, AuthzError, AuthzRefusal, AuthzUndecided, StandardRequestContext,
+};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -205,9 +208,9 @@ pub async fn document_permissions(
 
     Ok(Json(PermissionsResponse {
         document_id: doc_id.clone(),
-        can_view: authz.is_permitted("ViewDocument", &doc_id).await,
-        can_edit: authz.is_permitted("EditDocument", &doc_id).await,
-        can_delete: authz.is_permitted("DeleteDocument", &doc_id).await,
+        can_view: authz.is_permitted("ViewDocument", &doc_id).await?,
+        can_edit: authz.is_permitted("EditDocument", &doc_id).await?,
+        can_delete: authz.is_permitted("DeleteDocument", &doc_id).await?,
     }))
 }
 
@@ -236,11 +239,13 @@ pub async fn user_capabilities(
             document_title: doc.title.clone(),
             permissions: decisions
                 .into_iter()
-                .map(|(action, decision)| PermissionEntry {
-                    action,
-                    allowed: matches!(decision, axess::authorization::AuthzDecision::Allow),
+                .map(|(action, decision)| {
+                    decision.map(|decision| PermissionEntry {
+                        action,
+                        allowed: decision == AuthzDecision::Allow,
+                    })
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, AuthzUndecided>>()?,
         });
     }
 
@@ -282,12 +287,19 @@ pub struct PermissionEntry {
 pub enum AppError {
     NotFound,
     Authz(AuthzError),
-    Denied,
+    /// The policies deny, or the check could not be made.
+    Refused(AuthzRefusal),
 }
 
-impl From<AuthzDenied> for AppError {
-    fn from(_: AuthzDenied) -> Self {
-        AppError::Denied
+impl From<AuthzRefusal> for AppError {
+    fn from(refusal: AuthzRefusal) -> Self {
+        AppError::Refused(refusal)
+    }
+}
+
+impl From<AuthzUndecided> for AppError {
+    fn from(undecided: AuthzUndecided) -> Self {
+        AppError::Refused(undecided.into())
     }
 }
 
@@ -305,11 +317,9 @@ impl IntoResponse for AppError {
                 Json(serde_json::json!({"error": "not found"})),
             )
                 .into_response(),
-            AppError::Denied => (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "access denied"})),
-            )
-                .into_response(),
+            // 403 for a denial, 503 with a `Retry-After` for a check that
+            // could not be made: the two are not the same answer.
+            AppError::Refused(refusal) => refusal.into_response(),
             AppError::Authz(e) => {
                 tracing::error!(error = %e, "authorization infrastructure error");
                 (

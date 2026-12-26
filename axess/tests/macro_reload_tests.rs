@@ -17,7 +17,9 @@ use std::sync::Arc;
 use axess::authz::{AuthzGates, PolicyStore, RequestContextProvider, RequestEntityProvider};
 use axess::testing::AuthSessionTestExt;
 use axess::{MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked};
-use axess_core::authz::{AuthzEntityProvider, AuthzError, AuthzStore, make_entity_uid};
+use axess_core::authz::{
+    AuthzEntityProvider, AuthzError, AuthzStore, ProviderError, make_entity_uid,
+};
 use axum::{
     Router,
     body::Body,
@@ -88,13 +90,13 @@ impl RequestEntityProvider for Provider {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         let principal = principal.clone();
         let resource = resource.clone();
         Box::pin(async move {
             let build =
-                |e: Result<Entity, _>| e.map_err(|e| AuthzError::EntityBuild(format!("{e:?}")));
+                |e: Result<Entity, _>| e.map_err(|e| ProviderError::undecided(format!("{e:?}")));
             Entities::from_entities(
                 [
                     build(Entity::new(principal, HashMap::new(), HashSet::new()))?,
@@ -102,21 +104,20 @@ impl RequestEntityProvider for Provider {
                 ],
                 None,
             )
-            .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+            .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }
 
 impl AuthzEntityProvider for Provider {
     type ResourceId = String;
-    type Error = std::convert::Infallible;
 
     async fn entities_for(
         &self,
         _: &EntityUid,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -126,7 +127,7 @@ impl AuthzEntityProvider for Provider {
         _: Option<&str>,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -360,15 +361,16 @@ impl RequestContextProvider for Mfa {
     fn context_for<'a>(
         &'a self,
         _: &'a axess::authz::ContextRequest<'_>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Context, ProviderError>> + Send + 'a>,
+    > {
         let mfa = self.0;
         Box::pin(async move {
             Context::from_pairs([(
                 "mfa_verified".to_string(),
                 RestrictedExpression::new_bool(mfa),
             )])
-            .map_err(|e| AuthzError::Context(format!("{e:?}")))
+            .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }

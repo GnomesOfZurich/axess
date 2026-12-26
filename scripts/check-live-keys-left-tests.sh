@@ -21,7 +21,7 @@ passed=0
 failed=0
 
 # The stand-in client: `-h HOST -p PORT ping | cluster nodes | --scan
-# --count N --pattern GLOB`, answered from $FAKE_DIR. A port with no file
+# [--count N] --pattern GLOB`, answered from $FAKE_DIR. A port with no file
 # `up-PORT` does not answer. The pattern is matched as a shell glob, which
 # reads `*` as the server does; the cases' keys hold no other wildcard.
 mkdir -p "$WORK/bin"
@@ -42,7 +42,11 @@ case "$1" in
   ping) echo PONG ;;
   cluster) cat "$FAKE_DIR/nodes-$port" 2>/dev/null ;;
   --scan)
-    pattern="$5"
+    if [ "$2" = --count ] && [ "${0##*/}" = redis-cli ]; then
+      echo "Unrecognized option or bad number of args for: '--count'" >&2
+      exit 1
+    fi
+    pattern="${*: -1}"
     [ -e "$FAKE_DIR/keys-$port" ] || exit 0
     while IFS= read -r key; do
       # shellcheck disable=SC2053
@@ -127,6 +131,20 @@ judge "an unset node URL is a refusal" 2 "REFUSED: VALKEY_URL is unset" $? "$out
 out="$(PATH="$WORK/bin:$PATH" VALKEY_URL=valkey.example.org VALKEY_CLUSTER_URL=redis-cluster://127.0.0.1:7001 \
   "$SCRIPT_DIR/live-keys-left.sh" r1 2>"$WORK/stderr")"
 judge "a node URL without a scheme is a refusal" 2 "is not a URL of the form" $? "$out"
+# With redis-cli alone, whose releases before 7.2 know no `--count`.
+if PATH=/usr/bin:/bin command -v valkey-cli >/dev/null 2>&1; then
+  echo "note: a valkey-cli in /usr/bin or /bin; the case of redis-cli alone is left out"
+else
+  mkdir -p "$WORK/redis" "$WORK/case-redis"
+  cp "$FAKE" "$WORK/redis/redis-cli"
+  for port in 6390 7001 7002 7003; do : > "$WORK/case-redis/up-$port"; done
+  printf '%s\n' "$NODES" > "$WORK/case-redis/nodes-7001"
+  echo axt_r1_cas_0f:dev > "$WORK/case-redis/keys-6390"
+  out="$(FAKE_DIR="$WORK/case-redis" PATH="$WORK/redis:/usr/bin:/bin" VALKEY_URL=redis://127.0.0.1:6390 \
+    VALKEY_CLUSTER_URL=redis-cluster://127.0.0.1:7001 \
+    "$SCRIPT_DIR/live-keys-left.sh" r1 2>"$WORK/stderr")"
+  judge "a redis-cli without --count finds the run's key" 1 "6390 axt_r1_cas_0f:dev" $? "$out"
+fi
 # With no client on the PATH: the system directories only, where a host
 # that keeps one there leaves the case out.
 if PATH=/usr/bin:/bin command -v valkey-cli >/dev/null 2>&1 \

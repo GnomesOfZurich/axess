@@ -7,7 +7,10 @@ axess's OpenID Connect login and logout paths. The record is not a
 certification and is not published on the OpenID Foundation site; the same
 plans can run on the hosted suite for one.
 
-Every verdict below is the suite's own; the runner decides nothing.
+Every verdict below is the suite's own. The runner adds one check: a login
+that the example must complete, or must refuse, and that ended the other way
+makes the run fail, since the suite's login tests pass on the requests they
+receive and do not see whether anybody was signed in.
 
 ## Plans run
 
@@ -45,13 +48,13 @@ run of all five plans (see *Re-running*) needs the suite's containers, which
 the automated release gates do not start, so the maintainer runs it by hand.
 
 <!-- results:start -->
-**The verdicts below are from a run of 2026-10-30, against the tree that became axess 0.14.0.** They say nothing of what changed after that tree.
+**The verdicts below are from a run of 2026-12-26, against the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05).** They say nothing of what changed after that tree.
 
-Suite version 5.3.4, image `registry.gitlab.com/openid/conformance-suite@sha256:ad39ddfcab955805327f3a4c75fc4f2999dfe6b740ca5cc87a96b2690ea98009`.
+Suite version 5.3.5, image `registry.gitlab.com/openid/conformance-suite@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961`.
 
 ### `oidcc-client-basic-certification-test-plan`
 
-Run 2026-10-30 21:00 (UTC), against the tree that became axess 0.14.0. Plan instance on the suite: FMiwfJiShcsd6. Variant: `{"client_registration": "static_client", "request_type": "plain_http_request"}`. Modules run: 14 (13 passed, 1 skipped).
+Run 2026-12-26 04:46 (UTC), against the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05). Plan instance on the suite: z4KuWyCmoDF4m. Variant: `{"client_registration": "static_client", "request_type": "plain_http_request"}`. Modules run: 14 (13 passed, 1 skipped).
 
 | Module | Result | Client saw | Suite findings |
 |---|---|---|---|
@@ -72,7 +75,7 @@ Run 2026-10-30 21:00 (UTC), against the tree that became axess 0.14.0. Plan inst
 
 ### `oidcc-client-rp-initiated-logout-rp-basic`
 
-Run 2026-10-30 21:00 (UTC), against the tree that became axess 0.14.0. Plan instance on the suite: tdAcaxOGfrfDi. Variant: `{"client_auth_type": "client_secret_basic", "client_registration": "static_client", "request_type": "plain_http_request", "response_mode": "default"}`. Modules run: 3 (3 passed).
+Run 2026-12-26 04:46 (UTC), against the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05). Plan instance on the suite: E9rXbYZuxBwtk. Variant: `{"client_auth_type": "client_secret_basic", "client_registration": "static_client", "request_type": "plain_http_request", "response_mode": "default"}`. Modules run: 3 (3 passed).
 
 | Module | Result | Client saw | Suite findings |
 |---|---|---|---|
@@ -82,7 +85,7 @@ Run 2026-10-30 21:00 (UTC), against the tree that became axess 0.14.0. Plan inst
 
 ### `oidcc-client-back-channel-logout-rp-basic`
 
-Run 2026-10-30 21:00 (UTC), against the tree that became axess 0.14.0. Plan instance on the suite: nGpvoHrgPXbhf. Variant: `{"client_auth_type": "client_secret_basic", "client_registration": "static_client", "request_type": "plain_http_request", "response_mode": "default"}`. Modules run: 8 (8 passed).
+Run 2026-12-26 04:46 (UTC), against the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05). Plan instance on the suite: crNdVqx3wmGpg. Variant: `{"client_auth_type": "client_secret_basic", "client_registration": "static_client", "request_type": "plain_http_request", "response_mode": "default"}`. Modules run: 8 (8 passed).
 
 | Module | Result | Client saw | Suite findings |
 |---|---|---|---|
@@ -97,7 +100,7 @@ Run 2026-10-30 21:00 (UTC), against the tree that became axess 0.14.0. Plan inst
 
 ### `oidcc-client-refreshtoken-test-plan`
 
-Run 2026-10-30 21:01 (UTC), against the tree that became axess 0.14.0. Plan instance on the suite: EYHuS18d2vgVc. Variant: `{"client_auth_type": "client_secret_basic", "client_registration": "static_client", "request_type": "plain_http_request", "response_mode": "default", "response_type": "code"}`. Modules run: 3 (3 passed).
+Run 2026-12-26 04:47 (UTC), against the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05). Plan instance on the suite: aJWEaqS6bav7o. Variant: `{"client_auth_type": "client_secret_basic", "client_registration": "static_client", "request_type": "plain_http_request", "response_mode": "default", "response_type": "code"}`. Modules run: 3 (3 passed).
 
 | Module | Result | Client saw | Suite findings |
 |---|---|---|---|
@@ -107,11 +110,11 @@ Run 2026-10-30 21:01 (UTC), against the tree that became axess 0.14.0. Plan inst
 
 ### `oidcc-client-test-plan` (client_auth_type `private_key_jwt`)
 
-Run 2026-10-30 21:04 (UTC), against the tree that became axess 0.14.0. Plan instance on the suite: bZaePN8cR8J4Y. Variant: `{"client_auth_type": "private_key_jwt", "client_registration": "static_client", "request_type": "plain_http_request", "response_mode": "default", "response_type": "code"}`. Modules run: 14 (1 failed, 12 passed, 1 skipped).
+Run 2026-12-26 04:50 (UTC), against the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05). Plan instance on the suite: hMaX3nlpmB5TK. Variant: `{"client_auth_type": "private_key_jwt", "client_registration": "static_client", "request_type": "plain_http_request", "response_mode": "default", "response_type": "code"}`. Modules run: 14 (1 failed, 12 passed, 1 skipped).
 
 The plan instance holds 28 modules for this variant; the 14 run are the ones listed.
 
-The client assertions were signed with a 2048-bit RSA key (RS256), which `examples/oauth` accepted then.
+The client assertions were signed with a P-256 key (ES256).
 
 | Module | Result | Client saw | Suite findings |
 |---|---|---|---|
@@ -154,6 +157,10 @@ and client credentials (`OAUTH_ISSUER`, `OAUTH_PROVIDER_NAME`,
   `OAuthProviderConfig::discover_screened_with_private_key_jwt` and a
   `ClientAssertionSigner`. `OAUTH_CLIENT_SECRET` is unset, so no secret can be
   sent.
+- `OAUTH_PROVISIONING=just-in-time` and
+  `OAUTH_EMAIL_VERIFICATION=not-required`: the example starts with no users
+  and the suite's test user has no verified address, so under the defaults
+  every login ends with "No account".
 - `POST /auth/refresh`, which the runner calls after login in the refresh
   plan: it exchanges the stored refresh token through `refresh_oauth_token`,
   keeps the rotated token and asks userinfo about the same subject with the
@@ -212,8 +219,9 @@ and client credentials (`OAUTH_ISSUER`, `OAUTH_PROVIDER_NAME`,
 - `oidcc-client-implicit-certification-test-plan`, `oidcc-client-hybrid-certification-test-plan`
   and their `formpost` variants: refused, see above.
 - `oidcc-client-front-channel-logout-rp-basic` and the session-management
-  plans (`oidcc-client-rp-session-management-rp-basic`): axess has no front-channel
-  logout page or session-management iframe.
+  plans (`oidcc-client-rp-session-management-rp-basic`): the test client mounts
+  no front-channel logout route (axess ships the handler), and axess has no
+  session-management iframe.
 - The other 14 modules of `oidcc-client-test-plan` for the `private_key_jwt`
   variant: discovery, WebFinger, signing-key rotation, aggregated and
   distributed claims, `userinfo-signed`, `missing-aud`, `invalid-sig-es256`

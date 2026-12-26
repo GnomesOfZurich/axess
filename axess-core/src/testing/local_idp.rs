@@ -20,12 +20,14 @@
 //!
 //! # Example: integrate with `JwtVerifier`
 //!
-//! ```rust,ignore
-//! use axess::jwt::svid::JwtSvidResolver;
-//! use axess::testing::MockClock;
-//! use axess::testing::local_idp::{LocalIdpFixture, MintClaims};
-//! use axess::Clock;
-//! use axess_clock::SignedDuration;
+//! ```
+//! use axess_clock::testing::{MockClock, Shift};
+//! use axess_clock::{Clock, SignedDuration};
+//! use axess_core::local_idp::MintClaims;
+//! use axess_core::testing::local_idp::LocalIdpFixture;
+//! use axess_factors::jwt::verifier::JwtVerifier;
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!
 //! let clock = MockClock::at_reference();
 //! let idp = LocalIdpFixture::new("https://test.idp.local").with_clock(clock.clone());
@@ -34,30 +36,60 @@
 //!         .with_audience("https://api.example.com"),
 //! );
 //!
-//! // Verifier reads the fixture's JWKS handle and validates the
-//! // signature + iss + exp, the expiry at the test's time.
+//! // The verifier reads the fixture's JWKS handle and checks the signature,
+//! // `iss`, `aud` and `exp`, the expiry at the test's time.
 //! let verifier = JwtVerifier::new(idp.jwks_handle())
 //!     .with_issuer(idp.issuer())
 //!     .with_audience("https://api.example.com")
 //!     .with_clock(std::sync::Arc::new(clock));
-//! let claims = verifier.verify::<MyClaims>(&token, "https://api.example.com").await?;
+//! let verified = verifier.verify::<serde_json::Value>(&token).await?;
+//! assert_eq!(verified.sub.as_deref(), Some("alice"));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Example: feed a cloud STS adapter
 //!
-//! ```rust,ignore
-//! use axess::workload::outbound::cloud_sts::aws::{
+//! The token goes where an exchange with AWS STS takes one, against
+//! LocalStack or a mock server.
+//!
+//! ```
+//! # #[cfg(not(feature = "aws-sts"))]
+//! # fn main() {}
+//! # #[cfg(feature = "aws-sts")]
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_string_contains};
+//! use axess_clock::SignedDuration;
+//! use axess_core::testing::local_idp::LocalIdpFixture;
+//! use axess_core::workload::outbound::cloud_sts::aws::{
 //!     AssumeRoleWithWebIdentityRequest, AwsStsClient,
 //! };
+//! # axess_core::tls::install_default_provider()?;
 //!
 //! let idp = LocalIdpFixture::new("https://oidc.test.local");
-//! let token = idp.mint_jwt_svid(
-//!     "test.example.org", "worker", "acme",
-//!     "sts.amazonaws.com",
-//!     SignedDuration::minutes(5),
-//! );
-//! // Point AwsStsClient at LocalStack (or wiremock) and call
-//! // AssumeRoleWithWebIdentity with the minted token.
+//! let audience = "sts.amazonaws.com";
+//! let ttl = SignedDuration::minutes(5);
+//! let token = idp.mint_jwt_svid("test.example.org", "worker", "acme", audience, ttl);
+//!
+//! # let xml = "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>\
+//! #     <Credentials><AccessKeyId>k</AccessKeyId><SecretAccessKey>s</SecretAccessKey>\
+//! #     <SessionToken>t</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration></Credentials>\
+//! #     <AssumedRoleUser><Arn>arn</Arn><AssumedRoleId>worker</AssumedRoleId></AssumedRoleUser>\
+//! #     <SubjectFromWebIdentityToken>spiffe://test.example.org/worker/acme</SubjectFromWebIdentityToken>\
+//! #     </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>";
+//! # let sts = MockServer::start().await;
+//! # Mock::given(body_string_contains(token.as_str()))
+//! #     .respond_with(ResponseTemplate::new(200).set_body_string(xml)).mount(&sts).await;
+//! # let endpoint = sts.uri().parse()?;
+//! // `endpoint` is the mock server's.
+//! let role = "arn:aws:iam::123456789012:role/worker";
+//! let request = AssumeRoleWithWebIdentityRequest::new(role, "test-session", token);
+//! let sts = AwsStsClient::new()?.with_endpoint(endpoint);
+//! let answer = sts.assume_role_with_web_identity(&request).await?;
+//! assert_eq!(answer.subject_from_web_identity_token, "spiffe://test.example.org/worker/acme");
+//! # Ok(())
+//! # }
 //! ```
 
 use axess_clock::testing::Shift;
@@ -324,23 +356,38 @@ impl LocalIdpFixture {
     ///
     /// Typical usage:
     ///
-    /// ```rust,ignore
-    /// // Snapshot under k1, then build a rotated fixture that still
-    /// // verifies tokens minted under k1:
+    /// ```
+    /// use axess_core::local_idp::{LocalIdpSigningKey, MintClaims};
+    /// use axess_core::testing::local_idp::LocalIdpFixture;
+    /// use axess_factors::jwt::verifier::JwtVerifier;
+    /// # use axess_clock::{Clock, SignedDuration, testing::{MockClock, Shift}};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let clock = MockClock::at_reference();
+    /// # let claims = MintClaims::new("alice", clock.now().plus(SignedDuration::minutes(5)))
+    /// #     .with_audience("https://api.example.com");
+    ///
     /// let k1 = LocalIdpSigningKey::generate_es256().with_key_id("k1");
-    /// let old_idp = LocalIdpFixture::with_signing_key("https://idp", k1.clone());
-    /// let token_old = old_idp.mint(&claims);
+    /// let old = LocalIdpFixture::with_signing_key("https://idp", k1.clone())
+    ///     .with_clock(clock.clone());
+    /// let token_old = old.mint(&claims);
     ///
+    /// // Another key signs from now on; `k1` still verifies.
     /// let k2 = LocalIdpSigningKey::generate_es256().with_key_id("k2");
-    /// let rotated_idp = LocalIdpFixture::with_signing_key("https://idp", k2)
-    ///     .with_historical_signing_key(k1);
+    /// let rotated = LocalIdpFixture::with_signing_key("https://idp", k2)
+    ///     .with_historical_signing_key(k1)
+    ///     .with_clock(clock.clone());
+    /// let token_new = rotated.mint(&claims);
     ///
-    /// // Verifier dispatches by token's kid header against the JWKS.
-    /// let verifier = JwtVerifier::new(rotated_idp.jwks_handle())
-    ///     .with_issuer(rotated_idp.issuer())
-    ///     .with_audience("https://api");
-    /// verifier.verify::<()>(&token_old).await?; // hits historical k1
-    /// verifier.verify::<()>(&rotated_idp.mint(&claims)).await?; // hits k2
+    /// // The verifier picks the key by the token's `kid`.
+    /// let verifier = JwtVerifier::new(rotated.jwks_handle())
+    ///     .with_issuer(rotated.issuer())
+    ///     .with_audience("https://api.example.com")
+    ///     .with_clock(std::sync::Arc::new(clock));
+    /// verifier.verify::<serde_json::Value>(&token_old).await?;
+    /// verifier.verify::<serde_json::Value>(&token_new).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn with_historical_signing_key(self, key: LocalIdpSigningKey) -> Self {
         let mut historical = self.inner.historical_keys.clone();
@@ -420,8 +467,8 @@ impl LocalIdpFixture {
     /// caller-supplied `iat`, so a future-dated `iat` cannot shrink it.
     ///
     /// Models the production guardrail against accidentally minting
-    /// long-lived tokens. The production `LocalIdp` shape will surface
-    /// this as a fallible API; the fixture panics so tests catch the
+    /// long-lived tokens. The production `LocalIdp` answers it with an
+    /// error; the fixture panics so tests catch the
     /// misuse loudly rather than silently producing a token a
     /// production deployment would refuse.
     ///
@@ -477,12 +524,21 @@ impl LocalIdpFixture {
     /// panic *before* the listener fires, mirroring the production
     /// contract that audit logs only record successful issuance.
     ///
-    /// ```rust,ignore
-    /// let recorder = std::sync::Arc::new(MockIssuanceListener::new());
+    /// ```
+    /// use axess_clock::testing::{MockClock, Shift};
+    /// use axess_clock::{Clock, SignedDuration};
+    /// use axess_core::local_idp::{MintClaims, MockIssuanceListener};
+    /// use axess_core::testing::local_idp::LocalIdpFixture;
+    /// use std::sync::Arc;
+    ///
+    /// let clock = MockClock::at_reference();
+    /// let recorder = Arc::new(MockIssuanceListener::new());
     /// let idp = LocalIdpFixture::new("https://idp")
+    ///     .with_clock(clock.clone())
     ///     .with_issuance_listener(recorder.clone());
-    /// idp.mint(&MintClaims::new("alice", MockClock::reference_time().plus(SignedDuration::hours(1))));
+    /// idp.mint(&MintClaims::new("alice", clock.now().plus(SignedDuration::hours(1))));
     /// assert_eq!(recorder.count(), 1);
+    /// assert_eq!(recorder.events()[0].subject, "alice");
     /// ```
     pub fn with_issuance_listener(self, listener: Arc<dyn IssuanceListener>) -> Self {
         Self {
@@ -551,11 +607,20 @@ impl LocalIdpFixture {
     ///
     /// Designed for a `JwsPolicy` handed to `JwtVerifier::with_policy`:
     ///
-    /// ```rust,ignore
+    /// ```
+    /// use axess_core::testing::local_idp::LocalIdpFixture;
+    /// use axess_factors::jwt::{policy::JwsPolicy, verifier::JwtVerifier};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///
+    /// let idp = LocalIdpFixture::new("https://idp");
     /// let verifier = JwtVerifier::new(idp.jwks_handle())
     ///     .with_issuer(idp.issuer())
     ///     .with_audience("https://api.example.com")
     ///     .with_policy(JwsPolicy::new(idp.verifier_algorithms())?);
+    /// # assert_eq!(idp.verifier_algorithms(), [jsonwebtoken::Algorithm::ES384]);
+    /// # assert!(verifier.has_issuer() && verifier.has_audience());
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// It returns the exact set the fixture's JWKS supports at the call,

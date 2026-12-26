@@ -10,8 +10,8 @@ use axess_testing::mock_tracing::LineCapture;
 use axum::{
     Router,
     body::Body,
-    http::{Request, StatusCode, header},
-    routing::get,
+    http::{Request, StatusCode, Version, header},
+    routing::{any, get},
 };
 use tower::ServiceExt;
 
@@ -124,6 +124,35 @@ fn an_upgrade_from_an_origin_of_nested_blob_urls_is_refused() {
     });
     assert_eq!(own_host, StatusCode::FORBIDDEN, "without an allow-list");
     assert_eq!(listed, StatusCode::FORBIDDEN, "with one");
+}
+
+/// The upgrade of HTTP/2 is an extended `CONNECT` (RFC 8441), with neither
+/// an `Upgrade` nor a `Connection` header, and the browser sends the cookies
+/// with it as with the other: it is held to the same origins.
+#[tokio::test]
+async fn a_cross_site_socket_over_http2_is_refused_before_the_handler_runs() {
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new().route("/ws", any(|| async { "upgraded" })),
+        layer(),
+    );
+    let connect = |origin: Option<&str>| {
+        let mut req = Request::connect("https://app.example.com/ws")
+            .version(Version::HTTP_2)
+            .header(header::SEC_WEBSOCKET_VERSION, "13");
+        if let Some(origin) = origin {
+            req = req.header(header::ORIGIN, origin);
+        }
+        req.body(Body::empty()).unwrap()
+    };
+    assert_eq!(
+        status(&app, connect(Some("https://evil.example.net"))).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(&app, connect(Some("https://app.example.com"))).await,
+        StatusCode::OK
+    );
+    assert_eq!(status(&app, connect(None)).await, StatusCode::OK);
 }
 
 /// An entry whose scheme is not `http` or `https`, such as the socket's own
@@ -244,4 +273,98 @@ async fn a_refused_upgrade_logs_its_route_and_not_its_path() {
         .find(|l| l.contains("WebSocket upgrade refused"))
         .unwrap_or_else(|| panic!("no refusal line: {text}"));
     assert!(line.contains("route=/ws/{token}"), "{line}");
+}
+
+/// A request that opens a WebSocket at `app.example.com` over `version`, as a
+/// browser sends it from a page of `origin`.
+///
+/// Over HTTP/1.1 it is a `GET` with `Upgrade` and `Connection` (RFC 6455
+/// section 4.1). Over HTTP/2 and HTTP/3 it is a `CONNECT` whose `:protocol`
+/// is `websocket`; it names the host in `:authority` and carries neither of
+/// the two headers (RFC 8441 section 5, RFC 9220). `:protocol` arrives as
+/// hyper's extension, which axum's own extractor reads for both; hyper itself
+/// serves HTTP/2, so for HTTP/3 the request is a model.
+fn opening(version: Version, origin: Option<&str>) -> Request<Body> {
+    if version == Version::HTTP_11 {
+        return upgrade(origin);
+    }
+    let mut req = Request::connect("https://app.example.com/ws")
+        .version(version)
+        .extension(hyper::ext::Protocol::from_static("websocket"))
+        .header(header::SEC_WEBSOCKET_VERSION, "13");
+    if let Some(origin) = origin {
+        req = req.header(header::ORIGIN, origin);
+    }
+    req.body(Body::empty()).unwrap()
+}
+
+/// Who may open a socket does not depend on the version of HTTP: RFC 8441
+/// and RFC 9220 change how the request is written, and leave the `Origin`
+/// check of RFC 6455 section 10.2 as it is. The rows for HTTP/1.1 are the
+/// rule the tests above state.
+#[tokio::test]
+async fn a_socket_opens_from_the_same_origins_over_every_http_version() {
+    let own = "https://app.example.com";
+    let mut wrong = Vec::new();
+    for version in [Version::HTTP_11, Version::HTTP_2, Version::HTTP_3] {
+        for listed in [false, true] {
+            let mut sessions = layer();
+            if listed {
+                sessions = sessions.with_websocket_origins([own]);
+            }
+            let app = axess_core::testing::fixtures::serve_session_only(
+                Router::new().route("/ws", any(|| async { "opened" })),
+                sessions,
+            );
+            for (origin, opens) in [
+                (Some(own), true),
+                (Some("https://evil.example.net"), false),
+                (Some("http://app.example.com"), false),
+                (Some("null"), false),
+                // Not a browser: refused only by an allow-list.
+                (None, !listed),
+            ] {
+                let got = status(&app, opening(version, origin)).await;
+                let refused = got == StatusCode::FORBIDDEN;
+                assert!(refused || got == StatusCode::OK, "{version:?}: {got}");
+                if refused == opens {
+                    wrong.push(format!(
+                        "{version:?}, allow-list {listed}, origin {origin:?}: {got}"
+                    ));
+                }
+            }
+            // An ordinary request over the same version is not checked.
+            let mut plain = Request::get("https://app.example.com/ws")
+                .header(header::ORIGIN, "https://evil.example.net")
+                .body(Body::empty())
+                .unwrap();
+            *plain.version_mut() = version;
+            assert_eq!(status(&app, plain).await, StatusCode::OK, "{version:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "decided otherwise: {wrong:#?}");
+}
+
+/// A `CONNECT` over HTTP/2 that names no `:protocol` is judged by its method
+/// alone, as the one that opens a WebSocket is: it carries no `Upgrade`
+/// header, and the browser sends the session cookie with it all the same, so
+/// it gets the same Origin check.
+#[tokio::test]
+async fn a_connect_without_a_protocol_carries_the_origin_check() {
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new().route("/ws", axum::routing::any(|| async { "upgraded" })),
+        layer(),
+    );
+    for (origin, answer) in [
+        ("https://app.example.com", StatusCode::OK),
+        ("https://evil.example.net", StatusCode::FORBIDDEN),
+        ("null", StatusCode::FORBIDDEN),
+    ] {
+        let req = Request::connect("https://app.example.com/ws")
+            .version(axum::http::Version::HTTP_2)
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status(&app, req).await, answer, "{origin}");
+    }
 }

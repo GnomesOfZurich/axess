@@ -54,8 +54,9 @@ Blobs sealed today carry no times. Two options:
 
 Sessions follow the second option today. A session is read only in the
 current sealed form; `LegacyBlobs` applies to device rows and factor secrets,
-not to sessions. The one exception is the current form with its record key
-derived under the configured key itself (`AXS 0x82`): it carries the same row
-binding, so the session stores read it under every policy and re-seal it.
+not to sessions. The form 0.20.0 sealed, with its record key derived under the
+configured key itself (`AXS 0x82`), carries the same row binding and is
+refused as well: the stores' `reseal_earlier_rows`, run on 0.21.0 before the
+upgrade, brings those rows into the current form (*Schema migration*).
 The first option would add a form with different additional authenticated
 data, read for one release beside the current one.

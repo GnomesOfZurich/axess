@@ -271,10 +271,35 @@ fn is_invisible_format_char(c: char) -> bool {
     ) || (u32::from(c) & 0xFFFE) == 0xFFFE
 }
 
+/// Whether `c` is drawn as nothing although it is no format character: the
+/// rest of Unicode's `Default_Ignorable_Code_Point` beside
+/// [`is_invisible_format_char`] and the joiners. The combining grapheme
+/// joiner, the Hangul fillers, two Khmer vowels, the Mongolian and the other
+/// variation selectors, and the code points Unicode reserves for more of the
+/// kind.
+fn is_ignorable_mark(c: char) -> bool {
+    matches!(c,
+        '\u{034F}'
+        | '\u{115F}'..='\u{1160}'
+        | '\u{17B4}'..='\u{17B5}'
+        | '\u{180B}'..='\u{180D}'
+        | '\u{180F}'
+        | '\u{2065}'
+        | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FFA0}'
+        | '\u{FFF0}'..='\u{FFF8}'
+        | '\u{E0000}'
+        | '\u{E0002}'..='\u{E001F}'
+        | '\u{E0080}'..='\u{E0FFF}'
+    )
+}
+
 /// The identifier as a person reads it, for keying things by it: Unicode
 /// NFKC, without invisible format characters and noncharacters (see
-/// [`is_acceptable_identifier`]) or the zero width joiners, lowercased and
-/// trimmed. `None` when nothing is left.
+/// [`is_acceptable_identifier`]), the zero width joiners or the other
+/// characters drawn as nothing (variation selectors and the like), lowercased
+/// and trimmed. `None` when nothing is left.
 ///
 /// `alice@x.com`, `ALICE@x.com\u{200B}` and ` Alice@X.COM ` are one key.
 /// Used by the login rate limiter and the password reset cooldown, so a
@@ -283,7 +308,11 @@ fn is_invisible_format_char(c: char) -> bool {
 /// refuses the forms this folds away).
 pub fn normalise_identifier(raw: &str) -> Option<String> {
     use unicode_normalization::UnicodeNormalization as _;
-    let invisible = |c: &char| is_invisible_format_char(*c) || matches!(c, '\u{200C}' | '\u{200D}');
+    let invisible = |c: &char| {
+        is_invisible_format_char(*c)
+            || is_ignorable_mark(*c)
+            || matches!(c, '\u{200C}' | '\u{200D}')
+    };
     // Strip first: an invisible character between a base letter and its
     // accent keeps NFKC from composing them. Strip again after, in case
     // compatibility decomposition produced one.
@@ -323,6 +352,12 @@ pub fn normalise_identifier(raw: &str) -> Option<String> {
 /// stored identifier would then differ from what they will type at login),
 /// signup refuses a non-NFC identifier, and the application normalises
 /// input to NFC at its edge (browsers send NFC for typed text).
+///
+/// Unicode's variation selectors and a few other marks are drawn as nothing
+/// too. A new identifier that holds one is refused
+/// ([`is_acceptable_new_identifier`]); this rule, which stored rows are held
+/// to as well, passes them, so that an account an earlier release created
+/// still signs in.
 pub fn is_acceptable_identifier(identifier: &str) -> bool {
     is_printable(identifier)
         && !identifier.chars().any(axess_identity::log_text::escapes)
@@ -333,8 +368,9 @@ pub fn is_acceptable_identifier(identifier: &str) -> bool {
 /// Whether an identifier may be given to a new account: everything
 /// [`is_acceptable_identifier`] requires, and in addition no surrounding
 /// whitespace, no whitespace other than the ASCII space (a no-break space
-/// reads as a space), and already in Unicode normalisation form KC (a
-/// fullwidth or ligature spelling is the same name as its plain one).
+/// reads as a space), no variation selector or other mark that is drawn as
+/// nothing, and already in Unicode normalisation form KC (a fullwidth or
+/// ligature spelling is the same name as its plain one).
 ///
 /// Used where an identifier is created (signup, `User::new`). It is not used
 /// when a stored row is read back
@@ -345,6 +381,7 @@ pub fn is_acceptable_new_identifier(identifier: &str) -> bool {
     is_acceptable_identifier(identifier)
         && identifier == identifier.trim()
         && !identifier.chars().any(|c| c.is_whitespace() && c != ' ')
+        && !identifier.chars().any(is_ignorable_mark)
         && identifier.nfkc().eq(identifier.chars())
 }
 

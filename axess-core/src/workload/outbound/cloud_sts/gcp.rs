@@ -40,16 +40,32 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use axess::workload::outbound::cloud_sts::gcp::{
-//!     GcpStsClient, GcpServiceAccountImpersonator,
+//! ```rust
+//! use axess_core::workload::outbound::cloud_sts::gcp::{
+//!     GcpError, GcpStsClient, GcpServiceAccountImpersonator,
 //!     WorkloadIdentityPoolProvider,
 //! };
 //!
+//! # use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_string_contains, header}};
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # axess_core::tls::install_default_provider()?;
+//! # let google = MockServer::start().await;
+//! # let federated = r#"{"access_token":"federated-token","token_type":"Bearer","expires_in":3600}"#;
+//! # let account = r#"{"accessToken":"account-token","expireTime":"2030-01-01T00:00:00Z"}"#;
+//! # Mock::given(body_string_contains("subject_token=worker-token"))
+//! #     .respond_with(ResponseTemplate::new(200).set_body_string(federated)).mount(&google).await;
+//! # Mock::given(header("authorization", "Bearer federated-token"))
+//! #     .respond_with(ResponseTemplate::new(200).set_body_string(account)).mount(&google).await;
+//! # Mock::given(body_string_contains("subject_token=another-token"))
+//! #     .respond_with(ResponseTemplate::new(400).set_body_string(r#"{"error":"invalid_grant"}"#))
+//! #     .mount(&google).await;
+//! # let oidc_token = "worker-token";
 //! let audience = WorkloadIdentityPoolProvider::new(
 //!     123_456_789, "axess-pool", "github-actions",
 //! );
 //! let sts = GcpStsClient::new()?;
+//! # let sts = sts.with_endpoint(google.uri().parse()?);
 //! let federated = sts
 //!     .exchange_token(
 //!         oidc_token,
@@ -59,6 +75,7 @@
 //!     .await?;
 //!
 //! let imp = GcpServiceAccountImpersonator::new()?;
+//! # let imp = imp.with_endpoint_base(google.uri().parse()?);
 //! let sa_token = imp
 //!     .generate_access_token(
 //!         &federated.access_token,
@@ -67,6 +84,19 @@
 //!         None,
 //!     )
 //!     .await?;
+//! # assert_eq!(&*sa_token.access_token, "account-token");
+//!
+//! // A token the pool's provider does not trust.
+//! let refused = sts
+//!     .exchange_token(
+//!         "another-token",
+//!         &audience,
+//!         &["https://www.googleapis.com/auth/cloud-platform"],
+//!     )
+//!     .await;
+//! assert!(matches!(refused, Err(GcpError::Sts { http_status: 400, .. })));
+//! # Ok(())
+//! # }
 //! ```
 
 use std::sync::Arc;
@@ -183,7 +213,7 @@ impl GcpStsClient {
     ///
     /// [`GcpError::ClientBuild`] when the default HTTP client cannot be built: the
     /// process installed no rustls crypto provider, or the operating system's
-    /// trust store holds no certificate (a Linux host or container with no CA
+    /// trust store cannot be read or holds no certificate (a Linux host or container with no CA
     /// bundle; [`new_with_trust_anchors`](Self::new_with_trust_anchors) names
     /// other anchors). No client with the protections missing is built in its
     /// place.
@@ -202,7 +232,7 @@ impl GcpStsClient {
     ///
     /// [`GcpError::ClientBuild`] when the HTTP client cannot be built: the
     /// process installed no rustls crypto provider, or `trust_anchors` are
-    /// the operating system's and its store holds no certificate.
+    /// the operating system's and its store cannot be read or holds no certificate.
     pub fn new_with_trust_anchors(trust_anchors: TrustAnchors) -> Result<Self, GcpError> {
         let http = crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?;
         Ok(Self {
@@ -387,7 +417,7 @@ impl GcpServiceAccountImpersonator {
     ///
     /// [`GcpError::ClientBuild`] when the default HTTP client cannot be built: the
     /// process installed no rustls crypto provider, or the operating system's
-    /// trust store holds no certificate (a Linux host or container with no CA
+    /// trust store cannot be read or holds no certificate (a Linux host or container with no CA
     /// bundle; [`new_with_trust_anchors`](Self::new_with_trust_anchors) names
     /// other anchors). No client with the protections missing is built in its
     /// place.
@@ -406,7 +436,7 @@ impl GcpServiceAccountImpersonator {
     ///
     /// [`GcpError::ClientBuild`] when the HTTP client cannot be built: the
     /// process installed no rustls crypto provider, or `trust_anchors` are
-    /// the operating system's and its store holds no certificate.
+    /// the operating system's and its store cannot be read or holds no certificate.
     pub fn new_with_trust_anchors(trust_anchors: TrustAnchors) -> Result<Self, GcpError> {
         let http = crate::outbound_http::hardened_client(&trust_anchors, |settings| settings)?;
         Ok(Self {

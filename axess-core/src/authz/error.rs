@@ -24,8 +24,9 @@ impl IntoResponse for AuthzDenied {
 
 /// Authorization infrastructure errors.
 ///
-/// These indicate misconfiguration or programming errors, not denied access.
-/// Denied access is represented by [`AuthzDenied`].
+/// These indicate misconfiguration or programming errors, not denied access
+/// ([`AuthzDenied`], [`AuthzRefusal`](super::AuthzRefusal)) and not a check
+/// that could not be made ([`AuthzUndecided`](super::AuthzUndecided)).
 ///
 /// ## HTTP status mapping
 ///
@@ -37,7 +38,7 @@ impl IntoResponse for AuthzDenied {
 /// | `InvalidEntityUid` | 500 | Programming error |
 /// | `EntityBuild` | 500 | Entity graph construction failed |
 /// | `NoPrincipal` | 401 | Unauthenticated, no session |
-/// | `Provider` | 502 | Upstream entity provider failure |
+/// | `SessionUnverified` | 503 | The session could not be checked |
 /// | `Context` | 500 | Request context build error |
 /// | `ContextProviderRequired` | none (startup or reload) | Gates without a context provider would decide a set that reads `context` |
 /// | `InvalidNamespace` | none (startup) | The gates' namespace is not a Cedar name |
@@ -74,9 +75,11 @@ pub enum AuthzError {
     #[error("Principal not established; session is not authenticated")]
     NoPrincipal,
 
-    /// The pluggable [`AuthzEntityProvider`](super::provider::AuthzEntityProvider) returned an error.
-    #[error("Entity provider error: {0}")]
-    Provider(Box<dyn std::error::Error + Send + Sync>),
+    /// Authorization called on a session that could not be checked, so
+    /// whether it has a principal is not known
+    /// ([`ReadOnlySession::is_unverified`](crate::session::ReadOnlySession::is_unverified)).
+    #[error(transparent)]
+    SessionUnverified(#[from] crate::authn::SessionUnverified),
 
     /// Constructing the per-request Cedar context failed.
     #[error("Request context error: {0}")]
@@ -117,16 +120,6 @@ pub enum AuthzError {
     ContextRequired,
 }
 
-impl AuthzError {
-    /// Create a provider error from any error type.
-    ///
-    /// The original error is boxed so callers can downcast to the concrete
-    /// type if needed: `err.downcast_ref::<MyStoreError>()`.
-    pub fn provider(err: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::Provider(Box::new(err))
-    }
-}
-
 #[cfg(test)]
 mod authz_error_tests {
     use super::*;
@@ -142,29 +135,6 @@ mod authz_error_tests {
             response.status(),
             StatusCode::FORBIDDEN,
             "AuthzDenied must surface as 403, not Default::default() (which would return 200)"
-        );
-    }
-
-    /// `AuthzError::provider` wraps the supplied error in the
-    /// `Provider` variant. Pins the `provider -> Default::default()`
-    /// body mutation (correctly classified unviable since `AuthzError`
-    /// has no `Default` impl); the test still asserts the
-    /// constructor's contract so future refactors can't silently
-    /// strip the wrapper.
-    #[test]
-    fn authz_error_provider_wraps_into_provider_variant() {
-        use std::io;
-        let inner = io::Error::other("downstream");
-        let err = AuthzError::provider(inner);
-        assert!(
-            matches!(err, AuthzError::Provider(_)),
-            "provider() must yield AuthzError::Provider, not any other variant"
-        );
-        // Display surfaces the wrapped error.
-        let msg = err.to_string();
-        assert!(
-            msg.contains("Entity provider error") && msg.contains("downstream"),
-            "Provider Display must surface the wrapped error (got: {msg})"
         );
     }
 }

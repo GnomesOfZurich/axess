@@ -12,6 +12,8 @@ error[E0308]: mismatched types
 note: method defined here
  --> $WORKSPACE/axess-core/src/authz/gate.rs
   |
+  | impl AuthzGates {
+...
   |     pub fn gate<const PATH: bool>(
   |            ^^^^
   = note: this error originates in the macro `require_authz` (in Nightly builds, run with -Z macro-backtrace for more info)

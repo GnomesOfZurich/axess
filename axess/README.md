@@ -26,7 +26,7 @@ Depend on this crate. It re-exports the public API of `axess-core`, `axess-facto
 
 ```toml
 [dependencies]
-axess = { version = "0.21.0", features = ["sqlite", "authz", "testing"] }
+axess = { version = "0.22.0", features = ["sqlite", "authz", "testing"] }
 axum = "0.8"
 sqlx = { version = "0.9", features = ["sqlite", "runtime-tokio"] }
 tokio = { version = "1", features = ["full"] }

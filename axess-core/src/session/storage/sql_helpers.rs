@@ -23,7 +23,8 @@
 use crate::health::HealthStatus;
 use std::future::Future;
 
-#[cfg(any(feature = "postgres", feature = "device"))]
+pub(crate) mod reseal;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "device"))]
 pub(crate) mod serialization;
 
 /// Refuse a zero cleanup interval by name.

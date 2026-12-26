@@ -1,6 +1,9 @@
 //! Each scenario on a world the caller built: the memory tests and the live
 //! Valkey test run the same ones.
 
+use std::time::Duration;
+
+use axess_clock::Clock;
 use axess_core::authn::service::Actor;
 use axess_core::federation::sid_map::SidKey;
 
@@ -58,6 +61,35 @@ pub async fn backchannel_after(w: &World, (path, answer): (&str, &str), by_sid: 
     );
 }
 
+/// An OAuth login that begins an impersonation, after a step-up when
+/// `stepped_up`, then the provider's logout token for the login: the
+/// impersonation it left behind ends.
+pub async fn backchannel_during_an_impersonation(w: &World, by_sid: bool, stepped_up: bool) {
+    let mut b = Browser::default();
+    let registered = w.oauth_login(&mut b, "idp-1").await;
+    if stepped_up {
+        assert_eq!(w.get(&mut b, "/step-up").await, "Authenticated");
+    }
+    w.clock.advance_secs(1);
+    assert_eq!(w.get(&mut b, "/impersonate").await, "impersonating");
+    assert_eq!(w.get(&mut b, "/whoami").await, "user");
+    // A rotation of the impersonated session leaves that as it is.
+    assert_eq!(w.get(&mut b, "/rotate").await, "rotated");
+    assert_eq!(w.get(&mut b, "/whoami").await, "user");
+
+    let status = if by_sid {
+        w.backchannel_logout(None, Some("idp-1")).await
+    } else {
+        w.backchannel_logout(Some(SUBJECT), None).await
+    };
+
+    let case = format!("by sid {by_sid}, stepped up {stepped_up}");
+    assert_eq!(status, 200, "{case}");
+    assert_eq!(w.get(&mut b, "/whoami").await, "guest", "{case}");
+    assert!(w.held().await.is_empty(), "{case}");
+    assert_eq!(w.reported.keys(), vec![registered], "{case}");
+}
+
 /// An OAuth login and a step-up, then the front-channel logout of the
 /// login's `sid` from the session's own browser: the session ends.
 pub async fn frontchannel_after_a_step_up(w: &World) {
@@ -70,8 +102,8 @@ pub async fn frontchannel_after_a_step_up(w: &World) {
 
     assert!(w.held().await.is_empty(), "the session is ended");
     assert!(
-        w.sid.get(&sid_key("idp-1"), None).await.unwrap().is_none(),
-        "the mapping is removed"
+        w.sid.get(&sid_key("idp-1"), None).await.unwrap().is_some(),
+        "the sid still names the session that ended"
     );
     assert_eq!(w.get(&mut b, "/whoami").await, "guest");
 }
@@ -109,7 +141,7 @@ pub async fn the_sweep_keeps_a_rotated_session(w: &World) {
 
     let subjects = w.sid.subject_sessions(ISSUER, SUBJECT, None).await.unwrap();
     assert!(
-        subjects.contains(&(alice(), registered)),
+        subjects.iter().any(|held| held.session == registered),
         "the sweep kept the rotated session's record: {subjects:?}"
     );
 
@@ -134,8 +166,13 @@ pub async fn the_sweep_forgets_an_ended_session(w: &World) {
         .expect("the kick");
     let later_key = w.oauth_login(&mut later, "-").await;
 
+    let listed = w.sid.subject_sessions(ISSUER, SUBJECT, None).await.unwrap();
+    let left: Vec<_> = listed
+        .iter()
+        .map(|held| (held.user, held.session))
+        .collect();
     assert_eq!(
-        w.sid.subject_sessions(ISSUER, SUBJECT, None).await.unwrap(),
+        left,
         vec![(alice(), later_key)],
         "only the live session's record is left"
     );
@@ -198,17 +235,105 @@ pub async fn a_logout_for_a_session_that_is_gone(w: &World, by_sid: bool) {
         rows,
         "by sid {by_sid}: no row is written"
     );
-    assert!(
-        w.sid.get(&sid_key("idp-1"), None).await.unwrap().is_none(),
-        "by sid {by_sid}: the mapping is removed"
-    );
-    assert!(
-        w.sid
-            .subject_sessions(ISSUER, SUBJECT, None)
-            .await
-            .unwrap()
-            .is_empty(),
-        "by sid {by_sid}: the subject record is removed"
-    );
+    // The `sid` keeps naming the session that ended, so that another token
+    // for it is not taken for one about the subject.
+    let mapping = w.sid.get(&sid_key("idp-1"), None).await.unwrap();
+    assert!(mapping.is_some(), "by sid {by_sid}: the mapping stays");
+    if !by_sid {
+        assert!(
+            w.sid
+                .subject_sessions(ISSUER, SUBJECT, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the subject record is removed"
+        );
+    }
     assert_eq!(w.unmatched(), 1, "by sid {by_sid}: counted as unmatched");
+}
+
+/// Two OAuth logins, one that a kick ended before a back-channel logout for
+/// the subject alone, one that the logout ends. A login after it stands when
+/// tokens for the earlier `sid`s arrive, late or sent again, with the subject
+/// beside them: each `sid` names a session that ended, not the subject.
+pub async fn a_late_token_for_a_sid_a_logout_by_subject_ended(w: &World) {
+    let (mut kicked, mut ended, mut later) =
+        (Browser::default(), Browser::default(), Browser::default());
+    let first = w.oauth_login(&mut kicked, "idp-1").await;
+    w.oauth_login(&mut ended, "idp-2").await;
+    w.authn
+        .invalidate_session(&alice(), &first, Actor::System)
+        .await
+        .expect("the kick");
+    assert_eq!(w.backchannel_logout(Some(SUBJECT), None).await, 200);
+    assert_eq!(w.get(&mut ended, "/whoami").await, "guest");
+    let reported = w.reported.keys().len();
+
+    let current = w.oauth_login(&mut later, "idp-3").await;
+    for sid in ["idp-1", "idp-2"] {
+        assert_eq!(w.backchannel_logout(Some(SUBJECT), Some(sid)).await, 200);
+        assert_eq!(w.held().await, vec![current], "{sid}: the later login");
+        assert_eq!(w.get(&mut later, "/whoami").await, "user", "{sid}");
+    }
+    assert_eq!(w.reported.keys().len(), reported, "nothing more ended");
+}
+
+/// The same two days after the first login: its session lapsed unused, and
+/// the logins since have asked the session registry for it. A late token for
+/// its `sid` still names a session that is gone.
+pub async fn a_late_token_for_a_session_that_lapsed(w: &World) {
+    let (mut lapsed, mut other, mut later) =
+        (Browser::default(), Browser::default(), Browser::default());
+    w.oauth_login(&mut lapsed, "idp-1").await;
+    w.clock.advance_secs(2 * 24 * 3600);
+    w.oauth_login(&mut other, "idp-2").await;
+    let current = w.oauth_login(&mut later, "idp-3").await;
+
+    let status = w.backchannel_logout(Some(SUBJECT), Some("idp-1")).await;
+
+    assert_eq!(status, 200);
+    assert!(w.held().await.contains(&current), "the later login stands");
+    assert_eq!(w.get(&mut other, "/whoami").await, "user");
+    assert_eq!(w.get(&mut later, "/whoami").await, "user");
+}
+
+/// The `sid` the provider names in both logins of
+/// [`a_request_beside_a_login_again`], `-` for none, and whether the session
+/// is rotated between the two.
+pub const RELOGINS: [(&str, bool); 3] =
+    [("-", false), ("idp-session", false), ("idp-session", true)];
+
+/// The user logs in again, and another tab asks something before the
+/// response is out: it is served, the login stands under one entry, and the
+/// sid store is left with no end owed.
+pub async fn a_request_beside_a_login_again(w: &World, sid: &str, rotated: bool) {
+    let mut here = Browser::default();
+    w.oauth_login(&mut here, sid).await;
+    if rotated {
+        assert_eq!(w.get(&mut here, "/rotate").await, "rotated");
+    }
+    let mut tab = here.clone();
+    let again = format!("/held-oauth/{sid}");
+    let (answer, seen) = tokio::join!(w.get(&mut here, &again), async {
+        w.gate.until_entered().await;
+        let seen = w.get(&mut tab, "/whoami").await;
+        // An end that waits for the response is one a shutdown waits for.
+        if sid != "-" {
+            assert_eq!(w.authn.drain_owed_ends(Duration::ZERO).await, 1);
+        }
+        w.gate.open();
+        seen
+    });
+    assert_eq!(w.authn.drain_owed_ends(Duration::ZERO).await, 0);
+    let case = format!("{sid}, rotated: {rotated}");
+    assert_eq!((answer.as_str(), seen.as_str()), ("in", "user"), "{case}");
+    assert_eq!(w.get(&mut here, "/whoami").await, "user", "{case}");
+    assert_eq!(w.held().await, [w.key(&mut here).await], "{case}");
+    let later = w
+        .clock
+        .now()
+        .checked_add(axess_clock::SignedDuration::hours(1))
+        .expect("a time");
+    let owed = w.sid.owed_ends_before(later, 9).await;
+    assert!(owed.expect("the sid store").is_empty(), "{case}");
 }

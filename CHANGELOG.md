@@ -6,7 +6,197 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ---
 
-## [Unreleased]
+## [0.22.0] - 2026-12-27
+
+### Upgrade
+- Docs: The [migration page](docs/production/migrating/0.21.0-to-0.22.0.md) lists every break and what to do for each, in the order to do it.
+- Devices: In a SQL device store with a `SessionCrypto`, first look for rows with an empty `bindings` column, as their device key may have been taken away ([how](docs/production/migrating/0.21.0-to-0.22.0.md#empty-bindings)).
+- Stores: If you ever ran 0.20.0 or before, run `reseal_earlier_rows` on each SQL and Valkey session and device store while every node is on 0.21.0 ([how](docs/production/migrating/0.21.0-to-0.22.0.md#reseal)).
+- Stores: Carry over the DPoP keys, device keys and `encrypt_with_aad` blobs the application itself stored on 0.20.0 or before ([how](docs/production/migrating/0.21.0-to-0.22.0.md#before-you-upgrade)).
+- Stores: Implement the new methods in a `SessionStore`, `DeviceStore`, `SessionRegistry`, `SessionRegistryHandle` or `SidStore` of your own ([which](docs/production/migrating/0.21.0-to-0.22.0.md#compile-breaks)).
+- Stores: In SQL, add the new columns of your own `RefreshTokenStore`, `SessionRegistry` and `SidStore` before the first 0.22.0 node starts ([which](docs/production/migrating/0.21.0-to-0.22.0.md#own-columns)).
+- Stores: Return the row limit of your own `SessionStore` from `max_row_bytes`, if it has one.
+- Sessions: Test your own `SessionRegistry` with `assert_registry_contract`: it must refuse a session admitted before `invalidate_other_sessions` ran ([why](docs/production/migrating/0.21.0-to-0.22.0.md#registry-cut-off)).
+- Back-channel logout: Have your own `SidStore` write a mapping back also when it answers `RestoreOutcome::Gone`, or a repeated logout token ends every session of its subject.
+- Password reset: Test your own identity store with `assert_reset_token_contract`, as it may accept one reset link twice ([how](docs/production/migrating/0.21.0-to-0.22.0.md#reset-link)).
+- Valkey: Before the upgrade, give server users restricted by command or key their new rights ([list](docs/production/migrating/0.21.0-to-0.22.0.md#valkey-rights)); a `ValkeyEntityCache` without `+@scripting` caches nothing.
+- Valkey: Allow the user of a `ValkeySessionRegistry` the channels `&axess:revoked-session:*` and `&axess:revoked-user:*`, spelled so but with your own prefix, or an open WebSocket learns late that its session ended.
+- Sessions: Before the upgrade, change a MySQL `data_bin` column of type `BLOB` to `LONGBLOB` ([how](docs/production/migrating/0.21.0-to-0.22.0.md#larger-rows)).
+- Sessions: Raise or drop a `with_max_payload` below `max_custom_bytes` plus 9,682 bytes, or the application does not start ([why](docs/production/migrating/0.21.0-to-0.22.0.md#row-limit)).
+- Authz: Have your entity and context providers return `ProviderError::deny` for every refusal, a missing record included, and `ProviderError::undecided` for an outage alone, or the answers tell a stranger which records exist.
+- Refresh tokens: Give a session layer built `without_registry_insecure` and its `AuthnService` the same registry or neither, or `issue_refresh_token` answers `NoFlow`.
+- Back-channel logout: If you reload providers, build the handler with `BackChannelLogoutHandler::for_live_providers`.
+- Back-channel logout: Raise `with_sid_ttl` of a `ValkeySidStore` where `max_authenticated_age` is off or longer than seven days.
+- TOTP: If your enrolment follows the 0.21.0 book, remove the password-only method of each enrolled user, in the handler too, or the password alone still signs them in ([how](docs/production/migrating/0.21.0-to-0.22.0.md#check-your-data)).
+- TOTP: Refuse an enrolment when `session.impersonator()` is `Some`, or an administrator acting as a user can add an authenticator to the account.
+- Service secrets: Name every service whose `audience` is empty, on the route and in its callers together ([how](docs/production/migrating/0.21.0-to-0.22.0.md#empty-audience)).
+- Audit: Upgrade the programs that read an `rkyv` audit archive before the nodes that write it.
+- Rollout: Upgrade all nodes quickly or keep each login on one node, as a provider or passkey login that moves between the releases can fail ([more](docs/production/migrating/0.21.0-to-0.22.0.md#rolling-upgrade)).
+- OAuth: Once no 0.21.0 node is left, end the sessions and revoke the refresh tokens of each tenant with a provider of its own ([why](docs/production/migrating/0.21.0-to-0.22.0.md#tenant-provider-sessions)).
+- Delegated credentials: Once no 0.21.0 node is left, set `token_type` again on stored credentials whose provider issues another type than `Bearer` ([why](docs/production/migrating/0.21.0-to-0.22.0.md#delegated-bearer)).
+
+### Security
+- Passkeys: A login could sign in a user of another tenant, where tenants share a relying party.
+- OAuth: A login begun for one tenant could sign in a user of another.
+- OAuth: `oauth_for_session` could send a tenant provider's tokens to a global provider of the same name.
+- OAuth: With `axess.oauth.login_tenant` in `with_preserved_custom_keys`, a later login's tokens could go to an earlier login's tenant provider.
+- Logins: An old password could still sign in while it was being replaced.
+- Sessions: A request in flight could leave a session or refresh token that outlived a password reset, a suspension, a deletion or `invalidate_other_sessions`.
+- Accounts: A user could stay signed in after a suspension or deletion whose client hung up midway, or a password reset whose store answered with an error.
+- Password reset: A reset waited without end on a store that never answered and left the user's sessions open; it now ends them after ten seconds.
+- Sessions: `ValkeySessionRegistry::invalidate_user` ended nothing while Valkey was at its memory limit.
+- Sessions: A logout could leave the person signed in, when a request beside it rotated the session or the handler timed out.
+- Refresh tokens: A token stored before tokens had families stayed valid after it was presented without its device's key.
+- Passkeys: A request in flight could register a passkey after the user's sessions had been ended.
+- Impersonation: An impersonation could begin or go on after all of the administrator's sessions had ended.
+- Impersonation: An impersonation now ends with the one session it was begun on, as when the provider logs that login out.
+- WebSocket: A `RevocationAwareSocket` could outlive its session, as when the client stopped reading or the registry did not answer.
+- WebSocket: With a `ValkeySessionRegistry`, a socket could outlive its session when ending it failed, and a `watch_revocation` of your own when the server user lacked the revocation channels.
+- WebSocket: After a lost subscriber connection, sockets learned seconds late that their session had ended; the connection is now tried again.
+- WebSocket: Over HTTP/2, a page of another origin could open a socket with the user's cookies under `session_without_csrf`; name your other origins in `with_websocket_origins`.
+- Valkey: With a `ReconnectPolicy`, a write sent twice was taken for a repeat, so a logout could end nothing and a valid token be refused as a replay.
+- Back-channel logout: A session could outlive its provider's logout, as when only its `sid` was named after 25 hours.
+- Back-channel logout: A session could outlive a logout whose key could not be fetched (now answered 503), or one by a provider a reload installed, unless you use `for_live_providers`.
+- Back-channel logout: A login could complete after the provider had logged it out; one completed over 59 minutes after its callback is now refused too.
+- Back-channel logout: The logout of one session could end other sessions of its user.
+- Sessions: After a fast server clock was set back, sessions, refresh tokens and proofs could outlive their limits.
+- Sessions: A shared cache could store a session or CSRF cookie, when the handler set `Cache-Control` to `private` with field names.
+- Sessions: With session binding on, a session cleared and signed in to within one request could be bound to the wrong client.
+- Devices: Since 0.20.0, whoever could write a SQL device store with a `SessionCrypto` could strip a device of its key by emptying `bindings`.
+- Devices: One unreadable row kept `cascade_revoke_by_refresh_family_and_tokens` from revoking any device of the family, and `CachedDeviceStore` could go on serving a revoked device until its entry expired.
+- Devices: A device-key request proof could be accepted twice, in two tenants or by two nodes whose clocks differ.
+- Authz: `ValkeyEntityCache` could keep entries past an invalidation, so a role taken away counted until they expired.
+- Authz: Older policies could stay in force after a reload, on other instances and in caches.
+- LDAP: A user got no groups from a directory that spells the group attribute in another case, so a policy that denies by group did not apply.
+- JWT: Another kind of token of the same authority could pass as a JWT-SVID, and a key not meant to verify could verify any token.
+- Workload: A key or authority the SPIRE agent had withdrawn could stay trusted.
+- Local IdP: A key retired with `retire_historical_key` could stay trusted until the next reload.
+- Service secrets: A signed request was accepted however late its body arrived, and services with an empty `audience` accepted each other's.
+- Certificates: A certificate in an encoding X.509 does not allow could be accepted, in which a strict reader finds another identity or none.
+- Egress: Under an unscreened policy, `DiscoveryDocument::fetch` accepted plain HTTP endpoints on a remote host.
+- Egress: On macOS, since 0.21.0, a client could trust a root that the trust settings distrust, when they could not be read.
+- Egress: A screened client could connect to some addresses that are not public, such as `fec0::/10` and `192.88.99.0/24`.
+- OAuth: A token bound to a key this client does not hold could be accepted, and a stored bound token handed out as a bearer string.
+- Passkeys: A cloned authenticator could repeat a signature counter in two ceremonies open at once.
+- Client address: A client could pass for the trusted proxy with a byte outside ASCII in `X-Forwarded-For`, and escape an IPv4 `deny` of `IpPolicy` behind NAT64.
+- Accounts: A name with an invisible mark could be signed up as an account that reads as another's.
+- Accounts: A stranger could tell a taken name from a free one by the answers of `login_with_password` and `begin_signup`.
+- Accounts: The text of `AuthnError::NotActive` held the operator's reason; it is now `account not active` alone.
+- Gates: `AuthGate::redirect_to` could hand the login page a return address on another host; it is now path and query alone.
+- Provider reload: A change could stand without its audit row, and undoing a failed change could put back what a later one had replaced.
+- Back-channel logout: An account that kept signing in grew its record in `ValkeySidStore` without end.
+
+### Changed (breaking)
+- Gates: A gate or CSRF check whose provider, registry or store does not answer now returns 503 with a `Retry-After`, not 401 or 403; it still lets nothing through.
+- Sessions: `logout` and `end_impersonation` now answer `AuthnError::SessionNotEnded` or `AuthnError::BoundSessionNotEnded` when the session stays alive.
+- Sessions: Every call that begins or completes a sign-in, step-up, sign-up, impersonation or credential change can answer `SessionUnverified` (503).
+- Sessions: `SessionValidator::is_valid`, `SessionValidator::enforce` and `AuthnService::check_session` return `Result<bool, SessionUnverified>`.
+- Authz: `AuthzSession::require`, `is_permitted` and `batch_check` tell an outage from a denial, and the decision event has a third value, `undecided`, which an alert on `deny` does not see.
+- Errors: Outages have variants of their own in `AuthzError`, `JwtError`, `PrincipalRejection` and `IdentityError`, to be answered 503.
+- Errors: `JtiReplayError`, `DeviceKeyError`, `ClientBuildError`, `AuthFailureReason`, `AuthnBuildError` and `RetentionError` have new variants.
+- Principals: A workload credential beside a session that could not be checked is answered 503, no longer admitted.
+- Logins: `with_max_sessions_per_user` now also applies to logins through a provider and to the start of an impersonation.
+- Services: `AuthnServiceBuilder` refuses an OAuth provider without an `issuer`, and `with_max_sessions_per_user` without `with_registry`.
+- Configuration: Start-up refuses a login URL that is neither a path nor a whole URL, a device cookie that browsers drop, and a session `ttl` below one second.
+- Provider reload: A provider change fails when the audit store sheds its row, so a store that sheds load must keep `MethodEnabled` and `MethodDisabled` rows.
+- Sessions: `AuthSession::mutate_custom` returns an `Option`: `None` means the edit did not fit and changed nothing.
+- Workload: A verifier built on `JwtBundleSource::key_set` refuses every token once the source is dropped, so keep a clone of the source.
+- Authz: A dropped `ValkeyReloadCoordinator` closes its `SubscriberClient`, clones included, so give each coordinator its own.
+- Audit: A call on the archiver ends after five minutes unless `with_archive_timeout` allows more, and `AuditLogWithAnalytics::shutdown` takes `&self`.
+- Devices: Revoking a device on Valkey whose row no key opens answers `ValkeyDeviceStoreError::NotRevoked`: save a revoked copy or delete it.
+- Device keys: A device whose row cannot be read loses its key registration at its browser's next refresh.
+- Replay: A `JtiReplayStore` is handed a sender without a tenant for a device-key request proof.
+- OAuth: `SidMap::register_subject_session` takes the login's `sid`, and `SidMap::mappings_before` and `renew` replace `evict_inserted_before`.
+- Sessions: `CryptoError` is an enum, so an old `Err(CryptoError)` pattern still compiles but matches every error.
+- Types: `DpopKey::from_bytes` and `parse_datetime_flexible` return a `Result`, and `Timestamp::parse_rfc3339` takes a second of 60 only where a leap second can stand.
+- Types: `RevocationAwareSocket::new` and `with_options` take the session's `AuthSnapshot`, which gains `remaining`; `RefreshToken` and `IssueRequest` gain `tenant_provider`.
+- Testing: `RegistryCall::Register` gains `pending`, and `RegistryCall` and `RegistryOp` gain `Stand`.
+
+### Removed
+- Stores: Session rows, device rows and blobs sealed by 0.20.0, device keys that name no curve and bare DPoP seeds are no longer read.
+- Outages: `AuthzError::Provider`, `AuthzError::provider`, `AuthzEntityProvider::Error` and `SessionRegistryHandle::is_valid` are gone; use `ProviderError` and `liveness`.
+- Names: `ScreenedClient`, `ValkeyJtiReplayStore::checked`, `without_previous_argon2_cost` and `DpopKey::from_seed` are gone; use `EgressClient`, `ValkeyJtiReplayStore::new`, `without_previous_argon2_costs` and `DpopKey::from_bytes`.
+
+### Added
+- Sessions: `ReadOnlySession::is_unverified` tells a guest from a person whose session could not be checked, and `end_unchecked_session` later ends a session that `logout` could not.
+- Sessions: `SessionStore::max_row_bytes` states the largest row a store takes, and `SessionMetrics::session_row_too_large` counts refused rows; alert on any.
+- Devices: `AuthSession::missing_key_proof` tells a guest from a user whose browser sent no key proof, and `DeviceKeyMetrics::bound_session_refresh_skipped` counts the reasons browsers give.
+- Devices: `DeviceKeyConfig::with_refresh_initiators` names other sites whose links may refresh a bound session's proof; such a site can learn whether its visitor has a session.
+- Delegated credentials: `DelegatedCredentialStore::can_save` lets a store of your own stop a refresh before it spends the refresh token.
+- OAuth: `SidMap::look_up_in` and `subject_records_in` read the in-process `sid` map for one tenant.
+- Services: `OAuthProviderRegistry::providers` and `AuthnService::identity_store` give out what a service holds.
+- Helpers: `PasswordRules` implements `Display`, and `Fido2Key::admits_counter`, `FixedClock` and `Timestamp::new_saturating` are new.
+- Facade: `axess` has the modules `principal`, `store`, `reload`, `authn::provider_reload`, `authz::audit` and `authz::cache`, and the feature `rkyv`.
+- Testing: `axess::testing` has `faults::every_fault`, `orders::every_order`, `store_double::StoreDouble`, `MockPolicyEvaluator`, `MockEntityProvider`, `MockResolver::unavailable` and `test_session`.
+
+### Fixed
+- Sessions: An outage of a store could sign people out; the session is now kept.
+- Sessions: Requests side by side, as from a second tab, could sign the user out.
+- Sessions: A session in use could be ended early, when its registry entry lapsed or its `sid` mapping was a day old.
+- Sessions: A completed step-up, or two requests whose custom data together passed the cap, cleared all custom data.
+- Sessions: Custom data near the cap could lose the session's change behind a 200; `set_custom` and `mutate_custom` now refuse it.
+- Sessions: An ended session could stay stored, or in the user's list and limit.
+- Sessions: The answer of a handler that calls `must_persist` could go out although its session was lost; the request is now answered 500.
+- Sessions: A cookie with a value outside ASCII hid the session, CSRF and device cookies sent with it.
+- Stores: A session rotation in SQL is now one transaction, and on MySQL two at one moment no longer fail as a deadlock.
+- Logins: A form submitted twice could register two sessions, end other devices or leave neither signed in.
+- Logins: The right password could be refused when another request wrote the session at the same moment.
+- Logins: A sign-in whose handler gave up before the audit row was written stayed signed in with no row.
+- Session limit: `with_max_sessions_per_user` could end a session on another device for a login that was refused, and count sessions that had ended.
+- Session limit: With no session layer, a login whose caller goes away now leaves a guest and no registry entry, so a second try signs in.
+- Clocks: A clock set back could expire a session in use and hold a throttled login, and one a minute behind refused logins begun on another instance.
+- Passkeys: With `with_device_store`, wrong guesses from elsewhere no longer lock out a passkey on a known device.
+- Passkeys: `finish_fido2_registration` and `delete_fido2_credential` could change a passkey without an audit row.
+- Passkeys: A passkey saved only after its registration was answered with an error is removed again when the session has ended by then.
+- Step-up: `begin_step_up` could wait for a factor that holds no credential, and a step-up hid the impersonation it ran under.
+- Signup: `complete_signup` given up midway left an account without a password, and `begin_signup` could mail a secret that completed nothing.
+- Passwords: After a rehash at a higher cost, a reset compared one earlier password fewer than `history_count` asks for.
+- LDAP: A login whose groups do not fit in the session was answered with success although nobody was signed in; it is now refused.
+- OAuth: No device login completed at a provider that follows RFC 8628, as `poll_device_token` expected a nonce; `device_authorization_endpoint` is now read from the provider's metadata.
+- OAuth: A signed authorization response ended the login while its provider could not be resolved, and `with_request_timeout` above 30 seconds had no effect.
+- Delegated credentials: A refresh could lose the working refresh token, so the user had to connect again.
+- Delegated credentials: When two instances refreshed one credential at once, the slower could answer `RefreshRejected`.
+- Provider reload: A `ProviderSource` that never answers no longer stops the service from following provider changes.
+- JWT: A token refused for its kind or for missing claims had its `jti` recorded, so its own verifier refused it as a replay.
+- Valkey: Where the server user lacked a right, an ending of sessions or a `move_session` could stop halfway with nobody told.
+- Valkey: A revocation watcher polled for the rest of its life once a check of the registry had failed.
+- Valkey: Closing a subscriber client that never connected left a task and the client behind.
+- Workload: `with_max_bundle_age(Duration::MAX)` made every bundle set stale as soon as it arrived.
+- Workload: The SPIRE client refused the workload's own SVID when one of another trust domain came with an expired bundle.
+- Devices: One unreadable row failed the list of a user's devices or hid another device of the same browser.
+- Devices: A request without its session's key proof lost the session cookie at a page that takes `CsrfTokenIssuer`.
+- Gates: `redirect_to` dropped the fragment of its login URL, could lose the page asked for, and answered 500 for a very long address.
+- Audit: `FilesystemAuditArchiver` took a batch for archived although its day file was gone, so rows in no archive were purged.
+- Audit: `AuditRetentionLoop` stopped for good at an archive sink that never answered or panicked, and refused rows could hold back all behind them.
+- Audit: Some refused provider and LDAP logins, guesses and device-key proofs left no audit row.
+- Audit: `logout` during an unfinished login recorded a sign-out, rows from before 0.7.0 could not be read, and a very long `User-Agent` could fail a sign-in.
+- Services: A login at a provider now reaches `record_last_login`, and a service can be built over an `AuditLogWithAnalytics`.
+- Metrics: `bound_session_unproven` no longer counts idle healthy browsers, nor `authz_cache_evictions` the overwrite of a held key.
+- Examples: The sqlite example's identity store keeps passkey user handles, refuses reserved ids and answers resets that race; update a copy of it.
+
+### Changed
+- Sessions: The SQL and Valkey session stores take rows of up to 256 KiB, up from 64 KiB; 0.21.0 refuses to write a larger row ([more](docs/production/migrating/0.21.0-to-0.22.0.md#larger-rows)).
+- Sessions: Custom-data edits can no longer change the login records `axess.login.claim` and `axess.oauth.login_tenant`.
+- Logins: `begin_login`, `begin_step_up` and `finish_discoverable_login` answer `AuthnError::NoFlow` when custom data leaves no room for the login's own record.
+- Step-up: `authenticated_within` and `completed_factor_within` count a time up to a minute after `now` as recent.
+- Impersonation: Of two requests that begin an impersonation on one session, only one does.
+- Impersonation: Under `with_max_sessions_per_user`, an impersonation keeps the place of the session it was begun on.
+- Impersonation: With no session layer, `begin_impersonation` answers `NoFlow` when the registry does not hold the administrator's session.
+- Sessions: `move_session` answers `Moved`, not `OldGone`, to a move that was made already.
+- Valkey: `ValkeySessionRegistry::new`, `with_options` and the health check answer `ScriptsRefused` when the server user lacks a command or key right; a missing channel right is only logged.
+- Refresh tokens: An ending of the user's sessions gives the refresh token store ten seconds, and counts one that does not answer as failed.
+- Provider reload: A provider change whose audit row is not confirmed within `with_provider_validation_timeout` is undone.
+- Local IdP: `mint` refuses an `nbf` equal to `exp`, in whole seconds.
+- Devices: A browser can register a P-384 device key and is offered `ES384` before `ES256`.
+- Warnings: The log names a device-key proof lifetime under 3 minutes 30 seconds, a passkey no login method begins with, and a revoked refresh family that no device records.
+- Authz: A decision evaluates only the policies whose scope can name its action; a `PolicyStore` holds up to sixteen times its policy set in memory.
+- Performance: A request that only reads no longer copies its session, and `CachedDeviceStore` no longer writes a busy device at every request.
+- Docs: Every Rust example in the book is compiled or says why it cannot be.
+- Testing: `axess::testing::stall::eventually` waits up to thirty seconds, one before.
+
+### Dependencies
+- Authz: `cedar-policy` is required at 4.16.0, up from 4.15.0; the minimum supported Rust version stays at 1.95.0.
+- Supply chain: A default build no longer contains `chrono`, which is unmaintained (RUSTSEC-2026-0543); it still comes with `oauth` and the features that enable it.
 
 ## [0.21.0] - 2026-12-20
 
@@ -168,7 +358,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - Logs: `require_authz!` lines carry the target `axess_core::authz::gate` and the matched `route`, never the path sent, bearer refusals log under `axess::factors::bearer`, and an LDAP limit error names the limit sent.
 - Replay: `MemoryJtiReplayStore` holds 524,288 records by default, up from 262,144, and `ValkeyJtiReplayStore` keeps its 0.20.0 keys, so a rolling upgrade accepts no token twice.
 - Signup: A resubmitted signup begins afresh with a new secret, a signup an earlier release began resumes for its `Candidate` account, and `complete_signup` refuses an identifier another account took after the begin.
-- Sessions: On Valkey a rotation within one slot is one script, and `ValkeySessionRegistry` records each user's latest ending and scores sessions by admission time, so the session limit evicts the oldest.
+- Sessions: On Valkey a rotation within one slot is one script, and `ValkeySessionRegistry` records each user's latest ending and lists sessions in the order they were registered, so the session limit evicts the oldest.
 - OAuth: The issuer is compared at the callback exactly as configured, so a provider reloaded during a login to another spelling of its issuer (a trailing slash, a default port, capitals in the host) refuses that login.
 - JWT: Verifiers accept PS256, PS384 and PS512 by default, and an empty HMAC key in a key set is refused with `JwtError::KeyConstruction` when the key is built.
 - Sessions: A cookie setting no browser honours is refused by `sessions(..)` with a `StackError` where it panicked, `CsrfTokenIssuer::token` owns what it reads, and workload steps and a `supplied_certificates` source run once per request.

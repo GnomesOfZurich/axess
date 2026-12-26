@@ -18,6 +18,20 @@ const QUEUED: usize = 50;
 /// One masked text frame ("x") with an all-zero mask key.
 const FRAME: [u8; 7] = [0x81, 0x81, 0, 0, 0, 0, b'x'];
 
+/// The session `session` of `user`, as the handler of its upgrade reads it.
+pub(super) fn signed_in(user: UserId, session: SessionKey) -> AuthSnapshot {
+    let now = axess_clock::Timestamp::UNIX_EPOCH;
+    AuthSnapshot {
+        user_id: user,
+        tenant_id: axess_identity::testing::tenant("t1"),
+        session_key: session,
+        authn_time: now,
+        signed_in_at: now,
+        impersonation: None,
+        remaining: None,
+    }
+}
+
 /// A server whose handler waits for the supervisor's signal, then reports how
 /// many messages `recv` still delivered.
 async fn serve(
@@ -40,7 +54,10 @@ async fn serve(
                         ..WatchOptions::default()
                     };
                     let mut socket = RevocationAwareSocket::with_options(
-                        socket, registry, user, session, options,
+                        socket,
+                        registry,
+                        &signed_in(user, session),
+                        options,
                     );
                     // The watcher has ended and its signal is queued.
                     while !socket.watch_task().is_finished() {

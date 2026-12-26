@@ -255,6 +255,16 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
         self.bump();
     }
 
+    /// The store holds no record under `(tenant, name)`: drop the provider
+    /// held for it. With none held no answer has changed, so the generation
+    /// stays, and asking for made-up names does not void the unknown issuers
+    /// the logout route remembers.
+    fn drop_removed(&self, tenant: &TenantId, name: &str) {
+        if self.lock().remove(&(*tenant, name.to_string())).is_some() {
+            self.bump();
+        }
+    }
+
     /// Drop every provider held for `tenant`.
     pub fn invalidate_tenant(&self, tenant: &TenantId) {
         self.lock().retain(|(t, _), _| t != tenant);
@@ -277,7 +287,7 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
     ) -> Result<Option<(Arc<dyn OAuthProvider>, FederatedProvider)>, OAuthError> {
         self.pass_once().await?;
         let Some(record) = self.store.get(tenant, name).await.map_err(store_error)? else {
-            self.invalidate(tenant, name);
+            self.drop_removed(tenant, name);
             return Ok(None);
         };
         self.provider_of(&record).await
@@ -305,7 +315,7 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
                     &reread
                 }
                 None => {
-                    self.invalidate(&record.tenant_id, &record.name);
+                    self.drop_removed(&record.tenant_id, &record.name);
                     return Ok(None);
                 }
             }
@@ -381,10 +391,7 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
     ) {
         let Some(cipher) = &self.cipher else { return };
         let unchanged = match self.store.get(&record.tenant_id, &record.name).await {
-            Ok(Some(stored)) => {
-                let read = fingerprint(record);
-                stored.revision == record.revision && read.is_some() && fingerprint(&stored) == read
-            }
+            Ok(Some(stored)) => same_record(&stored, record),
             Ok(None) | Err(_) => false,
         };
         if !unchanged {
@@ -516,6 +523,13 @@ fn fingerprint(record: &TenantOAuthProviderRecord) -> Option<[u8; 32]> {
     content.revision = 0;
     let bytes = Zeroizing::new(serde_json::to_vec(&content).ok()?);
     Some(Sha256::digest(&*bytes).into())
+}
+
+/// Whether `stored` is the record `read` was read as: the same revision and
+/// the same content. A record that does not serialise is no record's equal.
+fn same_record(stored: &TenantOAuthProviderRecord, read: &TenantOAuthProviderRecord) -> bool {
+    let content = fingerprint(read);
+    stored.revision == read.revision && content.is_some() && fingerprint(stored) == content
 }
 
 fn store_error(e: TenantOAuthProviderStoreError) -> OAuthError {

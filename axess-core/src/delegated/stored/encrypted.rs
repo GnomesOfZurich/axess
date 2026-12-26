@@ -88,9 +88,10 @@
 //! wrote `v1` opens a migration window with
 //! [`with_legacy_envelopes`](EncryptedDelegatedCredentialStore::with_legacy_envelopes)
 //! and [`LegacyBlobs::AcceptUntil`]`(cutoff)`, the same choice the session
-//! crypto takes: inside the window a `v1` row is read (as expired) and
-//! replaced in the current format by the refresh that follows. Drop back to
-//! `Reject` once the rows have been refreshed, or let the cutoff pass.
+//! crypto takes: inside the window an application that reads this store
+//! itself gets a `v1` row, as expired and granted through no registration. A
+//! session does not use it, so the row is replaced when the user grants
+//! again and not by a refresh.
 //!
 //! # Usage bound
 //!
@@ -152,6 +153,13 @@ const AAD_SEP: u8 = 0x1f; // ASCII unit separator
 
 // ── EncryptedDelegatedCredentialStore ────────────────────────────────────────
 
+/// How often a swap is tried against a row other requests keep sealing anew.
+/// A load seals a row anew when it is under another key than the current one.
+/// While a change of key is rolled out, two instances hold different ones, and
+/// each load of one undoes the seal of the other. Giving up loses a refresh
+/// token the provider has just rotated, so there are many tries.
+const SWAP_ATTEMPTS: usize = 64;
+
 /// Wraps an inner [`DelegatedCredentialStore`] to encrypt token
 /// strings at rest.
 ///
@@ -160,18 +168,24 @@ const AAD_SEP: u8 = 0x1f; // ASCII unit separator
 ///
 /// # Construction
 ///
-/// ```rust,ignore
-/// use axess::delegated::stored::encrypted::{
-///     EncryptedDelegatedCredentialStore, MemoryKeyProvider,
+/// ```
+/// use axess_core::delegated::stored::{
+///     EncryptedDelegatedCredentialStore, KeyProviderError, MemoryDelegatedCredentialStore,
+///     MemoryKeyProvider,
 /// };
-/// use axess::delegated::stored::MemoryDelegatedCredentialStore;
 ///
-/// // 32 random bytes from your secret store; a placeholder such as
-/// // `[0u8; 32]` is refused with `KeyProviderError::WeakKey`.
-/// let key: [u8; 32] = load_delegation_key()?;
+/// # use axess_rng::SecureRng;
+/// # let mut key = [0; 32];
+/// # axess_rng::SystemRng.fill_bytes(&mut key);
+/// // `key` is 32 random bytes from your secret store.
 /// let keys = MemoryKeyProvider::new("2026-05", key)?;
 /// let inner = MemoryDelegatedCredentialStore::new();
 /// let store = EncryptedDelegatedCredentialStore::new(inner, keys);
+///
+/// // A placeholder is refused.
+/// let placeholder = MemoryKeyProvider::new("2026-05", [0; 32]);
+/// assert!(matches!(placeholder, Err(KeyProviderError::WeakKey(_))));
+/// # Ok::<(), KeyProviderError>(())
 /// ```
 ///
 /// The wrapper implements [`DelegatedCredentialStore`] itself, so it
@@ -282,13 +296,8 @@ where
     S: DelegatedCredentialStore,
     K: KeyProvider,
 {
-    /// Encrypt the token fields of `credential` under the current key.
-    fn seal(
-        &self,
-        tenant: &TenantId,
-        user: &UserId,
-        credential: StoredDelegation,
-    ) -> Result<StoredDelegation, String> {
+    /// The key to seal under now, or why there is none.
+    fn write_key(&self) -> Result<CurrentKey, String> {
         let current = self.keys.current().map_err(|e| e.to_string())?;
         // A provider of its own can name any id or hand over any key; the
         // envelope would then be written and never read back.
@@ -296,6 +305,17 @@ where
         if current.key.is_constant() {
             return Err(KeyProviderError::from(crate::session::WeakKeyError).to_string());
         }
+        Ok(current)
+    }
+
+    /// Encrypt the token fields of `credential` under the current key.
+    fn seal(
+        &self,
+        tenant: &TenantId,
+        user: &UserId,
+        credential: StoredDelegation,
+    ) -> Result<StoredDelegation, String> {
+        let current = self.write_key()?;
         self.seals.fetch_add(
             1 + u64::from(credential.refresh_token.is_some()),
             Ordering::Relaxed,
@@ -381,9 +401,9 @@ where
             refresh_token: refresh_plain,
             // An envelope older than the current version does not cover the
             // expiry, so a store writer could have moved it. The row reads as
-            // expired: the refresh that follows saves a current row from the
-            // provider's answer. It is not re-sealed, which would vouch for
-            // the unauthenticated value.
+            // expired, and a session does not use it: the user grants again,
+            // and that saves a current row. It is not re-sealed, which would
+            // vouch for the unauthenticated value.
             expires_at: if expiry_bound {
                 cred.expires_at
             } else {
@@ -498,17 +518,35 @@ where
         // plaintext it read: read the sealed row, open it, and swap against
         // the sealed row only if it opens to what the caller expected. The
         // swap is atomic exactly when the inner store's is.
-        let Some(row) = self.inner.load(tenant, user, &expected.provider).await? else {
-            return Ok(CredentialSwap::Changed);
-        };
-        let opened = self.open_row(tenant, user, &expected.provider, &row, None)?;
-        if !opened.plain.same_as(expected) {
-            return Ok(CredentialSwap::Changed);
+        for _ in 0..SWAP_ATTEMPTS {
+            let Some(row) = self.inner.load(tenant, user, &expected.provider).await? else {
+                return Ok(CredentialSwap::Changed);
+            };
+            let opened = self.open_row(tenant, user, &expected.provider, &row, None)?;
+            if !opened.plain.same_as(expected) {
+                return Ok(CredentialSwap::Changed);
+            }
+            let sealed = self.seal(tenant, user, replacement.clone())?;
+            let swap = self
+                .inner
+                .save_if_unchanged(tenant, user, &row, sealed)
+                .await?;
+            // A row that changed since it was read may hold the same
+            // credential sealed anew by another request's load. Only what it
+            // opens to says whether the credential changed.
+            if swap != CredentialSwap::Changed {
+                return Ok(swap);
+            }
         }
-        let sealed = self.seal(tenant, user, replacement)?;
-        self.inner
-            .save_if_unchanged(tenant, user, &row, sealed)
-            .await
+        Err(format!(
+            "the stored credential was sealed anew {SWAP_ATTEMPTS} times while it was replaced"
+        ))
+    }
+
+    /// Whether there is a key to seal under and the inner store could save.
+    async fn can_save(&self) -> Result<(), String> {
+        self.write_key()?;
+        self.inner.can_save().await
     }
 
     async fn revoke(&self, tenant: &TenantId, user: &UserId, provider: &str) -> Result<(), String> {

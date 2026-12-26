@@ -10,7 +10,10 @@ The code is in
 
 ## The stored row
 
-```rust,ignore
+```rust
+# use axess::authn::{DeviceId, TenantId, UserId};
+# use axess::session::{RefreshTokenId, RevocationReason, TokenFamilyId};
+# use axess::{Timestamp, Until};
 pub struct RefreshToken {
     pub id: RefreshTokenId,
     pub user_id: UserId,
@@ -25,7 +28,12 @@ pub struct RefreshToken {
     pub authn_time: Option<Timestamp>,
     pub revoked_reason: Option<RevocationReason>,
     pub revoked_at: Option<Timestamp>,
+    pub tenant_provider: Option<String>,
 }
+# axess_check_book::same_struct!(axess::session::RefreshToken => RefreshToken {
+#     id, user_id, tenant_id, token_hash, issued_at, expires_at, revoked, device_info,
+#     family_id, device_id, authn_time, revoked_reason, revoked_at, tenant_provider,
+# });
 ```
 
 - **Times.** `expires_at` is an `Until`: `Until::Forever` when `ttl` runs
@@ -40,7 +48,17 @@ pub struct RefreshToken {
   age cap counts from the login. A token issued from a session
   (`issue_refresh_token_from_login`) carries the session's `signed_in_at`,
   or the issue time if that is earlier, so a clock that ran ahead cannot
-  anchor a family in the future.
+  anchor a family in the future. Once that clock is set back, a token whose
+  login is dated more than a minute ahead of it is refused with
+  `RefreshError::Expired` where `max_lifetime` is set.
+- **A session that ends meanwhile gets no token.** With a session registry
+  attached, `RequestAuthnService::issue_refresh_token` asks it, once the token
+  is written, whether it still holds the session. When it does not (a password
+  reset or a suspension ran beside the request), the token is revoked and the
+  call answers `AuthnError::NoFlow`; when the registry cannot be asked, the
+  token is revoked too and the call answers `AuthnError::ExternalService`.
+  The free functions `issue_refresh_token` and
+  `issue_refresh_token_from_login` know no registry and ask none.
 - **`token_hash`** is SHA-256 of the token, or HMAC-SHA256 under
   `RefreshTokenConfig::hash_pepper`. The plaintext comes from `SecureRng`,
   goes to the client once, and is never stored. Verification hashes the
@@ -72,7 +90,9 @@ pub struct RefreshToken {
 4. The server revokes all of F, B included. Alice's next refresh fails and
    she signs in again; the attacker has nothing.
 
-Only the reuse of a rotated-out token is a theft signal. A token revoked
+The reuse of a rotated-out token is a theft signal, and so is a token of a
+device with a key presented without a valid proof by that key
+(`RefreshError::KeyProofInvalid`). A token revoked
 for any other reason is refused as `Revoked` and nothing else happens, so
 a client that replays a token after logout does not end the user's other
 sessions.
@@ -130,7 +150,10 @@ from that browser gets a new `Unknown` device.
 
 ## Configuration
 
-```rust,ignore
+```rust
+# use axess::session::PreviousPepper;
+# use std::time::Duration;
+# use zeroize::Zeroizing;
 pub struct RefreshTokenConfig {
     pub ttl: Duration,
     pub max_per_user: usize,
@@ -141,6 +164,10 @@ pub struct RefreshTokenConfig {
     pub allow_unkeyed_hashes: bool,
     pub reuse_grace: Duration,
 }
+# axess_check_book::same_struct!(axess::session::RefreshTokenConfig => RefreshTokenConfig {
+#     ttl, max_per_user, rotation, hash_pepper, previous_hash_pepper, max_lifetime,
+#     allow_unkeyed_hashes, reuse_grace,
+# });
 ```
 
 Defaults: 30-day `ttl`, 10 tokens per user, rotation on, no pepper, a
@@ -174,11 +201,10 @@ Defaults: 30-day `ttl`, 10 tokens per user, rotation on, no pepper, a
    old one: `PreviousPepper::keyed(old)`, or `PreviousPepper::Unkeyed` when
    moving from no pepper.
 2. A token not found under the current pepper is looked up under the
-   previous one, and is refreshed by force (even with `rotation` off) so
-   the client's new token is stored under the new pepper. Reuse detection
-   is unchanged.
-3. After one `ttl` (or `max_lifetime`, for unused tokens), set
-   `previous_hash_pepper` to `None`.
+   previous one and moved to the new pepper by that refresh: with `rotation`
+   on the client gets a new token, and with it off the same token is stored
+   again and the client keeps it. Reuse detection is unchanged.
+3. After one `ttl`, set `previous_hash_pepper` to `None`.
 
 `previous_hash_pepper` needs only to be non-empty, so a short old pepper
 can be rotated away from. `validate` refuses one equal to `hash_pepper`.
@@ -217,21 +243,53 @@ See [Device identity](../identity/device.md#checking-the-device-on-refresh).
 With a session registry, register it before answering, and pass the time
 the refresh ran its checks as an age on the same clock:
 
-```rust,ignore
+```rust
 use axess::Admission;
+use axess::session::Refresh;
+# use axess::{Clock, SessionKey, MemorySessionRegistry};
+# use axess::backends::memory::{DeviceStore, RefreshTokenStore};
+# use axess::session::{IssueRequest, RefreshTokenConfig, issue_refresh_token};
+# use axess::testing::{MockClock, MockRng, tenant, user};
+# use std::sync::Arc;
+#
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (clock, rng) = (MockClock::at_reference(), MockRng::new(7));
+# let at = Arc::new(clock.clone());
+# let (refresh_store, devices) = (RefreshTokenStore::new().with_clock(at.clone()), DeviceStore::new());
+# let registry = MemorySessionRegistry::new().with_clock(at).handle();
+# let (user_id, tenant, key) = (user("alice"), tenant("acme"), SessionKey::from_bytes([7; 32]));
+# let config = RefreshTokenConfig { hash_pepper: Some(vec![7; 32].into()), ..Default::default() };
+# let request = IssueRequest {
+#     user_id: &user_id, tenant_id: &tenant, device_info: None, device_id: None,
+#     tenant_provider: None,
+# };
+# let (plaintext, _) =
+#     issue_refresh_token(request, &config, &refresh_store, &rng, clock.now()).await?;
+# let status = |_: &axess::authn::UserId| async { true };
 
 let checked_at = clock.now();
 let (session, rotated) = Refresh::new(&plaintext, &tenant, status)
     .device_store(&devices)
     .run(&refresh_store, &config, &rng, checked_at)
     .await?;
+# assert!(session.auth_state.is_authenticated() && rotated.is_some());
+# clock.advance_secs(1);
+# registry.invalidate_user(&user_id).await;
+# clock.advance_secs(1);
+# let mut refused = false;
 // `key` is the key of the session the response will carry.
 if !registry
     .register(&user_id, &key, Admission::since(checked_at, clock.now()))
     .await
 {
     // Refused or not tracked: answer as for a refused refresh.
+#     refused = true;
 }
+# assert!(refused, "the user's sessions were ended after the check");
+# assert!(registry.register(&user_id, &key, Admission::immediate()).await);
+# Ok(())
+# }
 ```
 
 If the user's sessions were ended between the status check and the
@@ -239,6 +297,15 @@ registration (a suspension that revoked no token, a sign-out everywhere),
 the registry refuses (`RegisterOutcome::EndedSince`, `false` from the
 handle). `Admission::immediate()` would take the registration time as the
 check time, and an ending in between would not refuse it.
+
+The session holds none of the custom data of the one the token was issued to,
+but for the tenant provider that session logged in through:
+`RefreshToken::tenant_provider` names it, and `oauth_for_session` reads that
+provider. A token issued on 0.21.0, or by a free function whose `IssueRequest`
+named none, carries no name, and `oauth_for_session` answers for the global
+registration. Where such a token may belong to a user of a tenant's own
+provider, call `oauth_in_tenant` with the tenant, or the provider's token is
+sent to a global provider of the same name.
 
 ## Store atomicity
 
@@ -257,8 +324,9 @@ can slip between the check and the spend of a token.
 The reasons each method records: `Rotated` (stamped with the child's issue
 time) in `rotate_token`, `Evicted` in `issue_capped`, `Compromise` in
 `revoke_family`, `Explicit` for single-token and user-wide revocations,
-`Device` in `revoke_device_tokens`. The first-party SQL adapters use
-transactions.
+`Device` in `revoke_device_tokens`. The SQLite example
+(`examples/sqlite`) uses a transaction for `rotate_token` and `issue_capped`
+and one statement for `revoke_family`.
 
 ## Further reading
 

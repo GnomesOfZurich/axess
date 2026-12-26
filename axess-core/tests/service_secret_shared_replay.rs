@@ -140,6 +140,45 @@ async fn a_replay_in_the_last_second_its_stamp_is_accepted_is_refused_at_another
     );
 }
 
+/// `req` with a body that ends only once the sender returned is sent on.
+fn held_back(req: Request<Body>) -> (Request<Body>, tokio::sync::oneshot::Sender<()>) {
+    use http_body_util::BodyExt as _;
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let req = req.map(|body| {
+        Body::new(body.with_trailers(async move {
+            released.await.expect("the test releases the body");
+            None
+        }))
+    });
+    (req, release)
+}
+
+/// The tolerance runs until the whole request is there: a request whose
+/// head came in time and whose body came after its stamp had gone stale is
+/// refused, at the replica that accepted it before and at another one,
+/// whose shared record of it has lapsed by then.
+#[tokio::test]
+async fn a_body_that_arrives_after_the_stamp_went_stale_is_refused() {
+    let clock = clock();
+    let store = MemoryJtiReplayStore::new().with_clock(Arc::new(clock.clone()));
+    let first = replica(&clock, "billing", Some(store.clone()));
+    let second = replica(&clock, "billing", Some(store));
+    assert_eq!(
+        status(&first, signed("billing", EPOCH, "x")).await,
+        StatusCode::OK
+    );
+    let (replayed, release) = held_back(signed("billing", EPOCH, "x"));
+    let answer = tokio::spawn(async move { status(&second, replayed).await });
+    // On the current-thread runtime a yield runs the task to the point where
+    // it waits for the body.
+    tokio::task::yield_now().await;
+
+    clock.advance_secs(3_600);
+    release.send(()).expect("the request waits for its body");
+
+    assert_eq!(answer.await.expect("answered"), StatusCode::UNAUTHORIZED);
+}
+
 /// Without a shared store each replica remembers only what it accepted
 /// itself: the default, for a single process.
 #[tokio::test]
@@ -291,4 +330,50 @@ async fn a_record_is_kept_for_the_whole_span_its_stamp_is_accepted() {
         jti.len() == 64 && jti.bytes().all(|b| b.is_ascii_hexdigit()),
         "the request's digest in hex: {jti}"
     );
+}
+
+/// The `Debug` form of a configuration says whether a shared replay store
+/// is set, so a start-up log does not claim a protection that is missing.
+#[test]
+fn debug_output_says_whether_a_shared_store_is_set() {
+    let clock = clock();
+    let without = SignedRequests::default()
+        .clock(Arc::new(clock.clone()))
+        .audience("billing");
+    assert!(
+        format!("{without:?}").contains("shared_replay_store: false"),
+        "{without:?}"
+    );
+    let with = without.with_replay_store(MemoryJtiReplayStore::new().with_clock(Arc::new(clock)));
+    assert!(
+        format!("{with:?}").contains("shared_replay_store: true"),
+        "{with:?}"
+    );
+}
+
+/// A replay whose head reaches a second replica in the last second its stamp
+/// is accepted, and whose body ends after the shared record has gone, is
+/// refused there: the time a body takes does not outlast the record.
+#[tokio::test]
+async fn a_replay_with_a_slow_body_is_refused_at_another_replica() {
+    use http_body_util::BodyExt as _;
+    let clock = clock();
+    let store = MemoryJtiReplayStore::new().with_clock(Arc::new(clock.clone()));
+    let first = replica(&clock, "billing", Some(store.clone()));
+    let second = replica(&clock, "billing", Some(store));
+    assert_eq!(
+        status(&first, signed("billing", EPOCH, "x")).await,
+        StatusCode::OK
+    );
+
+    clock.advance_secs(300);
+    let mut slow = signed("billing", EPOCH, "x");
+    let later = clock.clone();
+    *slow.body_mut() = Body::new(
+        http_body_util::Full::new(axum::body::Bytes::from_static(b"x")).map_frame(move |frame| {
+            later.advance_secs(302);
+            frame
+        }),
+    );
+    assert_eq!(status(&second, slow).await, StatusCode::UNAUTHORIZED);
 }

@@ -17,34 +17,32 @@
 //! 5. If the session was modified, save it back to the store (or cycle the ID first).
 //! 6. Set the session cookie on the response.
 
+mod age;
 mod audit;
 #[cfg(feature = "device-keys")]
 pub(crate) mod device_keys;
 mod devices;
-mod handle;
-mod lifecycle;
+pub(crate) mod entries;
+pub(crate) mod handle;
+pub(crate) mod held;
+pub(crate) mod lifecycle;
+mod lost_write;
 mod service;
 mod signing;
 mod swap;
 
+pub use audit::{LayerSessionEnded, SessionEndAudit, SessionEndReason, UnrecordedSessionEnds};
+#[cfg(feature = "device")]
+pub use devices::Devices;
+pub use devices::NoDevices;
 #[cfg(test)]
 pub(crate) use handle::HandleShared;
-pub(crate) use handle::SessionHandle;
+pub(crate) use handle::{SessionHandle, SessionInner};
 pub(crate) use lifecycle::mark_cookie_response;
 pub(crate) use service::FreshSession;
 // Tests outside the layer build a handle for a session of their own.
 #[cfg(test)]
 pub(crate) use signing::CookieSession;
-// `SessionInner` is `pub(crate)` only so test modules and the
-// `testing::*` fixture helpers can construct sessions directly.
-// Production callers go through `SessionHandle`, so gate the
-// re-export to avoid an unused-import warning in plain prod builds.
-pub use audit::{LayerSessionEnded, SessionEndAudit, SessionEndReason, UnrecordedSessionEnds};
-#[cfg(feature = "device")]
-pub use devices::Devices;
-pub use devices::NoDevices;
-#[cfg(any(test, feature = "testing"))]
-pub(crate) use handle::SessionInner;
 
 #[cfg(feature = "device")]
 use crate::device::resolver::{DeviceResolver, ErasedDeviceResolver};
@@ -64,7 +62,10 @@ use std::{marker::PhantomData, sync::Arc, time::Duration};
 pub enum UnknownLiveness {
     /// Treat the request as a guest for now, leave the stored row alone and
     /// do not replace the client's cookie, so the session works again once
-    /// the registry answers. The default, and the fail-closed choice.
+    /// the registry answers. A gate that would refuse a guest answers such a
+    /// request 503 with a `Retry-After`, and not as signed out
+    /// ([`ReadOnlySession::is_unverified`](crate::session::ReadOnlySession::is_unverified)).
+    /// The default, and the fail-closed choice.
     #[default]
     Reject,
     /// Trust the stored session. A registry outage then does not log anyone
@@ -74,6 +75,11 @@ pub enum UnknownLiveness {
     /// erred, or the registry holds too many former keys of the user) is
     /// still ended at once, as `session_not_tracked`: the registry holds
     /// only its old key, so the next answered request would end it anyway.
+    /// So is a login under
+    /// [`with_max_sessions_per_user`](crate::authn::service::AuthnServiceBuilder::with_max_sessions_per_user)
+    /// for whose user the registry cannot list the sessions, as it cannot be
+    /// held to that limit; one whose entry the registry only does not confirm
+    /// is held to it and kept.
     Accept,
 }
 
@@ -111,9 +117,11 @@ pub enum UnknownLiveness {
 /// configuration is checked once, by the assembly's `sessions(..)`, with the
 /// same rules as
 /// [`SessionConfigBuilder::build`](crate::session::SessionConfigBuilder::build):
-/// the TTL must be non-zero, the cookie name non-empty and made of valid
-/// characters, a `__Host-` or `__Secure-` name needs `Secure`, a `__Host-`
-/// name needs `Path=/`, and `SameSite=None` needs `Secure`. A violation is
+/// the TTL must be one second or more, the cookie name non-empty and made of
+/// valid characters, a `__Host-` or `__Secure-` name needs `Secure`, a
+/// `__Host-` name needs `Path=/`, and `SameSite=None` needs `Secure`. The
+/// custom-data cap must fit in the store's row beside what the library puts
+/// there ([`SessionStore::max_row_bytes`]). A violation is
 /// refused there with [`StackError::SessionSettings`](crate::stack::StackError::SessionSettings),
 /// naming the setting, rather than shipping a cookie browsers drop. No
 /// constructor panics: the signing key is a [`SigningKey`], which refuses a
@@ -156,7 +164,8 @@ pub struct Sessions<S, D = NoDevices> {
     /// Optional device resolver invoked once per request between
     /// session-data load and the inner handler. Its answer becomes
     /// [`SessionData::device_id`](crate::session::SessionData::device_id):
-    /// `Some` sets it, `None` clears it, and a resolver error leaves it.
+    /// for a signed-in session `Some` sets it, `None` clears it, and a
+    /// resolver error leaves it. A session with nobody signed in keeps none.
     #[cfg(feature = "device")]
     pub(super) device_resolver: Option<Arc<dyn ErasedDeviceResolver>>,
     /// The device-key service, when sessions and devices are held to device
@@ -453,7 +462,8 @@ impl<S: SessionStore, D> Sessions<S, D> {
     ///
     /// The browser sends the session cookie with a WebSocket upgrade from
     /// any site, so the layer checks the upgrade's `Origin` before it
-    /// touches the session. The rule is the CSRF layer's:
+    /// touches the session, over HTTP/1.1 and over HTTP/2, where the upgrade
+    /// is a `CONNECT` request. The rule is the CSRF layer's:
     ///
     /// - With an allow-list, the `Origin` must be one of `origins`, compared
     ///   canonicalised (`https://APP.example.com:443` is
@@ -582,9 +592,14 @@ impl<S: SessionStore, D> Sessions<S, D> {
     /// Set the largest JSON-encoded size, in bytes, of the session's custom
     /// data (default: 64 KiB; `0` lifts the cap).
     ///
-    /// `AuthSession::set_custom` refuses an edit past the cap. Custom data
-    /// still past the cap when the session is written is cleared to `null`,
-    /// with a warning; the session itself is kept.
+    /// `AuthSession::set_custom` and `AuthSession::mutate_custom` refuse an
+    /// edit past the cap, or past what the store's row can hold. A cap the
+    /// row cannot hold beside what the library puts there is refused when an
+    /// assembly takes the sessions
+    /// ([`SessionStore::max_row_bytes`]).
+    /// Custom data an earlier configuration stored past the cap is cleared
+    /// to `null` when the session is written, with a warning; the session
+    /// itself is kept.
     pub fn with_max_custom_bytes(mut self, max: usize) -> Self {
         self.config_mut().max_custom_bytes = max;
         self
@@ -651,7 +666,8 @@ impl<S: SessionStore, D> Sessions<S, D> {
 
     /// Configure a [`DeviceResolver`] to stamp
     /// [`SessionData::device_id`](crate::session::SessionData::device_id)
-    /// on every request before the inner handler runs.
+    /// before the inner handler runs, on every request of a signed-in session.
+    /// A session with nobody signed in keeps no device.
     ///
     /// Errors returned by the resolver are logged via `tracing::warn!`
     /// and leave `device_id` as the loaded session carried it; device
@@ -687,7 +703,8 @@ impl<S: SessionStore, D> Sessions<S, D> {
     /// # Errors
     ///
     /// [`StackError::SessionSettings`](crate::stack::StackError::SessionSettings)
-    /// naming the setting no browser honours.
+    /// naming the setting no browser honours, or the custom-data cap the
+    /// store's row cannot hold.
     pub(crate) fn into_layer(
         mut self,
         principals: crate::principal::PrincipalSteps,
@@ -695,12 +712,19 @@ impl<S: SessionStore, D> Sessions<S, D> {
         let config = (*self.config)
             .clone()
             .checked()
+            .and_then(|config| config.with_row_limit(self.store.max_row_bytes()))
             .map_err(crate::stack::StackError::SessionSettings)?;
         self.config = Arc::new(config);
         if self.runtime.is_none() {
             self.runtime = tokio::runtime::Handle::try_current().ok();
         }
-        let shared = handle::HandleShared::new(self.rng.clone(), principals, self.runtime.clone());
+        let shared = handle::HandleShared::new(
+            self.rng.clone(),
+            principals,
+            self.runtime.clone(),
+            Some(age::AgeCaps::of(&self.config, self.clock.clone())),
+            self.metrics.clone(),
+        );
         Ok(SessionsLayer {
             sessions: self.retyped(),
             shared,

@@ -100,12 +100,22 @@ fn faulty(inner: MemorySessionRegistry, faults: &Faults) -> RegistryDouble {
         })
 }
 
+/// A refresh another request makes: the token it presents, and the clock
+/// and registry it registers the session with.
+struct Refreshing {
+    token: String,
+    clock: MockClock,
+    registry: RegistryDouble,
+}
+
 /// A refresh token store over the in-memory one whose revocation of a
-/// user's tokens fails while `revoking_down` is set.
+/// user's tokens fails while `revoking_down` is set, and which lets the
+/// refresh in `refreshing` run whole just before the tokens are revoked.
 #[derive(Clone)]
 struct FaultyTokens {
     inner: MemoryRefreshTokenStore,
     revoking_down: Arc<AtomicBool>,
+    refreshing: Arc<Mutex<Option<Refreshing>>>,
 }
 
 impl RefreshTokenStore for FaultyTokens {
@@ -129,6 +139,27 @@ impl RefreshTokenStore for FaultyTokens {
     async fn revoke_user_tokens(&self, user: &UserId) -> Result<(), Self::Error> {
         if self.revoking_down.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("token store down"));
+        }
+        let refreshing = self.refreshing.lock().unwrap().take();
+        if let Some(Refreshing {
+            token,
+            clock,
+            registry,
+        }) = refreshing
+        {
+            clock.advance(axess_clock::SignedDuration::milliseconds(5));
+            let checked_at = clock.now();
+            assert!(
+                refreshed(&token, &self.inner, checked_at).await,
+                "the token is live until it is revoked"
+            );
+            let admission = axess_core::Admission::since(checked_at, clock.now());
+            registry
+                .inner()
+                .register(user, &session_from(77).session_key().await, admission)
+                .await
+                .unwrap();
+            clock.advance(axess_clock::SignedDuration::milliseconds(5));
         }
         let Ok(()) = self.inner.revoke_user_tokens(user).await;
         Ok(())
@@ -170,6 +201,24 @@ impl RefreshTokenStore for FaultyTokens {
         let Ok(outcome) = self.inner.rotate_token(parent, token).await;
         Ok(outcome)
     }
+}
+
+/// Whether `token` refreshes into a session at `now`.
+async fn refreshed(
+    token: &str,
+    store: &MemoryRefreshTokenStore,
+    now: axess_clock::Timestamp,
+) -> bool {
+    Refresh::any_tenant(token, |_| async { true })
+        .without_device_check()
+        .run(
+            store,
+            &RefreshTokenConfig::default(),
+            &MockRng::new(78),
+            now,
+        )
+        .await
+        .is_ok()
 }
 
 struct World {
@@ -232,6 +281,7 @@ async fn refresh_token(tokens: &FaultyTokens, clock: &MockClock, who: &str, seed
             tenant_id: &tid("t1"),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &RefreshTokenConfig::default(),
         tokens,
@@ -262,6 +312,7 @@ async fn world_with(attach_tokens: bool) -> World {
     let tokens = FaultyTokens {
         inner: MemoryRefreshTokenStore::new().with_clock(Arc::new(clock.clone())),
         revoking_down: Arc::default(),
+        refreshing: Arc::default(),
     };
     let mut builder = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
@@ -620,6 +671,63 @@ async fn the_users_refresh_tokens_are_revoked_with_the_other_sessions() {
     assert!(w.refreshes(&w.bobs_token).await);
 }
 
+/// A refresh token issued before the change yields no session that outlives
+/// the call: one redeemed while the call runs, just before the tokens are
+/// revoked, registers a session that ends with the others.
+#[tokio::test]
+async fn a_refresh_while_the_call_runs_leaves_no_session() {
+    let w = world().await;
+    let keep = w.alice[0];
+    *w.tokens.refreshing.lock().unwrap() = Some(Refreshing {
+        token: w.alices_tokens[0].clone(),
+        clock: w.clock.clone(),
+        registry: w.registry.clone(),
+    });
+
+    w.svc
+        .invalidate_other_sessions(&uid("alice"), &keep, Actor::System)
+        .await
+        .unwrap();
+
+    assert_eq!(w.held("alice").await, vec![keep]);
+}
+
+/// A refresh whose checks ran before the call and that registers its
+/// session after it is refused by the registry, as it is after an ending of
+/// every session.
+#[tokio::test]
+async fn a_refresh_checked_before_the_call_cannot_register_after_it() {
+    let w = world().await;
+    let keep = w.alice[0];
+    let checked_at = w.clock.now();
+    assert!(refreshed(&w.alices_tokens[0], &w.tokens.inner, checked_at).await);
+    w.clock
+        .advance(axess_clock::SignedDuration::milliseconds(5));
+
+    w.svc
+        .invalidate_other_sessions(&uid("alice"), &keep, Actor::System)
+        .await
+        .unwrap();
+
+    w.clock
+        .advance(axess_clock::SignedDuration::milliseconds(5));
+    let admission = axess_core::Admission::since(checked_at, w.clock.now());
+    let outcome = w
+        .registry
+        .register(
+            &uid("alice"),
+            &session_from(79).session_key().await,
+            admission,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        axess_core::session::store::RegisterOutcome::EndedSince
+    );
+    assert_eq!(w.held("alice").await, vec![keep]);
+}
+
 /// A caller that keeps the refresh tokens says so by the method's name: the
 /// sessions end and the tokens still mint sessions.
 #[tokio::test]
@@ -882,6 +990,7 @@ async fn without_a_registry_nothing_is_ended_or_audited() {
     let tokens = FaultyTokens {
         inner: MemoryRefreshTokenStore::new().with_clock(Arc::new(clock.clone())),
         revoking_down: Arc::default(),
+        refreshing: Arc::default(),
     };
     let token = refresh_token(&tokens, &clock, "alice", 21).await;
     let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())

@@ -65,6 +65,22 @@ fn app(binding: impl SessionBinding) -> Router {
             }),
         )
         .route(
+            "/switch",
+            post(|session: AuthSession| async move {
+                for person in ["bob", "carol"] {
+                    session.clear().await;
+                    session
+                        .set_authenticated(
+                            axess_core::authn::ids::testing::user(person),
+                            axess_core::authn::ids::testing::tenant("t1"),
+                            axess_core::testing::fixtures::start(),
+                        )
+                        .await;
+                }
+                "switched"
+            }),
+        )
+        .route(
             "/check",
             get(|session: AuthSession| async move {
                 if session.is_authenticated().await {
@@ -109,12 +125,23 @@ fn request(
 
 /// Signs in from `from` with `agent`; the session cookie.
 async fn sign_in(app: &Router, from: SocketAddr, agent: &str) -> String {
+    posted(app, "/login", from, agent, None).await
+}
+
+/// The session cookie a `POST` to `path` answers with.
+async fn posted(
+    app: &Router,
+    path: &str,
+    from: SocketAddr,
+    agent: &str,
+    cookie: Option<&str>,
+) -> String {
     let response = app
         .clone()
-        .oneshot(request("POST", "/login", from, agent, None))
+        .oneshot(request("POST", path, from, agent, cookie))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "login fixture");
+    assert_eq!(response.status(), StatusCode::OK, "{path} fixture");
     response.headers()[header::SET_COOKIE]
         .to_str()
         .unwrap()
@@ -164,6 +191,30 @@ async fn a_header_binding_reads_the_headers_it_is_handed() {
         "the same agent keeps the session, from any address"
     );
     assert_eq!(check(&app, peer(1), "agent-b", &cookie).await, "guest");
+}
+
+/// A handler that signs a person out and another in within one request
+/// leaves a session bound to the client that asked, whether the request
+/// came with a bound session or as a guest: a cookie of an unbound session
+/// would belong to whoever presents it first.
+#[tokio::test]
+async fn a_login_after_a_logout_in_one_request_is_bound_to_its_client() {
+    let app = app(AgentBinding);
+    for arrives_signed_in in [true, false] {
+        for (agent, answer) in [("agent-b", "guest"), ("agent-a", "signed in")] {
+            let arriving = match arrives_signed_in {
+                true => Some(sign_in(&app, peer(1), "agent-a").await),
+                false => None,
+            };
+            let switched = posted(&app, "/switch", peer(1), "agent-a", arriving.as_deref()).await;
+            assert_eq!(
+                check(&app, peer(1), agent, &switched).await,
+                answer,
+                "{agent} is the first to present the cookie agent-a was given; \
+                 the switch arrived signed in: {arrives_signed_in}"
+            );
+        }
+    }
 }
 
 /// A binding is tested without a session layer over a request the test

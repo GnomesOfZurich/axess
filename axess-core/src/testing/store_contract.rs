@@ -1,7 +1,8 @@
 //! Conformance checks for [`SessionStore::update_if_revision`], for how a
 //! session store addresses its rows by [`SessionKey`], for what it must hand
 //! back as it was saved, for the passkey
-//! credential-id claim of a [`FactorStore`], and for what an
+//! credential-id claim of a [`FactorStore`], for the reset tokens of an
+//! identity store ([`assert_reset_token_contract`]), and for what an
 //! [`AuditQuery`](crate::authn::store::AuditQuery) answers of a row it
 //! cannot read ([`assert_unreadable_rows_contract`]), for the stores the
 //! crate ships and for an adopter's own.
@@ -702,6 +703,9 @@ async fn release<S: FactorStore>(store: &S, tenant: &TenantId, user: &UserId, id
 
 mod factor_swap;
 pub use factor_swap::{RACING_SWAPS, assert_compare_and_save_factor_contract};
+
+mod reset_tokens;
+pub use reset_tokens::assert_reset_token_contract;
 
 #[cfg(test)]
 mod tests;

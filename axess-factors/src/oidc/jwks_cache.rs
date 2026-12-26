@@ -18,10 +18,10 @@ use tokio::sync::Mutex as AsyncMutex;
 ///
 /// Concurrent callers that arrive within this window after a successful
 /// refresh are short-circuited without re-hitting the network. 60 s
-/// matches OIDC IdP norms: most rotate keys at multi-hour granularity,
-/// so a 60-second debounce never delays legitimate rotation pickup by
-/// more than the time to verify one re-issued JWT, while still squashing
-/// herds on rotation events.
+/// matches OIDC IdP norms: most rotate keys at multi-hour granularity.
+/// A key published within this window after a refresh is not picked up
+/// before the window ends: until then a token signed by it stays one of an
+/// unknown key.
 pub const MIN_JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long after a FAILED fetch further refresh calls are refused without
@@ -221,9 +221,10 @@ impl JwksCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let age_ms = self.clock.now().unix_millis().saturating_sub(fetched);
-        if age_ms > 0 && u128::from(age_ms.unsigned_abs()) > self.max_age.as_millis() {
+        let age = Duration::from_millis(u64::try_from(age_ms).unwrap_or(0));
+        if age > self.max_age {
             return Err(OidcError::JwksExpired {
-                age: Duration::from_millis(age_ms.unsigned_abs()),
+                age,
                 max_age: self.max_age,
             });
         }

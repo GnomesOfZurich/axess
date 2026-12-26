@@ -15,10 +15,7 @@ use crate::session::id::{SessionId, SessionKey};
 pub const GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn keys() -> KeyCookieKeys {
-    KeyCookieKeys {
-        current: [7; 32],
-        previous: Some([8; 32]),
-    }
+    KeyCookieKeys::new(&[7; 32], Some(&[8; 32]))
 }
 
 fn session() -> SessionKey {

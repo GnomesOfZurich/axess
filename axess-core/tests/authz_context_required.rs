@@ -7,13 +7,15 @@
 //! the builders of `AuthzStore` that take no context answer an error when
 //! the policies in force read `context`, the builders that take one are the
 //! way through, and a session begun before a reload brought the read in is
-//! denied by the reloaded set.
+//! not decided by the reloaded set.
 
 use axess_core::authz::{
-    AuthzDenied, AuthzError, AuthzStore, NoContext, PolicyStore, StandardRequestContext,
+    AuthzEntityProvider, AuthzError, AuthzRefusal, AuthzStore, AuthzUndecided, NoContext,
+    PolicyStore, ProviderError, StandardRequestContext,
 };
 use axess_core::testing::mock_policy::{MockEntityProvider, MockPolicyEvaluator};
 use axess_testing::mock_tracing::TracingCapture;
+use cedar_policy::{Entities, EntityUid, Schema};
 use std::sync::Arc;
 
 const SCHEMA: &str = r#"{
@@ -128,7 +130,10 @@ async fn the_with_context_form_is_decided_on_the_context() {
     let without_mfa = guarded
         .for_user_id_with_context("alice", mfa(false))
         .expect("a context is supplied");
-    assert_eq!(without_mfa.require("View", &doc()).await, Err(AuthzDenied));
+    assert_eq!(
+        without_mfa.require("View", &doc()).await,
+        Err(AuthzRefusal::Denied)
+    );
 
     let with_mfa = guarded
         .for_user_id_with_context("alice", mfa(true))
@@ -143,7 +148,10 @@ async fn the_tenant_form_with_a_context_is_decided_on_the_context() {
     let without_mfa = guarded
         .for_user_in_tenant_with_context("alice", "t1", mfa(false))
         .expect("a context is supplied");
-    assert_eq!(without_mfa.require("View", &doc()).await, Err(AuthzDenied));
+    assert_eq!(
+        without_mfa.require("View", &doc()).await,
+        Err(AuthzRefusal::Denied)
+    );
 
     let with_mfa = guarded
         .for_user_in_tenant_with_context("alice", "t1", mfa(true))
@@ -166,7 +174,7 @@ async fn a_store_that_never_reads_context_still_takes_the_forms_without_one() {
     let named = plain
         .for_user_id_with_context("alice", NoContext)
         .expect("nothing reads `context`");
-    assert!(named.is_permitted("View", &doc()).await);
+    assert_eq!(named.is_permitted("View", &doc()).await, Ok(true));
 }
 
 /// The mock evaluator decides on the action and the resource alone, and
@@ -188,12 +196,13 @@ async fn the_mock_evaluator_reads_no_context() {
 }
 
 /// The reload: a store whose policies read nothing is reloaded to the
-/// guarded pair. A session begun before the reload and still held is denied
-/// by the reloaded set, with a decision event that says why; a session begun
+/// guarded pair. A session begun before the reload and still held is not
+/// decided by the reloaded set, and nothing is let through, with a decision
+/// event that says why; a session begun
 /// after it is refused where it is begun; and a session with a context is
 /// decided. A reload that takes the read out again restores all of it.
 #[tokio::test]
-async fn a_reload_that_begins_to_read_context_denies_a_session_without_one() {
+async fn a_reload_that_begins_to_read_context_leaves_a_session_without_one_undecided() {
     let store = store(NO_CONTEXT_READ);
     let held = store.for_user_id("alice").expect("nothing reads `context`");
     assert_eq!(held.require("View", &doc()).await, Ok(()));
@@ -206,23 +215,26 @@ async fn a_reload_that_begins_to_read_context_denies_a_session_without_one() {
     let capture = TracingCapture::install();
     assert_eq!(
         held.require("View", &doc()).await,
-        Err(AuthzDenied),
-        "an empty context would allow this request; the reloaded set must deny it"
+        Err(AuthzRefusal::Undecided(AuthzUndecided::Context)),
+        "an empty context would allow this request; the reloaded set must not decide on it"
     );
-    assert!(!held.is_permitted("View", &doc()).await);
+    assert_eq!(
+        held.is_permitted("View", &doc()).await,
+        Err(AuthzUndecided::Context)
+    );
     let events = capture.events();
     assert!(
         events.iter().any(|e| e.target == "axess::authz::decision"
-            && e.message.contains("decision=deny")
+            && e.message.contains("decision=undecided")
             && e.message.contains("reason=context_required")),
-        "the denial is in the decision trail: {events:?}"
+        "the check is in the decision trail: {events:?}"
     );
     assert!(
         events.iter().any(|e| e.level == tracing::Level::ERROR
             && e.message.contains(
                 "the policies in force read `context` and this session was begun without one"
             )),
-        "the denial is logged as an error: {events:?}"
+        "what is missing is logged as an error: {events:?}"
     );
     drop(capture);
 
@@ -241,4 +253,112 @@ async fn a_reload_that_begins_to_read_context_denies_a_session_without_one() {
         .expect("the reload is valid");
     assert_eq!(held.require("View", &doc()).await, Ok(()));
     assert!(store.for_user_id("alice").is_ok());
+}
+
+/// Denies the record `missing`, which does not exist, and answers every other
+/// one with the empty set.
+struct Records(MockEntityProvider);
+
+impl AuthzEntityProvider for Records {
+    type ResourceId = String;
+
+    async fn entities_for(
+        &self,
+        principal: &EntityUid,
+        record: &String,
+        action: &EntityUid,
+    ) -> Result<Entities, ProviderError> {
+        if record == "missing" {
+            return Err(ProviderError::deny("no such record"));
+        }
+        self.0.entities_for(principal, record, action).await
+    }
+
+    async fn entities_for_tenant(
+        &self,
+        principal: &EntityUid,
+        _: Option<&str>,
+        record: &String,
+        action: &EntityUid,
+    ) -> Result<Entities, ProviderError> {
+        self.entities_for(principal, record, action).await
+    }
+
+    fn resource_uid(&self, id: &String) -> Result<EntityUid, AuthzError> {
+        self.0.resource_uid(id)
+    }
+
+    fn validate_schema(&self, schema: &Schema) -> Result<(), AuthzError> {
+        self.0.validate_schema(schema)
+    }
+}
+
+/// A record that does not exist and one that does get one answer from a
+/// session held across the reload that brings the read of `context` in: the
+/// check is undecided for both, and neither answer tells which exists.
+#[tokio::test]
+async fn a_held_session_does_not_tell_a_missing_record_from_another() {
+    let evaluator = Arc::new(PolicyStore::from_text(NO_CONTEXT_READ, SCHEMA).unwrap());
+    let provider = Arc::new(Records(MockEntityProvider::new("App")));
+    let store = Arc::new(AuthzStore::try_new(evaluator, provider, "App").unwrap());
+    let held = store.for_user_id("alice").expect("nothing reads `context`");
+    let missing = "missing".to_string();
+    assert_eq!(
+        held.require("View", &missing).await,
+        Err(AuthzRefusal::Denied)
+    );
+
+    store.reload_policies(GUARDED, SCHEMA).await.unwrap();
+
+    let undecided = AuthzRefusal::Undecided(AuthzUndecided::Context);
+    for record in [&missing, &doc()] {
+        assert_eq!(
+            held.require("View", record).await,
+            Err(undecided.clone()),
+            "{record}"
+        );
+    }
+}
+
+/// A context behind an `Arc` stands for what the context it holds stands
+/// for: handed to a form that takes a context it supplies one, and the
+/// policies that read `context` decide on it.
+#[tokio::test]
+async fn a_context_behind_an_arc_is_supplied_and_decided_on() {
+    let guarded = store(GUARDED);
+    let without_mfa = guarded
+        .for_user_id_with_context("alice", Arc::new(mfa(false)))
+        .expect("a context is supplied");
+    assert_eq!(
+        without_mfa.require("View", &doc()).await,
+        Err(AuthzRefusal::Denied)
+    );
+    let with_mfa = guarded
+        .for_user_id_with_context("alice", Arc::new(mfa(true)))
+        .expect("a context is supplied");
+    assert_eq!(with_mfa.require("View", &doc()).await, Ok(()));
+}
+
+/// The address of the standard context is a string, and strict validation
+/// refuses `ip()` on anything but a literal: a set that reads it so does not
+/// load, where one that matches the text does.
+#[test]
+fn a_set_that_calls_ip_on_the_standard_address_does_not_load() {
+    let schema = SCHEMA.replace(
+        r#""mfa_verified": { "type": "Boolean", "required": false }"#,
+        r#""ip_address": { "type": "String", "required": false }"#,
+    );
+    let load = |condition: &str| {
+        let policy = format!(
+            "permit (principal, action, resource)
+                when {{ context has ip_address && {condition} }};"
+        );
+        PolicyStore::from_text(&policy, &schema).map(|_| ())
+    };
+    let range = load(r#"ip(context.ip_address).isInRange(ip("192.0.2.0/24"))"#);
+    assert!(
+        matches!(range, Err(AuthzError::PolicyValidation(_))),
+        "{range:?}"
+    );
+    load(r#"context.ip_address like "192.0.2.*""#).expect("the text can be matched");
 }

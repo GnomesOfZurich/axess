@@ -189,6 +189,17 @@ pub(crate) struct JwtBundleFeed {
     pub(crate) key_sets: Arc<super::jwks::KeySets>,
 }
 
+/// The feed lives in the watcher's task and is dropped with it: when the last
+/// handle of the source goes, or the task panics. No bundle set comes after
+/// that, so the keys go too, or a verifier would go on accepting the ones the
+/// agent has withdrawn since.
+#[cfg(feature = "jwt")]
+impl Drop for JwtBundleFeed {
+    fn drop(&mut self) {
+        self.key_sets.clear();
+    }
+}
+
 impl Feed for JwtBundleFeed {
     type Item = JwtBundleSet;
     const KIND: WorkloadCredentialKind = WorkloadCredentialKind::JwtBundles;

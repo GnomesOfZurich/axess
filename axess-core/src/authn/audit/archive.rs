@@ -55,6 +55,9 @@
 use crate::authn::event::AuthEvent;
 use std::time::Duration;
 
+mod offer;
+use offer::DEFAULT_ARCHIVE_TIMEOUT;
+pub use offer::RetentionError;
 mod skipped;
 use skipped::Skipped;
 
@@ -350,22 +353,6 @@ pub struct RetentionTickReport {
     pub purged: u64,
 }
 
-/// Errors surfaced by [`AuditRetentionLoop::tick`].
-#[derive(Debug, thiserror::Error)]
-pub enum RetentionError<S, A>
-where
-    S: std::error::Error + Send + Sync + 'static,
-    A: std::error::Error + Send + Sync + 'static,
-{
-    /// Adopter's [`AuditRetentionSource`] returned an error.
-    #[error("retention source: {0}")]
-    Source(#[source] S),
-
-    /// [`AuditArchiver::archive_batch`] returned an error.
-    #[error("archiver: {0}")]
-    Archiver(#[source] A),
-}
-
 /// Drives the hot → archive → purge pipeline on a schedule.
 ///
 /// Adopter wiring:
@@ -408,6 +395,7 @@ where
     policy: AuditRetentionPolicy,
     tick_interval: Duration,
     batch_size: usize,
+    archive_timeout: Duration,
     clock: std::sync::Arc<dyn axess_clock::Clock>,
     /// Rows the sink keeps refusing, which the selection steps past.
     skipped: std::sync::Mutex<Skipped>,
@@ -427,6 +415,7 @@ where
             policy,
             tick_interval: Duration::from_secs(3600),
             batch_size: 10_000,
+            archive_timeout: DEFAULT_ARCHIVE_TIMEOUT,
             clock: std::sync::Arc::new(axess_clock::SystemClock),
             skipped: std::sync::Mutex::default(),
         }
@@ -471,14 +460,17 @@ where
     /// purge runs whatever the archive step did, so a sink that is down, or a
     /// row that is refused for good, does not stop archived rows from leaving
     /// the hot table. An error from either step is returned after both ran.
+    /// A call the sink has not answered in time, and one it panicked in, are
+    /// refusals like any other. A tick needs a Tokio runtime with its timer on.
     ///
     /// A row the sink keeps refusing is set aside, so it cannot hold up the
     /// rows behind it: at once when the sink took another row in the same tick,
     /// otherwise (a batch of one, or both ends of a batch refused, which looks
-    /// like a sink that is down) after three refusals in as many ticks. A row
-    /// set aside is left out of the selection for an hour and then offered
-    /// again; the record is kept in the process, so a restart offers every row
-    /// afresh.
+    /// like a sink that is down) after three refusals in as many ticks. It is
+    /// then left out of the selection for an hour, and twice as long each time
+    /// it is refused again, up to a week; a restart offers every row afresh. A
+    /// tick that set rows aside and archived nothing selects again at once, so
+    /// the rows behind them are reached in that tick.
     pub async fn tick(&self) -> Result<RetentionTickReport, RetentionError<S::Error, A::Error>> {
         let (report, result) = self.tick_with_report().await;
         result.map(|()| report)
@@ -497,7 +489,9 @@ where
         let purge_cutoff = cutoff_before(now, self.policy.purge_hot_after_archive);
 
         let mut report = RetentionTickReport::default();
-        let archived = self.archive_due(now, archive_cutoff, &mut report).await;
+        let archived = self
+            .archive_past_refused(now, archive_cutoff, &mut report)
+            .await;
         let purged = self.source.purge_hot_archived_before(purge_cutoff).await;
         match purged {
             Ok(n) => report.purged = n,
@@ -506,7 +500,39 @@ where
         (report, archived)
     }
 
-    /// The archive step of a tick: select the rows due, offer them to the
+    /// The archive step of a tick, repeated while it does nothing but set
+    /// refused rows aside: by the next tick those rows may be on offer again,
+    /// and would hold back the rows behind them once more. The first refusal
+    /// is the error returned, unless the source fails after it.
+    async fn archive_past_refused(
+        &self,
+        now: axess_clock::Timestamp,
+        cutoff: axess_clock::Timestamp,
+        report: &mut RetentionTickReport,
+    ) -> Result<(), RetentionError<S::Error, A::Error>> {
+        let mut held = self.held_at(now);
+        let first = self.archive_due(now, cutoff, report).await;
+        for _ in 1..MAX_TICKS_PER_DRAIN {
+            let held_before = std::mem::replace(&mut held, self.held_at(now));
+            if first.is_ok() || report.archived > 0 || held == held_before {
+                break;
+            }
+            if let Err(e @ RetentionError::Source(_)) = self.archive_due(now, cutoff, report).await
+            {
+                return Err(e);
+            }
+        }
+        first
+    }
+
+    /// How many rows are set aside at `now`.
+    fn held_at(&self, now: axess_clock::Timestamp) -> usize {
+        let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+        skipped.expire(now);
+        skipped.held()
+    }
+
+    /// Select the rows due, offer them to the
     /// sink as one batch, and mark the ones it took. `report.archived` counts
     /// them even when the step ends in an error.
     async fn archive_due(
@@ -518,11 +544,7 @@ where
         // Rows set aside as refused are asked for on top of the batch size
         // and left out, so the rows behind them are reached however small
         // the batch is.
-        let held = {
-            let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
-            skipped.expire(now);
-            skipped.held()
-        };
+        let held = self.held_at(now);
         let batch = self
             .source
             .select_unarchived_before(cutoff, self.batch_size.saturating_add(held))
@@ -540,8 +562,7 @@ where
             return Ok(());
         }
         let (ids, events): (Vec<S::EventId>, Vec<AuthEvent>) = batch.into_iter().unzip();
-        let batch_id = ArchiveBatchId::from_ids(ids.iter().map(ToString::to_string));
-        let refused = match self.archiver.archive_batch(&batch_id, &events).await {
+        let refused = match self.offer(&ids, &events).await {
             Ok(()) => {
                 self.source
                     .mark_archived(&ids, now)
@@ -553,7 +574,7 @@ where
             }
             Err(e) if ids.len() == 1 => {
                 self.note_refusals(&ids, false, now);
-                return Err(RetentionError::Archiver(e));
+                return Err(e);
             }
             Err(e) => e,
         };
@@ -568,12 +589,8 @@ where
         let mut first_failure = None;
         let mut probed_last = false;
         for probe in [0, last] {
-            let row_id = ArchiveBatchId::from_ids([ids[probe].to_string()]);
-            match self
-                .archiver
-                .archive_batch(&row_id, std::slice::from_ref(&events[probe]))
-                .await
-            {
+            let row = std::slice::from_ref(&ids[probe]);
+            match self.offer(row, std::slice::from_ref(&events[probe])).await {
                 Ok(()) => {
                     taken.push(ids[probe].clone());
                     probed_last = probe == last;
@@ -590,7 +607,7 @@ where
                         rows = ids.len(),
                         "audit archive sink is refusing every call; leaving the batch for the next tick",
                     );
-                    return Err(RetentionError::Archiver(refused));
+                    return Err(refused);
                 }
                 Err(e) => {
                     tracing::warn!(row = %ids[probe], error = %e, "audit archive refused a row");
@@ -608,17 +625,19 @@ where
             if position == 0 || (position == last && probed_last) {
                 continue;
             }
-            let row_id = ArchiveBatchId::from_ids([id.to_string()]);
-            match self
-                .archiver
-                .archive_batch(&row_id, std::slice::from_ref(&event))
-                .await
-            {
+            let row = std::slice::from_ref(&id);
+            match self.offer(row, std::slice::from_ref(&event)).await {
                 Ok(()) => taken.push(id),
                 Err(e) => {
                     tracing::warn!(row = %id, error = %e, "audit archive refused a row");
+                    // A sink that stopped answering would cost the limit again
+                    // for each row left: they are in the next tick's batch.
+                    let hangs = matches!(e, RetentionError::ArchiverTimedOut(_));
                     refused_ids.push(id);
                     first_failure.get_or_insert(e);
+                    if hangs {
+                        break;
+                    }
                 }
             }
         }
@@ -633,10 +652,7 @@ where
             self.forget_refusals(&taken);
             self.note_refusals(&refused_ids, true, now);
         }
-        match first_failure {
-            Some(e) => Err(RetentionError::Archiver(e)),
-            None => Ok(()),
-        }
+        first_failure.map_or(Ok(()), Err)
     }
 
     fn note_refusals(&self, ids: &[S::EventId], certain: bool, now: axess_clock::Timestamp) {
@@ -682,10 +698,12 @@ where
                 // has made progress: go on, so one refused row does not hold
                 // back the rows behind it. A tick that archived nothing, or
                 // a source error, ends the drain.
-                Err(e @ RetentionError::Archiver(_)) if report.archived > 0 => {
+                Err(e) if report.archived == 0 || matches!(e, RetentionError::Source(_)) => {
+                    return Err(first_error.unwrap_or(e));
+                }
+                Err(e) => {
                     first_error.get_or_insert(e);
                 }
-                Err(e) => return Err(first_error.unwrap_or(e)),
             }
         }
         match first_error {
@@ -706,7 +724,9 @@ where
     ///
     /// Tick errors are logged at `warn` and the loop keeps running
     /// so a single transient DB / archive blip does not silently
-    /// halt retention forever. Persistent failures should surface
+    /// halt retention forever, and so do a panic in the archiver or the source
+    /// and an archiver that never answers (see
+    /// [`with_archive_timeout`](Self::with_archive_timeout)). Persistent failures should surface
     /// via the warn-log volume + external alerting.
     ///
     /// # One runner
@@ -718,14 +738,14 @@ where
     /// ids of its events, so a sink that records applied ids (as
     #[cfg_attr(feature = "audit-archive-fs", doc = "[`FilesystemAuditArchiver`]")]
     #[cfg_attr(not(feature = "audit-archive-fs"), doc = "`FilesystemAuditArchiver`")]
-    /// does) treats the repeat as done, marking
-    /// and purging are idempotent, and the cutoffs come from each replica's
-    /// own clock. But the work is repeated on every replica, and a sink that
-    /// does not deduplicate stores each batch once per replica. Spawn it on
-    /// one designated instance (a singleton job, or a replica chosen by
-    /// your orchestrator), or make the source's selection exclusive across
-    /// replicas (a Postgres advisory lock held across the tick, or
-    /// `SELECT ... FOR UPDATE SKIP LOCKED` in
+    /// does) treats a repeat of the same rows as done, marking and purging are
+    /// idempotent, and the cutoffs come from each replica's own clock. But the
+    /// work is repeated on every replica, and a sink that does not deduplicate
+    /// stores each batch once per replica, as does any sink where the replicas
+    /// selected different rows. Spawn it on one designated instance (a singleton
+    /// job, or a replica chosen by your orchestrator), or make the source's
+    /// selection exclusive across replicas (a Postgres advisory lock held across
+    /// the tick, or `SELECT ... FOR UPDATE SKIP LOCKED` in
     /// [`select_unarchived_before`](AuditRetentionSource::select_unarchived_before)).
     /// [`tick`](Self::tick) and [`drain`](Self::drain) let you drive the same
     /// cycle from a scheduler that already guarantees a single runner.
@@ -733,7 +753,14 @@ where
         let interval_dur = self.tick_interval;
         tokio::spawn(async move {
             loop {
-                match self.drain().await {
+                let drained = match offer::caught(self.drain()).await {
+                    Ok(drained) => drained,
+                    Err(_) => {
+                        tracing::error!("audit retention drain panicked; loop continuing");
+                        Ok(RetentionTickReport::default())
+                    }
+                };
+                match drained {
                     Ok(report) if report.archived > 0 || report.purged > 0 => {
                         tracing::debug!(
                             archived = report.archived,
@@ -764,6 +791,8 @@ pub use filesystem::{FilesystemArchiveError, FilesystemAuditArchiver};
 
 #[cfg(test)]
 mod drain;
+#[cfg(test)]
+mod hanging;
 #[cfg(test)]
 mod pacing;
 
@@ -858,5 +887,28 @@ mod tests {
         for c in cutoffs {
             assert_eq!(c, axess_clock::Timestamp::MIN);
         }
+    }
+
+    /// The no-op archiver keeps nothing and says so: its name is `noop`, and
+    /// each batch it acknowledges is traced with its size.
+    #[tokio::test]
+    async fn the_noop_archiver_names_itself_and_traces_what_it_did_not_keep() {
+        use crate::authn::event::{AuthEventBuilder, AuthEventType};
+        let event = AuthEventBuilder::success(AuthEventType::LoginAttempt)
+            .build_at(axess_clock::testing::MockClock::reference_time());
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
+        NoopAuditArchiver
+            .archive_batch(
+                &ArchiveBatchId::from_ids(["0", "1"]),
+                &[event.clone(), event],
+            )
+            .await
+            .unwrap();
+        assert!(
+            capture.contains_at_level(tracing::Level::TRACE, "count=2"),
+            "{:?}",
+            capture.events()
+        );
+        assert_eq!(NoopAuditArchiver.name(), "noop");
     }
 }

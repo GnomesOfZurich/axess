@@ -1,0 +1,3 @@
+# The Rust blocks marked `ignore` without a reason when
+# scripts/check-uncompiled-examples.sh was written, for each file. A count
+# only goes down: let a block compile, or give its reason, and lower it.

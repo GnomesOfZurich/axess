@@ -191,7 +191,7 @@ async fn a_session_the_registry_holds_moves_to_its_new_key_in_one_step() {
 }
 
 /// A session that was revoked is not brought back by rotating it: the
-/// registry does not hold it, so the move changes nothing.
+/// registry does not hold it, under this key or another, so nothing changes.
 #[tokio::test]
 async fn a_revoked_session_is_not_registered_again() {
     let w = world().await;
@@ -205,10 +205,14 @@ async fn a_revoked_session_is_not_registered_again() {
 
     w.assert_rotation_ended(result).await;
     assert_eq!(w.held().await, vec![w.other]);
+    let asked: Vec<_> = w.registry.calls()[calls_before..]
+        .iter()
+        .map(|call| call.op())
+        .collect();
     assert_eq!(
-        w.registry.calls().len() - calls_before,
-        1,
-        "one move, nothing else"
+        asked,
+        [RegistryOp::MoveSession, RegistryOp::CurrentKey],
+        "a move, a look for the key another request may have moved it to, and nothing that registers"
     );
 }
 

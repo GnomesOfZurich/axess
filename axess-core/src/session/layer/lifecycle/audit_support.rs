@@ -5,7 +5,7 @@
 use super::*;
 use crate::authn::ids::UserId;
 use crate::authn::ids::testing as ids;
-use crate::session::data::SessionData;
+use crate::session::data::{MovedTo, SessionData};
 use crate::session::id::SessionKey;
 use crate::session::layer::audit::LayerSessionEnded;
 use crate::session::store::{ConditionalUpdate, CycleOutcome, MemorySessionStore};
@@ -157,19 +157,33 @@ impl SessionEndAudit for Sink {
 /// Which operations of a [`Faulty`] store fail.
 #[derive(Default)]
 pub(super) struct Faults {
+    /// How many of the next `load` calls fail.
+    pub(super) loads: AtomicUsize,
     /// How many of the next `delete` calls fail.
     pub(super) deletes: AtomicUsize,
     /// How many of the next `update_if_revision` calls succeed before every
     /// later one fails; `usize::MAX` for no failure.
     pub(super) swaps_before_failure: AtomicUsize,
+    /// Before how many of the next `update_if_revision` calls another request
+    /// writes the row.
+    pub(super) overtaken_swaps: AtomicUsize,
     /// Every rotation fails.
     pub(super) cycles: AtomicBool,
     /// Every rotation answers `Conflict`.
     pub(super) conflicting_cycles: AtomicBool,
+    /// The client sends the call that leaves a trace a second time, and the
+    /// request gets the answer of the second.
+    pub(super) traces_sent_twice: AtomicBool,
+    /// Another request rotates the session to this key just before the call
+    /// that would leave a trace, which then fails.
+    pub(super) moved_meanwhile: Mutex<Option<SessionKey>>,
+    /// How many loads fail after the next `update_if_revision` that answers
+    /// `Conflict`.
+    pub(super) loads_after_a_conflict: AtomicUsize,
 }
 
-/// A memory store whose removals, compare-and-swaps and rotations fail on
-/// request. Everything else, and every operation not made to fail, is the
+/// A memory store whose loads, removals, compare-and-swaps and rotations fail
+/// on request. Everything else, and every operation not made to fail, is the
 /// memory store's.
 #[derive(Clone)]
 pub(super) struct Faulty {
@@ -193,6 +207,18 @@ impl Faulty {
         std::io::Error::other("store unavailable")
     }
 
+    /// Take one of the failures `left` counts: `Err` while there are any.
+    fn answers(left: &AtomicUsize) -> Result<(), std::io::Error> {
+        let taken = left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        });
+        if taken.is_ok() {
+            Err(Self::down())
+        } else {
+            Ok(())
+        }
+    }
+
     /// The rotation's answer when it is made to fail or to conflict.
     fn cycle_fault(&self) -> Option<Result<CycleOutcome, std::io::Error>> {
         if self.faults.cycles.load(Ordering::SeqCst) {
@@ -208,7 +234,12 @@ impl Faulty {
 impl SessionStore for Faulty {
     type Error = std::io::Error;
 
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
+
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
+        Self::answers(&self.faults.loads)?;
         let Ok(row) = self.inner.load(key).await;
         Ok(row)
     }
@@ -222,16 +253,7 @@ impl SessionStore for Faulty {
         Ok(())
     }
     async fn delete(&self, key: &SessionKey) -> Result<(), Self::Error> {
-        let failing = self
-            .faults
-            .deletes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
-        if failing {
-            return Err(Self::down());
-        }
+        Self::answers(&self.faults.deletes)?;
         let Ok(()) = self.inner.delete(key).await;
         Ok(())
     }
@@ -262,7 +284,34 @@ impl SessionStore for Faulty {
         if !allowed {
             return Err(Self::down());
         }
+        // The step that rotates a session under a layer without a registry.
+        if MovedTo::on(d).is_some()
+            && let Some(fault) = self.cycle_fault()
+        {
+            return fault.map(|_| ConditionalUpdate::Conflict);
+        }
+        if MovedTo::on(d).is_some() {
+            let theirs = self.faults.moved_meanwhile.lock().unwrap().take();
+            if let Some(theirs) = theirs {
+                let trace = MovedTo(theirs).row_after(expected, MockClock::reference_time());
+                let Ok(()) = self.inner.save(key, &trace, ttl).await;
+                return Err(Self::down());
+            }
+            if self.faults.traces_sent_twice.load(Ordering::SeqCst) {
+                let Ok(_) = self.inner.update_if_revision(key, expected, d, ttl).await;
+            }
+        }
+        if Self::answers(&self.faults.overtaken_swaps).is_err()
+            && let Ok(Some(mut row)) = self.inner.load(key).await
+        {
+            row.revision = row.revision.wrapping_add(1);
+            let Ok(()) = self.inner.save(key, &row, ttl).await;
+        }
         let Ok(answer) = self.inner.update_if_revision(key, expected, d, ttl).await;
+        if answer == ConditionalUpdate::Conflict {
+            let failing = self.faults.loads_after_a_conflict.swap(0, Ordering::SeqCst);
+            self.faults.loads.fetch_add(failing, Ordering::SeqCst);
+        }
         Ok(answer)
     }
     async fn cycle(

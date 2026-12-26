@@ -35,34 +35,78 @@
 //! [`RateLimiter`]: crate::middleware::ratelimit::RateLimiter
 //! [`RateLimiter::by_client_address`]: crate::middleware::ratelimit::RateLimiter::by_client_address
 //!
+//! # A logout before the login is complete
+//!
+//! A front-channel logout is not noted for a login that has no session yet, as
+//! a back-channel one is
+//! ([`note_logout`](crate::federation::sid_store::SidStore::note_logout)):
+//! nothing says that the provider sent it, and a note would let anybody refuse
+//! a person's login.
+//!
 //! # Setup
 //!
-//! ```rust,ignore
+//! ```
+//! use axess_core::SessionRegistryAdapter;
 //! use axess_core::federation::frontchannel_logout::{
 //!     BoundFrontChannelLogoutHandler, FrontChannelLogoutHandler,
 //! };
-//! use axum::Router;
+//! use axess_core::stack::{Guarded, Stacked};
+//! use axum::{Router, routing::get};
+//! use std::{collections::HashSet, sync::Arc};
+//!
+//! # #[cfg(not(feature = "testing"))]
+//! # fn main() {}
+//! # #[cfg(feature = "testing")]
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use axess_core::{InMemoryBackend, MemorySessionRegistry, authn::AuthnService};
+//! # use axum::{body::Body, http::{Request, StatusCode}};
+//! # use tower::ServiceExt;
+//! # let registry = MemorySessionRegistry::new();
+//! # let authn = AuthnService::builder_from_backend(InMemoryBackend::new())
+//! #     .with_registry(registry.clone())
+//! #     .build();
+//! // The registry the service was built with, and the issuers of its providers.
+//! let registry = Arc::new(SessionRegistryAdapter(registry));
+//! let known_issuers = HashSet::from(["https://idp.example.com".to_string()]);
 //!
 //! // Bound to the caller's own session, on a route inside the sessions:
-//! let bound = BoundFrontChannelLogoutHandler::new(sid_map, registry, known_issuers);
+//! let bound = BoundFrontChannelLogoutHandler::new(
+//!     authn.sid_map(),
+//!     registry.clone(),
+//!     known_issuers.clone(),
+//! );
 //! let routes: Router<Stacked<Guarded>> =
 //!     Router::new().route("/auth/frontchannel-logout", bound.method_router());
 //!
 //! // The named opt-out: no session check, so anyone who holds an `(iss, sid)`
 //! // pair can end that session. Behind a rate limit only.
-//! let unbound = FrontChannelLogoutHandler::new_unbound(sid_map, registry, known_issuers);
-//! let app = Router::new()
-//!     .route("/auth/frontchannel-logout", axum::routing::get(
-//!         FrontChannelLogoutHandler::handle_frontchannel_logout,
-//!     ))
+//! let unbound = FrontChannelLogoutHandler::new_unbound(authn.sid_map(), registry, known_issuers);
+//! let open: Router = Router::new()
+//!     .route(
+//!         "/auth/frontchannel-logout",
+//!         get(FrontChannelLogoutHandler::handle_frontchannel_logout),
+//!     )
 //!     .with_state(unbound);
+//! # assert!(routes.has_routes());
+//! # for (iss, status) in [("idp.example.com", StatusCode::OK), ("other.example.com", StatusCode::BAD_REQUEST)] {
+//! #     let uri = format!("/auth/frontchannel-logout?sid=s-1&iss=https://{iss}");
+//! #     let answer = open.clone().oneshot(Request::get(uri).body(Body::empty())?).await?;
+//! #     assert_eq!(answer.status(), status);
+//! # }
+//! # Ok(())
+//! # }
 //! ```
+//!
+//! [`method_router`](BoundFrontChannelLogoutHandler::method_router) shows whose
+//! session the bound route ends.
 //!
 //! # Differences from back-channel logout
 //!
 //! - **GET** request with query parameters (no JWT, no signature verification).
 //! - Typically loaded in a hidden iframe by the IdP's logout page.
-//! - Response must be a cacheable HTML page (for iframe rendering).
+//! - The response is an HTML page for the iframe, sent with
+//!   `Cache-Control: no-store` so that the next logout is asked for again.
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -229,16 +273,17 @@ impl FrontChannelLogoutHandler {
     /// is asked for the key the session is under now
     /// ([`SessionRevoker::current_key`]), and that key is what the caller's
     /// is compared with and what is ended. A session the registry holds
-    /// under no key has ended already: its mapping goes and nothing else
-    /// happens.
+    /// under no key has ended already, and nothing is ended.
     ///
-    /// The session is ended in the registry first; the mapping goes only
-    /// then, and only if it still names that session, so a login that
-    /// re-mapped the sid in between keeps its own mapping, and a revocation
-    /// the registry could not carry out, or a registry that could not be
-    /// asked, is logged and leaves the mapping for a later logout. The
-    /// answer is the same empty page either way.
-    async fn end_by_sid(&self, iss: &str, sid: &str, caller: Option<&SessionKey>) {
+    /// The session is ended in the registry first; it leaves its subject's
+    /// record only then. A revocation the registry could not carry out, or a
+    /// registry that could not be asked, is logged and leaves the record for
+    /// a later logout. The mapping stays either way until it ages out or a
+    /// login takes the sid over, so that a back-channel token for the same
+    /// session names a session that has ended rather than nothing, which
+    /// would widen it to the subject. The answer is the same empty page
+    /// either way.
+    pub(super) async fn end_by_sid(&self, iss: &str, sid: &str, caller: Option<&SessionKey>) {
         let key: SidKey = (iss.to_string(), sid.to_string());
         let found = match self.sid_map.get(&key, None).await {
             Ok(found) => found,
@@ -265,9 +310,7 @@ impl FrontChannelLogoutHandler {
                     iss = %loggable(iss),
                     "front-channel logout: the session this sid maps to has ended already"
                 );
-                if let Err(e) = self.sid_map.remove_if_session(&key, &stored).await {
-                    tracing::warn!(error = %e, "front-channel logout: the mapping was not removed");
-                }
+                self.forget_subject(iss, &user_id, &stored).await;
                 return;
             }
             Err(e) => {
@@ -293,12 +336,29 @@ impl FrontChannelLogoutHandler {
             "front-channel logout: invalidating session by OIDC sid"
         );
         let revoked = self.registry.invalidate_session(&user_id, &current).await;
-        if revoked.is_ok()
-            && let Err(e) = self.sid_map.remove_if_session(&key, &stored).await
-        {
-            tracing::warn!(error = %e, "front-channel logout: the mapping was not removed");
+        if revoked.is_ok() {
+            self.forget_subject(iss, &user_id, &stored).await;
         }
         note_revocation(revoked, "front-channel logout");
+    }
+
+    /// Drop an ended session from its subject's record.
+    async fn forget_subject(
+        &self,
+        iss: &str,
+        user_id: &crate::authn::ids::UserId,
+        session: &SessionKey,
+    ) {
+        if let Err(e) = self
+            .sid_map
+            .forget_subject_session(iss, user_id, session)
+            .await
+        {
+            tracing::warn!(
+                error = %e,
+                "front-channel logout: the ended session stays on its subject's record"
+            );
+        }
     }
 
     /// The empty page an iframe renders.
@@ -350,6 +410,78 @@ impl BoundFrontChannelLogoutHandler {
     /// session from the cookie and ignores a `sid` that maps to anyone else's
     /// session, answering the same empty page either way, so the response
     /// does not say whether the `sid` exists.
+    ///
+    /// ```
+    /// use axess_core::SessionRegistryAdapter;
+    /// use axess_core::federation::frontchannel_logout::BoundFrontChannelLogoutHandler;
+    /// use axess_core::stack::{SessionOnly, Stacked};
+    /// use axum::Router;
+    /// use std::{collections::HashSet, sync::Arc};
+    ///
+    /// # #[cfg(not(feature = "testing"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "testing")]
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # use axess_core::authn::{AuditContext, AuthnService, RequestAudit};
+    /// # use axess_core::testing::{fixtures::serve_session_only, test_signing_key};
+    /// # use axess_core::{InMemoryBackend, MemorySessionRegistry, MemorySessionStore, session::AuthSession};
+    /// # use axum::{body::Body, http::{HeaderValue, Request, header}, routing::get};
+    /// # use tower::ServiceExt;
+    /// # let backend = InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme Inc.")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// # let registry = MemorySessionRegistry::new();
+    /// # let authn = AuthnService::builder_from_backend(backend)
+    /// #     .with_registry(registry.clone())
+    /// #     .build();
+    /// let bound = BoundFrontChannelLogoutHandler::new(
+    ///     authn.sid_map(),
+    ///     Arc::new(SessionRegistryAdapter(registry)),
+    ///     HashSet::from(["https://idp.example.com".to_string()]),
+    /// );
+    /// let logout: Router<Stacked<SessionOnly>> =
+    ///     Router::new().route("/auth/frontchannel-logout", bound.method_router());
+    /// # // The session of a login, mapped to the IdP's as `complete_oauth_login` maps it.
+    /// # let service = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let sid_map = authn.sid_map();
+    /// # let login = get(async move |session: AuthSession| {
+    /// #     let login = service.login_with_password("alice", "acme", "Sample2+", &session).await;
+    /// #     let (key, at) = (session.session_key().await, axess_clock::testing::MockClock::reference_time());
+    /// #     let sid = ("https://idp.example.com".to_string(), "sid-of-alice".to_string());
+    /// #     let user = session.user_id().await.unwrap_or_else(axess_core::authn::UserId::system);
+    /// #     sid_map.insert(sid, "idp-alice", None, user, key, at);
+    /// #     login.is_ok().to_string()
+    /// # });
+    /// # let whoami = get(async |session: AuthSession| session.is_authenticated().await.to_string());
+    /// # let sessions = authn.sessions(MemorySessionStore::new(), test_signing_key(1))?;
+    /// # let app = serve_session_only(logout.route("/login", login).route("/whoami", whoami), sessions);
+    /// # let send = async |path: &str, cookie: &HeaderValue| {
+    /// #     let request = Request::get(path).header(header::COOKIE, cookie).body(Body::empty());
+    /// #     app.clone().oneshot(request.map_err(axum::Error::new)?).await.map_err(axum::Error::new)
+    /// # };
+    /// # let no_cookie = HeaderValue::from_static("");
+    /// # let signed_in = send("/login", &no_cookie).await?;
+    /// # let alice = signed_in.headers().get(header::SET_COOKIE).ok_or("a cookie")?.clone();
+    /// # let alice_is_signed_in = async || {
+    /// #     let answer = send("/whoami", &alice).await?;
+    /// #     Ok::<_, axum::Error>(axum::body::to_bytes(answer.into_body(), 16).await? == "true")
+    /// # };
+    ///
+    /// // `alice` signed in, and the IdP calls that session `sid-of-alice`.
+    /// let path = "/auth/frontchannel-logout?iss=https://idp.example.com&sid=sid-of-alice";
+    ///
+    /// // A request without her cookie, from whoever learned the `sid`.
+    /// assert!(send(path, &no_cookie).await?.status().is_success());
+    /// assert!(alice_is_signed_in().await?);
+    ///
+    /// // One with it. The IdP's iframe sends it only where the session cookie
+    /// // is `SameSite=None` and her browser allows third-party cookies.
+    /// assert!(send(path, &alice).await?.status().is_success());
+    /// assert!(!alice_is_signed_in().await?);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn method_router<S>(&self) -> axum::routing::MethodRouter<S>
     where
         S: crate::stack::StackState<Level: crate::stack::InSession>,

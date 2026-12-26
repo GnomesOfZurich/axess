@@ -69,6 +69,8 @@ pub struct MockIdentityStore {
     /// When set, `record_event` reports `AuditOutcome::Shed` and stores
     /// nothing: a sink protecting its storage, not a broken one.
     shed_record_event: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, the next `record_event` waits for a permit and then fails.
+    held_record_event: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     /// When set, `record_event` never completes: an audit sink that hangs,
     /// for tests of what a flow has done by the time its caller gives up.
     hang_record_event: Arc<std::sync::atomic::AtomicBool>,
@@ -77,6 +79,9 @@ pub struct MockIdentityStore {
     /// When set, `get_user` fails: a user-table outage, for tests of what a
     /// flow records when the lookup of a principal cannot be made.
     fail_get_user: Arc<std::sync::atomic::AtomicBool>,
+    /// The next `get_tenant` fails: a tenant-table outage. Armed in this
+    /// crate's own tests alone.
+    fail_get_tenant: Arc<std::sync::atomic::AtomicBool>,
     /// When set, `account_status` fails: a status-table outage.
     fail_account_status: Arc<std::sync::atomic::AtomicBool>,
     /// When set, `activate_user` fails and activates nothing.
@@ -132,8 +137,10 @@ impl MockIdentityStore {
             fail_record_event: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shed_record_event: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hang_record_event: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            held_record_event: Arc::default(),
             fail_store_reset_token: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_get_user: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_get_tenant: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_account_status: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_activate_user: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_create_user: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -225,6 +232,13 @@ impl MockIdentityStore {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The next `get_tenant` call fails with [`MockStoreError::Unavailable`].
+    #[cfg(test)]
+    pub(crate) fn fail_next_get_tenant(&self) {
+        self.fail_get_tenant
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Arm the status-table outage: subsequent `account_status` calls fail
     /// with [`MockStoreError::Unavailable`] until
     /// [`disarm_account_status_failure`](Self::disarm_account_status_failure).
@@ -305,8 +319,9 @@ impl MockIdentityStore {
     ///
     /// Distinct from
     /// [`arm_record_event_failure`](Self::arm_record_event_failure), and
-    /// the distinction is the point: a shed event must not fail the flow,
-    /// an outage must.
+    /// the distinction is the point: a shed event must not fail the flow (a
+    /// provider change made through an `_as` method excepted), an outage
+    /// must.
     pub fn arm_record_event_shedding(&self) {
         self.shed_record_event
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -318,12 +333,29 @@ impl MockIdentityStore {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Hold the next `record_event` until the returned semaphore gets a
+    /// permit, and fail it then: an audit sink that is slow to say it is
+    /// down, with room for other calls in between. The calls after it are
+    /// recorded.
+    pub fn hold_next_record_event_then_fail(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.held_record_event.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
     /// Arm a hanging audit sink: subsequent `record_event` calls never
     /// complete. For a test that times a flow out during its audit write and
     /// asks what the flow had done by then.
     pub fn arm_record_event_hang(&self) {
         self.hang_record_event
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Disarm the hanging audit sink: a call that already hangs stays hung,
+    /// and later ones record.
+    pub fn disarm_record_event_hang(&self) {
+        self.hang_record_event
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Register a user (indexed by ID and by `(tenant_id, identifier)`).
@@ -433,6 +465,12 @@ impl crate::authn::store::IdentityLookup for MockIdentityStore {
 
     async fn get_tenant(&self, tenant_id: &TenantId) -> Result<Option<Tenant>, Self::Error> {
         note(&self.call_log, "get_tenant");
+        if self
+            .fail_get_tenant
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(MockStoreError::Unavailable);
+        }
         Ok(lock(&self.tenants_by_id)
             .get(tenant_id.to_string().as_str())
             .cloned())
@@ -500,6 +538,11 @@ impl crate::authn::store::IdentityLookup for MockIdentityStore {
 impl crate::authn::store::IdentityAuthnLog for MockIdentityStore {
     async fn record_event(&self, event: AuthEvent) -> Result<AuditOutcome, Self::Error> {
         note(&self.call_log, "record_event");
+        let held = self.held_record_event.lock().unwrap().take();
+        if let Some(gate) = held {
+            drop(gate.acquire().await);
+            return Err(MockStoreError::NotFound);
+        }
         if self
             .fail_record_event
             .load(std::sync::atomic::Ordering::SeqCst)

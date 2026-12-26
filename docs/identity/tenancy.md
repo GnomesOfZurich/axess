@@ -9,7 +9,10 @@ is a common lookup `identifier`, not an id).
 
 ## The tenant record
 
-```rust,ignore
+```rust
+# use axess::Timestamp;
+# use axess::authn::{EntityState, TenantId, UserId};
+# use std::sync::Arc;
 pub struct Tenant {
     pub id: TenantId,
     pub identifier: Arc<str>,      // slug or domain used for lookup
@@ -20,6 +23,9 @@ pub struct Tenant {
     pub updated_by: UserId,
     pub updated_at: Timestamp,
 }
+# axess_check_book::same_struct!(axess::authn::Tenant => Tenant {
+#     id, identifier, display_name, status, created_by, created_at, updated_by, updated_at,
+# });
 ```
 
 - `status` is the `EntityState` users have too (`Guest`, `Candidate`,
@@ -86,11 +92,19 @@ forbid (
 `FactorStore`, since provisioning touches both. It returns the tenant and
 the `AuthMethod` it installed.
 
-```rust,ignore
-use axess_core::authn::provisioning::{TenantBootstrap, create_tenant};
+```rust
+use axess::authn::{TenantBootstrap, create_tenant, default_catalog};
+# use axess::authn::{
+#     AuthMethod, AuthnScope, EntityState, FactorKind, FactorStep, Tenant, TenantId, UserId,
+# };
+# use axess::{Clock, InMemoryBackend, SystemClock, SystemRng};
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (identity_store, factor_store) = (InMemoryBackend::new(), InMemoryBackend::new());
+# let (tenant_id, clock) = (TenantId::new(&SystemRng), SystemClock);
 let tenant = Tenant::new(
-    tenant_id,
+    tenant_id.to_string(),
     "acme",                      // lookup identifier
     "Acme Inc.",                 // display name
     EntityState::Active,         // status
@@ -118,6 +132,10 @@ let (tenant, method) = create_tenant(
     },
 )
 .await?;
+# assert_eq!(&*tenant.identifier, "acme");
+# assert_eq!(method.steps.len(), 2);
+# Ok(())
+# }
 ```
 
 - It refuses an empty `factors` list
@@ -150,7 +168,9 @@ Three levers stop credential guessing:
    login names (`RateLimiter::by_login_identifier`). It rejects before any
    verifier runs, which catches one source trying many accounts.
 
-```rust,ignore
+```rust
+# use axess::authn::{CounterUnavailable, Throttle};
+# use std::time::Duration;
 pub struct LockoutPolicy {
     pub max_attempts: u32,             // default 5
     pub duration: Option<Duration>,    // default 15 min; None = indefinite
@@ -159,6 +179,9 @@ pub struct LockoutPolicy {
     pub throttle: Option<Throttle>,    // default 1 s doubling to 64 s,
                                        // keyed on account and address
 }
+# axess_check_book::same_struct!(axess::authn::LockoutPolicy => LockoutPolicy {
+#     max_attempts, duration, attempt_window, on_counter_unavailable, throttle,
+# });
 ```
 
 - `max_attempts` is compared with the count

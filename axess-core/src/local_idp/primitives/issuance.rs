@@ -75,7 +75,7 @@ pub(crate) enum TtlRefusal {
 
 /// Panics if the claim set is refused by [`enforce_max_ttl_fallible`]: its
 /// lifetime `exp - now` exceeds `max_ttl`, `max_ttl` is of no time, the
-/// token has already expired, or `nbf` is after `exp`.
+/// token has already expired, or `nbf` is not before `exp`.
 /// Called from
 /// [`LocalIdpFixture::mint_with_header_at`](crate::testing::local_idp::LocalIdpFixture::mint_with_header_at)
 /// when the fixture has a TTL policy configured. The lifetime is measured
@@ -100,8 +100,9 @@ pub(crate) fn enforce_max_ttl(claims: &MintClaims, max_ttl: Duration, now: Times
 
 /// Returns the refusal if the claim set's lifetime exceeds `max_ttl`
 /// ([`TtlRefusal::Exceeds`]), or the cap is of no time, the token has
-/// already expired (`exp <= now`), or `nbf` is after `exp`
-/// ([`TtlRefusal::Invalid`]).
+/// already expired (`exp <= now`), or `nbf` is not before `exp`
+/// ([`TtlRefusal::Invalid`]), each time in whole seconds, as the token states
+/// it.
 /// Production-side counterpart to [`enforce_max_ttl`];
 /// `LocalIdp::mint` surfaces these as `IssuanceError::LifetimeExceedsCap`
 /// and `IssuanceError::InvalidLifetime` rather than panicking. Reference time
@@ -119,15 +120,20 @@ pub(crate) fn enforce_max_ttl_fallible(
     // the token stays valid for the whole span.
     let lifetime = claims.expires_at.since(now);
     // A cap of no time admits nothing; a token that is already expired, or
-    // whose `nbf` is after its `exp`, is never valid. Each is a refusal, not
-    // a mint that only looks within the cap.
+    // whose `nbf` is not before its `exp`, is never valid. Each is a refusal,
+    // not a mint that only looks within the cap. The times are compared as
+    // the token states them, in whole seconds.
     if max_ttl.is_zero() {
         return Err(TtlRefusal::Invalid(LifetimeFault::ZeroCap));
     }
-    if lifetime <= SignedDuration::ZERO {
+    let expires = claims.expires_at.unix_seconds();
+    if expires <= now.unix_seconds() {
         return Err(TtlRefusal::Invalid(LifetimeFault::AlreadyExpired));
     }
-    if claims.not_before.is_some_and(|nbf| nbf > claims.expires_at) {
+    if claims
+        .not_before
+        .is_some_and(|nbf| nbf.unix_seconds() >= expires)
+    {
         return Err(TtlRefusal::Invalid(LifetimeFault::NotBeforeAfterExpiry));
     }
     // The lifetime is positive here, so its size is the lifetime.

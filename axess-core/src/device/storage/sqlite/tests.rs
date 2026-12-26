@@ -702,6 +702,7 @@ mod family_index;
 mod hardening;
 mod indexes;
 mod own_fingerprint;
+mod renew;
 mod reseal;
 mod review;
 mod sweep_batches;

@@ -194,6 +194,7 @@ SigV4, and the example crate does not depend on an AWS SDK. The tests stop
 at the credentials; the call itself is the AWS SDK's, given the adapter's
 output:
 
+<!-- not compiled: the AWS SDK is no dependency of this workspace -->
 ```rust,ignore
 use aws_sdk_secretsmanager::config::{BehaviorVersion, Credentials, Region};
 use std::time::SystemTime;

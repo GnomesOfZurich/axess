@@ -34,9 +34,9 @@ fn make_resolver()
 
 /// A request's head and what the session layer hands the resolver beside
 /// it: the person at the session's browser, the session's tenant, the device
-/// the session was bound to and the address the edge resolved. Its cookie
-/// slot outlives the context, so a test reads the cookie the resolver left
-/// after the call.
+/// the session was bound to and the address the edge resolved. A context of
+/// it leaves its cookie in the slot here when it is dropped, so a test reads
+/// the cookie the resolver left after the call.
 struct Req {
     head: Parts,
     user: Option<UserId>,
@@ -46,11 +46,38 @@ struct Req {
     slot: DeviceCookieSlot,
 }
 
+/// The context of a [`Req`], which hands the request its cookie on drop.
+struct ReqContext<'a> {
+    cx: ResolveContext<'a>,
+    slot: &'a DeviceCookieSlot,
+}
+
+impl<'a> std::ops::Deref for ReqContext<'a> {
+    type Target = ResolveContext<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cx
+    }
+}
+
+impl std::ops::DerefMut for ReqContext<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.cx
+    }
+}
+
+impl Drop for ReqContext<'_> {
+    fn drop(&mut self) {
+        if let Some(value) = self.cx.take_device_cookie() {
+            self.slot.set(value);
+        }
+    }
+}
+
 impl Req {
     /// The context the resolver reads for this request.
-    fn cx(&self) -> ResolveContext<'_> {
+    fn cx(&self) -> ReqContext<'_> {
         let mut cx = ResolveContext::for_test(&self.head);
-        cx.cookie = self.slot.clone();
         if let Some(user) = self.user {
             cx = cx.with_session_user(user);
         }
@@ -63,7 +90,10 @@ impl Req {
         if let Some(address) = self.address {
             cx = cx.with_address(address);
         }
-        cx
+        ReqContext {
+            cx,
+            slot: &self.slot,
+        }
     }
 }
 
@@ -240,7 +270,9 @@ async fn happy_path_creates_then_a_cookie_finds() {
 
 /// The `Set-Cookie` value the resolver left for the request, if any.
 fn issued_cookie(req: &Req) -> Option<String> {
-    req.slot.take().map(|v| v.to_str().unwrap().to_string())
+    req.slot
+        .take_shared()
+        .map(|v| v.to_str().unwrap().to_string())
 }
 
 /// The `Cookie` header a browser would send back for a `Set-Cookie` value.
@@ -523,3 +555,85 @@ async fn the_default_hook_reads_the_address_the_edge_resolved() {
 mod proof_tests;
 mod shared_profile_tests;
 mod tenant_tests;
+
+/// A signed-in request with no tenant, and one that can be given no device
+/// for want of a fingerprint, are each logged on the first such request and
+/// on none after it: the first is what tells the operator, and a line for
+/// every request would bury it.
+#[tokio::test]
+async fn a_missing_tenant_and_a_missing_fingerprint_are_each_logged_once() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let logged = |level: tracing::Level, text: &str| {
+        capture
+            .events()
+            .iter()
+            .filter(|e| e.level == level && e.message.contains(text))
+            .count()
+    };
+    let no_tenant = make_resolver().with_tenant_fn(|_| None);
+    let no_fingerprint = make_resolver();
+    let tenant = crate::authn::ids::testing::tenant("t1");
+    for request in 1..=3 {
+        let parts = req_with(Some("Mozilla/5.0"), None, None);
+        assert!(no_tenant.resolve(&parts.cx()).await.is_err());
+        let parts = req_with(None, Some(tenant), None);
+        assert_eq!(no_fingerprint.resolve(&parts.cx()).await.unwrap(), None);
+        assert_eq!(
+            logged(tracing::Level::ERROR, "found a user and no tenant"),
+            1,
+            "after request {request}"
+        );
+        assert_eq!(
+            logged(tracing::Level::WARN, "could not fingerprint the request"),
+            1,
+            "after request {request}"
+        );
+    }
+}
+
+/// What a browser would drop is refused where the resolver is built: a
+/// lifetime that reads as `Max-Age=0`, a name that is no cookie name, and a
+/// prefix that asks for the `Secure` attribute the development form lacks.
+#[test]
+fn a_device_cookie_a_browser_drops_is_refused_when_the_resolver_is_built() {
+    let strict = DeviceCookieConfig::default;
+    let local = DeviceCookieConfig::insecure_for_local_development;
+    let build = |cookie: DeviceCookieConfig| {
+        let resolver = LifecycleDeviceResolver::new(
+            DefaultFingerprintExtractor::new(fixed_pepper()),
+            DeviceLifecycleService::new(MemoryDeviceStore::new()),
+            MockClock::at_reference(),
+            TenantSource::Session,
+        );
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(resolver.with_cookie(cookie));
+        }))
+    };
+    for taken in [
+        strict(),
+        strict().with_max_age(std::time::Duration::from_secs(1)),
+        strict().with_name("acme_device"),
+        strict().with_name("__Secure-acme.device"),
+        local(),
+        local().with_name("acme-device"),
+    ] {
+        assert!(build(taken.clone()).is_ok(), "{taken:?}");
+    }
+    for (refused, why) in [
+        (strict().with_max_age(std::time::Duration::ZERO), "max_age"),
+        (
+            strict().with_max_age(std::time::Duration::from_millis(999)),
+            "max_age",
+        ),
+        (strict().with_name(""), "name"),
+        (strict().with_name("acme device"), "name"),
+        (strict().with_name("acme;device"), "name"),
+        (local().with_name("__Host-axess_device"), "`Secure`"),
+        (local().with_name("__host-axess_device"), "`Secure`"),
+        (local().with_name("__Secure-axess_device"), "`Secure`"),
+    ] {
+        let panic = build(refused.clone()).expect_err("a cookie no browser keeps");
+        let said = panic.downcast_ref::<String>().expect("a message");
+        assert!(said.contains(why), "{refused:?}: {said}");
+    }
+}

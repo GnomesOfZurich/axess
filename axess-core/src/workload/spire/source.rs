@@ -13,6 +13,7 @@ use super::bundle::{JwtBundleSet, X509BundleSet};
 use super::client::ClientInner;
 use super::error::SpireError;
 use super::feed::{JwtBundleFeed, JwtSvidFeed, X509BundleFeed, X509Feed};
+use super::slot::age_ends;
 use super::svid::{JwtSvid, X509Context, X509Svid};
 use super::watcher::{Handle, Lifetime};
 use crate::metrics::WorkloadCredentialKind;
@@ -45,7 +46,8 @@ impl X509BundleProvider for Arc<X509BundleSet> {
 /// before the first answer, [`SpireError::Expired`] once the SVID's
 /// `notAfter` has passed on the client's clock with no replacement).
 ///
-/// The SVID is served from its `notBefore` until it expires: one the agent
+/// The SVID is served from a minute before its `notBefore`, for a clock that
+/// runs behind, until it expires: one the agent
 /// sends whose `notBefore` lies more than a minute ahead of the client's
 /// clock is held, and the SVID the source holds is served until the held
 /// one is valid. The bundles that come with a held SVID are served at
@@ -82,7 +84,7 @@ impl X509Source {
     /// the maximum bundle age.
     fn confirmed(&self) -> Result<Arc<X509Context>, SpireError> {
         let (context, confirmed_at) = self.handle.current_confirmed()?;
-        let end = confirmed_at.and_then(|at| at.checked_add(self.bundle_age));
+        let end = confirmed_at.map(|at| age_ends(at, self.bundle_age));
         if end.is_none_or(|end| self.handle.clock().now() >= end) {
             return Err(SpireError::Stale(WorkloadCredentialKind::X509Bundles));
         }
@@ -108,7 +110,8 @@ impl X509Source {
     }
 
     /// When the agent last sent what the source holds, or sent it again:
-    /// the instant the maximum bundle age of its bundles is counted from.
+    /// the instant the maximum bundle age of its bundles is counted from. The
+    /// time stays on record when the source has lost what it held.
     pub fn confirmed_at(&self) -> Option<Timestamp> {
         self.handle.confirmed_at()
     }
@@ -143,7 +146,8 @@ impl X509Source {
         self.handle.updated(after).await
     }
 
-    /// Whether the watcher is running; `false` only if its task panicked.
+    /// Whether the watcher is running; `false` if its task panicked, or if
+    /// the tokio runtime it was started on has shut down.
     pub fn is_watching(&self) -> bool {
         self.handle.is_watching()
     }
@@ -220,7 +224,8 @@ impl X509BundleSource {
     }
 
     /// When the agent last sent the set the source holds, or sent it
-    /// again: the instant the maximum bundle age is counted from.
+    /// again: the instant the maximum bundle age is counted from. The time
+    /// stays on record when the source has lost the set.
     pub fn confirmed_at(&self) -> Option<Timestamp> {
         self.handle.confirmed_at()
     }
@@ -231,7 +236,8 @@ impl X509BundleSource {
         self.handle.updated(after).await
     }
 
-    /// Whether the watcher is running; `false` only if its task panicked.
+    /// Whether the watcher is running; `false` if its task panicked, or if
+    /// the tokio runtime it was started on has shut down.
     pub fn is_watching(&self) -> bool {
         self.handle.is_watching()
     }
@@ -307,7 +313,8 @@ impl JwtBundleSource {
     }
 
     /// When the agent last sent the set the source holds, or sent it
-    /// again: the instant the maximum bundle age is counted from.
+    /// again: the instant the maximum bundle age is counted from. The time
+    /// stays on record when the source has lost the set.
     pub fn confirmed_at(&self) -> Option<Timestamp> {
         self.handle.confirmed_at()
     }
@@ -318,7 +325,8 @@ impl JwtBundleSource {
         self.handle.updated(after).await
     }
 
-    /// Whether the watcher is running; `false` only if its task panicked.
+    /// Whether the watcher is running; `false` if its task panicked, or if
+    /// the tokio runtime it was started on has shut down.
     pub fn is_watching(&self) -> bool {
         self.handle.is_watching()
     }
@@ -390,7 +398,8 @@ impl JwtSvidSource {
         self.handle.updated(after).await
     }
 
-    /// Whether the watcher is running; `false` only if its task panicked.
+    /// Whether the watcher is running; `false` if its task panicked, or if
+    /// the tokio runtime it was started on has shut down.
     pub fn is_watching(&self) -> bool {
         self.handle.is_watching()
     }

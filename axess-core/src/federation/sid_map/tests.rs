@@ -30,7 +30,7 @@ fn put(
 
 /// Register a session of a user whose IdP subject is their local id.
 fn reg(map: &SidMap, issuer: &str, user: UserId, session: SessionKey) {
-    map.register_subject_session(issuer, &user.to_string(), None, user, session);
+    map.register_subject_session(issuer, &user.to_string(), None, None, user, session);
 }
 
 /// End every session of `subject` under `issuer` the way the back-channel
@@ -87,6 +87,7 @@ fn assert_consistent(map: &SidMap) {
             state
                 .order
                 .iter()
+                .chain(&state.ended)
                 .any(|(at, k)| k == key && *at == stored.at),
             "entry {key:?} must have a queue item"
         );
@@ -159,8 +160,8 @@ fn a_linked_subject_finds_its_sessions_under_the_local_user() {
         with_sid,
         at(0),
     );
-    map.register_subject_session(ISS, "google-oauth2|1234", None, local, with_sid);
-    map.register_subject_session(ISS, "google-oauth2|1234", None, local, without_sid);
+    map.register_subject_session(ISS, "google-oauth2|1234", None, None, local, with_sid);
+    map.register_subject_session(ISS, "google-oauth2|1234", None, None, local, without_sid);
 
     // The local id names nobody to the IdP.
     assert!(end_subject(&map, ISS, &local.to_string()).is_empty());
@@ -218,6 +219,37 @@ fn replaced_and_removed_entries_do_not_count_toward_the_eviction_budget() {
     assert_consistent(&map);
 }
 
+/// Take out what is due before `cutoff`, as a login does for the sessions
+/// that ended.
+fn age_out(map: &SidMap, cutoff: Timestamp, max: usize) -> Vec<(SidKey, SidEntry)> {
+    let due = map.mappings_before(cutoff, max);
+    for (key, (_, session, _)) in &due {
+        assert!(map.remove_if(key, |held| held.1 == *session).is_some());
+    }
+    due
+}
+
+/// A renewed mapping is due by its new time and stays indexed as it was. A
+/// mapping another session took since is not renewed.
+#[test]
+fn a_renewed_mapping_is_due_by_its_new_time() {
+    let map = SidMap::new();
+    let s = Sessions::new();
+    let (u, held) = (user("u"), s.next());
+    put(&map, key(ISS, "x"), u, held, at(0));
+    put(&map, key(ISS, "y"), u, s.next(), at(10));
+
+    assert!(map.renew(&key(ISS, "x"), &held, at(1_000)));
+    assert!(!map.renew(&key(ISS, "y"), &held, at(1_000)));
+    assert!(!map.renew(&key(ISS, "z"), &held, at(1_000)));
+
+    let due = map.mappings_before(at(1_000), 10);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, key(ISS, "y"));
+    assert_eq!(map.len(), 2, "reading what is due removes nothing");
+    assert_consistent(&map);
+}
+
 #[test]
 fn ageing_out_costs_the_batch_and_leaves_the_rest() {
     let map = SidMap::new();
@@ -227,17 +259,17 @@ fn ageing_out_costs_the_batch_and_leaves_the_rest() {
         put(&map, key(ISS, &n.to_string()), u, s.next(), at(n));
     }
     // Everything before t=500 is due; only 128 are taken per call.
-    let first = map.evict_inserted_before(at(500), 128);
+    let first = age_out(&map, at(500), 128);
     assert_eq!(first.len(), 128);
     assert_eq!(map.len(), 872);
     assert_eq!(first[0].0, key(ISS, "0"), "oldest first");
     assert_eq!(first[127].0, key(ISS, "127"));
 
     // Draining the backlog takes the other 372 due entries, no more.
-    let rest = map.evict_inserted_before(at(500), 10_000);
+    let rest = age_out(&map, at(500), 10_000);
     assert_eq!(rest.len(), 372);
     assert_eq!(map.len(), 500);
-    assert!(map.evict_inserted_before(at(500), 10_000).is_empty());
+    assert!(age_out(&map, at(500), 10_000).is_empty());
     assert_consistent(&map);
 }
 
@@ -250,13 +282,13 @@ fn a_replaced_mapping_is_not_aged_out_under_its_old_time() {
     // Re-login with the same sid refreshes the mapping.
     put(&map, key(ISS, "x"), u, s.next(), at(1_000));
 
-    assert!(map.evict_inserted_before(at(500), 10).is_empty());
+    assert!(age_out(&map, at(500), 10).is_empty());
     assert_eq!(
         map.len(),
         1,
         "the refreshed mapping outlives the stale queue item"
     );
-    assert_eq!(map.evict_inserted_before(at(2_000), 10).len(), 1);
+    assert_eq!(age_out(&map, at(2_000), 10).len(), 1);
 }
 
 #[test]
@@ -375,9 +407,10 @@ fn ending_a_session_through_the_sid_paths_forgets_its_subject_entry() {
     assert_eq!(map.subject_len(), 0);
 }
 
-/// Dropping sid entries by age or capacity leaves the subject registry alone.
+/// Dropping sid entries at capacity leaves the subject registry alone, since
+/// their sessions may live; an aged entry goes with its session's record.
 #[test]
-fn eviction_of_sid_entries_keeps_the_subject_entries() {
+fn a_capacity_eviction_keeps_the_subject_entries() {
     let map = SidMap::new();
     let s = Sessions::new();
     let alice = user("alice");
@@ -387,9 +420,9 @@ fn eviction_of_sid_entries_keeps_the_subject_entries() {
         reg(&map, ISS, alice, session);
     }
     assert_eq!(map.evict_oldest(2).len(), 2);
-    assert_eq!(map.evict_inserted_before(at(100), 10).len(), 1);
+    assert_eq!(age_out(&map, at(100), 10).len(), 1);
     assert!(map.is_empty());
-    assert_eq!(map.subject_len(), 3);
+    assert_eq!(map.subject_len(), 2);
 }
 
 #[test]
@@ -463,7 +496,7 @@ fn an_entry_stamped_before_its_predecessors_ages_out_on_schedule() {
     put(&map, key(ISS, "recent"), u, s.next(), at(10_000));
     put(&map, key(ISS, "stepped-back"), u, s.next(), at(0));
 
-    let aged = map.evict_inserted_before(at(5_000), 10);
+    let aged = age_out(&map, at(5_000), 10);
 
     let sids: Vec<_> = aged.iter().map(|(k, _)| k.1.clone()).collect();
     assert_eq!(
@@ -496,10 +529,10 @@ fn a_subject_logout_returns_its_sessions_in_a_fixed_order() {
 }
 
 /// A mapping the displacing login took out can be put back, with its
-/// original insertion time, while the key is still vacant and its session
-/// still lives; not over a newer mapping, and not for a session that ended.
+/// original insertion time, while the key is still vacant; not over a newer
+/// mapping, and for a session that ended as that of an ended one.
 #[test]
-fn a_displaced_mapping_is_restored_only_into_a_vacant_key_for_a_live_session() {
+fn a_displaced_mapping_is_restored_only_into_a_vacant_key() {
     let map = SidMap::new();
     let s = Sessions::new();
     let (a, b) = (user("a"), user("b"));
@@ -528,12 +561,17 @@ fn a_displaced_mapping_is_restored_only_into_a_vacant_key_for_a_live_session() {
     assert_eq!(map.get(&key(ISS, "x")), Some((a, sa, at(5))));
     assert_consistent(&map);
 
-    // An ended session is not resurrected.
+    // An ended session is no session of the subject again, and its mapping
+    // is back as one that no longer counts.
     map.remove_if(&key(ISS, "x"), |_| true);
     assert_eq!(
         map.restore_if_vacant(key(ISS, "x"), displaced),
         RestoreOutcome::Gone
     );
+    assert_eq!(map.get(&key(ISS, "x")), Some((a, sa, at(5))));
+    assert_eq!(map.subject_sessions(ISS, "sub-a"), vec![]);
+    assert_eq!(map.unended(), 0);
+    assert_consistent(&map);
 }
 
 /// A mapping and a subject record carry the tenant they were recorded for. A
@@ -554,7 +592,7 @@ fn a_tenant_scope_sees_only_that_tenants_records() {
         (b, sb, Some(beta), "sid-b"),
         (c, sc, None, "sid-c"),
     ] {
-        map.register_subject_session(ISS, "sub", tenant, u, session);
+        map.register_subject_session(ISS, "sub", None, tenant, u, session);
         map.insert_displacing(key(ISS, sid), "sub", tenant, u, session, at(1));
     }
 
@@ -585,8 +623,8 @@ fn a_restored_mapping_keeps_its_tenant() {
     let (a, b) = (user("a"), user("b"));
     let (sa, sb) = (s.next(), s.next());
     let acme = axess_identity::testing::tenant("acme");
-    map.register_subject_session(ISS, "sub-a", Some(acme), a, sa);
-    map.register_subject_session(ISS, "sub-b", Some(acme), b, sb);
+    map.register_subject_session(ISS, "sub-a", None, Some(acme), a, sa);
+    map.register_subject_session(ISS, "sub-b", None, Some(acme), b, sb);
     map.insert_displacing(key(ISS, "x"), "sub-a", Some(acme), a, sa, at(5));
     let displaced = map
         .insert_displacing(key(ISS, "x"), "sub-b", Some(acme), b, sb, at(9))
@@ -614,21 +652,21 @@ fn a_session_registered_under_another_subject_record_leaves_the_first() {
 
     let map = SidMap::new();
     let id = s.next();
-    map.register_subject_session(ISS, "sub", Some(acme), alice, id);
-    map.register_subject_session(OTHER, "sub", Some(acme), alice, id);
+    map.register_subject_session(ISS, "sub", None, Some(acme), alice, id);
+    map.register_subject_session(OTHER, "sub", None, Some(acme), alice, id);
     assert!(map.subject_sessions(ISS, "sub").is_empty(), "the issuer");
     assert_eq!(map.subject_sessions(OTHER, "sub"), vec![(alice, id)]);
     assert_eq!(map.subject_len(), 1);
 
     let map = SidMap::new();
-    map.register_subject_session(ISS, "sub", Some(acme), alice, id);
-    map.register_subject_session(ISS, "other-sub", Some(acme), alice, id);
+    map.register_subject_session(ISS, "sub", None, Some(acme), alice, id);
+    map.register_subject_session(ISS, "other-sub", None, Some(acme), alice, id);
     assert!(map.subject_sessions(ISS, "sub").is_empty(), "the subject");
     assert_eq!(map.subject_sessions(ISS, "other-sub"), vec![(alice, id)]);
 
     let map = SidMap::new();
-    map.register_subject_session(ISS, "sub", Some(acme), alice, id);
-    map.register_subject_session(ISS, "sub", Some(beta), alice, id);
+    map.register_subject_session(ISS, "sub", None, Some(acme), alice, id);
+    map.register_subject_session(ISS, "sub", None, Some(beta), alice, id);
     assert!(
         map.subject_sessions_in(ISS, "sub", Some(&acme)).is_empty(),
         "the tenant"
@@ -639,8 +677,8 @@ fn a_session_registered_under_another_subject_record_leaves_the_first() {
     );
 
     let map = SidMap::new();
-    map.register_subject_session(ISS, "sub", Some(acme), alice, id);
-    map.register_subject_session(ISS, "sub", Some(acme), bob, id);
+    map.register_subject_session(ISS, "sub", None, Some(acme), alice, id);
+    map.register_subject_session(ISS, "sub", None, Some(acme), bob, id);
     assert_eq!(
         map.subject_sessions(ISS, "sub"),
         vec![(bob, id)],
@@ -658,9 +696,9 @@ fn registering_a_session_again_under_the_same_record_adds_nothing() {
     let alice = user("alice");
     let acme = axess_identity::testing::tenant("acme");
     let (first, second) = (s.next(), s.next());
-    map.register_subject_session(ISS, "sub", Some(acme), alice, first);
-    map.register_subject_session(ISS, "sub", Some(acme), alice, first);
-    map.register_subject_session(ISS, "sub", Some(acme), alice, second);
+    map.register_subject_session(ISS, "sub", None, Some(acme), alice, first);
+    map.register_subject_session(ISS, "sub", None, Some(acme), alice, first);
+    map.register_subject_session(ISS, "sub", None, Some(acme), alice, second);
 
     assert_eq!(map.lock().subject_order.len(), 2);
     let swept: Vec<SessionKey> = map
@@ -824,4 +862,89 @@ fn owed_ends_come_oldest_first_within_the_bound() {
         .map(|(_, _, session)| session)
         .collect();
     assert_eq!(owed, vec![sessions[3], sessions[2], sessions[1]]);
+}
+
+/// What a subject's sessions are answered with says which `sid` each came
+/// with, for one only the `sid`'s own entry knows as for a registered one.
+#[test]
+fn a_subjects_sessions_are_answered_with_their_sids() {
+    let map = SidMap::new();
+    let s = Sessions::new();
+    let (registered, mapped, alice) = (s.next(), s.next(), user("alice"));
+    map.register_subject_session(ISS, "sub", Some("sid-r"), None, alice, registered);
+    map.insert_displacing(key(ISS, "sid-m"), "sub", None, alice, mapped, at(1));
+
+    let mut answered: Vec<_> = map
+        .subject_records_in(ISS, "sub", None)
+        .into_iter()
+        .map(|held| (held.sid, held.session))
+        .collect();
+    answered.sort_unstable();
+    let sid = |sid: &str| Some(sid.to_owned());
+    assert_eq!(
+        answered,
+        [(sid("sid-m"), mapped), (sid("sid-r"), registered)]
+    );
+}
+
+/// A session leaves the subject registry only for the issuer and the user it
+/// was recorded under: one of the two alone forgets nothing, so a logout by
+/// `sub` still reaches the session.
+#[test]
+fn a_subject_record_is_forgotten_only_for_its_own_issuer_and_user() {
+    let map = SidMap::new();
+    let session = Sessions::new().next();
+    let (alice, bob) = (user("alice"), user("bob"));
+    reg(&map, ISS, alice, session);
+
+    assert!(!map.forget_subject_session(ISS, &bob, &session));
+    assert!(!map.forget_subject_session(OTHER, &alice, &session));
+    assert_eq!(
+        map.subject_sessions(ISS, &alice.to_string()),
+        vec![(alice, session)]
+    );
+
+    assert!(map.forget_subject_session(ISS, &alice, &session));
+    assert_eq!(map.subject_len(), 0);
+}
+
+/// The sweep names a session by the record it has now. A session registered
+/// again under another issuer, or for another user, leaves an older item in
+/// the queue; that item is dropped and the current one keeps its place.
+#[test]
+fn the_sweep_names_a_session_registered_again_by_its_current_record() {
+    let map = SidMap::new();
+    let sessions = Sessions::new();
+    let (moved_issuer, moved_user) = (sessions.next(), sessions.next());
+    let (alice, bob) = (user("alice"), user("bob"));
+    reg(&map, ISS, alice, moved_issuer);
+    reg(&map, OTHER, alice, moved_issuer);
+    reg(&map, ISS, alice, moved_user);
+    reg(&map, ISS, bob, moved_user);
+
+    let current = vec![
+        (OTHER.to_string(), alice, moved_issuer),
+        (ISS.to_string(), bob, moved_user),
+    ];
+    assert_eq!(map.sweep_subject_candidates(8), current);
+    assert_eq!(
+        map.sweep_subject_candidates(8),
+        current,
+        "the current records stay in the queue"
+    );
+}
+
+/// A map is empty until a `sid` is mapped and not after.
+#[test]
+fn a_map_with_a_mapping_is_not_empty() {
+    let map = SidMap::new();
+    assert!(map.is_empty());
+    put(
+        &map,
+        key(ISS, "sid-1"),
+        user("alice"),
+        Sessions::new().next(),
+        at(0),
+    );
+    assert!(!map.is_empty());
 }

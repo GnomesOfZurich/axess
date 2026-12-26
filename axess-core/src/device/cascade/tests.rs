@@ -95,6 +95,10 @@ struct EveryTenantsFamilies {
 impl DeviceStore for EveryTenantsFamilies {
     type Error = <MemoryDeviceStore as DeviceStore>::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        MemoryDeviceStore::is_unreadable_row(error)
+    }
+
     async fn load_fresh(&self, t: &TenantId, id: &DeviceId) -> Result<Option<Device>, Self::Error> {
         self.inner.load_fresh(t, id).await
     }
@@ -124,6 +128,21 @@ impl DeviceStore for EveryTenantsFamilies {
         let mut found = Vec::new();
         for tenant in &self.tenants {
             found.extend(self.inner.find_by_refresh_family(tenant, family).await?);
+        }
+        Ok(found)
+    }
+    async fn find_ids_by_refresh_family(
+        &self,
+        _: &TenantId,
+        family: &str,
+    ) -> Result<Vec<DeviceId>, Self::Error> {
+        let mut found = Vec::new();
+        for tenant in &self.tenants {
+            found.extend(
+                self.inner
+                    .find_ids_by_refresh_family(tenant, family)
+                    .await?,
+            );
         }
         Ok(found)
     }

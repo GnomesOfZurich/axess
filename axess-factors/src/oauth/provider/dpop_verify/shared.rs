@@ -146,6 +146,10 @@ pub async fn verify_dpop_proof_with_store<R: JtiReplayStore>(
         Err(JtiReplayError::AlreadyUsed(_)) => Err(OAuthError::IdTokenValidation(
             "DPoP `jti` replayed within skew window; rejecting".to_string(),
         )),
+        Err(JtiReplayError::SenderFull) => Err(OAuthError::IdTokenValidation(
+            "DPoP key presented more proofs than the replay store keeps for one key; rejecting"
+                .to_string(),
+        )),
         Err(JtiReplayError::Backend(_)) => Err(OAuthError::IdTokenValidation(
             "DPoP replay store could not answer; rejecting".to_string(),
         )),

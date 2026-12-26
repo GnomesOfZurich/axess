@@ -9,7 +9,9 @@ here](#what-is-not-here)).
 The write is synchronous with the operation, so an operation that
 succeeded has its event. The sink is **fail-closed**: a `record_event`
 error fails the authentication. A sink that must drop an event under
-load returns `AuditOutcome::Shed`, which lets the flow continue; [Audit
+load returns `AuditOutcome::Shed`, which lets the flow continue (only a
+provider change made through an `_as` method, an operator's attestation of a
+client and a pair's hand-over do not go on without their row); [Audit
 pipeline](audit-pipeline.md) gives the rule for using it safely and how
 events reach the regulatory and analytics stores.
 
@@ -74,6 +76,20 @@ so every deployment spells them the same way.
 status separates them. `Authenticated` is the end-to-end success,
 emitted once every required factor has passed.
 
+A login at a provider leaves a `LoginAttempt` row when its callback is
+verified, and one more when `complete_oauth_login` refuses it: `Locked` for a
+suspended account, otherwise a `Failure` whose `error` says why:
+`claims_mismatch` (the claims are not the ones the callback on this session
+brought), `ceremony_expired` (the callback is too long ago), `cross_tenant`,
+`not_active`, `unknown_tenant`, `invalid_tenant_row`, `ip_policy`,
+`session_not_claimed`, `session_not_registered`, `logged_out_since_callback`
+(the provider has logged the person out since) or `sid_store_unavailable` (the
+login could not be recorded for a logout from the provider).
+
+A `LogoutAttempt` of `RequestAuthnService::logout` is one of a person who was
+signed in. The logout of a session on which a login or a signup has only begun
+writes no row.
+
 `LoginAttempt` is also the row of a failed UserInfo call made through
 `oauth_for_session`, `oauth_in_tenant`, `oauth_global` or
 `oauth_global_for_session`: a `Failure` whose `factor_kind` names the
@@ -117,8 +133,12 @@ in `error` (`CLIENT_OWNERSHIP_ATTESTED_REASON`), never the credential. The
 rows of one hand-over share a `request_id`, the audit context's or, when it
 has none, one drawn for the hand-over (`client-pair-hand-over-` and 32 hex
 digits). A refused change is the same row with `Failure` and the refusal in
-`error`. A change whose row cannot be written is undone, so the trail never
-lacks a change that took effect.
+`error`. A change whose row cannot be written is undone, and so is an
+administrator's change whose row the store sheds; a follower's stands on a
+shed row. An undone change can still have its
+row, when the store wrote it and did not confirm it in time, so the undo
+writes a `Failure` row of its own (`PROVIDER_CHANGE_UNDONE_REASON`), as far
+as the store takes it.
 
 ### Credentials and account state
 
@@ -157,7 +177,7 @@ so the same secret completes it later.
 `Impersonation` records an administrator assuming another
 user's identity, on both the successful and the refused
 path. A refused credential change of an impersonated session (a refresh
-token, a factor enrolled or deleted) and a refused second impersonation
+token, a passkey enrolled or deleted) and a refused second impersonation
 carry the reason `impersonated`, whichever operation was refused.
 
 ### Sessions
@@ -292,7 +312,8 @@ write nothing. The claim is the decision to end the session, and it keeps
 the reason. A request that finds a claim more than thirty seconds old (the
 request that made it stopped, or the session store failed to remove the
 row) finishes the ending for that reason, whatever the checks would say of
-the session by then: a claimed session is never served again.
+the session by then. A claim whose sink refuses the row is taken back, and the
+session goes on until the next request that ends it.
 
 Once the sink has answered, the layer marks the claim recorded, and a
 request that finishes a recorded ending removes the session's row and
@@ -365,7 +386,9 @@ A request that fails the session binding check is not an ending: the
 request is refused the session and runs as a guest, the stored session
 stays for the client it is bound to, and no row is written. Neither is a
 request that meets a registry that cannot answer: under
-`UnknownLiveness::Reject` it runs as a guest and the session stays stored. Axess
+`UnknownLiveness::Reject` it runs as a guest and the session stays stored,
+and a gate answers it 503. Nor is a request that meets a session validator
+whose registry or identity store does not answer. Axess
 does not record a session ended by any path other than these methods, the
 back-channel hook or the layer's sink.
 
@@ -428,7 +451,10 @@ does.
 Authorisation gets no events of its own. A Cedar decision is not an
 `AuthEvent`; it is a `tracing` event on the target
 `axess::authz::decision`, carrying `principal`, `action`, `resource`,
-`decision` (`allow` or `deny`), `reasons` and `latency_us`. Axess ships
+`decision` (`allow`, `deny` or `undecided`), `reasons` and `latency_us`.
+`undecided` is a check that could not be made, because a provider or a
+store did not answer: nothing was let through and nothing said no, and the
+`reason` field names what was missing. Axess ships
 no audit transport of its own, so route that target with
 `tracing-subscriber` to wherever the audit goes. [Entity providers and request context](../authorization/cedar-providers.md)
 covers the schema.
@@ -526,7 +552,8 @@ reassuring on its own.
 **Cedar denies** are not audit rows. Alert on the `tracing` target
 `axess::authz::decision` where `decision = "deny"`. A spike is either a
 policy denying what it should permit, or someone probing for a
-privilege-escalation hole. The same target carries `latency_us`, so the
+privilege-escalation hole. Alert on `decision = "undecided"` apart from it:
+those are checks an outage prevented. The same target carries `latency_us`, so the
 rule that alerts on denials can also alert on evaluation getting slow.
 
 Workload-identity refusals, rate-limit rejections and delegated consent

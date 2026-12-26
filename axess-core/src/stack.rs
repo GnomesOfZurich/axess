@@ -543,8 +543,11 @@ pub enum StackError {
          have no peer address, which an address set never matches"
     )]
     UnixEdgeNeedsPrivateTransport,
-    /// The session settings a browser would not honour, refused by a
-    /// session assembly's `sessions(..)`: the message names the setting.
+    /// The session settings a browser would not honour, or a custom-data
+    /// cap the session store's row cannot hold
+    /// ([`SessionStore::max_row_bytes`](crate::session::store::SessionStore::max_row_bytes)),
+    /// refused by a session assembly's `sessions(..)`: the message names the
+    /// setting, and for the cap every number.
     #[error("{0}")]
     SessionSettings(String),
     /// The CSRF settings a browser would not honour, refused by a guarded

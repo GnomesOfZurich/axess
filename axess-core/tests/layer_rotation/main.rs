@@ -9,6 +9,7 @@ mod keys;
 mod leaves_registry;
 mod logout;
 mod service_rotation;
+mod session_limit;
 mod step_up;
 mod validator;
 mod world;

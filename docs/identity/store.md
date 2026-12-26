@@ -13,7 +13,12 @@ writes the audit row and may suspend the account. The narrower tiers are
 bounds for your own code: a function that renders a profile can take
 `&impl IdentityLookup` and has no way to write.
 
-```rust,ignore
+```rust
+# use axess::Timestamp;
+# use axess::authn::{
+#     AuditOutcome, AuthEvent, EntityState, IpPolicy, LockoutPolicy, PasswordRules, StatusDetail,
+#     Tenant, TenantId, Throttle, ThrottleState, ThrottleSubject, User, UserId,
+# };
 // Tier 1: read-only.
 pub trait IdentityLookup: Send + Sync + 'static {
     /// Your error type, not ours. Every method below returns it.
@@ -112,6 +117,24 @@ pub trait IdentityAuthnLog: IdentityLookup {
         user_id: &UserId,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
+    /// The pre-lockout throttle: `None` when the key has no failures.
+    fn throttle_state(
+        &self,
+        key: &ThrottleSubject,
+    ) -> impl Future<Output = Result<Option<ThrottleState>, Self::Error>> + Send;
+
+    /// Add one failure at the store's own clock's time.
+    fn record_throttle_failure(
+        &self,
+        key: &ThrottleSubject,
+        throttle: &Throttle,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    fn clear_throttle(
+        &self,
+        key: &ThrottleSubject,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
     /// Required as well; a store without a last-login column answers
     /// `Ok(())`.
     fn record_last_login(
@@ -138,9 +161,19 @@ pub trait IdentityAdmin: IdentityAuthnLog {
         user_id: &UserId,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    // Plus the suspension verbs, `delete_user`,
-    // `delete_candidates_created_before(before, limit)` and
-    // `assign_webauthn_id(user_id, minted)`, all required. See below.
+    fn suspend_user(
+        &self,
+        user_id: &UserId,
+        detail: StatusDetail,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    fn delete_user(
+        &self,
+        user_id: &UserId,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    // Plus `delete_candidates_created_before(before, limit)` and
+    // `assign_webauthn_id(user_id, minted)`, both required. See below.
 }
 
 // The umbrella for production: all three tiers.
@@ -179,6 +212,7 @@ pub trait IdentityPasswordReset: IdentityLookup {
         now: Timestamp,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 }
+# axess_check_book::same_identity_traits!();
 ```
 
 - The futures are native `impl Future`, not `#[async_trait]` boxes, so a
@@ -285,7 +319,8 @@ and an `AuthFailureReason`. It is the same type the audit query returns.
 - **Your return decides the login.** `Err` fails the authentication: a
   login that leaves no evidence has not happened. Reserve it for a broken
   sink. `Ok(Shed)` drops the event deliberately under load, and the flow
-  continues.
+  continues; only a provider change made through an `_as` method is undone,
+  and an operator's attestation of a client or hand-over of a pair refused.
 - Shed on something independent of the identifier (a global rate, a queue
   depth, a disk watermark). A shed decision that depends on the identifier
   is observable per identifier and rebuilds a user-enumeration oracle.
@@ -339,8 +374,9 @@ its upsert, and the in-memory stores drop them on every record.
   so a stored handle is never replaced and two concurrent registrations
   agree. It returns the handle the user holds, or `None` for an unknown
   user or a store that keeps no handles; the registration is then refused.
-- The suspension verbs and `delete_user`. `delete_user` has no default
-  body: a backend that cannot erase does not compile.
+- `suspend_user` stores a `Suspended` status with the detail it is given.
+- `delete_user` erases the user. It has no default body: a backend that
+  cannot erase does not compile.
 - `delete_candidates_created_before(before, limit)` deletes `Candidate`
   accounts older than `before` and returns them, for the
   `purge_expired_candidates` sweep. `begin_signup` creates no candidates;
@@ -390,7 +426,11 @@ One message serves a login screen. An eligibility decision reads the
 Each verb is one query or one transaction. The reference implementation is
 [`examples/sqlite/`](https://github.com/GnomesOfZurich/axess/tree/main/examples/sqlite):
 
-```rust,ignore
+```rust
+use axess::authn::{IdentityLookup, TenantId, User, UserId};
+use sqlx::SqlitePool;
+
+# use axess_check_book::setup::identity::store::{BackendError, user_from_row, users_table};
 struct OurBackend {
     pool: SqlitePool,
 }
@@ -401,15 +441,15 @@ impl IdentityLookup for OurBackend {
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>, Self::Error> {
         let row = sqlx::query(
             "SELECT id, tenant_id, identifier, display_name, status, status_cause, failed_attempts,
-                    locked_until, created_by, created_at, updated_by, updated_at
+                    locked_until, webauthn_id, created_by, created_at, updated_by, updated_at
              FROM users
              WHERE id = ?1",
         )
         .bind(user_id.to_string())
-        .fetch_optional(self.pool())
+        .fetch_optional(&self.pool)
         .await?;
 
-        row.map(|r| user_from_row(self.clock(), &r)).transpose()
+        row.map(|r| user_from_row(&r)).transpose()
     }
 
     async fn find_user(
@@ -419,22 +459,36 @@ impl IdentityLookup for OurBackend {
     ) -> Result<Option<User>, Self::Error> {
         let row = sqlx::query(
             "SELECT id, tenant_id, identifier, display_name, status, status_cause, failed_attempts,
-                    locked_until, created_by, created_at, updated_by, updated_at
+                    locked_until, webauthn_id, created_by, created_at, updated_by, updated_at
              FROM users
              WHERE tenant_id = ?1 AND identifier = ?2",
         )
         .bind(tenant_id.to_string())
         .bind(identifier)
-        .fetch_optional(self.pool())
+        .fetch_optional(&self.pool)
         .await?;
 
-        row.map(|r| user_from_row(self.clock(), &r)).transpose()
+        row.map(|r| user_from_row(&r)).transpose()
     }
     // ... get_tenant, find_tenant, default_tenant, account_status, and the
     // three tenant policies
+#     axess_check_book::rest_of_identity_lookup!();
 }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let backend = OurBackend { pool: users_table().await? };
+# let acme = axess::testing::tenant("acme");
+# let alice = backend.find_user("alice", &acme).await?.ok_or("alice is in acme")?;
+# assert!(alice.webauthn_id.is_some());
+# assert_eq!(backend.get_user(&alice.id).await?.map(|user| user.id), Some(alice.id));
+# assert!(backend.find_user("alice", &axess::testing::tenant("other")).await?.is_none());
+# Ok(())
+# }
 ```
 
+- **Read `webauthn_id` in every query that builds a `User`.** A `User` with
+  `None` there compiles and signs in with a password; its passkeys are the part
+  that fails (see [The user handle](../factors/fido2.md#the-user-handle)).
 - **Scope every query by tenant.** `find_user` filters on identifier and
   tenant id, so the same identifier in another tenant is not returned.
 - **Identifier comparison is yours.** The example is case-sensitive. For
@@ -481,6 +535,93 @@ against this; the sqlite example runs it.
 
 `auth_events` grows; [Audit pipeline](../production/audit-pipeline.md)
 covers retention.
+
+### Factors: `FactorStore`
+
+`AuthnService` also asks for a `FactorStore`, usually implemented by the same
+type with the same `Error`. It holds two tables: factor configurations, one
+row per scope and `FactorKind`, and methods, one row per scope and name. Both
+are JSON of axess types (`FactorConfig`, and an `AuthMethod`'s `steps`), under
+the scope columns of [Scope hierarchy](../authentication/scope.md#storage-encoding).
+All eleven methods are required.
+
+| Method | What it must do |
+|---|---|
+| `resolve_factor` | Walk user, tenant, system in one query and name the scope of the hit. The login path reads this one, and login and step-up accept what it returns: of a user's own rows, only a factor the user has confirmed (see [TOTP enrolment](../factors/password-totp.md#totp-enrolment)) |
+| `load_factor` | The row at exactly this scope, with no fallback |
+| `save_factor` | Insert or replace the row at this scope |
+| `compare_and_save_factor` | Replace the row only while it still holds `prior`, compared as a value and not as text; `Ok(false)` when it does not. One guarded `UPDATE` (see [Replay](../factors/password-totp.md#replay)) |
+| `insert_factor_if_absent` | `INSERT ... ON CONFLICT DO NOTHING`; `Ok(false)` when a row was there |
+| `available_methods` | The enabled methods of the user, then of the tenant. A login takes the first usable one, so the user's own come first |
+| `save_method` | Insert or replace by scope and name, enabled |
+| `remove_method` | Delete by scope and name; `Ok(())` when there was none |
+| `set_method_enabled` | `Ok(false)` when no row matched |
+| `claim_fido2_credential`, `release_fido2_credential` | One holder per tenant and credential id (see [One credential id, one account](../factors/fido2.md#one-credential-id-one-account)). A store that keeps no passkeys answers `Fido2CredentialClaim::Refused` |
+
+A unique key on scope and kind must treat an absent `user_id` as a value: SQL
+holds two `NULL`s to be different, so a tenant's row could be stored twice.
+The sqlite example's `unique_tenant_scope_rows` migration uses a partial
+index. Its `src/models/backend/factors.rs` is a complete implementation.
+
+### The example on PostgreSQL
+
+The example's statements are SQLite's. These differ on PostgreSQL:
+
+| In the example | On PostgreSQL |
+|---|---|
+| `?1`, `?2` | `$1`, `$2` |
+| `BEGIN IMMEDIATE` (the reset tokens) | Lock the user's row first: `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`. Without it two requests spend one token |
+| `DO UPDATE SET user_id = user_id` (`claim_fido2_credential`) and other bare column names on the right-hand side of a `DO UPDATE` | Name the table, `fido2_credential_claims.user_id`; the bare name is ambiguous |
+| `MAX(a, b)` with two arguments | `GREATEST(a, b)` |
+| `ORDER BY rowid` | An order column of your own |
+| `datetime('now')` | `now()`, or the time bound from the store's clock |
+| The trigger that moves `factor_configs.version` | A trigger function, or `version = version + 1` in every statement that writes the row |
+
+The contract checks below run on either database, and a pool of several
+connections on the database you deploy is where they say something.
+
+### Checking a store
+
+`axess::testing::store_contract` (feature `testing`) holds checks to run from
+your own tests. Give them a store opened as in production, and a tenant and
+users that exist in it if your tables have foreign keys:
+
+```rust,test_harness
+use axess::testing::store_contract::{
+    assert_compare_and_save_factor_contract, assert_fido2_claim_contract,
+    assert_reset_token_contract,
+};
+use std::sync::Arc;
+
+# use axess::InMemoryBackend;
+# use axess::authn::{IdentityLookup, TenantId, UserId};
+# async fn seeded_store() -> (InMemoryBackend, TenantId, UserId, UserId) {
+#     let store = InMemoryBackend::new()
+#         .with_default_tenant("acme", "Acme")
+#         .with_user_password("alice", "acme", "Sample2+")
+#         .with_user_password("bob", "acme", "Sample2+");
+#     let tenant = store.default_tenant().await.expect("acme").id;
+#     let user = async |name| store.find_user(name, &tenant).await.expect("a read");
+#     let (alice, bob) = (user("alice").await.expect("alice"), user("bob").await.expect("bob"));
+#     (store, tenant, alice.id, bob.id)
+# }
+
+// Swaps and resets are raced on several threads, so the runtime needs them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_store_meets_its_contracts() {
+    let (store, tenant, alice, bob) = seeded_store().await;
+    assert_compare_and_save_factor_contract(Arc::new(store.clone()), &tenant, &alice).await;
+    assert_fido2_claim_contract(&store, &tenant, &alice, &bob).await;
+    assert_reset_token_contract(Arc::new(store.clone()), &alice).await;
+}
+```
+
+With `assert_unreadable_rows_contract` ([above](#the-login-writes)) these are
+all the checks there are for these traits. **None covers the failed-attempt counter or
+the throttle.** Hold `record_failed_attempt`, `reserve_attempt`,
+`release_attempt`, `failed_attempts` and the throttle verbs to their rustdoc
+with tests of your own: when a count starts again, and that racing calls take
+no more than the limit.
 
 ### The NoopAuthnLog adapter
 

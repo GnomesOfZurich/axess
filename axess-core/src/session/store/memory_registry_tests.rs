@@ -1,6 +1,6 @@
 use super::*;
 use crate::session::id::{SessionId, SessionKey};
-use crate::session::store::{CutOff, CycleOutcome};
+use crate::session::store::{CutOff, CycleOutcome, StandOutcome};
 use axess_rng::SystemRng;
 
 fn uid(s: &str) -> crate::authn::ids::UserId {
@@ -271,8 +271,8 @@ fn mock_clock() -> axess_clock::testing::MockClock {
     )
 }
 
-/// An entry nobody used is not valid once the TTL has passed, and is not
-/// listed either.
+/// An entry nobody used is valid for a whole TTL after its last use, and
+/// not valid, nor listed, nine eighths of a TTL after its stamp.
 #[tokio::test]
 async fn an_unused_entry_is_not_valid_past_the_ttl() {
     let clock = mock_clock();
@@ -283,10 +283,13 @@ async fn an_unused_entry_is_not_valid_past_the_ttl() {
         .register(&user, &s1, crate::Admission::immediate())
         .await
         .unwrap();
-    clock.advance_secs(3599);
+    // Used a second before the stamp is due to move, so it stays as it was.
+    clock.advance_secs(449);
     assert!(registry.is_valid(&user, &s1).await.unwrap());
-    // The check above renewed the entry (half the TTL had gone); stay unused.
-    clock.advance_secs(3601);
+    // A whole TTL unused. This check moves the stamp; stay unused again.
+    clock.advance_secs(3600);
+    assert!(registry.is_valid(&user, &s1).await.unwrap());
+    clock.advance_secs(5400);
     assert!(!registry.is_valid(&user, &s1).await.unwrap());
     assert!(registry.active_sessions(&user).await.unwrap().is_empty());
 }
@@ -304,7 +307,7 @@ async fn an_expired_entry_is_dropped_by_the_next_register() {
         .register(&user, &old, crate::Admission::immediate())
         .await
         .unwrap();
-    clock.advance_secs(3601);
+    clock.advance_secs(5400);
     registry
         .register(&user, &fresh, crate::Admission::immediate())
         .await
@@ -560,7 +563,7 @@ async fn ending_the_other_sessions_around_a_lapsed_session_ends_nothing() {
         .register(&alice, &other, crate::Admission::immediate())
         .await
         .unwrap();
-    clock.advance_secs(61);
+    clock.advance_secs(90);
 
     assert_eq!(
         registry
@@ -785,13 +788,49 @@ async fn a_lapsed_session_does_not_move() {
         .register(&user, &old, crate::Admission::immediate())
         .await
         .unwrap();
-    clock.advance_secs(91);
+    clock.advance_secs(135);
     assert_eq!(
         moved(&registry, &user, &old, &new).await,
         MoveOutcome::OldGone
     );
     assert!(!registry.is_valid(&user, &new).await.unwrap());
     assert_eq!(current(&registry, &user, &old).await, None);
+}
+
+/// A move that was made already is made: it changes nothing, and the answer
+/// is that of the first call. Once the session has moved on or is ended, the
+/// key it left is gone for that move.
+#[tokio::test]
+async fn a_move_asked_for_again_is_made_while_its_target_is_live() {
+    let registry = registry_on(&mock_clock(), MOVE_TTL);
+    let user = uid("asked-again");
+    let (first, second, third) = (new_key(), new_key(), new_key());
+    registry
+        .register(&user, &first, crate::Admission::immediate())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            moved(&registry, &user, &first, &second).await,
+            MoveOutcome::Moved
+        );
+        assert_eq!(records(&registry, &user), vec![(first, second)]);
+        assert_eq!(registry.active_sessions(&user).await.unwrap(), [second]);
+    }
+    assert_eq!(
+        moved(&registry, &user, &second, &third).await,
+        MoveOutcome::Moved
+    );
+    assert_eq!(
+        moved(&registry, &user, &first, &second).await,
+        MoveOutcome::OldGone
+    );
+    registry.invalidate_session(&user, &third).await.unwrap();
+    assert_eq!(
+        moved(&registry, &user, &second, &third).await,
+        MoveOutcome::OldGone
+    );
+    assert!(registry.active_sessions(&user).await.unwrap().is_empty());
 }
 
 /// A move to the same key writes no record.
@@ -835,7 +874,7 @@ async fn a_record_lives_with_its_target() {
         "the record lives while the session it leads to is used"
     );
 
-    clock.advance_secs(91);
+    clock.advance_secs(135);
     assert_eq!(
         current(&registry, &user, &a).await,
         None,
@@ -872,7 +911,7 @@ async fn a_cut_off_does_not_follow_a_record_to_a_lapsed_session() {
         .register(&user, &other, crate::Admission::immediate())
         .await
         .unwrap();
-    clock.advance_secs(46);
+    clock.advance_secs(90);
     let Ok(cut) = registry.invalidate_other_sessions(&user, &a).await;
     assert_eq!(cut, CutOff::NotHeld);
     assert!(
@@ -900,7 +939,7 @@ async fn a_registered_key_is_not_a_former_key() {
         .unwrap();
     clock.advance_secs(45);
     assert!(registry.is_valid(&user, &b).await.unwrap());
-    clock.advance_secs(46);
+    clock.advance_secs(90);
     assert!(!registry.is_valid(&user, &a).await.unwrap(), "a lapsed");
     assert_eq!(
         current(&registry, &user, &a).await,
@@ -1239,4 +1278,290 @@ async fn an_ending_that_lands_after_a_later_one_keeps_the_later_time() {
         (crate::RegisterOutcome::EndedSince, false),
         "a session checked before the later ending outlived it"
     );
+}
+
+/// A session unused for longer than the lifetime is listed for an eighth of
+/// it more, and first: the cap evicts from the front, so it goes before a
+/// session in use that was registered earlier.
+#[tokio::test]
+async fn a_session_unused_past_the_lifetime_is_listed_first() {
+    let clock = mock_clock();
+    let registry = registry_on(&clock, std::time::Duration::from_secs(800));
+    let user = uid("one-in-use");
+    let key = || SessionKey::of(&SessionId::new(&SystemRng));
+    let (in_use, unused) = (key(), key());
+    for session in [&in_use, &unused] {
+        registry
+            .register(&user, session, crate::Admission::immediate())
+            .await
+            .unwrap();
+    }
+    clock.advance_secs(400);
+    assert!(registry.is_valid(&user, &in_use).await.unwrap());
+    assert_eq!(
+        registry.active_sessions(&user).await.unwrap(),
+        vec![in_use, unused],
+        "by registration within the lifetime"
+    );
+    clock.advance_secs(400);
+    assert_eq!(
+        registry.active_sessions(&user).await.unwrap(),
+        vec![unused, in_use]
+    );
+    clock.advance_secs(100);
+    assert_eq!(registry.active_sessions(&user).await.unwrap(), vec![in_use]);
+}
+
+/// A pending session is no one's place in the order: it takes the last one
+/// when its login stands, behind a session registered since. A pending session
+/// that is registered outright does the same, and a pending registration of a
+/// session that stands moves nothing.
+#[tokio::test]
+async fn a_pending_session_takes_the_last_place_when_it_stands() {
+    let registry = MemorySessionRegistry::new();
+    let user = uid("u1");
+    let now = crate::Admission::immediate();
+    let [oldest, login, since, other] = std::array::from_fn(|_| new_key());
+    registry.register(&user, &oldest, now).await.unwrap();
+    for pending in [login, other] {
+        registry
+            .register_pending(&user, &pending, now)
+            .await
+            .unwrap();
+    }
+    registry.register(&user, &since, now).await.unwrap();
+    assert_eq!(
+        registry.active_sessions(&user).await.unwrap(),
+        [oldest, since]
+    );
+
+    let stood = registry.stand(&user, &login).await.unwrap();
+    assert_eq!(stood, StandOutcome::Stands);
+    registry.register(&user, &other, now).await.unwrap();
+    registry
+        .register_pending(&user, &oldest, now)
+        .await
+        .unwrap();
+    let again = registry.stand(&user, &oldest).await.unwrap();
+    assert_eq!(again, StandOutcome::Stands);
+    assert_eq!(
+        registry.active_sessions(&user).await.unwrap(),
+        [oldest, since, login, other]
+    );
+}
+
+/// A pending session whose login never came to stand lapses like any other,
+/// nine eighths of a TTL after it was registered, no request having used it.
+#[tokio::test]
+async fn a_pending_session_lapses_with_its_lifetime() {
+    let clock = mock_clock();
+    let registry = registry_on(&clock, std::time::Duration::from_secs(64));
+    let (user, login) = (uid("u1"), new_key());
+    let now = crate::Admission::immediate();
+    registry.register_pending(&user, &login, now).await.unwrap();
+    clock.advance_secs(73);
+    assert!(!registry.is_valid(&user, &login).await.unwrap());
+    assert_eq!(
+        registry.stand(&user, &login).await.unwrap(),
+        StandOutcome::NotHeld
+    );
+}
+
+/// An entry, and the time of an ending, are kept for less than the lifetime
+/// and gone when it has passed to the second: at that instant the session is
+/// not valid, not listed, not followed and does not move, and a sign-in
+/// checked at the ending is no longer refused for it.
+#[tokio::test]
+async fn an_entry_and_an_ending_are_gone_at_the_lifetime_itself() {
+    let clock = mock_clock();
+    // 90 seconds: the TTL and an eighth of it (`entry_lifetime`).
+    let registry = registry_on(&clock, Duration::from_secs(80));
+    let (idle, ended) = (uid("idle"), uid("ended"));
+    let (session, target, late) = (new_key(), new_key(), new_key());
+    let start = axess_clock::Clock::now(&clock);
+    registry
+        .register(&idle, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
+    registry.invalidate_user(&ended).await.unwrap();
+
+    for (seconds, expected) in [
+        (89, crate::RegisterOutcome::EndedSince),
+        (1, crate::RegisterOutcome::Registered),
+    ] {
+        clock.advance_secs(seconds);
+        let checked_at_the_ending = crate::Admission::since(start, axess_clock::Clock::now(&clock));
+        assert_eq!(
+            registry
+                .register(&ended, &late, checked_at_the_ending)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+
+    assert!(!registry.is_valid(&idle, &session).await.unwrap());
+    assert!(registry.active_sessions(&idle).await.unwrap().is_empty());
+    assert_eq!(current(&registry, &idle, &session).await, None);
+    assert_eq!(
+        moved(&registry, &idle, &session, &target).await,
+        MoveOutcome::OldGone
+    );
+}
+
+/// An ending of all of a user's sessions refuses a sign-in checked at that
+/// very instant and none checked after it: the user signs in again a second
+/// later, and that session is valid, listed and moves.
+#[tokio::test]
+async fn a_sign_in_after_an_ending_stands_and_one_at_its_instant_does_not() {
+    let clock = mock_clock();
+    let registry = registry_on(&clock, MOVE_TTL);
+    let user = uid("back-again");
+    let (session, next) = (new_key(), new_key());
+    registry.invalidate_user(&user).await.unwrap();
+    assert_eq!(
+        registry
+            .register(&user, &session, crate::Admission::immediate())
+            .await
+            .unwrap(),
+        crate::RegisterOutcome::EndedSince
+    );
+
+    clock.advance_secs(1);
+    assert_eq!(
+        registry
+            .register(&user, &session, crate::Admission::immediate())
+            .await
+            .unwrap(),
+        crate::RegisterOutcome::Registered
+    );
+    assert!(registry.is_valid(&user, &session).await.unwrap());
+    assert_eq!(
+        registry.active_sessions(&user).await.unwrap(),
+        vec![session]
+    );
+    assert_eq!(
+        moved(&registry, &user, &session, &next).await,
+        MoveOutcome::Moved
+    );
+}
+
+/// Ending one session takes the records that led to it and no other
+/// session's, whose former keys still find it. A session that moves back to
+/// a key it had keeps no record of that key: a registered key is not a
+/// former one.
+#[tokio::test]
+async fn an_ending_takes_the_records_of_its_own_session_only() {
+    let registry = registry_on_a_test_clock();
+    let user = uid("two-sessions");
+    let (first, first_now) = (new_key(), new_key());
+    let (second, second_now) = (new_key(), new_key());
+    for (old, new) in [(&first, &first_now), (&second, &second_now)] {
+        registry
+            .register(&user, old, crate::Admission::immediate())
+            .await
+            .unwrap();
+        assert_eq!(moved(&registry, &user, old, new).await, MoveOutcome::Moved);
+    }
+
+    registry
+        .invalidate_session(&user, &second_now)
+        .await
+        .unwrap();
+    assert_eq!(records(&registry, &user), vec![(first, first_now)]);
+    assert_eq!(current(&registry, &user, &first).await, Some(first_now));
+    assert_eq!(current(&registry, &user, &second).await, None);
+
+    assert_eq!(
+        moved(&registry, &user, &first_now, &first).await,
+        MoveOutcome::Moved
+    );
+    assert_eq!(records(&registry, &user), vec![(first_now, first)]);
+}
+
+/// A cut-off that ends every session of a user is an ending to remember, with
+/// or without an earlier one: a sign-in checked before it is refused although
+/// no session of the user is left.
+#[tokio::test]
+async fn a_cut_off_that_ends_every_session_keeps_the_time_of_the_ending() {
+    let clock = mock_clock();
+    let registry = registry_on(&clock, MOVE_TTL);
+    let (ended, fresh) = (uid("ended-before"), uid("never-ended"));
+    let ended_at = axess_clock::Clock::now(&clock);
+    registry.invalidate_user(&ended).await.unwrap();
+    clock.advance_secs(1);
+
+    for user in [&ended, &fresh] {
+        let (old, new) = (new_key(), new_key());
+        registry
+            .register(user, &old, crate::Admission::immediate())
+            .await
+            .unwrap();
+        assert_eq!(moved(&registry, user, &old, &new).await, MoveOutcome::Moved);
+        assert_eq!(
+            registry
+                .invalidate_other_sessions(user, &old)
+                .await
+                .unwrap(),
+            CutOff::KeptNone {
+                ended: vec![new],
+                missed: None,
+            }
+        );
+    }
+
+    let checked_before = crate::Admission::since(ended_at, axess_clock::Clock::now(&clock));
+    for user in [&ended, &fresh] {
+        assert_eq!(
+            registry
+                .register(user, &new_key(), checked_before)
+                .await
+                .unwrap(),
+            crate::RegisterOutcome::EndedSince
+        );
+    }
+}
+
+/// The newest of three sessions moves onto the key of the oldest: that entry
+/// gives way, the moved session keeps its own place, last, and the session
+/// between them is left alone.
+#[tokio::test]
+async fn a_move_onto_an_older_sessions_key_keeps_the_moved_sessions_place() {
+    let registry = registry_on_a_test_clock();
+    let user = uid("three-sessions");
+    let (taken, between, moving) = (new_key(), new_key(), new_key());
+    for session in [&taken, &between, &moving] {
+        registry
+            .register(&user, session, crate::Admission::immediate())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        moved(&registry, &user, &moving, &taken).await,
+        MoveOutcome::Moved
+    );
+    assert_eq!(
+        registry.active_sessions(&user).await.unwrap(),
+        vec![between, taken]
+    );
+}
+
+/// A registration in a small registry looks at its own user's entries only.
+/// The sweep over every user waits until the map has grown to the sweep
+/// size, so that its cost is spread over the registrations that fill it.
+#[tokio::test]
+async fn a_registration_below_the_sweep_size_leaves_other_users_entries() {
+    let clock = mock_clock();
+    let registry = registry_on(&clock, MOVE_TTL);
+    let (gone, here) = (uid("gone"), uid("here"));
+    registry
+        .register(&gone, &new_key(), crate::Admission::immediate())
+        .await
+        .unwrap();
+    clock.advance_secs(91);
+    registry
+        .register(&here, &new_key(), crate::Admission::immediate())
+        .await
+        .unwrap();
+    assert!(lock(&registry.valid).contains_key(gone.to_string().as_str()));
 }

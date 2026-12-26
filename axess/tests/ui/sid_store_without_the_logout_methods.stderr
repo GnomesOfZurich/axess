@@ -1,0 +1,9 @@
+error[E0046]: not all trait items implemented, missing: `look_up`, `note_logout`, `logout_noted_after`
+  --> tests/ui/sid_store_without_the_logout_methods.rs:15:1
+   |
+15 | impl<S: SidStore> SidStore for Wrapped<S> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `look_up`, `note_logout`, `logout_noted_after` in implementation
+   |
+   = help: implement the missing item: `fn look_up(&'a self, _: &'a (String, String), _: Option<&'a TenantId>) -> Pin<Box<(dyn Future<Output = Result<SidLookup, SidStoreError>> + Send + 'a)>> { todo!() }`
+   = help: implement the missing item: `fn note_logout(&'a self, _: &'a str, _: Option<&'a str>, _: Option<&'a str>, _: Option<&'a TenantId>, _: Timestamp) -> Pin<Box<(dyn Future<Output = Result<(), SidStoreError>> + Send + 'a)>> { todo!() }`
+   = help: implement the missing item: `fn logout_noted_after(&'a self, _: &'a str, _: Option<&'a str>, _: &'a str, _: Option<&'a TenantId>, _: Timestamp) -> Pin<Box<(dyn Future<Output = Result<bool, SidStoreError>> + Send + 'a)>> { todo!() }`

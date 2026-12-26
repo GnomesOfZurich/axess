@@ -2,6 +2,7 @@
 //! exchange follows no redirect, and a stored credential is used only with
 //! the registration it was granted through.
 
+use super::test_clients::{exchange_client, session};
 use super::*;
 use crate::delegated::error::DelegatedError;
 use axess_clock::Clock as _;
@@ -47,7 +48,6 @@ async fn token_server(requests: u64) -> MockServer {
 /// and none of the others is sent anything.
 #[tokio::test]
 async fn a_grant_completes_only_against_the_registration_it_began_with() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let own = token_server(1).await;
     let other_tenant = token_server(0).await;
     let shared = token_server(0).await;
@@ -63,7 +63,7 @@ async fn a_grant_completes_only_against_the_registration_it_began_with() {
         registration("mail", "beta-client", &own_token),
     ];
     let (_, ctx) = begin_grant(&began, &[], &MockRng::new(1)).expect("begin_grant");
-    let http = grant_client(|settings| settings).expect("client");
+    let http = exchange_client();
     let clock = MockClock::at_reference();
 
     for another in &others {
@@ -85,7 +85,6 @@ async fn a_grant_completes_only_against_the_registration_it_began_with() {
 /// followed there: the other host receives nothing.
 #[tokio::test]
 async fn a_redirecting_token_endpoint_sends_the_code_exchange_nowhere_else() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let elsewhere = token_server(0).await;
     let location = format!("{}/token", elsewhere.uri());
     let first = MockServer::start().await;
@@ -96,7 +95,7 @@ async fn a_redirecting_token_endpoint_sends_the_code_exchange_nowhere_else() {
         .await;
     let provider = registration("mail", "client", &format!("{}/token", first.uri()));
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
-    let http = grant_client(|settings| settings).expect("client");
+    let http = exchange_client();
 
     let err = complete_grant(
         &provider,
@@ -181,8 +180,7 @@ async fn token_for(
     let (tenant, user) = owner();
     let store = Arc::new(MemoryDelegatedCredentialStore::new());
     store.save(&tenant, &user, stored).await.expect("save");
-    StoredDelegationSession::new(Arc::new(provider), store, tenant, user)
-        .expect("the default client builds")
+    session(Arc::new(provider), store, tenant, user)
         .with_clock(Arc::new(clock.clone()))
         .get_access_token()
         .await
@@ -196,7 +194,6 @@ async fn token_for(
 /// the grant went through refreshes it.
 #[tokio::test]
 async fn a_stored_credential_is_used_only_with_the_registration_it_was_granted_through() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let acme = expiring_token_server().await;
     let other_tenant = expiring_token_server().await;
     let shared = expiring_token_server().await;
@@ -215,7 +212,7 @@ async fn a_stored_credential_is_used_only_with_the_registration_it_was_granted_t
     };
     let clock = MockClock::at_reference();
     let (_, ctx) = begin_grant(&began(), &[], &MockRng::new(1)).expect("begin_grant");
-    let http = grant_client(|settings| settings).expect("client");
+    let http = exchange_client();
     let granted = complete_grant(&began(), &ctx, "code", &ctx.state, &http, &clock)
         .await
         .expect("the grant completes");

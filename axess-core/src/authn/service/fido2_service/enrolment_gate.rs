@@ -9,6 +9,7 @@ use crate::authn::{
     ids::UserId,
     store::{FactorStore, IdentityStore},
 };
+use crate::session::age::is_within;
 use crate::session::extractor::AuthSession;
 
 impl<I, F> RequestAuthnService<I, F>
@@ -125,21 +126,18 @@ where
                 )
                 .await;
         }
-        if let Some(limit) = self.inner.fido2_options.max_authn_age {
-            let age = self.inner.clock.now().since(authn_time);
-            let limit = axess_clock::SignedDuration::try_from(limit)
-                .unwrap_or(axess_clock::SignedDuration::MAX);
-            if age > limit {
-                return self
-                    .refuse_credential_change(
-                        user,
-                        session,
-                        event,
-                        AuthFailureReason::AuthnTooOld,
-                        impersonator,
-                    )
-                    .await;
-            }
+        if let Some(limit) = self.inner.fido2_options.max_authn_age
+            && !is_within(authn_time, self.inner.clock.now(), limit)
+        {
+            return self
+                .refuse_credential_change(
+                    user,
+                    session,
+                    event,
+                    AuthFailureReason::AuthnTooOld,
+                    impersonator,
+                )
+                .await;
         }
         Ok(())
     }

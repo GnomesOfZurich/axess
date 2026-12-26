@@ -201,9 +201,10 @@ impl OAuthProviderConfig {
         // exchange carries the client's credentials, so the client is built
         // as one that does, which also bounds the connect.
         let http_client = policy
-            .build_credential_client(|settings| {
+            .build_credential_client_on_pool(|settings| {
                 settings.timeout(std::time::Duration::from_secs(30))
             })
+            .await
             .map_err(|e| OAuthError::Config(format!("HTTP client build failed: {e}")))?;
 
         // One fetch of the discovery document. The shared OIDC primitive
@@ -252,6 +253,7 @@ impl OAuthProviderConfig {
         let end_session_endpoint = extras.end_session_endpoint.clone();
         let revocation_endpoint = extras.revocation_endpoint.clone();
         let par_endpoint = extras.pushed_authorization_request_endpoint.clone();
+        let device_authorization_endpoint = extras.device_authorization_endpoint.clone();
         let iss_parameter_supported = extras
             .raw
             .get("authorization_response_iss_parameter_supported")
@@ -266,24 +268,22 @@ impl OAuthProviderConfig {
 
         // Every endpoint that receives a secret, a token or a code travels
         // over HTTPS (loopback http allowed for development).
-        super::endpoint::require_secure(
-            metadata.token_endpoint().map(|e| e.url().as_str()),
-            "token_endpoint",
-        )?;
-        super::endpoint::require_secure(
-            metadata.userinfo_endpoint().map(|e| e.url().as_str()),
-            "userinfo_endpoint",
-        )?;
-        super::endpoint::require_secure(
-            Some(metadata.authorization_endpoint().url().as_str()),
-            "authorization_endpoint",
-        )?;
-        super::endpoint::require_secure(end_session_endpoint.as_deref(), "end_session_endpoint")?;
-        super::endpoint::require_secure(revocation_endpoint.as_deref(), "revocation_endpoint")?;
-        super::endpoint::require_secure(
-            par_endpoint.as_deref(),
-            "pushed_authorization_request_endpoint",
-        )?;
+        let token = metadata.token_endpoint().map(|e| e.url().as_str());
+        let userinfo = metadata.userinfo_endpoint().map(|e| e.url().as_str());
+        let authorization = metadata.authorization_endpoint().url().as_str();
+        let par = par_endpoint.as_deref();
+        let device = device_authorization_endpoint.as_deref();
+        for (url, what) in [
+            (token, "token_endpoint"),
+            (userinfo, "userinfo_endpoint"),
+            (Some(authorization), "authorization_endpoint"),
+            (end_session_endpoint.as_deref(), "end_session_endpoint"),
+            (revocation_endpoint.as_deref(), "revocation_endpoint"),
+            (par, "pushed_authorization_request_endpoint"),
+            (device, "device_authorization_endpoint"),
+        ] {
+            super::endpoint::require_secure(url, what)?;
+        }
 
         Ok(OAuthProviderBuilder::discovered(Self {
             name: name.into(),
@@ -296,7 +296,7 @@ impl OAuthProviderConfig {
             http_client: http_client.into_inner(),
             egress: policy,
             jwks_cache,
-            device_authorization_endpoint: None,
+            device_authorization_endpoint,
             end_session_endpoint,
             revocation_endpoint,
             par_endpoint,

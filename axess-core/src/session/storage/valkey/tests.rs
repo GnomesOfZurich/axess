@@ -8,13 +8,13 @@
 
 use super::internal::{
     CYCLE_SCRIPT, DEFAULT_MAX_PAYLOAD_BYTES, ValkeyStoreError, oldest_first,
-    revocation_session_channel, revocation_user_channel, script_unavailable, session_row_key,
-    user_keys,
+    revocation_session_channel, revocation_user_channel, script_refused, script_unavailable,
+    session_row_key, user_keys,
 };
 use super::registry::ValkeySessionRegistry;
 use super::store::ValkeySessionStore;
 use super::subscriber::connection_name;
-use super::watch_tests::{connect, eventually, subscriber_connections};
+use super::watch_tests::{connect, eventually, subscribed};
 use crate::authn::ids::UserId;
 use crate::session::crypto::{BoundFormat, SessionCrypto};
 use crate::session::data::SessionData;
@@ -173,13 +173,12 @@ fn key_helpers_produce_expected_strings() {
     );
 }
 
-/// Pin `DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024` against
-/// `replace * with +` (yields 1088) and `replace * with /`
+/// Pin `DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024` against
+/// `replace * with +` (yields 1280) and `replace * with /`
 /// (yields 0, which would make every encode reject).
 #[test]
-fn default_max_payload_bytes_is_64_kib() {
-    assert_eq!(DEFAULT_MAX_PAYLOAD_BYTES, 64 * 1024);
-    assert_eq!(DEFAULT_MAX_PAYLOAD_BYTES, 65_536);
+fn default_max_payload_bytes_is_256_kib() {
+    assert_eq!(DEFAULT_MAX_PAYLOAD_BYTES, 262_144);
 }
 
 /// Encode at exactly the configured cap succeeds and one
@@ -687,10 +686,28 @@ fn only_script_unavailability_selects_the_fallback() {
         "NOPERM this user has no permissions to run the 'eval' command",
         "NOSCRIPT No matching script",
     ] {
-        assert!(
-            script_unavailable(&Error::new(ErrorKind::Unknown, text)),
-            "{text}"
-        );
+        let error = Error::new(ErrorKind::Unknown, text);
+        assert!(script_unavailable(&error), "{text}");
+        assert!(script_refused(&error), "{text}");
+    }
+    // A command or a key refused inside a script, in the words of Valkey and
+    // of Redis 6, or a command the server does not have: what the script had
+    // written by then stays, so a step with no other form does not say that it
+    // changed nothing, and a rotation does not send the same commands one by
+    // one. The name of the user, which the text holds, decides nothing.
+    for text in [
+        "ERR ACL failure in script: User reg has no permissions to run the 'get' command \
+         script: 9d1c, on @user_script:2.",
+        "ERR Error running script (call to f_9d1c): @user_script:2: The user executing the \
+         script can't run this command or subcommand",
+        "ERR ACL failure in script: User noscripting has no permissions to run the 'set' \
+         command script: 9d1c, on @user_script:2.",
+        "ERR Unknown command called from script script: 9d1c, on @user_script:2.",
+        "ERR Unknown Redis command called from script script: 9d1c, on @user_script:2.",
+    ] {
+        let error = Error::new(ErrorKind::Unknown, text);
+        assert!(script_unavailable(&error), "{text}");
+        assert!(!script_refused(&error), "{text}");
     }
     // A cluster error from the client is not the script being unavailable:
     // keys on two nodes never reach the client's own check, because the
@@ -887,9 +904,10 @@ async fn valkey_refuses_an_unbound_blob_and_the_next_save_seals_the_current_form
         .await
         .unwrap();
 
+    let refused = store.load(&id).await.expect_err("an unbound blob");
     assert!(
-        store.load(&id).await.is_err(),
-        "the unbound blob is refused"
+        ValkeySessionStore::is_unreadable_row(&refused),
+        "{refused:?}"
     );
     let untouched: Vec<u8> = client.get(&redis_key).await.unwrap();
     assert_eq!(untouched, unbound, "a refused blob is left as it is");
@@ -905,6 +923,42 @@ async fn valkey_refuses_an_unbound_blob_and_the_next_save_seals_the_current_form
     assert!((1..=600).contains(&ttl), "the key has its expiry: {ttl}");
     assert!(store.load(&id).await.unwrap().is_some());
     store.delete(&id).await.unwrap();
+}
+
+/// After a change of key, the first load of a session sealed under the
+/// previous key seals it again under the current one, with the expiry it
+/// had, so the previous key can be dropped without ending the session. A
+/// session sealed under the current key is left as it is.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_load_seals_a_session_of_the_previous_key_again() {
+    let config = Config::from_url(&live_client_url()).expect("parse redis URL");
+    let client = Client::new(config, None, None, None);
+    client.init().await.expect("connect to Valkey");
+    let sweep = crate::testing::valkey_sweep::on_node("reseal");
+    let (previous, current) = (crate::testing::test_key(5), crate::testing::test_key(6));
+    let under =
+        |key| ValkeySessionStore::encrypted(client.clone(), key).with_prefix(sweep.prefix());
+    let id = SessionKey::of(&SessionId::new(&SystemRng));
+    let row = format!("{}:sess:{id}", sweep.prefix());
+    under(previous)
+        .save(&id, &SessionData::default(), Duration::from_secs(600))
+        .await
+        .expect("a save under the previous key");
+    let only_current = under(current);
+    assert!(only_current.load(&id).await.is_err());
+
+    let rotating = ValkeySessionStore::encrypted_with_rotation(client.clone(), current, previous)
+        .with_prefix(sweep.prefix());
+    assert!(rotating.load(&id).await.expect("a load").is_some());
+    let sealed: Vec<u8> = client.get(&row).await.expect("GET");
+    let ttl: i64 = client.ttl(&row).await.expect("TTL");
+    assert!((1..=600).contains(&ttl), "the expiry it had: {ttl}");
+    assert!(only_current.load(&id).await.expect("a load").is_some());
+
+    assert!(rotating.load(&id).await.expect("a load").is_some());
+    let again: Vec<u8> = client.get(&row).await.expect("GET");
+    assert_eq!(again, sealed, "sealed again without need");
 }
 
 /// The compare-and-swap contract against a live Valkey, encrypted and not.
@@ -1152,7 +1206,9 @@ fn oldest_first_orders_by_registration_not_by_last_use() {
     // A was registered at 0 and used at 7; B was registered at 1 and not used.
     let live = vec![("B".to_string(), 1.0), ("A".to_string(), 7.0)];
     let registered = [Some(1.0), Some(0.0)];
-    assert_eq!(oldest_first(live, &registered), vec!["A", "B"]);
+    assert_eq!(oldest_first(live.clone(), &registered, 0.0), vec!["A", "B"]);
+    // Once B has gone unused for longer than the lifetime, it goes first.
+    assert_eq!(oldest_first(live, &registered, 1.0), vec!["B", "A"]);
 }
 
 /// A member registered before the registration set existed is ordered by
@@ -1165,10 +1221,10 @@ fn oldest_first_falls_back_to_the_score_and_breaks_ties_on_the_member() {
         ("a".to_string(), 9.0),
     ];
     assert_eq!(
-        oldest_first(live, &[None, None, Some(1.0)]),
+        oldest_first(live, &[None, None, Some(1.0)], 0.0),
         vec!["a", "b", "c"]
     );
-    assert!(oldest_first(Vec::new(), &[]).is_empty());
+    assert!(oldest_first(Vec::new(), &[], 0.0).is_empty());
 }
 
 /// A registry on the live server under a prefix no other run has used,
@@ -1314,7 +1370,7 @@ async fn valkey_registry_ends_nothing_around_a_lapsed_session() {
         .register(&alice, &other, crate::Admission::immediate())
         .await
         .unwrap();
-    clock.advance_secs(61);
+    clock.advance_secs(90);
 
     assert_eq!(
         registry
@@ -1369,10 +1425,7 @@ async fn valkey_registry_tells_the_watchers_of_the_ended_sessions_only() {
         registry.subscriber.watcher_count() == 3
     })
     .await;
-    eventually("the watchers' connection is subscribed", || async {
-        subscriber_connections(&admin, &connection).await == 1
-    })
-    .await;
+    subscribed(&registry, &admin, &connection, 1).await;
 
     assert!(matches!(
         registry

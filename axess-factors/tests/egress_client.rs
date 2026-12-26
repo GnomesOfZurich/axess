@@ -250,6 +250,27 @@ async fn a_stalled_answer_ends_at_the_request_timeout() {
     assert!(err.is_timeout(), "{err:?}");
 }
 
+/// The client certificate a caller names reaches the TLS settings: its own
+/// key builds a client, and another key's is refused by name.
+#[test]
+fn a_client_certificate_is_taken_with_its_own_key_alone() {
+    install_provider();
+    let ((chain, key), (_, other)) = (client_identity(), client_identity());
+    let build = |chain, key| {
+        EgressPolicy::screened().build_client(|settings| {
+            settings
+                .timeout(Duration::from_secs(1))
+                .client_certificate(chain, key)
+        })
+    };
+    assert!(build(chain.clone(), key).is_ok());
+    let refused = build(chain, other).expect_err("a key of another certificate");
+    assert!(
+        matches!(refused, axess_factors::egress::ClientBuildError::Tls(_)),
+        "{refused:?}"
+    );
+}
+
 /// Install the process's rustls crypto provider, as an application does at
 /// start: every client the egress policy builds runs on it.
 fn install_provider() {

@@ -356,3 +356,112 @@ async fn a_verifier_without_an_audience_or_issuer_pin_is_refused() {
         );
     }
 }
+
+/// A replay store that refuses every record with the error it makes.
+struct Refusing(fn() -> crate::jwt::verifier::JtiReplayError);
+
+impl JtiReplayStore for Refusing {
+    async fn check_and_record(
+        &self,
+        _: &str,
+        _: &str,
+        _: std::time::Duration,
+    ) -> Result<(), crate::jwt::verifier::JtiReplayError> {
+        Err((self.0)())
+    }
+}
+
+/// A token nothing refused is not called unauthenticated: a replay store that
+/// did not answer, or has no room for the issuer, leaves it unjudged. One
+/// presented before is refused.
+#[tokio::test]
+async fn a_replay_store_without_an_answer_leaves_the_token_unjudged() {
+    use crate::jwt::verifier::JtiReplayError;
+
+    let (der, jwks, kid) = rsa_keypair();
+    let mut claims = okta_claims();
+    claims["jti"] = "token-1".into();
+    let token = sign(&claims, &kid, &der);
+    let resolve = |refusal: fn() -> JtiReplayError| {
+        let verifier = JwtVerifier::new(Arc::new(RwLock::new(jwks.clone())))
+            .with_clock(Arc::new(axess_clock::testing::MockClock::at_reference()))
+            .with_issuer("https://idp.example.com")
+            .with_audience("axess-platform")
+            .with_replay_store(Refusing(refusal));
+        let resolver = WorkloadResolver::new(
+            Arc::new(verifier),
+            TrustDomain::new("idp.example.org").unwrap(),
+            tenant_lookup(),
+            Issuer::OAuth,
+            token.clone(),
+            okta_mapper(),
+        );
+        async move { resolver.resolve().await }
+    };
+    for silent in [
+        (|| JtiReplayError::Backend("down".into())) as fn() -> JtiReplayError,
+        || JtiReplayError::SenderFull,
+    ] {
+        assert!(matches!(
+            resolve(silent).await,
+            Err(IdentityError::Unavailable(_))
+        ));
+    }
+    assert!(matches!(
+        resolve(|| JtiReplayError::already_used("token-1")).await,
+        Err(IdentityError::NotAuthenticated)
+    ));
+}
+
+/// A verifier that waives a pin by name verifies the token by itself; the
+/// resolver refuses it all the same, and takes the one that pins both.
+#[tokio::test]
+async fn a_verifier_that_waives_a_pin_is_refused_for_a_token_it_verifies() {
+    let (der, jwks, kid) = rsa_keypair();
+    let token = sign(&okta_claims(), &kid, &der);
+    let trust = TrustDomain::new("idp.example.org").unwrap();
+    let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+    let verifier =
+        || JwtVerifier::new(Arc::new(RwLock::new(jwks.clone()))).with_clock(clock.clone());
+    let issuer = "https://idp.example.com";
+    let audience = "axess-platform";
+    for (case, verifier, admitted) in [
+        (
+            "both pinned",
+            verifier().with_issuer(issuer).with_audience(audience),
+            true,
+        ),
+        (
+            "issuer waived",
+            verifier().allow_any_issuer().with_audience(audience),
+            false,
+        ),
+        (
+            "audience waived",
+            verifier().with_issuer(issuer).allow_any_audience(),
+            false,
+        ),
+    ] {
+        assert!(
+            verifier.verify::<OktaStyleClaims>(&token).await.is_ok(),
+            "{case}: the verifier takes the token"
+        );
+        let resolver = WorkloadResolver::new(
+            Arc::new(verifier),
+            trust.clone(),
+            tenant_lookup(),
+            Issuer::OAuth,
+            token.clone(),
+            okta_mapper(),
+        );
+        let outcome = resolver.resolve().await;
+        if admitted {
+            assert!(outcome.is_ok(), "{case}: {outcome:?}");
+        } else {
+            assert!(
+                matches!(outcome, Err(IdentityError::NotAuthenticated)),
+                "{case}: {outcome:?}"
+            );
+        }
+    }
+}

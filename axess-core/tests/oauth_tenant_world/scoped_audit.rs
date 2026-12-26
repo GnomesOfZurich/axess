@@ -70,6 +70,9 @@ impl OAuthProvider for CustomProvider {
     fn name(&self) -> &Arc<str> {
         &self.name
     }
+    fn issuer(&self) -> Option<&str> {
+        Some("https://idp.example.com")
+    }
     fn scopes(&self) -> &[String] {
         &[]
     }
@@ -151,7 +154,7 @@ async fn a_tenant_session_reaches_no_global_provider_of_another_name() {
         matches!(info, Err(OAuthError::UnknownProvider(_))),
         "{info:?}"
     );
-    let key = axess_factors::oauth::DpopKey::from_seed([1; 32]);
+    let key = axess_factors::oauth::DpopKey::generate(&axess_rng::testing::MockRng::new(1));
     let proof = scoped
         .generate_dpop_proof("custom", &key, "GET", "https://api.example.com/", None)
         .await;
@@ -175,6 +178,44 @@ async fn a_tenant_session_reaches_no_global_provider_of_another_name() {
         "{global:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Nor does it reach acme's other provider: the session's token was issued by
+/// `sso` and is not sent to `hr`, which exists and answers under the tenant's
+/// own scope.
+#[tokio::test]
+async fn a_tenant_session_reaches_no_other_provider_of_its_tenant() {
+    let w = world().await;
+    let hr = Idp::start("hr", "client-hr").await;
+    w.directory
+        .upsert(TenantOAuthProviderRecord {
+            name: "hr".into(),
+            ..record(tenant("acme"), &hr)
+        })
+        .await
+        .unwrap();
+    let a = tenant_login(&w.authn, &w.acme, "acme", "alice").await;
+    let revocations = async || {
+        let calls = hr.calls().await;
+        calls.iter().filter(|c| path_of(c) == "/revoke").count()
+    };
+
+    let scoped = w.authn.oauth_for_session(&a.session).await;
+    assert_eq!(scoped.tenant(), Some(&tenant("acme")));
+    let refused = scoped.revoke_oauth_token("hr", "token", None, None).await;
+    assert!(
+        matches!(refused, Err(OAuthError::UnknownProvider(_))),
+        "{refused:?}"
+    );
+    assert_eq!(revocations().await, 0, "the token was sent to `hr`");
+
+    let of_tenant = w.authn.oauth_in_tenant(&tenant("acme"));
+    assert_eq!(of_tenant.tenant(), Some(&tenant("acme")));
+    of_tenant
+        .revoke_oauth_token("hr", "token", None, None)
+        .await
+        .expect("the tenant's own scope reaches it");
+    assert_eq!(revocations().await, 1);
 }
 
 /// A session that logged in through acme's `sso` reaches a global provider
@@ -217,15 +258,10 @@ async fn a_tenant_sessions_call_to_a_global_provider_names_its_user_and_tenant()
 async fn a_login_tenant_record_with_an_empty_provider_refuses_every_name() {
     let (custom, calls) = CustomProvider::new();
     let w = world_beside_global(custom).await;
-    let session = test_session();
-    assert!(
-        session
-            .set_custom(
-                axess_factors::oauth::keys::LOGIN_TENANT,
-                json!({ "tenant": tenant("acme").to_string(), "provider": "" }),
-            )
-            .await
-    );
+    let session = nameless_login(&w).await;
+    let record = json!({ "tenant": tenant("acme").to_string(), "provider": "" });
+    let key = axess_factors::oauth::keys::LOGIN_TENANT;
+    assert_eq!(session.get_custom(key).await, Some(record));
 
     let scoped = w.authn.oauth_for_session(&session).await;
 
@@ -523,26 +559,6 @@ impl Helper {
                 .map(|_| ()),
         }
     }
-}
-
-/// How many requests `idp` has received at `endpoint` carrying `token`, in
-/// the form or the `Authorization` header: the requests of one call.
-async fn requests_carrying(idp: &Idp, endpoint: &str, token: &str) -> usize {
-    idp.server
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .filter(|request| request.url.path() == endpoint)
-        .filter(|request| {
-            String::from_utf8_lossy(&request.body).contains(token)
-                || request
-                    .headers
-                    .get("authorization")
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| value.contains(token))
-        })
-        .count()
 }
 
 /// Acme's `sso` over [`ChangesAfterARead`], beside another identity

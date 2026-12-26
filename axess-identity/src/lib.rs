@@ -278,6 +278,16 @@ pub enum IdentityError {
     /// No authenticated identity is available, such as a guest session.
     #[error("no authenticated identity available")]
     NotAuthenticated,
+
+    /// What the resolver had to ask did not answer (a registry, a database,
+    /// an agent), so whether the credential stands is not known. The text is
+    /// for the log. The caller is let through no more than an unauthenticated
+    /// one, and is told to try again: a resolver answers it for a failure of
+    /// its own and never for a credential it refuses. The principal steps
+    /// escape and cut the text before they log it, so it may quote what a
+    /// remote party wrote.
+    #[error("the identity could not be resolved: {0}")]
+    Unavailable(String),
 }
 
 #[cfg(test)]

@@ -305,10 +305,15 @@ impl Layout {
 }
 
 impl Idp {
+    /// An IdP that serves `layout`. A client that reaches it is built only in
+    /// a process that installed a rustls provider, so this installs the
+    /// default one, as an application does at start: a test passes in a
+    /// process of its own and not only after one that installed it.
     async fn start(
         layout: impl FnOnce(&str) -> Layout,
         rules: impl FnOnce(&str) -> ClientAuthRules,
     ) -> Self {
+        axess_core::tls::install_default_provider().expect("the default provider is in force");
         let server = MockServer::start().await;
         let uri = server.uri();
         let layout = layout(&uri);
@@ -406,7 +411,6 @@ impl Idp {
         name: &str,
         signer: ClientAssertionSigner,
     ) -> OAuthProviderBuilder {
-        axess_core::tls::install_default_provider().expect("the default provider is in force");
         OAuthProviderConfig::discover_screened_with_private_key_jwt(
             name,
             &self.issuer,
@@ -487,7 +491,6 @@ async fn global_login(
 
 #[tokio::test]
 async fn the_code_exchange_is_authenticated_by_a_verified_assertion_and_no_secret() {
-    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let key = ClientKey::new();
     let idp = Idp::plain(&key).await;
@@ -830,18 +833,26 @@ fn tenant_service<S: TenantOAuthProviderStore>(
     clock: &MockClock,
     directory: &Arc<StoredTenantOAuthProviders<S>>,
 ) -> Authn {
+    let identity = MockIdentityStore::new().with_clock(clock.clone());
+    tenant_service_over(identity, clock, directory)
+}
+
+/// [`tenant_service`] over an identity store the test filled, on the same
+/// clock.
+fn tenant_service_over<S: TenantOAuthProviderStore>(
+    identity: MockIdentityStore,
+    clock: &MockClock,
+    directory: &Arc<StoredTenantOAuthProviders<S>>,
+) -> Authn {
     // A tenant login builds an HTTP client, which needs the process's
     // rustls provider; without this, the test passes only when another test
     // of the binary installed it first.
     axess_core::tls::install_default_provider().expect("the default provider is in force");
-    AuthnService::builder(
-        MockIdentityStore::new().with_clock(clock.clone()),
-        MockFactorStore::new(),
-    )
-    .with_clock(clock.clone())
-    .with_tenant_oauth_providers(directory.clone())
-    .build()
-    .with_audit_context(RequestAudit::for_test(AuditContext::default()))
+    AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(clock.clone())
+        .with_tenant_oauth_providers(directory.clone())
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()))
 }
 
 async fn tenant_login(
@@ -1180,7 +1191,18 @@ async fn a_tenant_login_is_bound_to_its_tenant_at_completion() {
         .upsert(record(tenant("acme"), &idp.issuer, &key))
         .await
         .unwrap();
-    let authn = tenant_service(&clock, &directory);
+    // The user's own tenant exists and is active, so only the binding of the
+    // ceremony refuses them.
+    let elsewhere = test_user("u1", "alice", "beta");
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(axess_core::authn::types::Tenant {
+            id: tenant("beta"),
+            identifier: "beta".into(),
+            ..axess_core::testing::fixtures::test_tenant()
+        })
+        .with_user(elsewhere.clone());
+    let authn = tenant_service_over(identity, &clock, &directory);
     let session = test_session();
     authn
         .begin_oauth_login_with_tenant_provider(
@@ -1204,12 +1226,73 @@ async fn a_tenant_login_is_bound_to_its_tenant_at_completion() {
         .await
         .expect("finish");
 
-    let mut elsewhere = axess_core::authn::types::User::clone(&test_user("u1", "alice", "beta"));
-    elsewhere.tenant_id = tenant("beta");
     let refused = authn
         .complete_oauth_login(&elsewhere, &claims, &session)
         .await;
     assert!(matches!(refused, Err(AuthnError::CrossTenant)));
+    assert!(!session.is_authenticated().await);
+}
+
+/// A begin ends the callback before it: claims one tenant's provider
+/// attested complete nothing once the session has begun a login for another
+/// tenant, whose binding the completion would otherwise be held to.
+#[tokio::test]
+async fn claims_of_one_tenants_login_do_not_complete_a_login_begun_for_another() {
+    use axess_core::authn::error::AuthnError;
+    let clock = common::test_clock();
+    let key = ClientKey::new();
+    let (acme_idp, beta_idp) = (Idp::plain(&key).await, Idp::plain(&key).await);
+    let directory = Arc::new(
+        StoredTenantOAuthProviders::new_unencrypted(
+            MemoryTenantOAuthProviderStore::new(),
+            axess_core::testing::oauth_tenant::ownership_assumed(),
+        )
+        .with_clock(Arc::new(clock.clone()))
+        .with_egress_policy(axess_factors::egress::EgressPolicy::screened_allowing_loopback_http()),
+    );
+    for (label, idp) in [("acme", &acme_idp), ("beta", &beta_idp)] {
+        directory
+            .upsert(record(tenant(label), &idp.issuer, &key))
+            .await
+            .unwrap();
+    }
+    let authn = tenant_service(&clock, &directory);
+    let session = test_session();
+    let begin = async |label: &str| {
+        authn
+            .begin_oauth_login_with_tenant_provider(
+                "sso",
+                &OAuthLoginOptions::default(),
+                &tenant(label),
+                &session,
+            )
+            .await
+            .expect("begin");
+    };
+    begin("acme").await;
+    let (nonce, csrf) = session_values(&session).await;
+    acme_idp.issue(&nonce, "alice", json!({}));
+    let claims = authn
+        .finish_oauth_login(
+            OAuthCallbackRoute::of_tenant(&tenant("acme"), "sso"),
+            "code-1",
+            &csrf,
+            None,
+            &session,
+        )
+        .await
+        .expect("finish");
+    begin("beta").await;
+
+    let completed = authn
+        .complete_oauth_login(&test_user("u1", "alice", "beta"), &claims, &session)
+        .await;
+
+    assert!(
+        matches!(completed, Err(AuthnError::NoFlow)),
+        "{:?}",
+        completed.map(|_| ())
+    );
     assert!(!session.is_authenticated().await);
 }
 
@@ -1323,7 +1406,6 @@ const ENTRA_TID: &str = "72f988bf-86f1-41af-91ab-2d7cd011db47";
 
 #[tokio::test]
 async fn entra_shaped_idp_certificate_credential_and_tid_claim() {
-    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let key = ClientKey::new();
     let jwk = key.jwk.clone();
@@ -1424,7 +1506,6 @@ async fn idp_login_with_tid(authn: &Authn, idp: &Idp) -> OAuthClaims {
 
 #[tokio::test]
 async fn keycloak_shaped_idp_private_key_jwt_with_the_issuer_or_token_endpoint_as_audience() {
-    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let key = ClientKey::new();
     let jwk = key.jwk.clone();
@@ -1732,6 +1813,7 @@ mod sqlite {
 
     #[tokio::test]
     async fn a_sealed_credential_never_reaches_the_table_in_clear_text() {
+        axess_core::tls::install_default_provider().expect("the default provider is in force");
         let clock = common::test_clock();
         let (store, pool) = store().await;
         let key = ClientKey::new();
@@ -1781,6 +1863,7 @@ mod sqlite {
 /// tenant A's logins.
 #[tokio::test]
 async fn a_tenant_login_row_is_the_tenants_and_names_no_user_from_the_subject() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     use axess_core::authn::event::{AuthEventStatus, AuthEventType};
     let clock = common::test_clock();
     let key = ClientKey::new();
@@ -1839,6 +1922,7 @@ async fn a_tenant_login_row_is_the_tenants_and_names_no_user_from_the_subject() 
 /// row, and neither names the IdP subject as a user.
 #[tokio::test]
 async fn a_scoped_refresh_row_names_the_tenant_and_user_it_was_given() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     use axess_core::authn::event::{AuthEventStatus, AuthEventType, AuthFailureReason};
     let clock = common::test_clock();
     let key = ClientKey::new();
@@ -1912,6 +1996,7 @@ async fn a_scoped_refresh_row_names_the_tenant_and_user_it_was_given() {
 /// the ceremony cleared, as every other failure of the callback is.
 #[tokio::test]
 async fn a_tenant_provider_gone_at_the_callback_is_audited_and_clears_the_ceremony() {
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
     use axess_core::authn::event::AuthFailureReason;
     let clock = common::test_clock();
     let key = ClientKey::new();

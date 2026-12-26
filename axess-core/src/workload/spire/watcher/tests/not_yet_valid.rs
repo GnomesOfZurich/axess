@@ -1,6 +1,8 @@
 //! An X.509 SVID the agent sends before its `notBefore`: held, and the one
 //! the source holds served until the held one is valid.
 
+use axess_clock::Clock as _;
+
 use super::{HOUR, ID, MINUTE, NEVER_STALE, idle, trust_domain};
 use crate::metrics::WorkloadCredentialKind;
 use crate::testing::spire_agent::{FakeSpireAgent, WorkloadApiMethod};
@@ -169,6 +171,44 @@ async fn a_held_answer_confirms_the_bundles_for_as_long_as_it_is_held() {
     assert_eq!(leaf(&source), first.cert_der);
 }
 
+/// The clock takes a held SVID, the agent does not confirm it: an agent
+/// that stopped answering while the SVID was held has confirmed none of
+/// the bundles since, and they stay as old as its last answer.
+#[tokio::test(start_paused = true)]
+async fn taking_a_held_svid_does_not_confirm_the_bundles_again() {
+    let world = World::new();
+    let agent = world.agent();
+    let ca = TestCa::new("example.org authority");
+    let first = ca.svid(ID, Day(1), Day(3));
+    let next = ca.svid(ID, Day(2), Day(4));
+    serve(&agent, &ca, &first);
+    let source = world
+        .client("example.org")
+        .watch_x509()
+        .expect("inside a runtime");
+    within(source.ready()).await;
+    serve(&agent, &ca, &next);
+    world.recorder.at_least(1, "failed:x509_svid").await;
+    let confirmed_at = source.confirmed_at();
+
+    agent.refuse(METHOD, 14, "the agent is down");
+    idle(120).await;
+    world.clock.advance_secs(24 * HOUR);
+    settled(|| {
+        source
+            .svid()
+            .is_ok_and(|svid| svid.leaf().as_ref() == next.cert_der.as_slice())
+    })
+    .await;
+
+    assert_eq!(source.confirmed_at(), confirmed_at);
+    assert!(
+        matches!(source.bundles(), Err(SpireError::Stale(_))),
+        "the bundles are a day old: {:?}",
+        source.bundles().map(|_| ())
+    );
+}
+
 /// An agent that answers `PERMISSION_DENIED` and then issues the identity
 /// again, with an SVID that is not valid yet: the grace is over, and the
 /// SVID the source holds is served past the time the grace would have
@@ -266,4 +306,44 @@ async fn a_held_svid_that_expires_before_the_clock_reaches_it_is_dropped() {
     idle(120).await;
     assert_eq!(leaf(&source), first.cert_der);
     assert_eq!(source.generation(), 1);
+}
+
+/// Taking the held SVID at its start is no word from the agent: the maximum
+/// bundle age of the bundles that came with it runs from when the agent sent
+/// them, so an agent that is gone since cannot have them served for longer.
+#[tokio::test(start_paused = true)]
+async fn the_age_of_held_bundles_runs_from_when_the_agent_sent_them() {
+    let world = World::new();
+    let agent = world.agent();
+    let ca = TestCa::new("example.org authority");
+    let next = ca.svid(ID, Day(2), Day(4));
+    // Half an hour before the SVID the agent serves is valid.
+    world.clock.advance_secs(24 * HOUR - 30 * MINUTE);
+    let sent_at = world.clock.now();
+    serve(&agent, &ca, &next);
+    // The default maximum bundle age: one hour.
+    let source = world
+        .client("example.org")
+        .watch_x509()
+        .expect("inside a runtime");
+    world.recorder.at_least(1, "failed:x509_svid").await;
+    drop(agent);
+    idle(120).await;
+
+    world.clock.advance_secs(30 * MINUTE);
+    within(source.ready()).await;
+    assert_eq!(leaf(&source), next.cert_der);
+    assert_eq!(source.confirmed_at(), Some(sent_at));
+    assert_eq!(source.bundles().err(), None, "sent half an hour ago");
+
+    world.clock.advance_secs(30 * MINUTE);
+    assert_eq!(
+        source.bundles().err(),
+        Some(SpireError::Stale(WorkloadCredentialKind::X509Bundles)),
+        "sent an hour ago"
+    );
+    assert_eq!(leaf(&source), next.cert_der, "the SVID is still valid");
+    world.recorder.at_least(1, "expired:x509_bundles").await;
+    idle(120).await;
+    assert_eq!(world.recorder.count("expired"), 1, "reported once");
 }

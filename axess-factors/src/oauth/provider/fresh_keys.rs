@@ -10,7 +10,8 @@
 //! refuses a key over [`ID_TOKEN_MAX_RSA_BITS`]. So the RSA keys under the
 //! provider's policy minimum, and those over that ceiling, are taken out of
 //! the set before it is handed over, each with a warning: an ID token signed
-//! by one fails as a token whose key the set lacks.
+//! by one fails as a token whose key the set lacks. So is a key whose
+//! `key_ops` leave out `verify`, a member `openidconnect` does not read.
 
 use super::{OAuthProviderConfig, OidcClient};
 use crate::oauth::types::OAuthError;
@@ -51,10 +52,11 @@ pub(super) const ID_TOKEN_MAX_RSA_BITS: u32 = 4096;
 /// The most bytes of a dropped key's `kid` a log line quotes.
 const DROPPED_KID_LOG_BYTES: usize = 128;
 
-/// Take out of the key set `value` every RSA key whose modulus is under
+/// Take out of the key set `value` every key published for operations that
+/// `verify` is not among, and every RSA key whose modulus is under
 /// `min_bits`, over [`ID_TOKEN_MAX_RSA_BITS`] or cannot be read, and log
 /// each one: such a key can verify no ID token the policy accepts.
-fn drop_unusable_rsa_keys(value: &mut serde_json::Value, min_bits: u32) {
+fn drop_unusable_keys(value: &mut serde_json::Value, min_bits: u32) {
     let Some(keys) = value
         .get_mut("keys")
         .and_then(serde_json::Value::as_array_mut)
@@ -62,6 +64,22 @@ fn drop_unusable_rsa_keys(value: &mut serde_json::Value, min_bits: u32) {
         return;
     };
     keys.retain(|key| {
+        let kid = key
+            .get("kid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let verifies = key
+            .get("key_ops")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|ops| ops.iter().any(|op| op.as_str() == Some("verify")));
+        if !verifies {
+            tracing::warn!(
+                kid = %crate::log_text::log_safe(kid, DROPPED_KID_LOG_BYTES),
+                "a key of the IdP's key set is not published for verifying signatures \
+                 (`key_ops`); ID tokens signed by it are refused"
+            );
+            return false;
+        }
         if key.get("kty").and_then(serde_json::Value::as_str) != Some("RSA") {
             return true;
         }
@@ -69,14 +87,11 @@ fn drop_unusable_rsa_keys(value: &mut serde_json::Value, min_bits: u32) {
             .get("n")
             .and_then(serde_json::Value::as_str)
             .and_then(crate::jwt::policy::rsa_modulus_bits);
-        if bits.is_some_and(|bits| (min_bits..=ID_TOKEN_MAX_RSA_BITS).contains(&bits)) {
+        let too_large = bits.is_some_and(|bits| bits > ID_TOKEN_MAX_RSA_BITS);
+        if !too_large && bits.is_some_and(|bits| bits >= min_bits) {
             return true;
         }
-        let kid = key
-            .get("kid")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if bits.is_some_and(|bits| bits > ID_TOKEN_MAX_RSA_BITS) {
+        if too_large {
             tracing::warn!(
                 kid = %crate::log_text::log_safe(kid, DROPPED_KID_LOG_BYTES),
                 bits = ?bits,
@@ -99,8 +114,7 @@ fn drop_unusable_rsa_keys(value: &mut serde_json::Value, min_bits: u32) {
 
 impl OAuthProviderConfig {
     /// A client whose verifier holds the cache's current key set, without
-    /// the RSA keys under the JWS policy's minimum or over
-    /// [`ID_TOKEN_MAX_RSA_BITS`].
+    /// the keys that verify no ID token ([`drop_unusable_keys`]).
     ///
     /// Fails with [`OAuthError::JwksExpired`] when that key set is older than
     /// the cache's maximum age.
@@ -112,7 +126,7 @@ impl OAuthProviderConfig {
             serde_json::to_value(&*guard)
         }
         .map_err(|e| OAuthError::Discovery(format!("cached JWKS is not serialisable: {e}")))?;
-        drop_unusable_rsa_keys(&mut value, min_rsa_bits);
+        drop_unusable_keys(&mut value, min_rsa_bits);
         let keys: CoreJsonWebKeySet = serde_json::from_value(value).map_err(|e| {
             OAuthError::Discovery(format!(
                 "cached JWKS is not a key set: {}",
@@ -195,6 +209,30 @@ mod tests {
             .collect()
     }
 
+    /// A dropped key's warning says which bound it broke, and a key without
+    /// a readable modulus is dropped as one under the floor is.
+    #[test]
+    fn a_dropped_rsa_key_is_logged_with_the_bound_it_broke() {
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
+        let mut value = serde_json::json!({ "keys": [
+            rsa_jwk("small", 3064),
+            rsa_jwk("at-the-floor", 3072),
+            rsa_jwk("large", 4104),
+            { "kty": "RSA", "kid": "unread", "n": "*", "e": "AQAB" },
+        ]});
+        drop_unusable_keys(&mut value, 3072);
+        assert_eq!(kids(&value), ["at-the-floor"]);
+        let lines: Vec<String> = capture.events().into_iter().map(|e| e.message).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for (line, (kid, bound)) in lines.iter().zip([
+            ("small", "minimum"),
+            ("large", "larger"),
+            ("unread", "minimum"),
+        ]) {
+            assert!(line.contains(kid) && line.contains(bound), "{line}");
+        }
+    }
+
     /// The ID-token verifier reads no RSA key over 4096 bits: such a key
     /// leaves the set with a warning naming it, as a key under the floor
     /// does, and a key of 4096 bits and a key of another type stay.
@@ -208,7 +246,7 @@ mod tests {
             rsa_jwk("rsa-8192", 8192),
             { "kty": "EC", "kid": "ec", "crv": "P-256", "x": "AA", "y": "AA" },
         ]});
-        drop_unusable_rsa_keys(&mut value, 2048);
+        drop_unusable_keys(&mut value, 2048);
         assert_eq!(kids(&value), ["rsa-2048", "rsa-4096", "ec"]);
         for dropped in ["rsa-6144", "rsa-8192"] {
             assert!(
@@ -216,6 +254,34 @@ mod tests {
                 "{:?}",
                 capture.events()
             );
+        }
+    }
+
+    /// A key whose `key_ops` leave out `verify` verifies no ID token, as it
+    /// verifies no other token: `openidconnect` does not read the member, so
+    /// the key leaves the set. One with `verify`, or no `key_ops`, stays.
+    #[test]
+    fn a_key_published_for_another_operation_is_dropped() {
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
+        let with_ops = |kid: &str, ops: serde_json::Value| {
+            let mut jwk = rsa_jwk(kid, 2048);
+            jwk["key_ops"] = ops;
+            jwk
+        };
+        let ec = serde_json::json!({ "kty": "EC", "kid": "ec-derive", "crv": "P-256",
+            "x": "AA", "y": "AA", "key_ops": ["deriveKey"] });
+        let set: jsonwebtoken::jwk::JwkSet = serde_json::from_value(serde_json::json!({ "keys": [
+            rsa_jwk("no-ops", 2048),
+            with_ops("verifies", serde_json::json!(["verify"])),
+            with_ops("encrypts", serde_json::json!(["encrypt", "wrapKey"])),
+            ec,
+        ]}))
+        .unwrap();
+        let mut value = serde_json::to_value(&set).unwrap();
+        drop_unusable_keys(&mut value, 2048);
+        assert_eq!(kids(&value), ["no-ops", "verifies"]);
+        for dropped in ["encrypts", "ec-derive"] {
+            assert!(capture.contains_at_level(tracing::Level::WARN, dropped));
         }
     }
 }

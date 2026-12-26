@@ -36,6 +36,8 @@ pub mod ldap;
 #[cfg(feature = "oauth")]
 mod log_field;
 #[cfg(feature = "oauth")]
+pub(crate) mod logout_note;
+#[cfg(feature = "oauth")]
 pub mod oauth;
 #[cfg(feature = "oauth")]
 pub mod oauth_tenant;

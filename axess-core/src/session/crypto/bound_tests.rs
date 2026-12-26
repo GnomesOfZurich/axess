@@ -82,18 +82,22 @@ fn legacy_blob_opens_and_is_flagged() {
 
 #[test]
 fn marked_blob_never_falls_back_to_empty_aad() {
-    let crypto = SessionCrypto::new(KEY);
-    // An attacker-built blob: the marker in front of a body that is valid
-    // under the EMPTY AAD. It must be refused, not accepted via the legacy
-    // path.
+    // Legacy blobs are read, so the body alone opens under the EMPTY AAD.
+    let crypto = accepting();
     let body = crypto.encrypt_unbound(b"smuggled").unwrap();
+    let opened = crypto
+        .open_bound(BoundFormat::SESSION, A, &[], &body)
+        .unwrap();
+    assert_eq!(opened.plaintext, b"smuggled");
+
+    // An attacker-built blob: the marker in front of that body. It must be
+    // refused, not accepted via the legacy path.
     let mut blob = BoundFormat::SESSION.magic.to_vec();
     blob.extend_from_slice(&body);
-    assert!(
-        crypto
-            .open_bound(BoundFormat::SESSION, A, &[], &blob)
-            .is_err()
-    );
+    assert!(matches!(
+        crypto.open_bound(BoundFormat::SESSION, A, &[], &blob),
+        Err(CryptoError::Failed)
+    ));
 }
 
 #[test]
@@ -558,4 +562,21 @@ mod open_current {
             .expect("the legacy open reads it");
         assert_eq!(opened.binding, Binding::Unbound);
     }
+}
+
+/// A blob in the current format that does not open is refused once, for that
+/// reason: the log does not also call it a blob without a row binding, which
+/// would send an operator looking for rows of an old release.
+#[test]
+fn a_blob_of_the_current_format_that_does_not_open_is_not_called_unbound() {
+    let crypto = SessionCrypto::new(KEY);
+    let sealed = crypto.seal_bound(BoundFormat::SESSION, A, b"data").unwrap();
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    assert!(
+        crypto
+            .open_bound(BoundFormat::SESSION, B, &[], &sealed)
+            .is_err()
+    );
+    assert!(capture.contains("blob decryption failed"));
+    assert!(!capture.contains("without a row binding"));
 }

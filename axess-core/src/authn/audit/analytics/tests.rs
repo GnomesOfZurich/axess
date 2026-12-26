@@ -22,13 +22,13 @@ fn make_test_event() -> AuthEvent {
     .build()
 }
 
-async fn enrich(e: AuthEvent) -> RichAuthnEvent {
+pub(super) async fn enrich(e: AuthEvent) -> RichAuthnEvent {
     RichAuthnEvent::from_event(e)
 }
 
 /// Records the `event_time` of every event it is handed, in order.
 #[derive(Clone, Default)]
-struct RecordingSink(Arc<Mutex<Vec<i64>>>);
+pub(super) struct RecordingSink(Arc<Mutex<Vec<i64>>>);
 
 impl AuthnAnalyticsSink for RecordingSink {
     type Error = std::convert::Infallible;
@@ -42,7 +42,7 @@ impl AuthnAnalyticsSink for RecordingSink {
 }
 
 impl RecordingSink {
-    fn seen(&self) -> Vec<i64> {
+    pub(super) fn seen(&self) -> Vec<i64> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -322,5 +322,64 @@ async fn tenant_overrides_reach_the_inner_store_through_the_wrapper() {
             log.calls()
         );
     }
+    drop(worker);
+}
+
+/// The no-op sink says at trace which event it discarded, so a deployment
+/// that left it wired can see where its analytics went.
+#[tokio::test]
+async fn the_noop_sink_traces_the_event_it_discards() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    NoopAuthnAnalyticsSink
+        .record_rich(RichAuthnEvent::from_event(event_at(7)))
+        .await
+        .unwrap();
+    assert!(
+        capture.contains_at_level(tracing::Level::TRACE, "event_time=7"),
+        "{:?}",
+        capture.events()
+    );
+}
+
+/// `shutdown` flushes before it returns: every event queued before it has
+/// reached the sink by then, without waiting for the worker's own end, so a
+/// process that exits after it loses none of them.
+#[tokio::test]
+async fn shutdown_returns_only_once_the_sink_has_every_queued_event() {
+    let sink = RecordingSink::default();
+    let (log, worker) = AuditLogWithAnalytics::new(MockIdentityStore::new(), sink.clone(), enrich);
+    for t in 1..=3 {
+        log.record_event(event_at(t)).await.unwrap();
+    }
+    let drain = worker.spawn();
+    log.shutdown().await;
+    assert_eq!(sink.seen(), vec![1, 2, 3], "read before the worker ended");
+    drain.await.unwrap();
+}
+
+/// The first dropped event is logged, and then each time the total reaches
+/// a power of two: an operator hears of the first loss, not of the second.
+#[tokio::test]
+async fn the_first_drop_is_logged_and_then_each_power_of_two() {
+    let (log, worker) = AuditLogWithAnalytics::with_capacity(
+        MockIdentityStore::new(),
+        RecordingSink::default(),
+        enrich,
+        1,
+    );
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let mut logged = Vec::new();
+    // The first event fits the queue; each later one is dropped.
+    for t in 1..=6 {
+        log.record_event(event_at(t)).await.unwrap();
+        logged.push(
+            capture
+                .events()
+                .iter()
+                .filter(|e| e.message.contains("dropped_total="))
+                .count(),
+        );
+    }
+    assert_eq!(logged, [0, 1, 2, 2, 3, 3], "at the drops 1, 2 and 4");
     drop(worker);
 }

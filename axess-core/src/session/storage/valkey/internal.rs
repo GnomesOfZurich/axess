@@ -8,13 +8,19 @@
 use crate::session::id::SessionKey;
 use fred::util::redis_keyslot;
 
+pub(super) use super::ending_scripts::{
+    END_ONE_SCRIPT, KEEP_ONE_ABSENT, KEEP_ONE_HELD, KEEP_ONE_MOVED, KEEP_ONE_SCRIPT,
+};
+pub(super) use super::register_script::{
+    REGISTER_ENDED_SINCE, REGISTER_REGISTERED, REGISTER_SCRIPT,
+};
 pub(super) use super::registry_keys::{ENDED_AT_MEMBER, UserKeys, user_keys};
 
 // ── Key helpers ──────────────────────────────────────────────────────────────
 
 pub(super) const DEFAULT_PREFIX: &str = "axess";
 
-/// Default maximum encoded session payload size: 64 KiB.
+/// Default maximum encoded session payload size: 256 KiB.
 ///
 /// This guards against unbounded growth of `SessionData.custom` blowing up
 /// Valkey memory. Configurable via
@@ -22,15 +28,25 @@ pub(super) const DEFAULT_PREFIX: &str = "axess";
 pub(super) const DEFAULT_MAX_PAYLOAD_BYTES: usize =
     crate::session::storage::session_codec::DEFAULT_MAX_PAYLOAD_BYTES;
 
+/// What stands between the prefix and the session's key in the name of a row.
+const SESSION_ROWS: &str = ":sess:";
+
 /// The Valkey key of a session's row: the prefix, `sess`, and the 64
 /// characters of the session's key. The session id, which a cookie carries,
 /// is in no key name: a `SCAN` of the keyspace yields nothing a cookie
 /// could carry.
 pub(super) fn session_row_key(prefix: &str, key: &SessionKey) -> String {
-    format!("{prefix}:sess:{key}")
+    format!("{prefix}{SESSION_ROWS}{key}")
 }
 
-/// The live members of a registry set in registration order, oldest first.
+/// What the key of every stored session under `prefix` begins with.
+pub(super) fn session_key_stem(prefix: &str) -> String {
+    format!("{prefix}{SESSION_ROWS}")
+}
+
+/// The live members of a registry set in the order the session limit evicts
+/// them: those last seen at or before `unused_since`, then the others, each
+/// part in registration order, oldest first.
 ///
 /// `live` pairs each live member with its score in the registry set (the
 /// time it was last seen); `registered` holds, in the same order, the time it
@@ -38,14 +54,22 @@ pub(super) fn session_row_key(prefix: &str, key: &SessionKey) -> String {
 /// before the registration set existed has none and is ordered by its score,
 /// the best time known for it. Ties break on the member, so the order is the
 /// same on every node.
-pub(super) fn oldest_first(live: Vec<(String, f64)>, registered: &[Option<f64>]) -> Vec<String> {
-    let mut rows: Vec<(f64, String)> = live
+pub(super) fn oldest_first(
+    live: Vec<(String, f64)>,
+    registered: &[Option<f64>],
+    unused_since: f64,
+) -> Vec<String> {
+    let mut rows: Vec<(bool, f64, String)> = live
         .into_iter()
         .zip(registered.iter().copied().chain(std::iter::repeat(None)))
-        .map(|((member, seen), at)| (at.unwrap_or(seen), member))
+        .map(|((member, seen), at)| (seen > unused_since, at.unwrap_or(seen), member))
         .collect();
-    rows.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    rows.into_iter().map(|(_, member)| member).collect()
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    rows.into_iter().map(|(_, _, member)| member).collect()
 }
 
 /// Pub/sub channel published when a single session is invalidated, named by
@@ -113,26 +137,60 @@ pub(super) fn script_route(clustered: bool, keys: [&str; 2]) -> ScriptRoute {
 }
 
 /// True when an `EVAL` failed because this deployment cannot run a script,
-/// as opposed to the write failing: scripting disabled or absent (`unknown
-/// command`, `NOSCRIPT`, disabled by ACL), or the server's `CROSSSLOT`,
-/// which [`script_route`] keeps from arising for the store and [`user_keys`]
-/// for the registry. These are the server's error codes, not a client's
-/// sentence. Only then does the store's `cycle` fall back to its sequenced
-/// form, the registry refuse to be built
+/// as opposed to the write failing: the script was refused before it ran
+/// ([`script_refused`]), or stopped at a command ([`script_stopped`]). Only
+/// then does the registry refuse to be built
 /// ([`ValkeyStoreError::ScriptsRefused`]) and, on a server that stopped
-/// running scripts after it was built, skip its orphan sweep; any other
-/// error is the caller's.
+/// running scripts after it was built, skip its orphan sweep and register and
+/// end a session by single commands; any other error is the caller's.
 pub(super) fn script_unavailable(err: &fred::error::Error) -> bool {
+    script_refused(err) || script_stopped(err)
+}
+
+/// True when a script that was running stopped at a command or a key the
+/// server's user has no right to, or at a command the server does not have.
+/// What it had written by then stays. The server says it as a plain `ERR`:
+/// `ACL failure in script` (Valkey, and Redis from 7.0) or `The user executing
+/// the script can't run this command` (Redis 6), and `Unknown command called
+/// from script`.
+fn script_stopped(err: &fred::error::Error) -> bool {
+    says_one_of(
+        err,
+        &[
+            "acl failure in script",
+            "user executing the script can't",
+            "command called from",
+        ],
+    )
+}
+
+/// True when the server refused a script before any of it ran: scripting
+/// disabled or absent (`unknown command`, `NOSCRIPT`, disabled by ACL), a key
+/// the user has no right to, or the server's `CROSSSLOT`, which
+/// [`script_route`] keeps from arising for the store and [`user_keys`] for the
+/// registry. These are the server's error codes, not a client's sentence. Only
+/// then does the store's `cycle` fall back to its sequenced form, and does the
+/// registry say of a move or a cut-off that nothing was changed. A script that
+/// was running is ruled out first: its error can hold these words too, in the
+/// name of the user, for one.
+pub(super) fn script_refused(err: &fred::error::Error) -> bool {
+    !script_stopped(err)
+        && says_one_of(
+            err,
+            &[
+                "crossslot",
+                "unknown command",
+                "noscript",
+                "scripting",
+                "noperm",
+            ],
+        )
+}
+
+/// Whether the text of `err` holds one of `needles`, which are lower case.
+fn says_one_of(err: &fred::error::Error, needles: &[&str]) -> bool {
     let text = err.details().to_ascii_lowercase();
-    [
-        "crossslot",
-        "unknown command",
-        "noscript",
-        "scripting",
-        "noperm",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle))
+    needles.iter().any(|needle| text.contains(needle))
 }
 
 /// Says once per store that a two-key script did not run and its sequenced
@@ -182,196 +240,52 @@ end
 return removed
 "#;
 
-/// Register a session in one server-side step, unless the user's sessions
-/// were ended at or after the time it was admitted: the check and the write
-/// are one step, so an ending lands before the registration, which then
-/// finds its time, or after it, and removes the entry.
-///
-/// KEYS: `[registry, registered_at, forward, forward_order, ended_at]`, the
-/// user's keys, which share a slot. ARGV: `[member, now_ms, cutoff_ms,
-/// ttl_secs, admitted_ms, ended_member]`. Members at or below `cutoff_ms`
-/// go; the member is scored `now_ms` in `registry` and, unless it is there
-/// already, `admitted_ms` in `registered_at`; a record kept under it goes;
-/// every key lives `ttl_secs`. Answers [`REGISTER_REGISTERED`], or
-/// [`REGISTER_ENDED_SINCE`] with nothing written when `ended_member`'s
-/// score in `ended_at` is a time at or after `admitted_ms`.
-pub(super) const REGISTER_SCRIPT: &str = r#"
-local ended = redis.call('ZSCORE', KEYS[5], ARGV[6])
-if ended and tonumber(ARGV[5]) <= tonumber(ended) then
-  return 'ended-since'
-end
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[3])
-redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
-redis.call('ZADD', KEYS[2], 'NX', ARGV[5], ARGV[1])
-redis.call('HDEL', KEYS[3], ARGV[1])
-redis.call('ZREM', KEYS[4], ARGV[1])
-for i = 1, 4 do
-  redis.call('EXPIRE', KEYS[i], ARGV[4])
-end
-return 'registered'
-"#;
-
-/// [`REGISTER_SCRIPT`]'s answer when the session was registered.
-pub(super) const REGISTER_REGISTERED: &str = "registered";
-
-/// [`REGISTER_SCRIPT`]'s answer when the user's sessions were ended at or
-/// after the time the session was admitted: nothing was written.
-pub(super) const REGISTER_ENDED_SINCE: &str = "ended-since";
-
-/// End every session of a user but one, in one server-side step, so that no
-/// registration, move or ending falls between the look for the session to
-/// keep and the last removal: a session registered before the script is
-/// ended by it, and one registered after it came later.
-///
-/// KEYS: `[registry, registered_at, forward, forward_order]`, the user's
-/// four keys, which share a slot. ARGV: `[keep, cutoff_ms]`; a member is
-/// live while its score in `registry` is above `cutoff_ms`. Answers a list
-/// whose first element says which case it is, and whose other elements are
-/// the members removed from `registry`:
-///
-/// 1. `keep` is live: every other member of `registry` and of
-///    `registered_at` is removed, and every record that does not lead to
-///    `keep`; [`KEEP_ONE_HELD`] and the removed members.
-/// 2. `keep` is not live and the record kept under it leads to a live
-///    member: the session was moved to another key by another request, so
-///    every member is listed and the four keys are deleted;
-///    [`KEEP_ONE_MOVED`] and every member.
-/// 3. Otherwise nothing is removed: [`KEEP_ONE_ABSENT`] alone.
-///
-/// The marker is what tells "held, and alone" from "not held": a client
-/// reads an empty list and a nil alike as no value.
-pub(super) const KEEP_ONE_SCRIPT: &str = r#"
-local keep = ARGV[1]
-local cutoff = tonumber(ARGV[2])
-local function live(member)
-  local score = redis.call('ZSCORE', KEYS[1], member)
-  return score ~= false and tonumber(score) > cutoff
-end
-if live(keep) then
-  local ended = {'held'}
-  for _, member in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
-    if member ~= keep then
-      redis.call('ZREM', KEYS[1], member)
-      ended[#ended + 1] = member
-    end
-  end
-  for _, member in ipairs(redis.call('ZRANGE', KEYS[2], 0, -1)) do
-    if member ~= keep then
-      redis.call('ZREM', KEYS[2], member)
-    end
-  end
-  local fields = redis.call('HGETALL', KEYS[3])
-  for i = 1, #fields, 2 do
-    if fields[i + 1] ~= keep then
-      redis.call('HDEL', KEYS[3], fields[i])
-      redis.call('ZREM', KEYS[4], fields[i])
-    end
-  end
-  return ended
-end
-local target = redis.call('HGET', KEYS[3], keep)
-if target and live(target) then
-  local ended = {'moved'}
-  for _, member in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
-    ended[#ended + 1] = member
-  end
-  redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
-  return ended
-end
-return {'absent'}
-"#;
-
-/// The first element of [`KEEP_ONE_SCRIPT`]'s reply when the session to keep
-/// was held: the removed members follow it.
-pub(super) const KEEP_ONE_HELD: &str = "held";
-
-/// The first element of [`KEEP_ONE_SCRIPT`]'s reply when the session to keep
-/// had been moved to another key: every member of the user follows it, all
-/// of them removed.
-pub(super) const KEEP_ONE_MOVED: &str = "moved";
-
-/// The only element of [`KEEP_ONE_SCRIPT`]'s reply when the session to keep
-/// was neither held nor moved: nothing was removed.
-pub(super) const KEEP_ONE_ABSENT: &str = "absent";
-
-/// End one session by a key it is under or was under before a move, in one
-/// server-side step.
-///
-/// KEYS: `[registry, registered_at, forward, forward_order]`. ARGV: `[key,
-/// cutoff_ms]`. The target is `key` when it is live, else the live target
-/// of the record kept under `key`, else there is none. Everything under
-/// `key` goes (its member, its registration time, its record), then the
-/// target's member and registration time, then every record that led to
-/// the target. Answers the target, or the empty string when there was none,
-/// so the caller knows which channel to tell besides `key`'s own.
-pub(super) const END_ONE_SCRIPT: &str = r#"
-local key = ARGV[1]
-local cutoff = tonumber(ARGV[2])
-local function live(member)
-  local score = redis.call('ZSCORE', KEYS[1], member)
-  return score ~= false and tonumber(score) > cutoff
-end
-local target = nil
-if live(key) then
-  target = key
-else
-  local moved_to = redis.call('HGET', KEYS[3], key)
-  if moved_to and live(moved_to) then
-    target = moved_to
-  end
-end
-redis.call('ZREM', KEYS[1], key)
-redis.call('ZREM', KEYS[2], key)
-redis.call('HDEL', KEYS[3], key)
-redis.call('ZREM', KEYS[4], key)
-if target == nil then
-  return ''
-end
-if target ~= key then
-  redis.call('ZREM', KEYS[1], target)
-  redis.call('ZREM', KEYS[2], target)
-end
-local fields = redis.call('HGETALL', KEYS[3])
-for i = 1, #fields, 2 do
-  if fields[i + 1] == target then
-    redis.call('HDEL', KEYS[3], fields[i])
-    redis.call('ZREM', KEYS[4], fields[i])
-  end
-end
-return target
-"#;
-
 /// Move a session from one key to another in one server-side step, and
 /// keep the record of the move: no registration, ending or cut-off of the
 /// user falls between the look for `old` and the last write.
 ///
-/// KEYS: `[registry, registered_at, forward, forward_order]`, the user's
-/// four keys, which share a slot. ARGV: `[old, new, now_ms, cutoff_ms,
-/// key_ttl_secs, max_records]`; a member is live while its score in
-/// `registry` is above `cutoff_ms`. In this order:
+/// KEYS: `[registry, registered_at, forward, forward_order, ended_at]`, the
+/// user's keys, which share a slot. ARGV: `[old, new, now_ms, cutoff_ms,
+/// key_ttl_secs, max_records, ended_member]`; a member is live by the rule
+/// of [`Member::stands`], as for [`KEEP_ONE_SCRIPT`]. In this order:
 ///
-/// 1. `old` not live: answer [`MOVE_GONE`] and touch nothing.
-/// 2. `old == new`: renew its score, renew the four keys' expiry, answer
+/// 1. `old` not live: answer [`MOVE_GONE`] and touch nothing, or
+///    [`MOVE_MOVED`] when its record leads to `new` and `new` is live: this
+///    move was made, and is asked for again.
+/// 2. `old == new`: renew its score, renew the first four keys' expiry, answer
 ///    [`MOVE_MOVED`].
 /// 3. Drop every record whose target is not live.
-/// 4. At `max_records` records, give up the earliest record, by its place in
-///    `forward_order`, that is not the first of the records with its target
-///    (the first is that session's first former key, which no move gives
-///    up); answer [`MOVE_FULL`] when every record is the first of its own.
-/// 5. Put `new` in `old`'s place: `old`'s registration time (its score where
-///    the registration set has none), a last-seen time of now.
-/// 6. Re-point the records that led to `old` at `new`, write `old -> new`
-///    last in the order, and drop any record kept under `new`.
-/// 7. Renew the four keys' expiry and answer [`MOVE_MOVED`].
+/// 4. At `max_records` records, pick one to give up: the earliest, by its
+///    place in `forward_order`, that is not the first of the records with its
+///    target (the first is that session's first former key, which no move
+///    gives up); answer [`MOVE_FULL`] when every record is the first of its own.
+/// 5. Write `old -> new`, last in the order, and drop the record given up,
+///    unless it was one of `old` itself, whose place the new one has taken.
+/// 6. Put `new` in `old`'s place, pending if it was: `old`'s registration time
+///    (its score where the registration set has none), a last-seen time of now.
+/// 7. Re-point the records that led to `old` at `new`, and drop any record
+///    kept under `new`.
+/// 8. Renew the first four keys' expiry and answer [`MOVE_MOVED`].
+///
+/// A script that fails part-way keeps what it wrote. So a command the
+/// server's user may not send is refused before step 6, while the session is
+/// still under `old`: ahead of step 3 each command that writes runs once
+/// where it ends nothing, one that only removes first (at its memory limit a
+/// server lets a script write on once it has written), and `HSET` in step 5.
 ///
 /// The liveness of each target is read once (`known`), so the prune costs
 /// one `ZSCORE` per session, not per record.
 pub(super) const MOVE_SCRIPT: &str = r#"
 local old, new = ARGV[1], ARGV[2]
 local cutoff = tonumber(ARGV[4])
+local last_end = redis.call('ZSCORE', KEYS[5], ARGV[7])
 local function live(member)
   local score = redis.call('ZSCORE', KEYS[1], member)
-  return score ~= false and tonumber(score) > cutoff
+  if score == false or tonumber(score) <= cutoff then
+    return false
+  end
+  local registered = redis.call('ZSCORE', KEYS[2], member) or score
+  return last_end == false or math.floor(math.abs(tonumber(registered))) > tonumber(last_end)
 end
 local function renew()
   for i = 1, 4 do
@@ -380,6 +294,9 @@ local function renew()
 end
 local seen_at = redis.call('ZSCORE', KEYS[1], old)
 if not live(old) then
+  if old ~= new and redis.call('HGET', KEYS[3], old) == new and live(new) then
+    return 'moved'
+  end
   return 'gone'
 end
 if old == new then
@@ -387,6 +304,10 @@ if old == new then
   renew()
   return 'moved'
 end
+redis.call('ZREM', KEYS[1], '')
+redis.call('HDEL', KEYS[3], '')
+redis.call('ZADD', KEYS[1], 'XX', 0, '')
+redis.call('EXPIRE', KEYS[1], ARGV[5])
 local fields = redis.call('HGETALL', KEYS[3])
 local known = {}
 local kept = 0
@@ -424,6 +345,15 @@ if kept >= tonumber(ARGV[6]) then
   if given_up == nil then
     return 'full'
   end
+end
+local last = redis.call('ZRANGE', KEYS[4], -1, -1, 'WITHSCORES')
+local place = 1
+if #last == 2 then
+  place = tonumber(last[2]) + 1
+end
+redis.call('HSET', KEYS[3], old, new)
+redis.call('ZADD', KEYS[4], place, old)
+if given_up ~= nil and given_up ~= old then
   redis.call('HDEL', KEYS[3], given_up)
   redis.call('ZREM', KEYS[4], given_up)
 end
@@ -437,13 +367,6 @@ for i = 1, #fields, 2 do
     redis.call('HSET', KEYS[3], fields[i], new)
   end
 end
-local last = redis.call('ZRANGE', KEYS[4], -1, -1, 'WITHSCORES')
-local place = 1
-if #last == 2 then
-  place = tonumber(last[2]) + 1
-end
-redis.call('HSET', KEYS[3], old, new)
-redis.call('ZADD', KEYS[4], place, old)
 redis.call('HDEL', KEYS[3], new)
 redis.call('ZREM', KEYS[4], new)
 renew()
@@ -597,11 +520,17 @@ pub(super) enum Watch {
 }
 
 /// What a degraded watcher does with the registry's answer to a poll: end the
-/// watch when the session is revoked, otherwise keep polling with the count of
-/// consecutive polls the registry failed to answer.
-pub(super) fn after_degraded_poll<E>(answer: Result<bool, E>, failed_polls: u32) -> Watch {
+/// watch when the session is revoked, wait for events again when it is live
+/// and they were `heard` before the registry was asked, otherwise keep polling
+/// with the count of consecutive polls the registry failed to answer.
+pub(super) fn after_degraded_poll<E>(
+    answer: Result<bool, E>,
+    failed_polls: u32,
+    heard: bool,
+) -> Watch {
     match answer {
         Ok(false) => Watch::Ended,
+        Ok(true) if heard => Watch::Waiting,
         Ok(true) => Watch::Polling(0),
         Err(_) => Watch::Polling(failed_polls.saturating_add(1)),
     }
@@ -620,10 +549,21 @@ pub(super) fn after_check<E>(answer: Result<bool, E>) -> Watch {
     }
 }
 
-/// A registry member's lifetime in milliseconds (its score is the
-/// registration instant, so it expires at `score + lifetime`).
+/// A registry member's lifetime in milliseconds, for a registry whose TTL is
+/// `ttl` ([`entry_lifetime`](crate::session::store::entry_lifetime)): its
+/// score is the instant it was registered or last moved forward, and it
+/// expires at `score + lifetime`.
 pub(super) fn registry_member_ttl_ms(ttl: Duration) -> i64 {
-    ttl.as_millis().min(i64::MAX as u128) as i64
+    // Rounded up: a millisecond short, the member would lapse before the row.
+    let micros = crate::session::store::entry_lifetime(ttl).as_micros();
+    micros.div_ceil(1000).min(i64::MAX as u128) as i64
+}
+
+/// True once a member's score is old enough to be moved forward by a check:
+/// an eighth of the registry's TTL has gone since it.
+pub(super) fn registry_member_due(score_ms: f64, now_ms: i64, ttl: Duration) -> bool {
+    let due = crate::session::store::stamp_due_after(ttl);
+    now_ms as f64 - score_ms >= due.as_secs_f64() * 1000.0
 }
 
 /// True while a registry member registered at `score_ms` is still live.
@@ -631,7 +571,48 @@ pub(super) fn registry_member_live(score_ms: f64, now_ms: i64, member_ttl_ms: i6
     score_ms + member_ttl_ms as f64 > now_ms as f64
 }
 
-/// Scores at or below this value belong to expired members.
+/// What the registry holds on one member: the score that says when it was
+/// last seen, and when it was registered.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Member {
+    pub(super) seen: Option<f64>,
+    pub(super) registered: Option<f64>,
+}
+
+/// The score of a pending session in the registration set: the time it was
+/// registered, negated, so every step that removes, moves or orders members
+/// treats it as any other, and a listing tells it from one that stands. Never
+/// zero, which has no sign.
+pub(super) fn pending_place(registered_ms: i64) -> i64 {
+    -registered_ms.max(1)
+}
+
+impl Member {
+    /// Whether the member is a session whose login does not stand yet.
+    pub(super) fn pending(self) -> bool {
+        self.registered.is_some_and(|registered| registered < 0.0)
+    }
+
+    /// Whether the member is a session of the user's at `now_ms`: held,
+    /// unexpired, and registered after the user's sessions were last `ended`.
+    /// One from before that time is what a `DEL` that failed has left. The
+    /// one rule every answer of the registry goes by.
+    ///
+    /// The time counts to the millisecond, as an ending's does: a fraction
+    /// is the place of a registration among those of one millisecond.
+    ///
+    /// A member registered before the registration set existed is taken as
+    /// registered when it was last seen, the best time known for it.
+    pub(super) fn stands(self, ended: Option<f64>, now_ms: i64, member_ttl_ms: i64) -> bool {
+        self.seen.is_some_and(|seen| {
+            registry_member_live(seen, now_ms, member_ttl_ms)
+                && ended.is_none_or(|ended| self.registered.map_or(seen, f64::abs).floor() > ended)
+        })
+    }
+}
+
+/// Scores at or below this value belong to members older than
+/// `member_ttl_ms`.
 pub(super) fn registry_cutoff_ms(now_ms: i64, member_ttl_ms: i64) -> f64 {
     now_ms as f64 - member_ttl_ms as f64
 }
@@ -689,10 +670,22 @@ pub enum ValkeyStoreError {
     #[error("not supported by this store: {0}")]
     Unsupported(&'static str),
 
-    /// The server refuses scripts, which the session registry needs. Returned
+    /// The server refuses scripts, or its user a command or a key they use,
+    /// which the session registry needs. The server's text names a missing
+    /// command, and says of a missing key only that there is one. Returned
     /// when the registry is built.
-    #[error("the Valkey server refuses scripts, which the session registry needs: {0}")]
+    #[error(
+        "the Valkey server refuses scripts, or a command or key they use, which the session registry needs: {0}"
+    )]
     ScriptsRefused(#[source] fred::error::Error),
+}
+
+impl ValkeyStoreError {
+    /// Whether the error is of the one row that was read, which does not
+    /// open or decode, and not of the store.
+    pub(crate) fn is_of_one_row(&self) -> bool {
+        matches!(self, Self::Codec(error) if error.is_of_one_row())
+    }
 }
 
 impl From<fred::error::Error> for ValkeyStoreError {

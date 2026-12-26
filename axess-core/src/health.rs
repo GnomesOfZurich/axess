@@ -6,16 +6,46 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use axess_core::health::{CompositeHealthCheck, HealthCheck};
+//! ```rust
+//! use axess_core::health::{CompositeHealthCheck, HealthCheck, HealthStatus};
+//! use axum::http::StatusCode;
+//! use std::{future::Future, pin::Pin};
 //!
-//! let health = CompositeHealthCheck::new()
-//!     .add("session_store", store.clone())
-//!     .add("session_registry", registry.clone());
+//! /// A mail relay the application needs, with what its last probe answered.
+//! struct MailRelay {
+//!     reachable: bool,
+//! }
 //!
-//! // In an Axum handler:
-//! let status = health.check_all().await;
-//! if status.is_healthy() { /* 200 */ } else { /* 503 */ }
+//! impl HealthCheck for MailRelay {
+//!     fn check(&self) -> Pin<Box<dyn Future<Output = HealthStatus> + Send + '_>> {
+//!         Box::pin(async move {
+//!             if self.reachable {
+//!                 HealthStatus::Healthy
+//!             } else {
+//!                 HealthStatus::Unhealthy("no answer".to_owned())
+//!             }
+//!         })
+//!     }
+//! }
+//!
+//! /// The answer of a `/healthz` route.
+//! async fn healthz(health: &CompositeHealthCheck) -> StatusCode {
+//!     if health.check_all().await.is_healthy() {
+//!         StatusCode::OK
+//!     } else {
+//!         StatusCode::SERVICE_UNAVAILABLE
+//!     }
+//! }
+//!
+//! # #[tokio::main]
+//! # async fn main() {
+//! // The session stores and registries of this crate are health checks too.
+//! let health = CompositeHealthCheck::new().add("mail", MailRelay { reachable: true });
+//! assert_eq!(healthz(&health).await, StatusCode::OK);
+//!
+//! let health = health.add("backup mail", MailRelay { reachable: false });
+//! assert_eq!(healthz(&health).await, StatusCode::SERVICE_UNAVAILABLE);
+//! # }
 //! ```
 
 use std::future::Future;

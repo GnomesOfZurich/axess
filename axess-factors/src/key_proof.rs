@@ -4,8 +4,7 @@
 //! A device-bound session rests on one statement, "this request comes from
 //! the holder of the key registered for this device", and this module is the
 //! verifier of it. A proof is a compact JWS signed with `ES256` over a P-256
-//! key or, in the app shape, with `ES384` over a P-384 key
-//! ([`KeyProofShape::algorithms`]). It comes in two shapes that differ only
+//! key or with `ES384` over a P-384 key ([`KeyProofShape::algorithms`]). It comes in two shapes that differ only
 //! in where the claims sit:
 //!
 //! | Shape | `typ` | Key | Challenge | What it is for |
@@ -36,9 +35,9 @@
 //!   holds some key, which becomes a [`VerifiedRequestProof`] only once
 //!   [`CarriedKeyProof::for_key`] or [`CarriedKeyProof::for_thumbprint`] has
 //!   compared it with the key held for the device.
-//! - **Two curves, one algorithm each.** An app signs `ES384` over P-384,
-//!   the curve CNSA 2.0 names, or `ES256` over P-256; a browser signs the
-//!   `ES256` the server offers it. The key's curve must be the one the
+//! - **Two curves, one algorithm each.** A client signs `ES384` over P-384,
+//!   the curve CNSA 2.0 names, or `ES256` over P-256: an app the one it
+//!   chose, a browser one it supports of the two the server offers. The key's curve must be the one the
 //!   proof's `alg` signs over, and a stored key of one curve verifies no
 //!   proof of the other. No RSA key and no other curve is read: the key is
 //!   the client's choice, so each one more would cost the server a parser
@@ -129,13 +128,13 @@ pub enum KeyProofShape {
 impl KeyProofShape {
     /// The JWS algorithms a proof in this shape may be signed with, the
     /// stronger first: `ES384` and `ES256` for an app, which signs with a
-    /// key it made itself, and `ES256` for a browser, which signs with the
-    /// algorithm the server's registration header offers it
-    /// ([`browser_draft::registration_header_value`]).
+    /// key it made itself, and [`browser_draft::PROOF_ALGORITHMS`] for a
+    /// browser, which picks one of those the server's registration header
+    /// offers it ([`browser_draft::registration_header_value`]).
     pub const fn algorithms(self) -> &'static [&'static str] {
         match self {
             Self::App => &["ES384", "ES256"],
-            Self::Browser => &["ES256"],
+            Self::Browser => browser_draft::PROOF_ALGORITHMS,
         }
     }
 }
@@ -181,9 +180,7 @@ pub enum KeyProofError {
     Malformed,
     /// `alg` is not one of its shape's [`algorithms`](KeyProofShape::algorithms),
     /// or is not the algorithm of the curve of the key it is verified under.
-    #[error(
-        "the key proof is not signed with ES256 or, in the app shape, ES384, over its key's curve"
-    )]
+    #[error("the key proof is not signed with ES256 or ES384 over its key's curve")]
     Algorithm,
     /// `typ` is not the one its shape requires.
     #[error("the key proof has the wrong `typ`")]

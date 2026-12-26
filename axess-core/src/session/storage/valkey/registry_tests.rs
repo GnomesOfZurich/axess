@@ -3,7 +3,7 @@
 use super::internal::{revocation_session_channel, user_keys};
 use super::registry::ValkeySessionRegistry;
 use super::subscriber::connection_name;
-use super::watch_tests::{eventually, subscriber_connections};
+use super::watch_tests::{eventually, subscribed};
 use crate::authn::ids::UserId;
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::SessionRegistry;
@@ -43,6 +43,14 @@ fn recheck_delay_is_drawn_from_the_injected_rng_within_the_window() {
     assert!(
         distinct > 8,
         "the delays spread over the window: {distinct} distinct"
+    );
+
+    let many: std::collections::BTreeSet<_> =
+        (0..10_000).map(|_| registry.recheck_delay()).collect();
+    assert_eq!(
+        (many.first(), many.last()),
+        (Some(&Duration::ZERO), Some(&Duration::from_millis(250))),
+        "both ends of the window are drawn"
     );
 
     let again = offline_registry().with_rng(Arc::new(MockRng::new(11)));
@@ -93,7 +101,7 @@ impl Clock for InterleavingClock {
     }
 }
 
-fn live_url() -> String {
+pub(super) fn live_url() -> String {
     std::env::var("VALKEY_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into())
 }
 
@@ -202,7 +210,44 @@ async fn valkey_registry_member_of_an_active_session_does_not_expire() {
     );
 }
 
-/// A session nothing touches still lapses a `ttl` after its last activity.
+/// A session used just before its score is due to move is held for a whole
+/// `ttl` after that use, as its row is: the member lapses an eighth of a
+/// `ttl` later than the score alone would say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_registry_member_lives_a_whole_ttl_after_the_last_use() {
+    let sweep = crate::testing::valkey_sweep::on_node("lastuse");
+    let prefix = sweep.prefix().to_owned();
+    let ttl = Duration::from_secs(80);
+    let clock = MockClock::at_reference();
+    let registry = registry_on(connect().await, &prefix, ttl)
+        .await
+        .with_clock(Arc::new(clock.clone()));
+    let user = UserId::new(&SystemRng);
+    let session = SessionKey::of(&SessionId::new(&SystemRng));
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
+    clock.advance_secs(9);
+    assert!(registry.is_valid(&user, &session).await.unwrap());
+    // Asked without moving the score, and still held by the server's own
+    // expiry of the key, whose time to live outlasts the member.
+    clock.advance_secs(79);
+    assert_eq!(
+        registry.active_sessions(&user).await.unwrap(),
+        vec![session],
+        "used 79 s ago with a TTL of 80 s"
+    );
+    let key = user_keys(&prefix, &user).expect("one slot").registry;
+    let left: i64 = connect().await.ttl(key).await.unwrap();
+    assert!((88..=90).contains(&left), "the key has {left} s to live");
+    clock.advance_secs(2);
+    assert!(!registry.is_valid(&user, &session).await.unwrap());
+}
+
+/// A session nothing touches still lapses, nine eighths of a `ttl` after its
+/// score.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a running Valkey (VALKEY_URL)"]
 async fn valkey_registry_member_of_an_idle_session_still_expires() {
@@ -231,8 +276,8 @@ async fn valkey_registry_member_of_an_idle_session_still_expires() {
 const TOLD_WITHIN: Duration = Duration::from_secs(5);
 
 /// The background watcher only reads: its checks do not move the member's
-/// score, so a session nobody uses still lapses a `ttl` after its last
-/// request even while a watcher polls the registry for it.
+/// score, so a session nobody uses still lapses after its last request
+/// even while a watcher polls the registry for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a running Valkey (VALKEY_URL)"]
 async fn valkey_watcher_checks_do_not_keep_an_idle_session_alive() {
@@ -274,10 +319,7 @@ async fn valkey_watcher_checks_do_not_keep_an_idle_session_alive() {
         r7.subscriber.watcher_count() == 1
     })
     .await;
-    eventually("the watcher's connection is subscribed", || async {
-        subscriber_connections(&admin, &connection).await == 1
-    })
-    .await;
+    subscribed(&r7, &admin, &connection, 1).await;
     // The watcher returns from a routed message only after its first check
     // returned, and a sliding check awaits its own write before it returns:
     // once the task has ended, a slide would be in the score.
@@ -298,6 +340,44 @@ async fn valkey_watcher_checks_do_not_keep_an_idle_session_alive() {
         "the watcher's own check moved the member's score"
     );
     drop(serial);
+}
+
+/// Two registries of one server that were given the same seed each end the
+/// session they are asked to: the injected generator draws the watchers'
+/// delays, and nothing an ending is recognised by.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_registries_with_the_same_seed_do_not_share_an_ending() {
+    let sweep = crate::testing::valkey_sweep::on_node("seeds");
+    let user = UserId::new(&SystemRng);
+    let seeded = async || {
+        registry_on(connect().await, sweep.prefix(), Duration::from_secs(60))
+            .await
+            .with_rng(Arc::new(MockRng::new(1)))
+    };
+    let session = async || {
+        let session = SessionKey::of(&SessionId::new(&SystemRng));
+        let registry = seeded().await;
+        let registered = registry
+            .register(&user, &session, crate::Admission::immediate())
+            .await;
+        assert_eq!(registered.unwrap(), crate::RegisterOutcome::Registered);
+        session
+    };
+    for one in [session().await, session().await] {
+        let ended = seeded().await.invalidate_session(&user, &one).await;
+        assert_eq!(ended.unwrap(), Some(one));
+        assert!(!seeded().await.is_valid(&user, &one).await.unwrap());
+    }
+    for _ in 0..2 {
+        let (keep, other) = (session().await, session().await);
+        let cut = seeded().await.invalidate_other_sessions(&user, &keep).await;
+        let Ok(crate::session::store::CutOff::KeptOne { ended, .. }) = cut else {
+            panic!("the cut-off answered {cut:?}");
+        };
+        assert!(ended.contains(&other), "{ended:?}");
+        assert!(!seeded().await.is_valid(&user, &other).await.unwrap());
+    }
 }
 
 /// A Valkey user that may do everything except PUBLISH, and a client of it.
@@ -463,6 +543,37 @@ async fn valkey_active_sessions_stays_oldest_first_after_is_valid_bump() {
         vec![older, newer],
         "the cap would evict the newer session instead of the oldest"
     );
+}
+
+/// A session unused for longer than the lifetime is listed for an eighth of
+/// it more, and before a session in use that was registered earlier: the cap
+/// evicts from the front.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_session_unused_past_the_lifetime_is_listed_first() {
+    let sweep = crate::testing::valkey_sweep::on_node("unused");
+    let prefix = sweep.prefix().to_owned();
+    let t0 = axess_clock::testing::MockClock::reference_time();
+    let user = UserId::new(&SystemRng);
+    let key = || SessionKey::of(&SessionId::new(&SystemRng));
+    let (in_use, unused) = (key(), key());
+    let at = |secs: i64| {
+        registry_at(
+            &prefix,
+            Duration::from_secs(800),
+            t0.plus(axess_clock::SignedDuration::seconds(secs)),
+        )
+    };
+    for (registered, session) in [(0, &in_use), (1, &unused)] {
+        at(registered)
+            .await
+            .register(&user, session, crate::Admission::immediate())
+            .await
+            .unwrap();
+    }
+    assert!(at(400).await.is_valid(&user, &in_use).await.unwrap());
+    let listed = at(801).await.active_sessions(&user).await.unwrap();
+    assert_eq!(listed, vec![unused, in_use]);
 }
 
 /// A forced logout of one session and of the whole user leaves no
@@ -632,4 +743,76 @@ async fn valkey_an_ending_that_lands_after_a_later_one_keeps_the_later_time() {
         (crate::RegisterOutcome::EndedSince, false),
         "a session checked before the later ending outlived it"
     );
+}
+
+/// Every key a registry call writes, against the member's lifetime, and the
+/// time of an ending beside them, at odd lifetimes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_registry_every_key_lives_as_long_as_the_member() {
+    use crate::session::store::{MoveOutcome, RegisterOutcome};
+    for ttl in [
+        Duration::from_micros(1),
+        Duration::from_millis(1),
+        Duration::from_millis(889),
+        Duration::from_secs(80),
+        Duration::MAX,
+    ] {
+        let sweep = crate::testing::valkey_sweep::on_node("everykey");
+        let prefix = sweep.prefix().to_owned();
+        let clock = MockClock::at_reference();
+        let registry = registry_on(connect().await, &prefix, ttl)
+            .await
+            .with_clock(Arc::new(clock.clone()));
+        let raw = connect().await;
+        let user = UserId::new(&SystemRng);
+        let (a, b) = (
+            SessionKey::of(&SessionId::new(&SystemRng)),
+            SessionKey::of(&SessionId::new(&SystemRng)),
+        );
+        let now = crate::Admission::immediate();
+        registry.register(&user, &a, now).await.unwrap();
+        assert!(registry.is_valid(&user, &a).await.unwrap(), "{ttl:?}");
+        assert_eq!(
+            registry.move_session(&user, &a, &b).await.unwrap(),
+            MoveOutcome::Moved
+        );
+        assert_eq!(registry.current_key(&user, &a).await.unwrap(), Some(b));
+        let keys = user_keys(&prefix, &user).unwrap();
+        let want_ms = super::internal::registry_member_ttl_ms(ttl).min((1i64 << 40) * 1000);
+        // Shorten every key, then let the check that slides the stamp renew it.
+        if ttl == Duration::from_secs(80) {
+            for key in keys.all() {
+                let _: bool = raw.expire(&key, 20, None).await.unwrap();
+            }
+            clock.advance_secs(10);
+            assert!(registry.is_valid(&user, &b).await.unwrap());
+        }
+        for key in keys.all() {
+            let left: i64 = raw.pttl(&key).await.unwrap();
+            assert!(
+                left > want_ms - 2_000 || (want_ms < 2_000 && left > 0),
+                "{ttl:?} {key}: {left} of {want_ms}"
+            );
+        }
+        let checked = clock.now();
+        registry.invalidate_user(&user).await.unwrap();
+        let left: i64 = raw.pttl(&keys.ended_at).await.unwrap();
+        assert!(
+            left > want_ms - 2_000 || (want_ms < 2_000 && left > 0),
+            "{ttl:?} ended-at: {left} of {want_ms}"
+        );
+        assert_eq!(registry.current_key(&user, &a).await.unwrap(), None);
+        assert_eq!(
+            registry
+                .register(&user, &a, crate::Admission::since(checked, clock.now()))
+                .await
+                .unwrap(),
+            RegisterOutcome::EndedSince
+        );
+        // The time of the ending lapses: what was admitted before is gone.
+        let _: i64 = raw.del(&keys.ended_at).await.unwrap();
+        assert!(!registry.is_valid(&user, &a).await.unwrap());
+        assert!(!registry.is_valid(&user, &b).await.unwrap());
+    }
 }

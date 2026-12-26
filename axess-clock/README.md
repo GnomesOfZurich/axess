@@ -33,11 +33,11 @@ mock.advance(SignedDuration::seconds(60));
 assert_eq!(issued_at(&clock).to_rfc3339(), "2026-01-01T00:01:00Z");
 ```
 
-`Clock::now()` returns a `Timestamp`, and `SystemClock` is the one read of the system clock in the crate. `MockClock` is in `axess_clock::testing`, behind the `testing` feature, which a crate enables for its tests:
+`Clock::now()` returns a `Timestamp`, and `SystemClock` is the one read of the system clock in the crate. `FixedClock::at(reading)` always reads the one time it was made at, for code that judges a value as of a stated time. `MockClock` is in `axess_clock::testing`, behind the `testing` feature, which a crate enables for its tests:
 
 ```toml
 [dev-dependencies]
-axess-clock = { version = "0.21", features = ["testing"] }
+axess-clock = { version = "0.22", features = ["testing"] }
 ```
 
 `MockClock::at(time)` starts at a stated reading and `MockClock::at_reference()` at 2026-01-01T00:00:00Z; `advance`, `advance_secs` and `set` move it. `axess_clock::DeterministicClock` is the same type under another name. The module also has `Shift`, which gives test code `reading.plus(span)` and `reading.minus(span)`: the shifted reading itself, and a panic outside the range.
@@ -67,10 +67,10 @@ assert!(!end.is_past(later));
 assert!(end < Until::Forever);
 ```
 
-Arithmetic is checked: a result outside the range is `None`, never a panic or a clamped value. None of the types reads a clock.
+Arithmetic is checked: a result outside the range is `None`, never a panic or a clamped value. `Timestamp::new_saturating` and `Timestamp::from_system_time` take the nearest reading, for code that must have one and has no way to refuse. None of the types reads a clock.
 
 - A `Timestamp` is written as RFC 3339 text in UTC with a `Z` and the fewest of 0, 3, 6 or 9 fraction digits that hold it.
-- `Timestamp::parse_rfc3339` reads that text and the forms axess stored before it.
+- `Timestamp::parse_rfc3339` reads that text and the forms axess stored before it. Like the strict reader, it takes a second of 60 only at a leap second: 23:59:60 UTC on the last day of a month.
 - `Timestamp::parse_rfc3339_strict` reads text another party wrote, by the RFC 3339 grammar alone: four-digit years, two-digit fields, no white space, and a second of 60 only at a leap second.
 - With the `serde` feature, `Timestamp`, `Until` and `UtcDate` are written as their text and read back through their readers. A field of untrusted text names `axess_clock::strict_serde` in its `#[serde(with = ...)]` attribute.
 

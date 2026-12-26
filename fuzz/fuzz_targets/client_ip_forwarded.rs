@@ -76,7 +76,11 @@ fn run(u: &mut Unstructured<'_>) -> Result<()> {
             Err(_) => break,
         }
     }
-    assert_eq!(got.map(|(ip, _)| ip), Some(want), "peer={peer} xff={entries:?}");
+    assert_eq!(
+        got.map(|(ip, _)| ip),
+        Some(want),
+        "peer={peer} xff={entries:?}"
+    );
     if let Some((a, Source::Forwarded)) = got {
         assert!(
             !trusted.trusts_hop(a),

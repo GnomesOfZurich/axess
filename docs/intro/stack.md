@@ -17,13 +17,22 @@ place.
 
 ## A stack, built
 
-```rust,ignore
+```rust
 use axess::client_address::TrustedProxies;
 use axess::csrf::CsrfConfig;
 use axess::prelude::*;
 use axess::{AuthGate, AuthStack, Edge, Guarded, SessionPrincipals, Sessionless, Stacked};
 use axum::Router;
 use axum::routing::{get, post};
+# use axess::{InMemoryBackend, MemorySessionStore, testing::test_signing_key};
+# use axess_check_book::setup::{production::Curl, sessions::{AppState, application}};
+# async fn account() {}
+# async fn update_account() {}
+# async fn payment_hook() {}
+# async fn health() {}
+# async fn run(listener: tokio::net::TcpListener) -> Result<(), Box<dyn std::error::Error>> {
+# let (app_state, csrf_key) = (application(InMemoryBackend::new()), axess::testing::test_key(2));
+# let sessions = app_state.authn.sessions(MemorySessionStore::new(), test_signing_key(1))?;
 
 let stack = AuthStack::new(app_state, Edge::new(TrustedProxies::loopback_only()));
 
@@ -43,6 +52,21 @@ let open: Router<Stacked<Sessionless, AppState>> = Router::new()
 
 let served = stack.edge(pages.merge(open)).serve();
 axum::serve(listener, served.into_make_service()).await?;
+# Ok(())
+# }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+# let mut guest = Curl::new(listener.local_addr()?);
+# let calls = async {
+#     assert_eq!(guest.get("/account").await?.status, 401, "the gate");
+#     assert_eq!(guest.post("/account", "").await?.status, 403, "CSRF, outside the gate");
+#     assert_eq!(guest.post("/hooks/payments", "").await?.status, 200);
+#     assert_eq!(guest.get("/health").await?.status, 200);
+#     Ok(())
+# };
+# tokio::select! { ended = run(listener) => ended, called = calls => called }
+# }
 ```
 
 Three steps, always in this order:
@@ -146,12 +170,58 @@ request-scoped values the stack carries.
 - **Request ids and the trace context.** `Edge::request_ids` (feature
   `request-id`) and `Edge::trace_context` (feature `trace-context`) add
   their layers; a handler reads them as `AssignedRequestId` and
-  `Traceparent`, which compile only under an edge that carries them.
+  `Traceparent`, which compile only under an edge that carries them. The
+  example below the list reads both.
 - **Certificates.** Under the `mtls` feature, `Edge::peer_certificates`
   reads the chain a TLS acceptor in this process recorded, and
   `Edge::supplied_certificates` parses the header of a terminator in front.
   `PeerCertificates` compiles only under such an edge. *Behind an mTLS
   terminator* covers both.
+
+An edge that numbers its requests and starts a trace for each, and a
+handler that reads both:
+
+```rust
+use axess::client_address::TrustedProxies;
+use axess::request_id::{AssignedRequestId, RequestIdConfig};
+use axess::trace_context::{TraceContextConfig, Traceparent};
+use axess::{AuthStack, Edge};
+use axum::{Router, routing::get};
+# use axum::{body::Body, http::Request};
+# use tower::ServiceExt;
+
+async fn which(id: AssignedRequestId, trace: Traceparent) -> String {
+    format!("{id} {}", trace.trace_id())
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let edge = Edge::new(TrustedProxies::loopback_only())
+    .request_ids(RequestIdConfig::default())
+    .trace_context(TraceContextConfig::new());
+let served = AuthStack::new((), edge)
+    .edge(Router::new().route("/which", get(which)))
+    .serve();
+# let app = served.into_test_router(([127, 0, 0, 1], 40_000).into());
+# let theirs = "4bf92f3577b34da6a3ce929d0e0e4736";
+# let asked = Request::get("/which").header("traceparent", format!("00-{theirs}-00f067aa0ba902b7-01"));
+# let answer = app.oneshot(asked.body(Body::empty())?).await?;
+# let id = answer.headers()["x-request-id"].to_str()?.to_owned();
+# let traceparent = answer.headers()["traceparent"].to_str()?.to_owned();
+# let body = axum::body::to_bytes(answer.into_body(), 1024).await?;
+# let (read_id, trace) = std::str::from_utf8(&body)?.split_once(' ').ok_or("two values")?;
+# assert_eq!((read_id, id.len()), (id.as_str(), 36));
+# assert_eq!(traceparent.split('-').nth(1), Some(trace));
+# assert_ne!(trace, theirs, "the caller's trace is not joined");
+# Ok(())
+# }
+```
+
+The response carries the id as `x-request-id` and the trace as
+`traceparent`. The edge starts a trace of its own even for a request that
+names one, since an inbound header is the caller's claim;
+`TraceContextConfig::trust_inbound(true)` joins the caller's trace, for a
+service behind an edge that vetted the header.
 
 ## Session assemblies
 
@@ -197,6 +267,9 @@ stands at:
   providers and request context*);
 - a rate limiter (*Rate limiting*).
 
+`AuthGate`, `gate_fn`, `require_authz!` and `route_gate!` are at the root of
+the facade (`use axess::{AuthGate, require_authz};`).
+
 `.gate(..)` attaches one around every route of a router and its fallback;
 `.gate_routes(..)` around its routes only. `use axess::prelude::*;` brings
 both in for routers and method routers, and `.gate(..)` for a single
@@ -211,7 +284,17 @@ nested after the call is served without it, and so is a method added to a
 method router after the call. Attach a gate after the last route it is
 meant to cover:
 
-```rust,ignore
+```rust
+# use axess::prelude::*;
+# use axess::{AuthGate, InMemoryBackend, MemorySessionStore, testing::test_signing_key};
+# use axess_check_book::setup::{production::Client, sessions::{application, serve}};
+# use axum::{Router, http::Method, routing::get};
+# async fn list_users() {}
+# async fn read_audit() {}
+# async fn list() {}
+# async fn create() {}
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Both routes are gated.
 let admin = Router::new()
     .route("/users", get(list_users))
@@ -226,7 +309,26 @@ let leaky = Router::new()
 
 // On a method router: `post(create)` is gated here, and would not be in
 // `get(list).gate(g).post(create)`.
+let g = AuthGate::authenticated();
 let orders = get(list).post(create).gate(g);
+# let late = get(list).gate(AuthGate::authenticated()).post(create);
+# let routes = Router::new().route("/orders", orders).route("/late", late);
+# let state = application(InMemoryBackend::new());
+# let sessions = state.authn.sessions(MemorySessionStore::new(), test_signing_key(1))?;
+# let app = serve(routes.nest("/admin", admin).nest("/leaky", leaky), state, sessions)?;
+# let mut guest = Client::at(&app, "203.0.113.7");
+# for (method, path, status) in [
+#     (Method::GET, "/admin/users", 401),
+#     (Method::GET, "/admin/audit", 401),
+#     (Method::GET, "/leaky/users", 401),
+#     (Method::GET, "/leaky/audit", 200),
+#     (Method::POST, "/orders", 401),
+#     (Method::POST, "/late", 200),
+# ] {
+#     assert_eq!(guest.status(method, path, "").await?, status, "{path}");
+# }
+# Ok(())
+# }
 ```
 
 A gate is not a tower layer, so it cannot be handed to `Router::layer`,
@@ -257,7 +359,47 @@ a level of their own: `AuthStack::service_secrets` (a shared secret),
 workload principal its `WorkloadSteps` resolve). Each reads the caller its
 check proves, and only there, and a rate limiter keyed on that caller
 (`by_service_caller`, `by_bearer_workload`, `by_workload`) attaches there
-alone.
+alone. With bearer tokens:
+
+```rust
+use axess::AuthStack;
+use axess::bearer::{BearerTokenCheck, BearerWorkload};
+use axum::{Router, routing::{get, post}};
+# use axess::testing::test_edge;
+# use axess_check_book::setup::production::{Client, bearer_issuer};
+# use axum::http::Method;
+# async fn health() {}
+
+async fn submit(workload: BearerWorkload) -> String {
+    format!("queued for {}", workload.subject())
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let stack = AuthStack::new((), test_edge());
+# let (config, token) = bearer_issuer("example-api");
+// `config` is a `BearerConfig`: the issuers trusted, with their keys.
+let jobs = Router::new().route("/jobs", post(submit));
+let jobs = stack.bearer_tokens(BearerTokenCheck::new(config), jobs);
+let served = stack
+    .edge(jobs.merge(Router::new().route("/health", get(health))))
+    .serve();
+# let app = served.into_test_router(([203, 0, 113, 7], 40_000).into());
+# let (_, forged) = bearer_issuer("example-api"); // by another key
+# for (token, status) in [(token, 200), (forged, 401), (String::new(), 401)] {
+#     let bearer = format!("Bearer {token}");
+#     let mut caller = Client::at(&app, "203.0.113.7").with_header("authorization", &bearer);
+#     assert_eq!(caller.status(Method::POST, "/jobs", "").await?, status, "{token}");
+# }
+# let mut nobody = Client::at(&app, "203.0.113.7");
+# assert_eq!(nobody.status(Method::POST, "/jobs", "").await?, 401);
+# assert_eq!(nobody.status(Method::GET, "/health", "").await?, 200);
+# Ok(())
+# }
+```
+
+A token the check refuses, and a request with none, are answered 401;
+`Option<BearerWorkload>` admits the second.
 
 Each check covers the fallback of its routes too, and where neither router
 of a `merge` sets a fallback, axum keeps the fallback of the router merged

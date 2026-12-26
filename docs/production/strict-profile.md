@@ -10,9 +10,20 @@ applying `Standard` to the defaults changes nothing.
 
 ## Using it
 
-```rust,ignore
-use axess_core::profile::SecurityProfile;
+```rust
+use axess::authn::AuthnService;
+use axess::bearer::{BearerConfig, BearerIssuerConfig};
+use axess::csrf::CsrfConfig;
+use axess::device::StepUpPolicy;
+use axess::profile::SecurityProfile;
+use axess::session::RefreshTokenConfig;
+# use axess::testing::{MockFactorStore, MockIdentityStore};
+# use std::sync::Arc;
 
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (identity, factors, key) = (MockIdentityStore::new(), MockFactorStore::new(), [1; 32]);
+# let idp = axess::local_idp::LocalIdpFixture::new("https://idp.example");
+# let (idp_keys, spire_keys) = (Arc::new(idp.jwks().clone()), Arc::new(idp.jwks().clone()));
 let mut p = SecurityProfile::Strict.values();
 p.device_cookie_max_age = std::time::Duration::from_secs(30 * 24 * 3600); // override one value
 
@@ -27,6 +38,12 @@ let bearer = p.bearer_config(BearerConfig::new(vec![
 let authn = p
     .authn_service_builder(AuthnService::builder(identity, factors))
     .try_build()?; // refuses a setting looser than the profile, by name
+# assert_eq!(authn.security_profile(), Some(SecurityProfile::Strict));
+# assert!(authn.profile_deviations().is_empty());
+# assert!(refresh.ttl < RefreshTokenConfig::default().ttl);
+# drop((session, step_up, csrf, bearer));
+# Ok(())
+# }
 ```
 
 `ProfileValues` holds every setting as a public field: read it, assign to
@@ -106,7 +123,24 @@ profiles applied to one builder leave it under the stricter.
 
 The only way below a profile's value is a waiver, per setting:
 
-```rust,ignore
+```rust
+use axess::authn::AuthnService;
+use axess::federation::fido2::Fido2Options;
+use axess::profile::{ProfileSetting, SecurityProfile};
+# use axess::profile::AuthnBuildError;
+# use axess::testing::{MockFactorStore, MockIdentityStore};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (identity, factors) = (MockIdentityStore::new(), MockFactorStore::new());
+# let unwaived = SecurityProfile::Strict
+#     .values()
+#     .authn_service_builder(AuthnService::builder(identity.clone(), factors.clone()))
+#     .with_fido2_options(Fido2Options { max_authn_age: None, ..Fido2Options::default() })
+#     .try_build();
+# let Err(AuthnBuildError::BelowProfileFloor { setting, .. }) = unwaived else {
+#     return Err("a looser setting was accepted without its waiver".into());
+# };
+# assert_eq!(setting, ProfileSetting::Fido2MaxAuthnAge);
 let authn = SecurityProfile::Strict
     .values()
     .authn_service_builder(AuthnService::builder(identity, factors))
@@ -117,6 +151,8 @@ let authn = SecurityProfile::Strict
 
 assert_eq!(authn.security_profile(), Some(SecurityProfile::Strict));
 assert_eq!(authn.profile_deviations(), [ProfileSetting::Fido2MaxAuthnAge]);
+# Ok(())
+# }
 ```
 
 A waived setting below the profile's value is logged once at `warn` when
@@ -170,7 +206,9 @@ minutes.
 
 Independently of any profile, `try_build` refuses a default reset lifetime
 above the cap (`AuthnBuildError::PasswordResetTtlAboveCap`, naming both
-settings), since every reset under that default would be refused.
+settings), since every reset under that default would be refused, and an
+OAuth provider without an issuer (`AuthnBuildError::ProviderWithoutIssuer`),
+since no login through it could finish.
 
 The remaining settings apply to values the service never sees: the
 session layer's configuration, the refresh configuration, the step-up
@@ -229,8 +267,9 @@ caller's.
 - **Five attempts, then a throttle of 2 s doubling to 5 min.** Five
   failed attempts before lockout is the most PSD2's regulatory technical
   standard for strong customer authentication allows, and the library
-  default. The throttle slows a guesser where the lock does not apply (a
-  device the account has used), without changing the account's standing.
+  default. The throttle slows a guesser before the lock, without changing
+  the account's standing. Neither stops a session on a device the account
+  has used, so a guesser elsewhere cannot keep its owner out.
   A person who mistypes twice waits six seconds. The service holds these
   on every tenant's policy, because a store builds it from its own rows.
 - **Step-up at every trust level.** A trusted device is known by a cookie
@@ -261,8 +300,9 @@ caller's.
   provider names `EgressPolicy::unscreened` in its own code.
 - **Device cache 5 s.** With no invalidation bus, a device revoked on one
   process stays usable on others until their cached row expires.
-- **Device cookie 90 days.** A trusted browser stays trusted this long
-  without a visit. The standard 400 days is the browser maximum.
+- **Device cookie 90 days.** A trusted browser is recognised this long,
+  counted from the day its device was created; a visit does not extend it.
+  The standard 400 days is the browser maximum.
 - **CSRF origin check required.** The profile adds the
   `Origin`/`Referer` allow-list to the signed token. `csrf_config`
   refuses an empty list, and refuses an entry that is not an origin: one
@@ -271,7 +311,8 @@ caller's.
   `https://evil.example`, cannot pass as the application's own. Case and
   the default port are folded.
 - **WebSocket lifetime 8 h.** A socket does not outlive the session cap
-  it was upgraded under.
+  it was upgraded under: a `RevocationAwareSocket` closes at the cap when
+  its session has less than the 8 hours left.
 - **Argon2id 64 MiB.** The standard cost is the OWASP minimum. A leaked
   hash database is cracked offline at the cost the hashes carry; 64 MiB
   raises it at the price of memory per concurrent login, which the

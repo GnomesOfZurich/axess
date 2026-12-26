@@ -234,7 +234,9 @@ impl OAuthProviderBuilder {
     /// * **Login.** `begin_oauth_login` makes a key for the login and keeps
     ///   it with the ceremony; the code exchange carries a proof signed by
     ///   it, the response must say `token_type` `DPoP`, and an access token
-    ///   that is a JWT must name the key in `cnf.jkt`. The key comes back in
+    ///   that is a JWT with a `cnf.jkt` must name the key there (one without
+    ///   is taken: the binding may be known to the resource server by
+    ///   introspection alone). The key comes back in
     ///   `OAuthClaims::dpop_key`.
     /// * **Every later call** with the tokens (refresh, userinfo, the
     ///   client credentials and device grants) takes the key in its `dpop`
@@ -411,10 +413,12 @@ impl OAuthProviderBuilder {
 
     /// Set the device authorization endpoint URL (RFC 8628).
     ///
-    /// Required for the device code flow. Not part of standard OIDC discovery;
-    /// check your IdP's documentation for the URL. [`build`](Self::build)
-    /// refuses a URL that is not HTTPS, or that the egress policy discovery
-    /// ran under refuses.
+    /// Needed only where the IdP's metadata does not name the endpoint
+    /// (`device_authorization_endpoint`, RFC 8628 section 4); it replaces the
+    /// one the metadata names, but not the mTLS alias that the FAPI profile
+    /// uses with a client certificate. [`build`](Self::build) refuses a URL
+    /// that is not HTTPS, or that the egress policy discovery ran under
+    /// refuses.
     #[must_use]
     pub fn with_device_authorization_endpoint(mut self, url: impl Into<String>) -> Self {
         self.device_authorization_endpoint = Some(url.into());

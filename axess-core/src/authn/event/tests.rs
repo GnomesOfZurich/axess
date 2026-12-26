@@ -300,6 +300,27 @@ fn an_event_an_earlier_release_stored_reads_its_session_id_as_the_key_of_that_id
     }
 }
 
+/// Releases before 0.7.0 recorded no source of the address and no trace: a
+/// row or a stored context of theirs reads as one that attributes no client
+/// source, the value the documentation has for such rows.
+#[test]
+fn a_record_from_before_the_address_had_a_source_reads_as_unknown() {
+    let mut event = stored_event(None);
+    let mut context = stored_context(None);
+    for record in [&mut event, &mut context] {
+        let fields = record.as_object_mut().expect("an object");
+        assert!(fields.remove("ip_source").is_some());
+        assert!(fields.remove("trace_id").is_some());
+        fields.insert("ip_address".to_owned(), "192.0.2.7".into());
+    }
+
+    let event: AuthEvent = serde_json::from_value(event).expect("an event reads");
+    assert_eq!(event.ip_source, IpSource::Unknown);
+    assert_eq!(event.ip_address, Some("192.0.2.7".parse().unwrap()));
+    let context: AuditContext = serde_json::from_value(context).expect("a context reads");
+    assert_eq!(context.ip_source, IpSource::Unknown);
+}
+
 #[test]
 fn an_event_whose_session_is_neither_a_key_nor_an_id_is_refused() {
     for text in no_session_texts() {
@@ -724,7 +745,8 @@ fn next_tagged(reason: &AuthFailureReason) -> Option<AuthFailureReason> {
         R::UserinfoProviderRejected => R::PasswordHashUnusable,
         R::PasswordHashUnusable => R::UserHandleMismatch,
         R::UserHandleMismatch => R::UserinfoDpopKeyMissing,
-        R::UserinfoDpopKeyMissing | R::Other(_) => return None,
+        R::UserinfoDpopKeyMissing => R::CeremonyTenantUnknown,
+        R::CeremonyTenantUnknown | R::Other(_) => return None,
     };
     Some(next)
 }
@@ -895,6 +917,7 @@ fn archived_tag(reason: &AuthFailureReason) -> u8 {
         R::PasswordHashUnusable => 38,
         R::UserHandleMismatch => 39,
         R::UserinfoDpopKeyMissing => 40,
+        R::CeremonyTenantUnknown => 41,
     }
 }
 
@@ -1119,4 +1142,61 @@ fn a_reason_that_spells_a_known_tag_round_trips_as_itself() {
     let back: AuthFailureReason = serde_json::from_str(&json).unwrap();
     assert_eq!(back, spelled);
     assert_eq!(back, AuthFailureReason::UnknownTenant);
+}
+
+/// What is kept, the mark of the cut included, is never longer than the
+/// limit a column is sized by. A cut that falls inside a character is moved
+/// back to where that character begins.
+#[test]
+fn a_user_agent_is_cut_before_the_character_the_limit_falls_in() {
+    // 509 bytes are left before the mark: 169 * 3 + 2.
+    assert_eq!(
+        cap_user_agent("€".repeat(200)),
+        format!("{}...", "€".repeat(169))
+    );
+    // An even number of bytes before the cut, which is inside a character.
+    assert_eq!(
+        cap_user_agent("é".repeat(400)),
+        format!("{}...", "é".repeat(254))
+    );
+    let whole = "x".repeat(MAX_USER_AGENT_BYTES);
+    assert_eq!(cap_user_agent(whole.clone()), whole);
+    assert_eq!(
+        cap_user_agent(whole + "x").len(),
+        MAX_USER_AGENT_BYTES,
+        "the mark is within the limit"
+    );
+}
+
+/// An impersonated session in the middle of a step-up is still the
+/// administrator's, so the request that verifies the factor records them.
+#[tokio::test]
+async fn audit_context_names_the_impersonator_during_a_step_up() {
+    use crate::authn::factor::{FactorKind, FactorStep};
+
+    let at = axess_clock::testing::MockClock::reference_time();
+    let admin = crate::authn::ids::testing::user("admin");
+    let session = crate::testing::test_session();
+    session
+        .set_authenticated(
+            crate::authn::ids::testing::user("target"),
+            crate::authn::ids::testing::tenant("t"),
+            at,
+        )
+        .await;
+    assert!(session.set_impersonator(admin, at).await);
+    assert!(
+        session
+            .handle()
+            .0
+            .write()
+            .await
+            .data
+            .auth_state
+            .begin_step_up(vec![FactorStep::Required(FactorKind::Totp)])
+    );
+
+    let mut p = parts(HeaderMap::new(), Some("192.0.2.7"));
+    p.extensions.insert(session.handle().clone());
+    assert_eq!(audit_in_session(&mut p).await.impersonator, Some(admin));
 }

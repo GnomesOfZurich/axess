@@ -65,6 +65,9 @@ pub struct Ends {
     store: Mutex<Option<MemorySessionStore>>,
     told: Mutex<Vec<(LayerSessionEnded, Option<SessionData>)>>,
     pub failing: AtomicBool,
+    /// Every call waits: it says so, and goes on once it is let go.
+    pub waiting: AtomicBool,
+    pub gate: Gate,
 }
 
 impl Ends {
@@ -95,6 +98,10 @@ impl SessionEndAudit for Ends {
                 }
                 None => None,
             };
+            if self.waiting.load(Ordering::SeqCst) {
+                self.gate.entered.notify_one();
+                self.gate.open.notified().await;
+            }
             if self.failing.load(Ordering::SeqCst) {
                 return Err("sink down".to_owned());
             }
@@ -487,6 +494,25 @@ fn routes(ctx: &Ctx) -> Router<Stacked<SessionOnly>> {
             }),
         )
         .route(
+            "/login-then-wait",
+            with_ctx(ctx, |c, s| async move {
+                let first = login(&c.svc, "alice", &s).await;
+                c.gate.entered.notify_one();
+                c.gate.open.notified().await;
+                first
+            }),
+        )
+        .route(
+            "/login-then-logout",
+            with_ctx(ctx, |c, s| async move {
+                login(&c.svc, "alice", &s).await;
+                match c.svc.logout(&s).await {
+                    Ok(()) => "out".to_owned(),
+                    Err(e) => format!("refused: {e}"),
+                }
+            }),
+        )
+        .route(
             "/own-sign-in",
             with_ctx(ctx, |c, s| async move {
                 // A handler of the adopter's own: it registers the key the
@@ -584,12 +610,12 @@ fn routes(ctx: &Ctx) -> Router<Stacked<SessionOnly>> {
             "/login-then-keys",
             with_ctx(ctx, |c, s| async move {
                 login(&c.svc, "alice", &s).await;
-                let held = c.registry.inner().active_sessions(&alice()).await.unwrap();
                 let registered = s.registered_key().await;
+                let held = c.registry.inner().is_valid(&alice(), &registered).await;
                 s.regenerate().await;
                 format!(
                     "{} {}",
-                    held == [registered],
+                    held.unwrap(),
                     s.registered_key().await == registered
                 )
             }),
@@ -625,14 +651,65 @@ fn routes(ctx: &Ctx) -> Router<Stacked<SessionOnly>> {
                 cut(&c.svc, keep).await
             }),
         )
+        .route(
+            "/wait-then-note",
+            with_ctx(ctx, |c, s| async move {
+                c.gate.entered.notify_one();
+                c.gate.open.notified().await;
+                assert!(s.set_custom("note", serde_json::json!("slow")).await);
+                "noted".to_owned()
+            }),
+        )
+        .route(
+            "/wait-then-regenerate",
+            with_ctx(ctx, |c, s| async move {
+                c.gate.entered.notify_one();
+                c.gate.open.notified().await;
+                s.regenerate().await;
+                "regenerated".to_owned()
+            }),
+        )
+        .route(
+            "/wait-then-impersonate",
+            with_ctx(ctx, |c, s| async move {
+                c.gate.entered.notify_one();
+                c.gate.open.notified().await;
+                let (alice, bob) = (test_user("u1", "alice"), test_user("u2", "bob"));
+                match c.svc.begin_impersonation(&alice, &bob, &s).await {
+                    Ok(()) => "impersonating".to_owned(),
+                    Err(e) => format!("refused: {e}"),
+                }
+            }),
+        )
+        .route(
+            "/wait-then-sign-out",
+            with_ctx(ctx, |c, s| async move {
+                c.gate.entered.notify_one();
+                c.gate.open.notified().await;
+                s.clear().await;
+                "out".to_owned()
+            }),
+        )
+        .route(
+            "/wait-then-logout",
+            with_ctx(ctx, |c, s| async move {
+                c.gate.entered.notify_one();
+                c.gate.open.notified().await;
+                match c.svc.logout(&s).await {
+                    Ok(()) => "out".to_owned(),
+                    Err(e) => format!("refused: {e}"),
+                }
+            }),
+        )
         .route("/wait-then-validate", {
-            let (validator, gate) = (validator.clone(), ctx.gate.clone());
+            let validator = ctx.svc.session_validator_with_identity_check();
+            let gate = ctx.gate.clone();
             get(move |s: AuthSession| {
                 let (validator, gate) = (validator.clone(), gate.clone());
                 async move {
                     gate.entered.notify_one();
                     gate.open.notified().await;
-                    if validator.enforce(&s).await {
+                    if validator.enforce(&s).await.unwrap() {
                         (StatusCode::OK, "valid")
                     } else {
                         (StatusCode::UNAUTHORIZED, "refused")
@@ -646,8 +723,8 @@ fn routes(ctx: &Ctx) -> Router<Stacked<SessionOnly>> {
                 let validator = validator.clone();
                 async move {
                     let rotated = rotate(&c.svc, &s).await;
-                    let checked = c.svc.check_session(&s).await;
-                    let enforced = validator.enforce(&s).await;
+                    let checked = c.svc.check_session(&s).await.unwrap();
+                    let enforced = validator.enforce(&s).await.unwrap();
                     format!("{rotated} {checked} {enforced} {}", whoami(&s).await)
                 }
             }),

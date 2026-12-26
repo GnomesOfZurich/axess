@@ -54,8 +54,8 @@ use axess::authn::{
 };
 use axess::federation::oauth::OAuthCallbackRoute;
 use axess::federation::oauth::{
-    ClientAssertionSigner, DpopKey, EgressPolicy, FapiConfig, OAuthClaims, OAuthLoginOptions,
-    OAuthProviderConfig, ResponseMode, SenderConstraint,
+    Algorithm, ClientAssertionSigner, DpopKey, EgressPolicy, FapiConfig, OAuthClaims,
+    OAuthLoginOptions, OAuthProviderConfig, ResponseMode, SenderConstraint, StoredDpopKeyError,
 };
 use axess::prelude::*;
 use axess::profile::SecurityProfile;
@@ -70,7 +70,6 @@ use axum::{
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
 };
-use jsonwebtoken::Algorithm;
 use serde::Deserialize;
 use std::sync::Arc;
 use tracing::info;
@@ -769,23 +768,29 @@ async fn local_user(state: &AppState, claims: &OAuthClaims) -> Result<User, Stri
 async fn keep_for_refresh_and_logout(session: &AuthSession, claims: &OAuthClaims) {
     let text = |s: &str| serde_json::Value::String(s.to_string());
     if let Some(hint) = &claims.id_token_hint {
-        session.set_custom(SESSION_ID_TOKEN_HINT, text(hint)).await;
+        assert!(session.set_custom(SESSION_ID_TOKEN_HINT, text(hint)).await);
     }
     if let Some(refresh) = &claims.refresh_token {
-        session
-            .set_custom(SESSION_REFRESH_TOKEN, text(refresh))
-            .await;
-        session
-            .set_custom(SESSION_SUBJECT, text(&claims.subject))
-            .await;
+        assert!(
+            session
+                .set_custom(SESSION_REFRESH_TOKEN, text(refresh))
+                .await
+        );
+        assert!(
+            session
+                .set_custom(SESSION_SUBJECT, text(&claims.subject))
+                .await
+        );
         if let Some(nonce) = &claims.nonce {
-            session.set_custom(SESSION_NONCE, text(nonce)).await;
+            assert!(session.set_custom(SESSION_NONCE, text(nonce)).await);
         }
     }
     if let Some(key) = &claims.dpop_key {
-        session
-            .set_custom(SESSION_DPOP_KEY, dpop_key_to_json(key))
-            .await;
+        assert!(
+            session
+                .set_custom(SESSION_DPOP_KEY, dpop_key_to_json(key))
+                .await
+        );
     }
 }
 
@@ -795,9 +800,11 @@ fn dpop_key_to_json(key: &DpopKey) -> serde_json::Value {
     serde_json::Value::from(key.to_bytes().to_vec())
 }
 
-/// The DPoP key back from the session.
-fn dpop_key_from_json(value: serde_json::Value) -> Option<DpopKey> {
-    let bytes = serde_json::from_value::<Vec<u8>>(value).ok()?;
+/// The DPoP key back from the session. A stored key that is not read is an
+/// error, not an absent key: the session's tokens are bound to it.
+fn dpop_key_from_json(value: serde_json::Value) -> Result<DpopKey, StoredDpopKeyError> {
+    let bytes =
+        serde_json::from_value::<Vec<u8>>(value).map_err(|_| StoredDpopKeyError::Malformed)?;
     DpopKey::from_bytes(&bytes)
 }
 
@@ -872,12 +879,16 @@ async fn profile(
         Ok(Some(user)) => user.identifier.to_string(),
         _ => return Redirect::temporary("/auth/login").into_response(),
     };
-    let bound_to = session
-        .get_custom(SESSION_DPOP_KEY)
-        .await
-        .and_then(dpop_key_from_json)
-        .and_then(|key| key.thumbprint().ok())
-        .unwrap_or_else(|| "(no DPoP key)".to_string());
+    let bound_to = match session.get_custom(SESSION_DPOP_KEY).await {
+        None => "(no DPoP key)".to_string(),
+        Some(stored) => dpop_key_from_json(stored)
+            .map_err(|e| e.to_string())
+            .and_then(|key| key.thumbprint().map_err(|e| e.to_string()))
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "the stored DPoP key is not read");
+                "(a DPoP key that is not read)".to_string()
+            }),
+    };
     Html(format!(
         r#"<!doctype html>
 <html><head><title>Profile</title></head><body>
@@ -928,10 +939,17 @@ async fn refresh(
         );
     };
     let nonce = text(SESSION_NONCE).await;
-    let key = session
-        .get_custom(SESSION_DPOP_KEY)
-        .await
-        .and_then(dpop_key_from_json);
+    let stored_key = session.get_custom(SESSION_DPOP_KEY).await;
+    let key = match stored_key.map(dpop_key_from_json).transpose() {
+        Ok(key) => key,
+        Err(e) => {
+            tracing::error!(error = %e, "the stored DPoP key is not read");
+            return failure_page(
+                "Refresh Failed",
+                "The key this session's tokens are bound to could not be read.",
+            );
+        }
+    };
     let outcome = match state
         .authn
         .with_audit_context(audit.clone())
@@ -957,23 +975,27 @@ async fn refresh(
     };
     // The IdP may have spent the token that was sent; keep the one it returns,
     // and the newer ID token for the logout.
-    session
-        .set_custom(
-            SESSION_REFRESH_TOKEN,
-            serde_json::Value::String(outcome.refresh_token.to_string()),
-        )
-        .await;
+    assert!(
+        session
+            .set_custom(
+                SESSION_REFRESH_TOKEN,
+                serde_json::Value::String(outcome.refresh_token.to_string()),
+            )
+            .await
+    );
     let id_token = outcome
         .id_token_claims
         .as_ref()
         .and_then(|c| c.id_token_hint.as_deref());
     if let Some(hint) = id_token {
-        session
-            .set_custom(
-                SESSION_ID_TOKEN_HINT,
-                serde_json::Value::String(hint.to_string()),
-            )
-            .await;
+        assert!(
+            session
+                .set_custom(
+                    SESSION_ID_TOKEN_HINT,
+                    serde_json::Value::String(hint.to_string()),
+                )
+                .await
+        );
     }
     info!("tokens refreshed");
     let dpop = match key.as_ref() {
@@ -1042,8 +1064,23 @@ async fn logout(
     // records the logout, and clears the session and rotates its id whatever
     // the audit store does; a bare `session.clear()` would do the last two
     // only.
-    if let Err(e) = authn.logout(&session).await {
-        tracing::error!(error = %e, "logout could not be recorded; the session is cleared regardless");
+    match authn.logout(&session).await {
+        Ok(()) => {}
+        // No store could be asked about the session, or the request did not
+        // prove the key it is bound to, so it is still there: the person is
+        // not told that they are signed out. An application in production keeps
+        // the `UncheckedSession` the first error carries and gives it to
+        // `end_unchecked_session` once the stores answer.
+        Err(
+            unended @ (axess::authn::AuthnError::SessionNotEnded(_)
+            | axess::authn::AuthnError::BoundSessionNotEnded),
+        ) => {
+            return unended.into_response();
+        }
+        Err(e) => tracing::error!(
+            error = %e,
+            "logout could not be recorded; the session is cleared regardless"
+        ),
     }
     info!("Local session invalidated");
 

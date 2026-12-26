@@ -296,3 +296,32 @@ fn a_marker_noted_after_a_cache_clear_keeps_the_sidecars_earlier_lines() {
     assert!(cache.recorded(&first, "new digest-new").unwrap());
     assert!(cache.recorded(&second, "other digest-other").unwrap());
 }
+
+/// A call that created no folder and wrote no file syncs none. Taking the
+/// root's lock asks this on every batch, a skipped repeat included.
+#[test]
+fn nothing_created_and_nothing_written_leaves_nothing_to_sync() {
+    let dirs = dirs_to_sync(std::path::Path::new("/archive"), &[], &[]);
+    assert!(dirs.is_empty(), "{dirs:?}");
+}
+
+/// Syncing a folder opens it: one that cannot be opened is an error, which
+/// fails the batch and keeps its rows on the hot table, and is not taken for
+/// a folder made durable.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_opened_is_not_reported_as_synced() {
+    let tmp = tempdir();
+    sync_dir(tmp.path()).expect("a folder that exists is synced");
+    let missing = sync_dir(&tmp.path().join("missing")).expect_err("nothing was synced");
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+}
+
+/// A new root given as a bare name hangs from the working directory, whose
+/// path is not the empty one: no folder without a name is asked to sync.
+#[test]
+fn a_new_relative_root_asks_for_no_folder_without_a_name() {
+    let root = std::path::Path::new("audit");
+    let dirs = dirs_to_sync(root, &[root.to_path_buf()], &[]);
+    assert!(dirs.iter().all(|d| !d.as_os_str().is_empty()), "{dirs:?}");
+}

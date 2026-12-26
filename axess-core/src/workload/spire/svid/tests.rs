@@ -1,5 +1,9 @@
 //! Admission: which SVIDs a client keeps, and which it refuses and why.
 
+use axess_testing::signing_leaf_forms::{
+    MAY_NOT_SIGN, MAY_SIGN, MAY_SIGN_NOT_IN_DER, frames, with_extension_behind,
+};
+use axess_testing::uri_name_forms::{in_der, not_in_der};
 use proptest::prelude::*;
 use rcgen::{BasicConstraints, IsCa};
 use serde_json::json;
@@ -179,7 +183,7 @@ fn a_leaf_that_is_a_certificate_authority_is_refused() {
         ID,
     );
     let text = refusal(admit(vec![raw(&minted, &ca.bundle_der())]));
-    assert!(text.contains("certificate authority"), "{text}");
+    assert!(text.contains("basicConstraints CA"), "{text}");
 }
 
 #[test]
@@ -727,9 +731,6 @@ fn a_token_that_is_not_a_jwt_is_refused() {
         "",
         "only-one-segment",
         "two.segments",
-        "four.seg.men.ts",
-        ".payload.signature",
-        "header.payload.",
         "header.!!!.signature",
         "header.bm90IGpzb24.signature",
         "header.WzEsMl0.signature",
@@ -744,6 +745,26 @@ fn a_token_that_is_not_a_jwt_is_refused() {
     }
     let long = format!("h.{}.s", "A".repeat(MAX_JWT_SVID_BYTES));
     assert!(jwt_refusal(admit_token(ID, long)).contains("longer than this client reads"));
+}
+
+/// The segments are checked before the payload is read: a payload that is
+/// admitted between two others is refused without them or with a fourth.
+#[test]
+fn a_token_without_exactly_three_filled_segments_is_refused() {
+    let whole = jwt_svid(ID, &["api"], REFERENCE, REFERENCE + 300);
+    let payload = whole.split('.').nth(1).expect("a payload");
+    assert!(admit_token(ID, format!("h.{payload}.s")).is_ok());
+    for (token, why) in [
+        (format!(".{payload}.s"), "has an empty segment"),
+        (format!("h.{payload}."), "has an empty segment"),
+        (format!("h.{payload}"), "is not three segments"),
+        (format!("h.{payload}.s.x"), "is not three segments"),
+    ] {
+        assert_eq!(
+            jwt_refusal(admit_token(ID, token)),
+            format!("the JWT SVID {why}")
+        );
+    }
 }
 
 #[test]
@@ -794,4 +815,111 @@ proptest! {
             prop_assert!(error.to_string().len() < 400);
         }
     }
+}
+
+#[test]
+fn a_leaf_whose_uri_name_is_not_der_is_refused() {
+    let ca = TestCa::new("example.org authority");
+    let genuine = ca.svid_written(&in_der(ID), ID);
+    let context = admit(vec![raw(&genuine, &ca.bundle_der())]).expect("the form of DER");
+    assert_eq!(context.svid().spiffe_id().as_str(), ID);
+    for form in not_in_der(ID) {
+        let minted = ca.svid_written(&form.bytes, ID);
+        let text = refusal(admit(vec![raw(&minted, &ca.bundle_der())]));
+        assert!(
+            text.contains("not in the encoding of DER"),
+            "{}: {text}",
+            form.name
+        );
+    }
+}
+
+/// The parser reads a URI that is not text as no URI: a second one of that
+/// kind is a second name all the same.
+#[test]
+fn a_leaf_with_a_second_uri_name_that_is_not_text_is_refused() {
+    let ca = TestCa::new("example.org authority");
+    let unreadable = [0x86, 0x04, b'a', b':', b'b', 0xFF];
+    let names = [in_der(ID).as_slice(), &unreadable].concat();
+    let text = refusal(admit(vec![raw(
+        &ca.svid_written(&names, ID),
+        &ca.bundle_der(),
+    )]));
+    assert!(text.contains("the URI name is not ASCII"), "{text}");
+}
+
+/// An SVID that may sign certificates or revocation lists is refused, in the
+/// form of DER and in any other a lenient reader takes for the same.
+#[test]
+fn a_leaf_that_may_sign_is_refused_in_every_spelling() {
+    let ca = TestCa::new("example.org authority");
+    let admitted = |form| admit(vec![raw(&ca.svid_with(form, ID), &ca.bundle_der())]);
+    for form in &MAY_NOT_SIGN {
+        assert!(admitted(form).is_ok(), "{}", form.name);
+    }
+    let read: Vec<_> = MAY_SIGN
+        .iter()
+        .chain(&MAY_SIGN_NOT_IN_DER)
+        .filter(|form| admitted(form).is_ok())
+        .map(|form| form.name)
+        .collect();
+    assert!(read.is_empty(), "admitted: {read:?}");
+}
+
+/// The frame around the two extensions is held to DER like their values: a
+/// leaf that may sign is refused whatever stands around the words that say so.
+#[test]
+fn a_leaf_that_may_sign_is_refused_in_every_frame() {
+    let ca = TestCa::new("example.org authority");
+    let bare = ca.svid_without_usages(ID);
+    let taken = |extension: &[u8]| {
+        let mut minted = bare.clone();
+        minted.cert_der = with_extension_behind(&bare.cert_der, extension);
+        admit(vec![raw(&minted, &ca.bundle_der())]).is_ok()
+    };
+    const NONE: [&[u8]; 2] = [&[0x30, 0x00], &[0x03, 0x02, 0x07, 0x80]];
+    const SIGNS: [&[u8]; 2] = [&[0x30, 0x03, 0x01, 0x01, 0xFF], &[0x03, 0x02, 0x02, 0x04]];
+    let mut read = Vec::new();
+    for ((oid, none), signs) in [[0x55, 0x1D, 0x13], [0x55, 0x1D, 0x0F]]
+        .iter()
+        .zip(NONE)
+        .zip(SIGNS)
+    {
+        let harmless = frames(oid, none, none).into_iter();
+        let harmless: Vec<_> = harmless
+            .filter(|(_, form)| taken(form))
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            harmless,
+            ["DER", "critical written out as false"],
+            "{oid:?}"
+        );
+        let forms = frames(oid, signs, none);
+        read.extend(
+            forms
+                .into_iter()
+                .filter(|(_, form)| taken(form))
+                .map(|(name, _)| (oid, name)),
+        );
+    }
+    assert!(read.is_empty(), "taken for a workload's: {read:?}");
+}
+
+/// An SVID of another trust domain that the selector did not choose is left
+/// out whatever its bundle holds: it does not stand in the way of the
+/// workload's own.
+#[test]
+fn an_svid_left_out_for_its_trust_domain_does_not_refuse_the_answer_for_its_bundle() {
+    let ca = TestCa::new("example.org authority");
+    let retired = TestCa::expiring("other authority, retired", Day(1));
+    let own = ca.svid(ID, Day(1), Day(2));
+    let foreign = retired.svid("spiffe://other.test/billing/acme", Day(1), Day(2));
+    let context = admit(vec![
+        raw(&own, &ca.bundle_der()),
+        raw(&foreign, &retired.bundle_der()),
+    ])
+    .expect("the first SVID is the client's");
+    assert_eq!(context.svids().len(), 1);
+    assert!(context.bundles().get(&trust_domain("other.test")).is_none());
 }

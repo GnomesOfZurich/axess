@@ -55,11 +55,50 @@ impl TenantSource {
     /// tenant found by a lookup (a store of host names, say) is found by the
     /// source itself, from the request's context:
     ///
-    /// ```rust,ignore
-    /// TenantSource::from_fn(move |cx| {
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::device::{LifecycleDeviceResolver, TenantSource};
+    ///
+    /// # use axess_core::authn::TenantId;
+    /// # use axess_core::device::{
+    /// #     DefaultFingerprintExtractor, DeviceLifecycleService, DeviceResolver, MemoryDeviceStore,
+    /// #     ResolveContext,
+    /// # };
+    /// # use axum::http::{HeaderMap, Request};
+    /// # #[derive(Clone)]
+    /// # struct Tenants;
+    /// # impl Tenants {
+    /// #     async fn for_host(&self, headers: &HeaderMap) -> Option<TenantId> {
+    /// #         let host = headers.get("host")?;
+    /// #         (host == "acme.example.com").then(|| axess_identity::testing::tenant("acme"))
+    /// #     }
+    /// # }
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let tenants = Tenants;
+    /// # let pepper = std::sync::Arc::new(|_: &TenantId| axess_core::testing::test_key(2));
+    /// # let extractor = DefaultFingerprintExtractor::new(pepper);
+    /// # let lifecycle = DeviceLifecycleService::new(MemoryDeviceStore::new());
+    /// # let clock = axess_core::MockClock::at_reference();
+    /// // `tenants` is the application's own lookup.
+    /// let source = TenantSource::from_fn(move |cx| {
     ///     let tenants = tenants.clone();
     ///     Box::pin(async move { tenants.for_host(cx.headers()).await })
-    /// })
+    /// });
+    /// let resolver = LifecycleDeviceResolver::new(extractor, lifecycle, clock, source);
+    /// # // Alice is given a device at the host the lookup knows. At another, the
+    /// # // source answers no tenant for her session, a fault of the deployment.
+    /// # for (host, resolves) in [("acme.example.com", true), ("other.example.com", false)] {
+    /// #     let request = Request::builder().header("host", host).header("user-agent", "sample");
+    /// #     let (parts, ()) = request.body(())?.into_parts();
+    /// #     let signed_in = ResolveContext::for_test(&parts)
+    /// #         .with_session_user(axess_identity::testing::user("alice"))
+    /// #         .with_session_tenant(axess_identity::testing::tenant("acme"));
+    /// #     let device = resolver.resolve(&signed_in).await.ok().flatten();
+    /// #     assert_eq!(device.is_some(), resolves);
+    /// # }
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn from_fn<F>(f: F) -> Self
     where

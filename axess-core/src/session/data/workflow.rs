@@ -4,8 +4,10 @@ use super::*;
 
 /// Post-authentication workflow tracking.
 ///
-/// Used when the user is fully authenticated but must complete an additional
-/// workflow step before being granted full access (e.g. KYC, password reset).
+/// Holds a user who has proven who they are, or is signing up, in a step
+/// they must finish first (KYC, a password reset). The session is not signed
+/// in meanwhile: [`AuthState::is_authenticated`] answers `false` and the
+/// gates refuse it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkflowState {
     /// The kind of workflow that must be completed.

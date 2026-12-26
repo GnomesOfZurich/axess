@@ -117,6 +117,9 @@ pub(super) async fn workload_target<K>(
         Err(PrincipalRejection::SessionLayerMissing) => Err(Box::new(
             axum::response::IntoResponse::into_response(PrincipalRejection::SessionLayerMissing),
         )),
+        // Whose the request is could not be found out, which its step has
+        // logged: the reader after the limiter answers 503.
+        Err(PrincipalRejection::Unavailable) => per_peer(parts),
         Ok(_) | Err(_) => unnamed(
             shared,
             parts,

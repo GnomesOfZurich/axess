@@ -58,6 +58,12 @@ pub(super) struct Shared<T> {
     lifetime: Lifetime<T>,
 }
 
+/// When something confirmed at `confirmed_at` is `age` old: the last reading
+/// there is, for an age that runs past the range, which never comes.
+pub(super) fn age_ends(confirmed_at: Timestamp, age: SignedDuration) -> Timestamp {
+    confirmed_at.checked_add(age).unwrap_or(Timestamp::MAX)
+}
+
 impl<T> Shared<T> {
     pub(super) fn new(
         kind: WorkloadCredentialKind,
@@ -87,12 +93,10 @@ impl<T> Shared<T> {
         match &self.lifetime {
             Lifetime::Own(expiry) => (expiry(value), Lost::Expired),
             Lifetime::Confirmed(age) => {
-                // No confirmation on record, or an age that runs past the
-                // range from it: the earliest reading, which is past at
-                // every `now`.
-                let end = confirmed_at
-                    .and_then(|at| at.checked_add(*age))
-                    .unwrap_or(Timestamp::MIN);
+                // No confirmation on record: the earliest reading, which is
+                // past at every `now`. An age that runs past the range has
+                // no end short of it.
+                let end = confirmed_at.map_or(Timestamp::MIN, |at| age_ends(at, *age));
                 (end, Lost::Stale)
             }
         }

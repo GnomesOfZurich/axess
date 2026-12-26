@@ -11,6 +11,8 @@ error[E0308]: mismatched types
 note: method defined here
   --> $WORKSPACE/axess-core/src/stack/assembly.rs
    |
+   | impl<A, E, K> GuardedAssembly<A, E, CsrfApplied, K>
+...
    |     pub fn sessions<St, D, Pk>(
    |            ^^^^^^^^
 
@@ -27,6 +29,8 @@ error[E0308]: mismatched types
 note: method defined here
   --> $WORKSPACE/axess-core/src/stack/assembly.rs
    |
+   | impl<A, E, K> SessionOnlyAssembly<A, E, K>
+...
    |     pub fn sessions<St, D, Pk>(
    |            ^^^^^^^^
 
@@ -43,5 +47,7 @@ error[E0308]: mismatched types
 note: method defined here
   --> $WORKSPACE/axess-core/src/stack/assembly.rs
    |
+   | impl<A, E, K> GuardedAssembly<A, E, CsrfApplied, K>
+...
    |     pub fn sessions<St, D, Pk>(
    |            ^^^^^^^^

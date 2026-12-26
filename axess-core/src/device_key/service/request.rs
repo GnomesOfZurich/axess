@@ -11,6 +11,7 @@ use super::{DeviceKeyError, DeviceKeyService, key_of};
 use crate::authn::ids::{DeviceId, TenantId};
 use crate::device::store::DeviceStore;
 use crate::device::types::DeviceTrustLevel;
+use crate::device_key::DeviceKeyConfig;
 
 /// A [`JtiReplayStore`] with its type erased, so the service holds one
 /// whatever store a deployment chose.
@@ -66,10 +67,12 @@ impl<S: DeviceStore> DeviceKeyService<S> {
     /// bound to the device that row is read past any cache on every such
     /// request, so revoking the device or forgetting its key ends the
     /// session on every node at its next request. The `jti` is recorded in
-    /// `replay` for the whole span over which the proof is accepted, with
-    /// the tenant and the key it belongs to as its sender and in a namespace
-    /// of this service's own, so a proof is accepted once, one device's `jti`
-    /// never refuses another's, and a store that bounds each sender's share
+    /// `replay` for the whole span over which the proof is accepted by nodes
+    /// whose clocks differ by no more than
+    /// [`DeviceKeyConfig::NODE_CLOCK_ALLOWANCE`], with the key it belongs to
+    /// as its sender and in a namespace of this service's own. So a proof is
+    /// accepted once, whatever tenants hold the key, one key's `jti` never
+    /// refuses another's, and a store that bounds each sender's share
     /// (`MemoryJtiReplayStore`) refuses a flooding device alone.
     ///
     /// A request of a session bound to a key names its device by the
@@ -150,7 +153,8 @@ impl<S: DeviceStore> DeviceKeyService<S> {
     /// The device must exist, not be revoked, and hold exactly the key the
     /// proof carries; the `jti` must then be new to the replay store, where
     /// it is recorded only for a proof by the device's own key. A store that
-    /// cannot answer refuses the proof. The answer names the key: a caller
+    /// cannot answer refuses the proof, as a device that holds its share of
+    /// the replay store does its own ([`DeviceKeyError::TooManyProofs`]). The answer names the key: a caller
     /// that serves a bound session compares it with the binding
     /// ([`SessionKeyBinding::is_met_by`](crate::device_key::SessionKeyBinding::is_met_by)).
     pub async fn prove_request(
@@ -165,6 +169,12 @@ impl<S: DeviceStore> DeviceKeyService<S> {
         match &outcome {
             Ok(_) => self.metrics.request_proof_accepted(),
             Err(DeviceKeyError::RequestProofsOff) => {}
+            // One row that does not read answers for itself, now and at the
+            // next request: a refusal, though not the client's fault.
+            Err(DeviceKeyError::Store(error)) if S::is_unreadable_row(error) => {
+                tracing::warn!(tenant_id = %tenant, device_id = %device, error = %error, "a request proof was refused: the device's row cannot be read");
+                self.count_refused(sender);
+            }
             // Not the client's fault and not a refusal of its proof: a
             // store did not answer. Said at warn and counted apart.
             Err(DeviceKeyError::Store(error)) => {
@@ -178,6 +188,7 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             Err(
                 refusal @ (DeviceKeyError::Proof(_)
                 | DeviceKeyError::Replayed
+                | DeviceKeyError::TooManyProofs
                 | DeviceKeyError::Keyless
                 | DeviceKeyError::Ended
                 | DeviceKeyError::Stale { .. }
@@ -185,12 +196,7 @@ impl<S: DeviceStore> DeviceKeyService<S> {
                 | DeviceKeyError::Registered
                 | DeviceKeyError::NotOwner),
             ) => {
-                // Counted apart, so what anybody can send beside a device's
-                // identifier never hides a refusal under a bound session.
-                match sender {
-                    RequestProofSender::BoundSession => self.metrics.request_proof_refused(),
-                    RequestProofSender::Unbound => self.metrics.unbound_request_proof_refused(),
-                }
+                self.count_refused(sender);
                 // Two refusals say something about who sent the proof: one
                 // by the device's key that comes twice was captured and sent
                 // again, and one by another key under the bound session is
@@ -208,6 +214,16 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             }
         }
         outcome
+    }
+
+    /// Count a refused request proof. Counted apart, so what anybody can send
+    /// beside a device's identifier never hides a refusal under a bound
+    /// session.
+    fn count_refused(&self, sender: RequestProofSender) {
+        match sender {
+            RequestProofSender::BoundSession => self.metrics.request_proof_refused(),
+            RequestProofSender::Unbound => self.metrics.unbound_request_proof_refused(),
+        }
     }
 
     async fn prove_riding(
@@ -256,15 +272,21 @@ impl<S: DeviceStore> DeviceKeyService<S> {
             .for_key(&EcPublicKey::from(*key.public_key))
             .map_err(DeviceKeyError::Proof)?;
         let held = crate::device_key::KeyThumbprint::from_bytes(verified.thumbprint);
-        // Kept for the whole span over which the proof is accepted, in the
-        // whole seconds the check counts, and a second for the truncation
-        // of the request's time to whole seconds.
+        // Kept for the whole span over which any node accepts the proof, in
+        // the whole seconds the check counts: the node whose clock is ahead
+        // may take it first, and the one whose clock is behind takes it for
+        // as much longer as the two differ. A second more is for the
+        // truncation of the request's time to whole seconds.
         let window = proofs
             .max_age
             .as_secs()
             .saturating_add(REQUEST_PROOF_CLOCK_ALLOWANCE.as_secs())
+            .saturating_add(DeviceKeyConfig::NODE_CLOCK_ALLOWANCE.as_secs())
             .saturating_add(1);
-        let sender = format!("{REQUEST_JTI_NAMESPACE}:{tenant}:{}:", held.to_text());
+        // The key alone is the sender. A proof names no tenant, so a record
+        // kept per tenant would take one proof once in each tenant that
+        // holds the key.
+        let sender = format!("{REQUEST_JTI_NAMESPACE}:{}:", held.to_text());
         match proofs
             .replay
             .record(
@@ -299,6 +321,7 @@ fn replay_refusal<E: std::error::Error + Send + Sync + 'static>(
 ) -> DeviceKeyError<E> {
     match refusal {
         JtiReplayError::AlreadyUsed(_) => DeviceKeyError::Replayed,
+        JtiReplayError::SenderFull => DeviceKeyError::TooManyProofs,
         JtiReplayError::Backend(message) => DeviceKeyError::ReplayStore(
             axess_identity::log_text::log_safe(&message, REPLAY_STORE_TEXT_BYTES),
         ),

@@ -2,10 +2,9 @@
 //!
 //! # Cross-dialect parity contract
 //!
-//! See [`crate::device::storage::sqlite`] for the cross-dialect
-//! contract: this file MUST stay column-for-column in sync with its
-//! [`sqlite`](crate::device::storage::sqlite) and
-//! [`postgres`](crate::device::storage::postgres) siblings. MySQL's
+//! The `sqlite` sibling describes the cross-dialect contract: this file
+//! MUST stay column-for-column in sync with it and with the `postgres`
+//! one. MySQL's
 //! `CREATE INDEX` is not idempotent, so indexes are declared inline in
 //! `CREATE TABLE` here where the other two dialects use standalone
 //! `CREATE INDEX IF NOT EXISTS` statements: that dialect delta is
@@ -176,11 +175,13 @@ use crate::device::store::{
 };
 use crate::device::types::{Device, DeviceBinding, DeviceTrustLevel, FingerprintHash};
 use crate::session::crypto::SessionCrypto;
+use crate::session::storage::row_reseal::RowResealReport;
 
 mod schema;
 mod statements;
 
-use crate::device::storage::sql_common::ops;
+use crate::device::storage::sql_common::ops::{self, Listed};
+use crate::device::storage::sql_common::renew::renew_all_rows;
 use statements::MysqlSql as Sql;
 
 /// The newest sighting of a fingerprint, read in order from
@@ -212,7 +213,7 @@ const FIND_FOR_USER: &str = select_devices!(
 /// # Encryption
 ///
 /// Same shape as
-/// [`PostgresDeviceStore`](super::postgres::PostgresDeviceStore): the
+/// `PostgresDeviceStore`: the
 /// optional [`SessionCrypto`] envelope is applied to the bindings
 /// blob only.
 ///
@@ -252,6 +253,29 @@ impl MysqlDeviceStore {
         }
     }
 
+    /// Write every device row back in the current form: sealed under the
+    /// current key, and with the curve of its device key named. For an
+    /// upgrade or a key rotation, where a read re-seals only the rows it
+    /// meets.
+    ///
+    /// The rows of every tenant are read a page at a time and each is
+    /// written on the condition that it still holds what was read, so the
+    /// run can go on beside serving nodes and never overwrites a write. It
+    /// can be stopped at any row and run again: a row already moved is left
+    /// alone. A row read only under the
+    /// [`LegacyBlobs`](crate::session::LegacyBlobs) policy that does not
+    /// prove which device it belongs to is counted as
+    /// [`legacy`](RowResealReport::legacy) and left as it is. A row that
+    /// cannot be read is named in a warning, counted as
+    /// [`refused`](RowResealReport::refused) and left as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`SqlDeviceStoreError::Db`] when the database refuses a read or a write. What was moved before it stays moved.
+    pub async fn reseal_earlier_rows(&self) -> Result<RowResealReport, SqlDeviceStoreError> {
+        renew_all_rows::<Sql>(&self.pool, &self.codec).await
+    }
+
     /// Override the [`SweepConfig`] driving the retention ladder.
     pub fn with_sweep_config(mut self, config: SweepConfig) -> Self {
         self.sweep_config = config;
@@ -269,6 +293,10 @@ impl DeviceStore for MysqlDeviceStore {
         self.load(tenant_id, id)
     }
     type Error = SqlDeviceStoreError;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        error.is_of_one_row()
+    }
 
     fn load(
         &self,
@@ -343,22 +371,14 @@ impl DeviceStore for MysqlDeviceStore {
         user_id: &UserId,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
-        let pool = self.pool.clone();
-        let codec = self.codec.clone();
-        let tenant = tenant_id.to_string();
-        let uid = user_id.to_string();
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        async move {
-            let rows: Vec<DeviceRow> = sqlx::query_as(FIND_FOR_USER)
-                .bind(&tenant)
-                .bind(&uid)
-                .bind(limit_i64)
-                .fetch_all(&pool)
-                .await?;
-            let (devices, reseals) = decode_all(&codec, rows)?;
-            ops::reseal_rows::<Sql>(&pool, reseals).await;
-            Ok(devices)
-        }
+        ops::find_for_user::<Sql>(
+            self.pool.clone(),
+            self.codec.clone(),
+            tenant_id.to_string(),
+            user_id.to_string(),
+            Listed::All,
+            limit,
+        )
     }
 
     fn find_by_refresh_family(
@@ -388,6 +408,18 @@ impl DeviceStore for MysqlDeviceStore {
             ops::reseal_rows::<Sql>(&pool, reseals).await;
             Ok(devices)
         }
+    }
+
+    fn find_ids_by_refresh_family(
+        &self,
+        tenant_id: &TenantId,
+        family_id: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        ops::find_ids_by_refresh_family::<Sql>(
+            self.pool.clone(),
+            tenant_id.to_string(),
+            family_id.to_string(),
+        )
     }
 
     fn save(
@@ -522,29 +554,14 @@ impl DeviceStore for MysqlDeviceStore {
         user_id: &UserId,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
-        let pool = self.pool.clone();
-        let codec = self.codec.clone();
-        let tenant = tenant_id.to_string();
-        let uid = user_id.to_string();
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        async move {
-            // The Revoked filter is part of the WHERE clause, so it is
-            // applied before ORDER BY ... LIMIT: revoked rows never use up
-            // the limit.
-            let rows: Vec<DeviceRow> = sqlx::query_as(select_devices!(
-                "WHERE tenant_id = ? AND user_id = ? \
-                   AND trust_level <> 'Revoked' \
-                 ORDER BY last_seen_at DESC, id ASC LIMIT ?"
-            ))
-            .bind(&tenant)
-            .bind(&uid)
-            .bind(limit_i64)
-            .fetch_all(&pool)
-            .await?;
-            let (devices, reseals) = decode_all(&codec, rows)?;
-            ops::reseal_rows::<Sql>(&pool, reseals).await;
-            Ok(devices)
-        }
+        ops::find_for_user::<Sql>(
+            self.pool.clone(),
+            self.codec.clone(),
+            tenant_id.to_string(),
+            user_id.to_string(),
+            Listed::Active,
+            limit,
+        )
     }
 
     fn delete(

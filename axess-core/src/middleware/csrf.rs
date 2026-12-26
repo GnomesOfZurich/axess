@@ -50,12 +50,31 @@
 //! CSRF is a step of the stack's guarded assembly, inside the session layer,
 //! so it always sees the session the token is bound to:
 //!
-//! ```rust,ignore
+//! ```rust
+//! # #[cfg(not(feature = "testing"))]
+//! # fn main() {}
+//! # #[cfg(feature = "testing")]
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use axess_core::middleware::csrf::CsrfConfig;
+//! # use axess_core::principal::SessionPrincipals;
+//! # use axess_core::stack::{AuthStack, Guarded, Stacked};
+//! # use axess_core::testing::{fixtures::TEST_PEER, test_edge, test_key, test_sessions};
+//! # use axum::{Router, body::Body, http::{Request, StatusCode}, routing::post};
+//! # use tower::ServiceExt;
+//! # let (stack, csrf_key) = (AuthStack::new((), test_edge()), test_key(1));
+//! # let sessions = test_sessions(axess_core::MemorySessionStore::new());
+//! # let routes: Router<Stacked<Guarded>> = Router::new().route("/transfer", post(|| async {}));
 //! let guarded = stack
 //!     .guarded(routes)                      // Router<Stacked<Guarded, ..>>
 //!     .csrf(CsrfConfig::new(csrf_key))      // inside the session layer
 //!     // the session layer outside it
 //!     .sessions(sessions, SessionPrincipals::session())?;
+//! # let app = stack.edge(guarded).serve().into_test_router(TEST_PEER);
+//! # let forged = Request::post("/transfer").body(Body::empty())?;
+//! # assert_eq!(app.oneshot(forged).await?.status(), StatusCode::FORBIDDEN);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Its settings are checked there: a cookie setting no browser honours is
@@ -101,7 +120,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tower::{Layer, Service};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::session::id::SessionKey;
 use crate::session::layer::SessionHandle;
@@ -137,7 +156,7 @@ use crate::cookies::MAX_COOKIE_VALUE_BYTES;
 #[derive(Clone)]
 pub struct CsrfConfig {
     /// Wiped when the last clone of the config drops.
-    signing_key: Arc<Zeroizing<[u8; 32]>>,
+    signing_key: Arc<TokenKey>,
     /// Source of every token nonce.
     rng: Arc<dyn SecureRng>,
     /// The name the adopter set; `None` takes the default that follows the
@@ -203,7 +222,7 @@ impl CsrfConfig {
     fn from_key(signing_key: &[u8; 32]) -> Self {
         crate::session::weak_key::warn_if_constant_key("CSRF signing key", signing_key);
         Self {
-            signing_key: Arc::new(Zeroizing::new(*signing_key)),
+            signing_key: Arc::new(TokenKey::new(signing_key)),
             rng: Arc::new(axess_rng::SystemRng),
             cookie_name: None,
             header_name: DEFAULT_CSRF_HEADER.into(),
@@ -244,6 +263,9 @@ impl CsrfConfig {
     /// requests from writing a row each. Turn this on for a single-page app
     /// that reads the token cookie in JavaScript on its first load without
     /// any handler taking the token.
+    ///
+    /// The two device-key paths are left out: a token set there would cost a
+    /// session bound to a device key its cookie.
     pub fn mint_on_every_request(mut self, mint: bool) -> Self {
         self.mint_on_every_request = mint;
         self
@@ -512,36 +534,19 @@ where
             // injects. The token is HMAC-bound to this key, so the session
             // layer MUST wrap this middleware (see the module docs). Clone
             // the handle out first so the request borrow ends before we await
-            // the read lock.
+            // the read lock. Where the client's session could not be checked,
+            // the key is the one that session has, not the one of the guest
+            // the request runs under: the client keeps its cookies, so a form
+            // rendered meanwhile is good once the store answers.
             let session_handle = req.extensions().get::<SessionHandle>().cloned();
-            let session_key = match &session_handle {
-                Some(handle) => Some(*handle.0.read().await.session.key()),
-                None => None,
-            };
+            let ClientSession {
+                key: session_key,
+                unverified,
+                in_bound_place,
+            } = client_session(session_handle.as_ref()).await;
 
-            // A WebSocket upgrade is a GET the browser sends with cookies
-            // from any origin, and the CSRF token never applies to it. With
-            // an allow-list configured it gets the same Origin gate; without
-            // one the request's own host is the one origin it may come from.
-            if is_websocket_upgrade(&req) {
-                let admitted = if !config.allowed_origins.is_empty() {
-                    origin_matches_allowed(&req, &config.allowed_origins)
-                } else if config.websocket_origin_check {
-                    origin_is_own_host(&req, config.secure)
-                } else {
-                    true
-                };
-                if !admitted {
-                    config
-                        .metrics
-                        .csrf_rejected(crate::metrics::CsrfRefusal::WebSocketOrigin);
-                    tracing::warn!(
-                        route = %crate::logged_route::logged_route(req.extensions()),
-                        "csrf: WebSocket upgrade refused, Origin is not an allowed origin or the \
-                         request's own host"
-                    );
-                    return Ok(forbidden());
-                }
+            if is_websocket_upgrade(&req) && !websocket_admitted(&req, &config) {
+                return Ok(forbidden());
             }
 
             // Validate on state-changing methods. GET/HEAD/OPTIONS pass through
@@ -550,34 +555,26 @@ where
             // A request to a device-key path carries no token: it is
             // authenticated by a signature over a server challenge, and the
             // session layer marks it.
-            #[cfg(feature = "device-keys")]
-            let signed_key_request = req
-                .extensions()
-                .get::<crate::device_key::SignedKeyRequest>()
-                .is_some();
-            #[cfg(not(feature = "device-keys"))]
-            let signed_key_request = false;
-            if is_state_changing(req.method()) && !signed_key_request {
+            let signed_key_request = is_signed_key_request(&req);
+            let validated = is_state_changing(req.method()) && !signed_key_request;
+            if validated {
                 req = match validate_state_changing(
                     req,
                     &config,
-                    session_key,
+                    (session_key, unverified),
                     cookie_token.as_deref(),
                 )
                 .await
                 {
                     Ok(req) => req,
-                    Err(Refused(reason)) => {
-                        config.metrics.csrf_rejected(reason);
-                        return Ok(forbidden());
-                    }
+                    Err(refused) => return Ok(refused.answer(&config)),
                 };
             }
 
             let EntryToken {
                 provisional_mint,
                 extension_token,
-            } = entry_token(&config, cookie_token.as_deref(), session_key);
+            } = entry_token(&config, cookie_token.as_deref(), session_key, validated);
             // A request the session layer could not tie to a stored session
             // runs under a guest that exists only in memory. Storing it for a
             // token nobody reads is storage amplification from unauthenticated
@@ -607,29 +604,43 @@ where
             // client will present next no longer verifies against the
             // effective (post-handler) session key, mint a fresh one and
             // ship it as Set-Cookie on this response.
-            let session_key_after = match &session_handle {
-                Some(handle) => Some(*handle.0.read().await.session.key()),
-                None => None,
+            let session_key_after = client_session(session_handle.as_ref()).await.key;
+            // The answer to a request on a device-key path sets no token and
+            // stores nothing for one, however the tokens are minted. A client
+            // refreshes after its proof ran out, so that request is a guest
+            // in its bound session's place, and the guest's cookie would
+            // replace the session's by the answer that restores it.
+            let mut token_to_set = match signed_key_request {
+                true => None,
+                false => replacement_token(
+                    &config,
+                    &issuer,
+                    provisional_mint,
+                    cookie_token.as_deref(),
+                    session_key,
+                    session_key_after,
+                ),
             };
-            let mut token_to_set = replacement_token(
-                &config,
-                &issuer,
-                provisional_mint,
-                cookie_token.as_deref(),
-                session_key_after,
-            );
             // Nobody read the token and the session's key is the one the request
             // began with (a rotation stores its session regardless): leave
-            // the guest unstored and the response without cookies.
-            if fresh_session
-                && !config.mint_on_every_request
-                && !issuer.was_read()
-                && session_key_after == session_key
-            {
+            // the guest unstored and the response without cookies. A guest in
+            // the place of a bound session would take over that session's
+            // cookie, so for it the issuer without a token counts as unread.
+            // Where the client's session could not be checked, a token that
+            // was read names that session, and its cookie stores nothing: a
+            // client that had none can send the form once the store answers.
+            let used = match in_bound_place {
+                true => issuer.was_handed_out(),
+                false => issuer.was_read(),
+            };
+            let guest_unread =
+                fresh_session && !config.mint_on_every_request && session_key_after == session_key;
+            if !used && (unverified || guest_unread) {
                 token_to_set = None;
             }
 
             if token_to_set.is_some()
+                && !unverified
                 && let Some(handle) = &session_handle
             {
                 // A token bound to the key needs the session stored and its
@@ -649,6 +660,74 @@ where
     }
 }
 
+/// What the check asks of the session the request came with.
+#[derive(Default)]
+struct ClientSession {
+    /// The key of the session the client's next request presents, `None`
+    /// without a session on the request, or once the request has left its
+    /// session to another one.
+    key: Option<SessionKey>,
+    /// Whether that session could not be checked.
+    unverified: bool,
+    /// Whether the request runs as a guest in the place of a session bound
+    /// to a device key, whose proof it did not carry.
+    in_bound_place: bool,
+}
+
+async fn client_session(handle: Option<&SessionHandle>) -> ClientSession {
+    match handle {
+        Some(handle) => {
+            let inner = handle.0.read().await;
+            ClientSession {
+                key: (!inner.has_none()).then(|| inner.client_key()),
+                unverified: inner.unverified.is_some(),
+                in_bound_place: inner.missing_key_proof.is_some(),
+            }
+        }
+        None => ClientSession::default(),
+    }
+}
+
+/// Whether the session layer marked `req` as one to a device-key path.
+#[cfg(feature = "device-keys")]
+fn is_signed_key_request(req: &Request<Body>) -> bool {
+    let marks = req.extensions();
+    marks.get::<crate::device_key::SignedKeyRequest>().is_some()
+}
+
+/// Without device keys no request is one.
+#[cfg(not(feature = "device-keys"))]
+fn is_signed_key_request<B>(Request { .. }: &Request<B>) -> bool {
+    false
+}
+
+/// Whether a WebSocket upgrade may pass; a refusal is counted and logged.
+///
+/// An upgrade (a GET, or a CONNECT over HTTP/2) is sent with cookies from any
+/// origin, and no page can put the CSRF token on it. With an allow-list
+/// configured it gets the same Origin gate; without one it may come from the
+/// request's own host alone.
+fn websocket_admitted(req: &Request<Body>, config: &CsrfConfig) -> bool {
+    let admitted = if !config.allowed_origins.is_empty() {
+        origin_matches_allowed(req, &config.allowed_origins)
+    } else if config.websocket_origin_check {
+        origin_is_own_host(req, config.secure)
+    } else {
+        true
+    };
+    if !admitted {
+        config
+            .metrics
+            .csrf_rejected(crate::metrics::CsrfRefusal::WebSocketOrigin);
+        tracing::warn!(
+            route = %crate::logged_route::logged_route(req.extensions()),
+            "csrf: WebSocket upgrade refused, Origin is not an allowed origin or the \
+             request's own host"
+        );
+    }
+    admitted
+}
+
 /// The response for a request the CSRF check refuses.
 fn forbidden() -> Response<Body> {
     (StatusCode::FORBIDDEN, "CSRF validation failed").into_response()
@@ -665,9 +744,9 @@ mod presented;
 pub(crate) mod presenter;
 #[cfg(test)]
 use presented::extract_presented_token;
-use presented::{Refused, extract_cookie_token, is_state_changing, validate_state_changing};
+use presented::{extract_cookie_token, is_state_changing, validate_state_changing};
 mod token;
-use token::{mint_token, validate_pair, validate_token};
+use token::{TokenKey, mint_token, validate_pair, validate_token};
 
 #[cfg(test)]
 mod tests;

@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::device::storage::sql_common::create_lock::create_lock_key;
-use crate::device::storage::sql_common::ops::SweepStage;
+use crate::device::storage::sql_common::ops::{Listed, SweepStage};
+use crate::device::storage::sql_common::renew::StoredBindings;
 use crate::device::storage::sql_common::{
     BindingsSwap, DeviceRow, DeviceWrite, GuardedTrustWrite, Reseal, SweepCutoffs,
 };
@@ -234,6 +235,24 @@ impl DeviceSql for Serializable {
         PostgresSql::swap_bindings(tx, tenant, device_id, swap).await
     }
 
+    async fn rows_of_user(
+        pool: &PgPool,
+        tenant: &str,
+        user: &str,
+        listed: Listed,
+        limit: i64,
+    ) -> Result<Vec<DeviceRow>, sqlx::Error> {
+        PostgresSql::rows_of_user(pool, tenant, user, listed, limit).await
+    }
+
+    async fn family_ids(
+        pool: &PgPool,
+        tenant: &str,
+        family: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        PostgresSql::family_ids(pool, tenant, family).await
+    }
+
     async fn trust_level(
         pool: &PgPool,
         tenant: &str,
@@ -279,6 +298,14 @@ impl DeviceSql for Serializable {
 
     async fn reseal(pool: &PgPool, r: &Reseal) -> Result<u64, sqlx::Error> {
         PostgresSql::reseal(pool, r).await
+    }
+
+    async fn bindings_page(
+        pool: &PgPool,
+        tenant: &str,
+        device_id: &str,
+    ) -> Result<Vec<StoredBindings>, sqlx::Error> {
+        PostgresSql::bindings_page(pool, tenant, device_id).await
     }
 
     async fn sweep_stage(

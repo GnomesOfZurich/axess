@@ -213,6 +213,21 @@ impl AclUser {
         user
     }
 
+    /// A user with a name of its own that has the rights `rules` give (`+get`,
+    /// `~orders:*`, `&*`) and no other, and a client signed in as it.
+    pub(crate) async fn signed_in(admin: &Client, rules: &[String]) -> (Self, Client) {
+        let name = format!("axt{}", uuid::Uuid::new_v4().simple());
+        let mut all = vec!["reset", "on", ">pw"];
+        all.extend(rules.iter().map(String::as_str));
+        let user = Self::make(admin, &name, &all).await;
+        let mut config = admin.client_config();
+        config.username = Some(name);
+        config.password = Some("pw".to_owned());
+        let client = Client::new(config, None, None, None);
+        client.init().await.expect("connect as the test's user");
+        (user, client)
+    }
+
     /// Remove the user through `admin`.
     pub(crate) async fn remove(mut self, admin: &Client) {
         let removed: i64 = admin

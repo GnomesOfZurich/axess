@@ -1,6 +1,6 @@
 //! The CSRF token handed to handlers and the issuer that mints post-rotation tokens.
 
-use super::token::mint_token;
+use super::token::{TokenKey, mint_token};
 use crate::session::id::SessionKey;
 use crate::session::layer::SessionHandle;
 use crate::stack::{InCsrf, StackState};
@@ -12,7 +12,6 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use zeroize::Zeroizing;
 
 /// The CSRF token for the current request, bound to the session's key as
 /// the request arrived: an extractor of the guarded routes, which CSRF is
@@ -77,6 +76,13 @@ impl std::fmt::Display for CsrfFormToken {
 /// client that submits it passes the double-submit check on its next
 /// request. Before any rotation it answers the token [`CsrfFormToken`]
 /// does.
+///
+/// Taking the issuer stores a fresh guest session, whose token it may mint.
+/// The one exception is a guest that runs in the place of a session bound to
+/// a device key (`AuthSession::missing_key_proof`): it is stored once
+/// [`token`](Self::token) was called before the handler answered, so a
+/// handler that then shows no form leaves the bound session's cookie to the
+/// browser.
 ///
 /// It is not `Sync`, so it is read only as an extractor; a handler holds it
 /// by value across `.await`, since `token` borrows it only for the call.
@@ -158,7 +164,7 @@ pub(crate) struct Issuer {
 }
 
 struct IssuerState {
-    signing_key: Arc<Zeroizing<[u8; 32]>>,
+    signing_key: Arc<TokenKey>,
     rng: Arc<dyn SecureRng>,
     handle: Option<SessionHandle>,
     /// Session key observed at request entry and the token handed out for it.
@@ -169,11 +175,13 @@ struct IssuerState {
     rotated: std::sync::Mutex<Option<(SessionKey, String)>>,
     /// Set once a handler takes a token or the issuer.
     read: AtomicBool,
+    /// Set once a handler has a token, from the issuer or in place of it.
+    handed_out: AtomicBool,
 }
 
 impl Issuer {
     pub(super) fn new(
-        signing_key: Arc<Zeroizing<[u8; 32]>>,
+        signing_key: Arc<TokenKey>,
         rng: Arc<dyn SecureRng>,
         handle: Option<SessionHandle>,
         entry: Option<SessionKey>,
@@ -188,6 +196,7 @@ impl Issuer {
                 unbound: entry_token,
                 rotated: std::sync::Mutex::new(None),
                 read: AtomicBool::new(false),
+                handed_out: AtomicBool::new(false),
             }),
         }
     }
@@ -196,14 +205,24 @@ impl Issuer {
         self.state.read.store(true, Ordering::Relaxed);
     }
 
+    fn note_handed_out(&self) {
+        self.note_read();
+        self.state.handed_out.store(true, Ordering::Relaxed);
+    }
+
     /// Whether a handler took a token or the issuer.
     pub(super) fn was_read(&self) -> bool {
         self.state.read.load(Ordering::Relaxed)
     }
 
+    /// Whether a handler has a token, which the issuer alone is not.
+    pub(super) fn was_handed_out(&self) -> bool {
+        self.state.handed_out.load(Ordering::Relaxed)
+    }
+
     /// The token for the session's key at entry, noted as read.
     pub(super) fn entry_token(&self) -> String {
-        self.note_read();
+        self.note_handed_out();
         match &self.state.entry {
             Some((_, token)) => token.clone(),
             None => self.state.unbound.clone(),
@@ -211,14 +230,22 @@ impl Issuer {
     }
 
     /// The token for the session's key now, noted as read; empty when the
-    /// request carries no session.
+    /// request carries no session. A request that left its session to another
+    /// one has no key of its own that a cookie will name: its token stays the
+    /// one it entered with.
     pub(super) async fn current_token(&self) -> String {
-        self.note_read();
+        self.note_handed_out();
         let Some(handle) = &self.state.handle else {
             return String::new();
         };
-        let current = *handle.0.read().await.session.key();
-        self.token_for(current)
+        let current = {
+            let session = handle.0.read().await;
+            (!session.has_none()).then(|| session.client_key())
+        };
+        match current {
+            Some(key) => self.token_for(key),
+            None => self.entry_token(),
+        }
     }
 
     pub(super) fn token_for(&self, current: SessionKey) -> String {

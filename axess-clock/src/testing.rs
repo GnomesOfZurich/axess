@@ -2,7 +2,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! axess-clock = { version = "0.21", features = ["testing"] }
+//! axess-clock = { version = "0.22", features = ["testing"] }
 //! ```
 //!
 //! A release build with this feature fails to compile unless

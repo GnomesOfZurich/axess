@@ -221,7 +221,7 @@ async fn present(store: &SqliteSessionStore, id: SessionId) -> Presented {
         Fingerprints::default(),
         &MockRng::new(1),
         &LoadPolicy {
-            registry: Some(registry.as_ref()),
+            registry: Some(&registry),
             unknown: UnknownLiveness::Reject,
             clock: &clock,
             metrics: Some(&metrics),
@@ -477,6 +477,42 @@ async fn a_row_at_the_version_in_another_shape_is_not_a_session() {
             "{what} is left as it lies"
         );
     }
+}
+
+/// A session 0.20.0 sealed is refused by the store, and the line that says so
+/// names the session by its key's log form and the way to carry the row over:
+/// an operator who has to end that session finds it there.
+#[tokio::test]
+async fn a_session_the_store_refuses_is_named_in_the_log() {
+    let crypto = SessionCrypto::new(crate::testing::test_key(8));
+    let (store, pool) = table(Some(crypto.clone())).await;
+    let id = SessionId::new(&MockRng::new(58));
+    let key = SessionKey::of(&id);
+    let bytes = crypto
+        .seal_bound_as_earlier_release(
+            BoundFormat::SESSION,
+            key.as_bytes(),
+            &rmp_serde::to_vec_named(&signed_in_now()).expect("a row encodes"),
+        )
+        .expect("seals");
+    plant(&pool, &key.to_string(), &bytes).await;
+
+    let seen = present(&store, id).await;
+
+    assert!(!seen.outcome.stored);
+    assert!(seen.outcome.data.auth_state.is_guest());
+    let line = seen
+        .warned
+        .iter()
+        .find(|line| line.contains("session store load failed"))
+        .unwrap_or_else(|| panic!("the refusal is logged: {:?}", seen.warned));
+    assert!(
+        line.contains(&format!("session={}", key.prefix())),
+        "{line}"
+    );
+    assert!(line.contains("reseal_earlier_rows"), "{line}");
+    assert!(!line.contains(&key.to_string()), "{line}");
+    assert_eq!(bytes_under(&pool, &key.to_string()).await, Some(bytes));
 }
 
 /// What this release writes it reads: a step-up and a login in progress

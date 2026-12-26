@@ -35,7 +35,7 @@ async fn a_key_is_the_prefix_and_the_digest_of_the_sender_and_the_jti() {
     assert_eq!(expiry_millis(Duration::MAX), i64::MAX);
 }
 
-/// A keyspace of the tests' own behind the one command, or a server that
+/// A keyspace of the tests' own behind the store's commands, or a server that
 /// does not answer.
 #[derive(Default)]
 struct Keys {
@@ -193,7 +193,7 @@ async fn built(client: &Client) -> Result<(), EvictionPolicyError> {
 
 mod valkey {
     use super::*;
-    use crate::testing::valkey_server::{HeldPolicy, set_policy};
+    use crate::testing::valkey_server::{AclUser, HeldPolicy, set_policy};
 
     async fn live_client(version: fred::types::RespVersion) -> Client {
         let url = crate::testing::valkey_sweep::node_url();
@@ -214,6 +214,27 @@ mod valkey {
         let store =
             ValkeyJtiReplayStore::assuming_noeviction(client.clone()).with_prefix(sweep.prefix());
         records_once(&store, &client).await;
+    }
+
+    /// A user that may only `SET` and `GET` the store's keys, and `CONFIG GET`
+    /// for `new`, has every right the store needs (`PING` is the connection's
+    /// own check).
+    #[tokio::test]
+    #[ignore = "requires a running Valkey (VALKEY_URL)"]
+    async fn valkey_rights_to_set_and_get_are_enough_to_record_a_jti() {
+        let admin = live_client(fred::types::RespVersion::RESP2).await;
+        let sweep = crate::testing::valkey_sweep::on_node("jti_rights");
+        let keys = format!("~{}:*", sweep.prefix());
+        let rules = ["+ping", "+set", "+get", "+config|get", &keys].map(str::to_owned);
+        let (user, client) = AclUser::signed_in(&admin, &rules).await;
+        let asked = built(&client).await;
+        assert!(
+            !matches!(asked, Err(EvictionPolicyError::Unknown(_))),
+            "{asked:?}"
+        );
+        let store = ValkeyJtiReplayStore::assuming_noeviction(client).with_prefix(sweep.prefix());
+        records_once(&store, &admin).await;
+        user.remove(&admin).await;
     }
 
     /// `new` reads what a live server answers `CONFIG GET` with, in the
@@ -263,10 +284,10 @@ mod valkey_cluster {
         records_once(&store, &client).await;
     }
 
-    /// On a cluster every node is asked: with one node of three set to
-    /// evict, `new` refuses each time it is called, where asking one
-    /// node at random would pass two times in three. The node is left as it
-    /// was found, also when the test fails ([`HeldPolicy`]).
+    /// On a cluster every node is asked: with any one node of three set to
+    /// evict, `new` refuses. Each node takes its turn, so a store that asks
+    /// one node only, whichever that is, passes for another. The node is
+    /// left as it was found, also when the test fails ([`HeldPolicy`]).
     #[tokio::test]
     #[ignore = "requires a Valkey cluster (VALKEY_CLUSTER_URL)"]
     async fn new_asks_every_node_of_a_cluster() {
@@ -274,33 +295,29 @@ mod valkey_cluster {
         let client = cluster_client().await;
         let nodes = client.active_connections();
         assert!(nodes.len() >= 3, "a cluster of three primaries: {nodes:?}");
-        let last = &nodes[nodes.len() - 1];
-        let one = client.with_cluster_node(last);
-        let node = Config {
-            server: fred::types::config::ServerConfig::Centralized {
-                server: last.clone(),
-            },
-            ..cluster_config()
-        };
-        let held = HeldPolicy::take(&cluster_config(), node, &one).await;
-        for node in &nodes {
-            let found = policy_of(&client.with_cluster_node(node)).await.unwrap();
-            assert_eq!(found, "noeviction", "{node:?}: the test cluster's default");
-        }
-        let all_keep = built(&client).await;
+        for evicting in &nodes {
+            let one = client.with_cluster_node(evicting);
+            let node = Config {
+                server: fred::types::config::ServerConfig::Centralized {
+                    server: evicting.clone(),
+                },
+                ..cluster_config()
+            };
+            let held = HeldPolicy::take(&cluster_config(), node, &one).await;
+            for node in &nodes {
+                let found = policy_of(&client.with_cluster_node(node)).await.unwrap();
+                assert_eq!(found, "noeviction", "{node:?}: the test cluster's default");
+            }
+            let all_keep = built(&client).await;
+            set_policy(&one, "volatile-ttl").await;
+            let one_evicts = built(&client).await;
+            held.restore(&one).await;
 
-        set_policy(&one, "volatile-ttl").await;
-        let mut answers = Vec::new();
-        for _ in 0..8 {
-            answers.push(built(&client).await);
-        }
-        held.restore(&one).await;
-
-        assert_eq!(all_keep, Ok(()));
-        for answer in answers {
+            assert_eq!(all_keep, Ok(()));
             assert_eq!(
-                answer,
-                Err(EvictionPolicyError::Evicts("volatile-ttl".into()))
+                one_evicts,
+                Err(EvictionPolicyError::Evicts("volatile-ttl".into())),
+                "{evicting:?}"
             );
         }
     }

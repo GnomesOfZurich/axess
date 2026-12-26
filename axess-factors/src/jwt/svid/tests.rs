@@ -748,6 +748,21 @@ async fn a_key_for_another_use_or_algorithm_is_passed_over() {
     }
 }
 
+/// The keyless path is held to the same table as a named key: a key its own
+/// members keep from verifying is passed over.
+#[tokio::test]
+async fn a_keyless_token_is_tried_only_against_keys_published_for_it() {
+    let token = es256_svid(0, None);
+    let mut wrong = Vec::new();
+    for case in axess_testing::jwk_uses::jwk_uses() {
+        let verifier = verifier_over(vec![ec_jwk(0, "k0", case.members.clone())]);
+        if resolved(verifier, token.clone()).await.is_ok() != case.verifies {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "RFC 7517 says otherwise: {wrong:#?}");
+}
+
 /// The public verifier still requires a `kid`, even one an SVID resolver
 /// also wraps: only the resolver tries a keyless token against the set.
 #[tokio::test]
@@ -870,4 +885,87 @@ async fn cnsa_transition_refuses_es256_and_a_2048_bit_rs384_key() {
         matches!(result, Err(JwtError::DisallowedAlgorithm(Algorithm::ES256))),
         "{result:?}"
     );
+}
+
+/// A replay store that refuses every record with the error it makes.
+struct Refusing(fn() -> crate::jwt::verifier::JtiReplayError);
+
+impl JtiReplayStore for Refusing {
+    async fn check_and_record(
+        &self,
+        _: &str,
+        _: &str,
+        _: std::time::Duration,
+    ) -> Result<(), crate::jwt::verifier::JtiReplayError> {
+        Err((self.0)())
+    }
+}
+
+/// A token nothing refused is not called unauthenticated: a replay store that
+/// did not answer, or has no room for the issuer, leaves it unjudged. One
+/// presented before is refused.
+#[tokio::test]
+async fn a_replay_store_without_an_answer_leaves_the_token_unjudged() {
+    use crate::jwt::verifier::JtiReplayError;
+
+    let (der, jwks, kid) = rsa_keypair();
+    let mut claims = svid_claims("spiffe://example.org/compute-worker/acme");
+    claims["jti"] = "token-1".into();
+    let token = sign(&claims, &kid, &der);
+    let resolve = |refusal: fn() -> JtiReplayError| {
+        let verifier = JwtVerifier::new(Arc::new(RwLock::new(jwks.clone())))
+            .with_clock(Arc::new(axess_clock::testing::MockClock::at_reference()))
+            .with_issuer("https://idp.example.org")
+            .with_audience("axess-platform")
+            .with_replay_store(Refusing(refusal));
+        let resolver = JwtSvidResolver::new(
+            Arc::new(verifier),
+            TrustDomain::new("example.org").unwrap(),
+            token.clone(),
+        )
+        .without_tenant_cross_check();
+        async move { resolver.resolve().await }
+    };
+    for silent in [
+        (|| JtiReplayError::Backend("down".into())) as fn() -> JtiReplayError,
+        || JtiReplayError::SenderFull,
+    ] {
+        assert!(matches!(
+            resolve(silent).await,
+            Err(IdentityError::Unavailable(_))
+        ));
+    }
+    assert!(matches!(
+        resolve(|| JtiReplayError::already_used("token-1")).await,
+        Err(IdentityError::NotAuthenticated)
+    ));
+}
+
+/// The `typ` header of a JWT-SVID is `JWT` or `JOSE` when it has one
+/// (JWT-SVID section 2.3): a token of another kind the same authority
+/// signs is not an SVID.
+#[tokio::test]
+async fn a_token_typed_as_another_kind_is_refused() {
+    let (der, jwks, kid) = rsa_keypair();
+    let claims = svid_claims("spiffe://example.org/compute-worker/acme");
+    let verdict = async |typ: Option<&str>| {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(kid.clone());
+        header.typ = typ.map(str::to_owned);
+        let token = encode(&header, &claims, &EncodingKey::from_rsa_der(&der)).expect("encode");
+        JwtSvidResolver::new(
+            build_verifier(jwks.clone()),
+            TrustDomain::new("example.org").unwrap(),
+            token,
+        )
+        .without_tenant_cross_check()
+        .resolve()
+        .await
+    };
+    for typ in [None, Some("JWT"), Some("JOSE")] {
+        assert!(verdict(typ).await.is_ok(), "{typ:?}");
+    }
+    for typ in ["at+jwt", "logout+jwt", "dpop+jwt"] {
+        assert!(verdict(Some(typ)).await.is_err(), "{typ}");
+    }
 }

@@ -37,8 +37,8 @@
 # A migration page (docs/production/migrating/) describes the facade of the
 # release it migrates from, so a module a later release removed is still
 # named there, and so is a type it removed: a segment that is itself in the
-# removed-names set of scripts/lib/removed_in_0_21.py, or whose `<seg>::`
-# is, passes on those pages, and on no other.
+# removed-names sets of scripts/lib/removed_in_0_21.py and
+# scripts/lib/removed_in_0_22.py, or whose `<seg>::` is, passes on those pages, and on no other.
 #
 # Usage: ./scripts/check-facade-paths.sh
 set -euo pipefail
@@ -50,8 +50,10 @@ import pathlib, re, subprocess, sys
 
 sys.path.insert(0, "scripts/lib")
 from removed_in_0_21 import NAMES as REMOVED_IN_0_21
+from removed_in_0_22 import NAMES as REMOVED_IN_0_22
 
 MIGRATING = "docs/production/migrating/"
+REMOVED = REMOVED_IN_0_21 | REMOVED_IN_0_22
 lib = pathlib.Path("axess/src/lib.rs").read_text()
 
 # What `axess::<seg>::` may legitimately name.
@@ -96,7 +98,7 @@ for f in tracked:
             if full in targets:
                 continue
             if f.startswith(MIGRATING) and (
-                seg in REMOVED_IN_0_21 or f"{seg}::" in REMOVED_IN_0_21
+                seg in REMOVED or f"{seg}::" in REMOVED
             ):
                 continue
             bad.setdefault(f"axess::{seg}", []).append(f"{f}:{i}")

@@ -61,7 +61,7 @@ async fn validator_with_live_registry_passes_registered_session() {
 
     let validator = svc.session_validator();
     assert!(
-        validator.is_valid(&session).await,
+        validator.is_valid(&session).await.unwrap(),
         "registered, authenticated session must validate true"
     );
 }
@@ -92,7 +92,7 @@ async fn validator_with_live_registry_rejects_unregistered_session() {
 
     let validator = svc.session_validator();
     assert!(
-        !validator.is_valid(&session).await,
+        !validator.is_valid(&session).await.unwrap(),
         "unregistered session must validate false"
     );
 }

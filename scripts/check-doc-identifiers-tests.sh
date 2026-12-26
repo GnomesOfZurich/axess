@@ -7,10 +7,10 @@
 # page of the book, a migration page and a README) and the files the case
 # adds or replaces. The gate runs with `--floor 1`, since a fixture names a
 # handful of identifiers, and with one entry of each shape added to its
-# REMOVED_IN_0_21 set, beside the names a commit put there when it removed
+# REMOVED_RECENTLY set, beside the names a commit put there when it removed
 # them.
 #
-# The contract: a name in REMOVED_IN_0_21 passes on a page under
+# The contract: a name in REMOVED_RECENTLY passes on a page under
 # docs/production/migrating/ and fails on any other page and in a README,
 # even while a compile-fail case names it in Rust; a name in REMOVED passes
 # anywhere; a README naming a type the workspace lacks fails; each token
@@ -72,14 +72,14 @@ EXTRA=()
 # lowercase module path, a member called with arguments, a macro, a
 # lowercase name, and a crate in both of its spellings.
 REMOVED=(
-  --removed-in-0-21 KeyExtractor
-  --removed-in-0-21 Source::Unknown
-  --removed-in-0-21 client_ip::
-  --removed-in-0-21 KeyEnforcement::of
-  --removed-in-0-21 'require_authn!'
-  --removed-in-0-21 allow_shared_bucket
-  --removed-in-0-21 axess-macros
-  --removed-in-0-21 axess_macros
+  --removed KeyExtractor
+  --removed Source::Unknown
+  --removed client_ip::
+  --removed KeyEnforcement::of
+  --removed 'require_authn!'
+  --removed allow_shared_bucket
+  --removed axess-macros
+  --removed axess_macros
 )
 
 LIB='//! A crate for the cases of the documentation gate.
@@ -194,6 +194,13 @@ impl GateWidget {
     /// Opens the widget.
     pub fn open(&self) {}
 }'
+case_ "the removed alias of the replay store's constructor fails on a page" 1 \
+  "ValkeyJtiReplayStore::checked at docs/guide.md:1" -- \
+  docs/guide.md 'Build the store with `ValkeyJtiReplayStore::checked`.'
+case_ "the removed alias of the Argon2 opt-out passes on a migration page" 0 "$OK" -- \
+  docs/production/migrating/upgrade.md '# Upgrade
+
+Call the plural of `without_previous_argon2_cost`.'
 case_ "the removed single earlier Argon2 cost called with an argument fails in a Rust block" 1 \
   "with_previous_argon2_cost at docs/guide.md:4" -- \
   docs/guide.md '# Guide
@@ -385,7 +392,7 @@ case_ "a plain comment is not a doc comment" 0 "$OK" -- \
 # What the READMEs held when the gate first read them.
 case_ "a type a page defines with define_id! resolves" 0 "$OK" -- \
   docs/guide.md '```rust
-define_id!(InvoiceId);
+define_id!(pub InvoiceId);
 let invoice = InvoiceId::new();
 ```'
 case_ "a function a page's block defines with its body is the page's own" 0 "$OK" -- \

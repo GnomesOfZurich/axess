@@ -8,43 +8,15 @@ use axess_core::testing::fixtures as common;
 
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
-use axess_core::authn::{error::AuthnError, service::AuthnService};
+use axess_core::authn::{error::AuthnError, service::AuthnService, types::Tenant};
 use axess_core::testing::AuthSessionTestExt;
+use axess_core::testing::oauth_provider::{BegunFor, FinishedLogin, leave_finished_login};
 use axess_core::testing::{
     mock_authn::{MockFactorStore, MockIdentityStore},
     test_session,
 };
 use axess_factors::oauth::OAuthClaims;
 use common::{start, test_tenant, test_user_in_tenant, tid};
-
-// Mirror of the (pub-crate) `axess.oauth.expected_tenant` constant: pinned
-// here so the test breaks loudly if the production constant is ever renamed
-// without updating the EXPECTED_TENANT contract.
-const EXPECTED_TENANT_KEY: &str = "axess.oauth.expected_tenant";
-const CLAIM_LOCK_KEY: &str = "axess.oauth.claim_lock";
-
-/// Claim-lock helper: mirror of `oauth_service::compute_claim_lock`. Tests
-/// that bypass `finish_oauth_login` must pre-stash the same
-/// SHA-256(provider || ":" || subject || ":" || session_id) value that
-/// `complete_oauth_login` will recompute and compare against.
-async fn stash_claim_lock(
-    session: &axess_core::session::extractor::AuthSession,
-    provider: &str,
-    subject: &str,
-) {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-    let key = session.session_key().await;
-    let mut hasher = Sha256::new();
-    for field in [provider.as_bytes(), subject.as_bytes(), key.as_bytes()] {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field);
-    }
-    let lock = URL_SAFE_NO_PAD.encode(hasher.finalize());
-    session
-        .set_custom(CLAIM_LOCK_KEY, serde_json::Value::String(lock))
-        .await;
-}
 
 fn fake_claims() -> OAuthClaims {
     OAuthClaims {
@@ -84,44 +56,56 @@ fn empty_claims(subject: &str) -> OAuthClaims {
     }
 }
 
-// ── EXPECTED_TENANT enforcement ──────────────────────────────────────────────
+/// A login of `claims` through a provider of no built-in kind, whose callback
+/// arrived at the start of the test's world.
+fn finished(claims: &OAuthClaims, begun_for: BegunFor) -> FinishedLogin<'_> {
+    FinishedLogin {
+        claims,
+        at: start(),
+        issuer: None,
+        kind: axess_core::authn::FederatedProvider::Custom(claims.provider.to_string()),
+        begun_for,
+    }
+}
 
+// ── The tenant a login was begun for ────────────────────────────────────────
+
+/// The resolver returned a user of `t2` for a login begun for `t1`. Both
+/// tenants exist and are active, so the login's own tenant alone refuses the
+/// user: a login would otherwise go to whichever tenant holds the same
+/// address.
 #[tokio::test]
 async fn complete_oauth_login_refuses_cross_tenant_when_expected_tenant_set() {
     let clock = common::test_clock();
-    // Begin-side declared tenant t1, but the resolver returned a user from t2.
-    // Library MUST refuse.
     let user = test_user_in_tenant("u1", "alice", "t2");
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
         .with_tenant(test_tenant())
+        .with_tenant(Tenant {
+            id: tid("t2"),
+            identifier: "other".into(),
+            ..test_tenant()
+        })
         .with_user(user.clone());
     let svc = AuthnService::builder(identity, MockFactorStore::new())
-        .with_clock(clock.clone())
+        .with_clock(clock)
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
-    let session = test_session();
 
-    // Simulate begin_oauth_login_in_tenant having stashed the binding.
-    session
-        .set_custom(
-            EXPECTED_TENANT_KEY,
-            serde_json::Value::String(axess_core::authn::ids::testing::tenant("t1").to_string()),
-        )
-        .await;
-    // Pre-stash the claim_lock that finish_oauth_login would have minted.
-    // Without this, complete_oauth_login refuses with NoFlow before reaching
-    // the cross-tenant check.
-    stash_claim_lock(&session, "test", "external-sub-123").await;
-
-    let res = svc
-        .complete_oauth_login(&user, &fake_claims(), &session)
-        .await;
-    assert!(matches!(res, Err(AuthnError::CrossTenant)));
-    assert!(
-        !session.is_authenticated().await,
-        "session must NOT have been authenticated on cross-tenant refusal"
-    );
+    for (begun_for, signs_in) in [("t1", false), ("t2", true)] {
+        let session = test_session();
+        let begun_for = BegunFor::Tenant(tid(begun_for));
+        leave_finished_login(&session, finished(&fake_claims(), begun_for)).await;
+        let res = svc
+            .complete_oauth_login(&user, &fake_claims(), &session)
+            .await;
+        if signs_in {
+            res.expect("a login of the user's own tenant");
+        } else {
+            assert!(matches!(res, Err(AuthnError::CrossTenant)), "{res:?}");
+        }
+        assert_eq!(session.is_authenticated().await, signs_in);
+    }
 }
 
 /// The tenant's status gates an OAuth completion as it gates a password or
@@ -143,7 +127,7 @@ async fn complete_oauth_login_refuses_a_suspended_tenant() {
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
-    stash_claim_lock(&session, "test", "external-sub-123").await;
+    leave_finished_login(&session, finished(&fake_claims(), BegunFor::NoTenant)).await;
 
     let err = svc
         .complete_oauth_login(&user, &fake_claims(), &session)
@@ -173,13 +157,11 @@ async fn complete_oauth_login_refuses_a_suspended_user_without_a_registry() {
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
-    session
-        .set_custom(
-            EXPECTED_TENANT_KEY,
-            serde_json::Value::String(axess_core::authn::ids::testing::tenant("t1").to_string()),
-        )
-        .await;
-    stash_claim_lock(&session, "test", "external-sub-123").await;
+    leave_finished_login(
+        &session,
+        finished(&fake_claims(), BegunFor::Tenant(tid("t1"))),
+    )
+    .await;
 
     let err = svc
         .complete_oauth_login(&user, &fake_claims(), &session)
@@ -237,15 +219,11 @@ async fn complete_oauth_login_answers_each_non_active_status_with_its_own_varian
             .build()
             .with_audit_context(RequestAudit::for_test(AuditContext::default()));
         let session = test_session();
-        session
-            .set_custom(
-                EXPECTED_TENANT_KEY,
-                serde_json::Value::String(
-                    axess_core::authn::ids::testing::tenant("t1").to_string(),
-                ),
-            )
-            .await;
-        stash_claim_lock(&session, "test", "external-sub-123").await;
+        leave_finished_login(
+            &session,
+            finished(&fake_claims(), BegunFor::Tenant(tid("t1"))),
+        )
+        .await;
 
         let err = svc
             .complete_oauth_login(&user, &fake_claims(), &session)
@@ -281,13 +259,11 @@ async fn complete_oauth_login_accepts_when_tenant_matches() {
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
-    session
-        .set_custom(
-            EXPECTED_TENANT_KEY,
-            serde_json::Value::String(axess_core::authn::ids::testing::tenant("t1").to_string()),
-        )
-        .await;
-    stash_claim_lock(&session, "test", "external-sub-123").await;
+    leave_finished_login(
+        &session,
+        finished(&fake_claims(), BegunFor::Tenant(tid("t1"))),
+    )
+    .await;
 
     svc.complete_oauth_login(&user, &fake_claims(), &session)
         .await
@@ -298,8 +274,8 @@ async fn complete_oauth_login_accepts_when_tenant_matches() {
 #[tokio::test]
 async fn complete_oauth_login_unbound_session_unaffected() {
     let clock = common::test_clock();
-    // Backward compat: if EXPECTED_TENANT is not set (caller used the
-    // unscoped begin_oauth_login), the tenant rail does not apply. The
+    // A login begun for no tenant (`begin_oauth_login`) meets no tenant
+    // rail. The
     // user's own tenant must still exist and admit logins, as for every
     // other login path, so the store holds it.
     let user = test_user_in_tenant("u1", "alice", "t2");
@@ -316,11 +292,69 @@ async fn complete_oauth_login_unbound_session_unaffected() {
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
-    stash_claim_lock(&session, "test", "external-sub-123").await;
+    leave_finished_login(&session, finished(&fake_claims(), BegunFor::NoTenant)).await;
     svc.complete_oauth_login(&user, &fake_claims(), &session)
         .await
-        .expect("unbound session should authenticate (backward compat)");
+        .expect("a login of no tenant signs the user in");
     assert!(session.is_authenticated().await);
+}
+
+/// What the callback leaves of a login says whom it was begun for. One that
+/// does not is refused, never taken for a login of no tenant: a record that
+/// leaves the tenant out, and the bare lock of an earlier release, also with
+/// the tenant beside it under the key that release used.
+#[tokio::test]
+async fn a_finished_login_that_does_not_state_its_tenant_is_refused() {
+    use axess_factors::oauth::keys;
+
+    let clock = common::test_clock();
+    let user = test_user_in_tenant("u1", "alice", "t1");
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant())
+        .with_user(user.clone());
+    let svc = AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(clock)
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    for (member, beside, admitted) in [
+        (None, false, true),
+        (Some("tenant"), false, false),
+        (Some("tenant"), true, false),
+        (Some("lock"), false, false),
+        (Some("lock"), true, false),
+    ] {
+        let session = test_session();
+        leave_finished_login(&session, finished(&fake_claims(), BegunFor::NoTenant)).await;
+        let mut left = session.get_custom(keys::CLAIM_LOCK).await.unwrap();
+        match member {
+            Some("lock") => left = left["lock"].take(),
+            Some(member) => {
+                left.as_object_mut().unwrap().remove(member).expect("there");
+            }
+            None => {}
+        }
+        assert!(session.set_custom(keys::CLAIM_LOCK, left).await);
+        if beside {
+            let tenant = tid("t1").to_string();
+            assert!(
+                session
+                    .set_custom(keys::CEREMONY_TENANT, tenant.into())
+                    .await
+            );
+        }
+
+        let done = svc
+            .complete_oauth_login(&user, &fake_claims(), &session)
+            .await;
+
+        let what = format!("without {member:?}, tenant beside: {beside}: {done:?}");
+        assert_eq!(done.is_ok(), admitted, "{what}");
+        assert_eq!(session.is_authenticated().await, admitted, "{what}");
+        if !admitted {
+            assert!(matches!(done, Err(AuthnError::NoFlow)), "{what}");
+        }
+    }
 }
 
 // ── SessionValidator with identity cross-check ──────────────────────────────
@@ -339,25 +373,29 @@ async fn validator_with_identity_check_invalidates_tenant_mismatch() {
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
-    stash_claim_lock(&session, "test", "external-sub").await;
+    leave_finished_login(
+        &session,
+        finished(&empty_claims("external-sub"), BegunFor::NoTenant),
+    )
+    .await;
     svc.complete_oauth_login(&user, &empty_claims("external-sub"), &session)
         .await
         .unwrap();
 
     // Plain validator: passes (registry not configured, no tenant rail).
     let plain = svc.session_validator();
-    assert!(plain.is_valid(&session).await);
+    assert!(plain.is_valid(&session).await.unwrap());
 
     // Tamper the session: rewrite tenant_id to t2 (simulating store tampering).
     tamper_session_tenant_to(&session, "t2").await;
 
     // Plain validator can't catch it.
-    assert!(plain.is_valid(&session).await);
+    assert!(plain.is_valid(&session).await.unwrap());
 
     // Validator with identity check catches the mismatch.
     let strict = svc.session_validator_with_identity_check();
     assert!(
-        !strict.is_valid(&session).await,
+        !strict.is_valid(&session).await.unwrap(),
         "tenant tampering must be caught by identity-cross-checked validator"
     );
 }
@@ -375,12 +413,16 @@ async fn validator_with_identity_check_passes_unmodified_session() {
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
-    stash_claim_lock(&session, "test", "external-sub").await;
+    leave_finished_login(
+        &session,
+        finished(&empty_claims("external-sub"), BegunFor::NoTenant),
+    )
+    .await;
     svc.complete_oauth_login(&user, &empty_claims("external-sub"), &session)
         .await
         .unwrap();
     let strict = svc.session_validator_with_identity_check();
-    assert!(strict.is_valid(&session).await);
+    assert!(strict.is_valid(&session).await.unwrap());
 }
 
 /// Mutate the session's stated tenant_id directly. Simulates an attacker who
@@ -396,4 +438,48 @@ async fn tamper_session_tenant_to(
     session
         .set_authenticated(user_id, tid(tenant), start())
         .await;
+}
+
+/// What the callback left says of the provider goes into the session: its
+/// kind, and the tenant whose own provider it is.
+#[tokio::test]
+async fn a_finished_login_states_the_kind_and_the_tenant_of_its_provider() {
+    let clock = common::test_clock();
+    use axess_core::authn::factor::{FactorKind, FederatedProvider};
+    use axess_factors::oauth::keys;
+
+    let user = test_user_in_tenant("u1", "alice", "t1");
+    let svc = AuthnService::builder(
+        MockIdentityStore::new()
+            .with_clock(clock.clone())
+            .with_tenant(test_tenant())
+            .with_user(user.clone()),
+        MockFactorStore::new(),
+    )
+    .with_clock(clock)
+    .build()
+    .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let own = serde_json::json!({ "provider": "test", "tenant": tid("t1").to_string() });
+    for (begun_for, recorded) in [
+        (BegunFor::Tenant(tid("t1")), None),
+        (BegunFor::TenantProvider(tid("t1")), Some(own)),
+    ] {
+        let session = test_session();
+        let claims = fake_claims();
+        let login = FinishedLogin {
+            kind: FederatedProvider::Google,
+            ..finished(&claims, begun_for)
+        };
+        leave_finished_login(&session, login).await;
+        svc.complete_oauth_login(&user, &claims, &session)
+            .await
+            .expect("login");
+
+        let proved = session.assurance().await;
+        assert_eq!(
+            proved[0].kind,
+            FactorKind::Federated(FederatedProvider::Google)
+        );
+        assert_eq!(session.get_custom(keys::LOGIN_TENANT).await, recorded);
+    }
 }

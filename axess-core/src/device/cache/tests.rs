@@ -146,11 +146,10 @@ async fn delete_invalidates_and_subsequent_load_is_none() {
     );
 }
 
+/// A sighting drops the cached row, as every other write does: the next load
+/// reads the time it recorded.
 #[tokio::test]
-async fn record_sighting_does_not_invalidate() {
-    // Documented behaviour: record_sighting is intentionally NOT a
-    // cache-invalidating path, because it runs on every request
-    // and would defeat the cache. This test pins that contract.
+async fn a_sighting_drops_the_cached_row() {
     let inner = MemoryDeviceStore::new();
     let (t, u, d) = ids();
     inner
@@ -160,18 +159,12 @@ async fn record_sighting_does_not_invalidate() {
 
     let cached = CachedDeviceStore::new(inner.clone()).with_clock(fixed_clock() as _);
     drop(cached.load(&t, &d).await.unwrap()); // warm
-    let stats_before = cached.stats();
 
     let now = Timestamp::from_utc(2026, 1, 1, 0, 5, 0).unwrap();
     cached.record_sighting(&t, &d, now).await.unwrap();
-    drop(cached.load(&t, &d).await.unwrap()); // should hit cache
-
-    let stats_after = cached.stats();
-    assert_eq!(
-        stats_after.hits,
-        stats_before.hits + 1,
-        "record_sighting must not invalidate the cache"
-    );
+    let seen = cached.load(&t, &d).await.unwrap().unwrap();
+    assert_eq!(seen.last_seen_at, now);
+    assert_eq!(cached.stats().hits, 0);
 }
 
 #[tokio::test]
@@ -371,6 +364,10 @@ struct WrappedCache<S: DeviceStore>(CachedDeviceStore<S>);
 impl<S: DeviceStore> DeviceStore for WrappedCache<S> {
     type Error = S::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        S::is_unreadable_row(error)
+    }
+
     fn load_fresh(
         &self,
         t: &TenantId,
@@ -400,6 +397,13 @@ impl<S: DeviceStore> DeviceStore for WrappedCache<S> {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
         self.0.find_for_user(t, u, limit)
+    }
+    fn find_ids_by_refresh_family(
+        &self,
+        t: &TenantId,
+        f: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        self.0.find_ids_by_refresh_family(t, f)
     }
     fn find_by_refresh_family(
         &self,
@@ -554,6 +558,30 @@ async fn a_wrapper_around_the_cache_reads_through_on_load_fresh() {
     );
 }
 
+/// A cache over a store that caches as well (its own, or one beneath a
+/// wrapper) asks that store for a fresh row, not for the row it cached.
+#[tokio::test]
+async fn load_fresh_reads_through_a_cache_beneath_the_cache() {
+    let inner = MemoryDeviceStore::new();
+    let (t, u, d) = ids();
+    let mut device = build_device(&t, &u, &d);
+    device.trust_level = DeviceTrustLevel::Trusted;
+    inner
+        .save(&device, crate::device::test_now())
+        .await
+        .unwrap();
+    let below = CachedDeviceStore::new(inner.clone()).with_clock(fixed_clock() as _);
+    let above = CachedDeviceStore::new(WrappedCache(below)).with_clock(fixed_clock() as _);
+    drop(above.load(&t, &d).await.unwrap());
+    inner
+        .set_trust_level(&t, &d, DeviceTrustLevel::Revoked, crate::device::test_now())
+        .await
+        .unwrap();
+
+    let fresh = above.load_fresh(&t, &d).await.unwrap().unwrap();
+    assert_eq!(fresh.trust_level, DeviceTrustLevel::Revoked);
+}
+
 /// The cache forwards the sweep and drops what it held of the tenant, so the
 /// shared sweep contract holds through it: every level read after a sweep is
 /// the one that sweep wrote, never the row cached before it.
@@ -565,4 +593,56 @@ async fn the_sweep_contract_holds_through_the_cache() {
         CachedDeviceStore::new(inner).with_clock(fixed_clock() as _),
     )
     .await;
+}
+
+/// A fresh read that finds the device revoked drops the cached row, so this
+/// instance's cached reads stop serving it. One that finds a live device
+/// leaves the cached row in place.
+#[tokio::test]
+async fn a_fresh_read_drops_the_cached_row_of_a_revoked_device_and_no_other() {
+    let inner = MemoryDeviceStore::new();
+    let (t, u, d) = ids();
+    inner
+        .save(&build_device(&t, &u, &d), crate::device::test_now())
+        .await
+        .unwrap();
+    let cached = CachedDeviceStore::new(inner.clone()).with_clock(fixed_clock() as _);
+    drop(cached.load(&t, &d).await.unwrap()); // warm
+    drop(cached.load_fresh(&t, &d).await.unwrap());
+    drop(cached.load(&t, &d).await.unwrap());
+    assert_eq!(cached.stats().hits, 1, "a live row stays cached");
+
+    // Another instance revokes the device: the write goes past this cache.
+    inner
+        .set_trust_level(&t, &d, DeviceTrustLevel::Revoked, crate::device::test_now())
+        .await
+        .unwrap();
+    drop(cached.load_fresh(&t, &d).await.unwrap());
+    let seen = cached.load(&t, &d).await.unwrap().unwrap();
+    assert_eq!(seen.trust_level, DeviceTrustLevel::Revoked);
+}
+
+/// A sighting that finds the device revoked is this instance's word that it
+/// is: the cached row from before the revocation is not served after it.
+#[tokio::test]
+async fn a_sighting_answered_revoked_drops_the_cached_row() {
+    let inner = MemoryDeviceStore::new();
+    let (t, u, d) = ids();
+    let now = crate::device::test_now();
+    inner.save(&build_device(&t, &u, &d), now).await.unwrap();
+    let cached = CachedDeviceStore::new(inner.clone()).with_clock(fixed_clock() as _);
+    drop(cached.load(&t, &d).await.unwrap()); // warm
+
+    // Another instance revokes the device.
+    inner
+        .set_trust_level(&t, &d, DeviceTrustLevel::Revoked, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        cached.record_sighting(&t, &d, now).await.unwrap(),
+        DeviceTrustLevel::Revoked
+    );
+
+    let seen = cached.load(&t, &d).await.unwrap().unwrap();
+    assert_eq!(seen.trust_level, DeviceTrustLevel::Revoked);
 }

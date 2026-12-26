@@ -40,6 +40,7 @@ pub use probe::{DEFAULT_OWNERSHIP_PROBE_TIMEOUT, TokenEndpointProbe};
 
 use super::TenantOAuthProviderRecord;
 use crate::authn::ids::{TenantId, UserId};
+use crate::session::age::is_within;
 use axess_clock::{Clock, Timestamp};
 use axess_factors::egress::EgressPolicy;
 use axess_rng::SecureRng;
@@ -388,10 +389,11 @@ impl OwnershipAttestation {
             && same_credential
     }
 
-    /// Whether it still holds at `now`: within fifteen minutes of when it
-    /// was made, either way.
+    /// Whether it still holds at `now`: for fifteen minutes after it was
+    /// made. One made further ahead of `now` than two clocks may differ does
+    /// not.
     fn holds_at(&self, now: Timestamp) -> bool {
-        now.since(self.made_at).unsigned_abs() <= ATTESTATION_LIFETIME
+        is_within(self.made_at, now, ATTESTATION_LIFETIME)
     }
 }
 

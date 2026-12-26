@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use axess::authz::{AuthzGates, PolicyStore, RequestContextProvider, RequestEntityProvider};
 use axess::{MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked};
-use axess_core::authz::AuthzError;
+use axess_core::authz::{AuthzError, ProviderError};
 use axum::{
     Router,
     body::Body,
@@ -138,7 +138,7 @@ impl RequestEntityProvider for Entities4Test {
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         let _ = (session, action);
         let principal = principal.clone();
@@ -149,7 +149,7 @@ impl RequestEntityProvider for Entities4Test {
         let owner_attr = self.namespace == "DocApp";
         Box::pin(async move {
             let build =
-                |e: Result<Entity, _>| e.map_err(|e| AuthzError::EntityBuild(format!("{e:?}")));
+                |e: Result<Entity, _>| e.map_err(|e| ProviderError::undecided(format!("{e:?}")));
             let mut all = Vec::new();
             let mut parents = HashSet::new();
             if let Some(role) = role_uid {
@@ -172,7 +172,7 @@ impl RequestEntityProvider for Entities4Test {
             all.push(build(Entity::new(principal, HashMap::new(), parents))?);
             all.push(build(Entity::new(resource, doc_attrs, HashSet::new()))?);
             Entities::from_entities(all, None)
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }
@@ -184,16 +184,17 @@ impl RequestContextProvider for MfaProvider {
     fn context_for<'a>(
         &'a self,
         _: &'a axess::authz::ContextRequest<'_>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Context, ProviderError>> + Send + 'a>,
+    > {
         let answer = self.0;
         Box::pin(async move {
-            let mfa = answer.map_err(|m| AuthzError::Context(m.to_string()))?;
+            let mfa = answer.map_err(ProviderError::undecided)?;
             Context::from_pairs([(
                 "mfa_verified".to_string(),
                 RestrictedExpression::new_bool(mfa),
             )])
-            .map_err(|e| AuthzError::Context(format!("{e:?}")))
+            .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }
@@ -352,9 +353,12 @@ fn the_example_s_gates_cannot_be_built_without_a_provider() {
 }
 
 #[tokio::test]
-async fn example_delete_is_denied_when_the_provider_errors() {
+async fn example_delete_is_not_decided_when_the_provider_cannot_answer() {
     let app = built(example(Some(MfaProvider(Err("session lookup failed")))));
-    assert_eq!(get_status(app, "/delete/d1").await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get_status(app, "/delete/d1").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 #[tokio::test]

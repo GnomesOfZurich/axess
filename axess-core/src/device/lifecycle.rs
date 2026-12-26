@@ -50,10 +50,11 @@
 //!   testable in isolation and lets apps make the cost trade-offs.
 //! - **Revoke devices, and their tokens, when a refresh family is
 //!   compromised.** That is
-//!   [`cascade_revoke_by_refresh_family_and_tokens`](crate::device::cascade_revoke_by_refresh_family_and_tokens),
-//!   which finds the devices through
-//!   [`DeviceStore::find_by_refresh_family`] and revokes every refresh
-//!   token bound to them, whatever its family.
+//!   [`CascadingRefreshStore`](crate::device::CascadingRefreshStore), which
+//!   takes the devices from the family's tokens and revokes every refresh
+//!   token bound to them.
+//!   [`cascade_revoke_by_refresh_family_and_tokens`](crate::device::cascade_revoke_by_refresh_family_and_tokens)
+//!   needs the family recorded on the device by the application.
 
 use axess_clock::Timestamp;
 use std::future::Future;

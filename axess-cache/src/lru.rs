@@ -68,15 +68,17 @@ impl<K: Hash + Eq + Clone, V> LruMap<K, V> {
     }
 
     /// Insert or replace `key`, making it most recently used. At capacity a
-    /// new key first evicts the least recently used entry.
-    pub(crate) fn put(&mut self, key: K, value: V) {
+    /// new key first evicts the least recently used entry. Says whether it
+    /// did: replacing a value evicts nothing.
+    pub(crate) fn put(&mut self, key: K, value: V) -> bool {
         if let Some(&idx) = self.map.get(&key) {
             self.node_mut(idx).value = value;
             self.unlink(idx);
             self.push_front(idx);
-            return;
+            return false;
         }
-        if self.map.len() >= self.cap.get() {
+        let full = self.map.len() >= self.cap.get();
+        if full {
             self.evict_tail();
         }
         let idx = self.alloc(Node {
@@ -87,6 +89,7 @@ impl<K: Hash + Eq + Clone, V> LruMap<K, V> {
         });
         self.push_front(idx);
         self.map.insert(key, idx);
+        full
     }
 
     /// Remove `key` and return its value.

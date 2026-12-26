@@ -83,7 +83,7 @@ where
     /// See [`with_max_live_reset_tokens`](Self::with_max_live_reset_tokens).
     pub(crate) max_live_reset_tokens: usize,
     /// Whether an impersonated session may issue refresh tokens and enrol
-    /// or delete factors; see
+    /// or delete passkeys; see
     /// [`with_impersonated_credential_changes_allowed`](Self::with_impersonated_credential_changes_allowed).
     pub(crate) impersonated_credential_changes: bool,
     /// Password hashing cost, password reset lifetime and cap, and the
@@ -425,7 +425,8 @@ where
     /// session. An application that stashes something deliberately before the
     /// login (a post-login destination, a chosen locale) lists its keys here;
     /// nothing is preserved by default. The keys the login itself owns need
-    /// no listing.
+    /// no listing. A step-up clears nothing: its session was signed in when
+    /// it began.
     pub fn with_preserved_custom_keys<K: Into<String>>(
         mut self,
         keys: impl IntoIterator<Item = K>,
@@ -437,10 +438,23 @@ where
     /// Set the maximum number of concurrent sessions per user.
     ///
     /// When a user authenticates and already has this many active sessions,
-    /// the oldest session is evicted. Not calling this (the default) means
-    /// unlimited. The cap is a [`NonZeroUsize`](std::num::NonZeroUsize): a cap
+    /// the oldest session is evicted, or before it one that is still listed
+    /// though its last recorded use is the registry's `ttl` or more ago, once
+    /// the new one is stored: a login under way counts for nothing. Not
+    /// calling this (the default) means unlimited. The cap is a [`NonZeroUsize`](std::num::NonZeroUsize): a cap
     /// of 0 cannot hold a session that has just logged in, and the type
     /// leaves no such value to be read as 1 without saying so.
+    ///
+    /// A login at a provider is held to it as one with a password is, and the
+    /// start of an impersonation counts for the administrator. Each is
+    /// refused when the registry cannot list the sessions. An impersonation has
+    /// the place of the session it was begun on, and its start ends neither
+    /// itself nor the administrator's newest session.
+    ///
+    /// The session registry counts the sessions, so a limit without
+    /// [`with_registry`](Self::with_registry) is refused by
+    /// [`try_build`](Self::try_build)
+    /// ([`AuthnBuildError::SessionLimitWithoutRegistry`]).
     pub fn with_max_sessions_per_user(mut self, max: std::num::NonZeroUsize) -> Self {
         self.max_sessions_per_user = Some(max.get());
         self
@@ -619,22 +633,26 @@ where
     /// identifier was taken (the session names a pending user in both cases,
     /// so it tells nothing), and the address on file gets a "you already
     /// have an account" mail where a new signup gets the verification link.
-    /// Answer the client the same either way, and do the mail off the
-    /// request path, since creating an account takes longer than declining
-    /// to (the hidden answer skips the `create_user` write, and that
-    /// difference is measurable by a caller timing the response). Revealing
-    /// the conflict trades that away for a form that can say "taken" on the
-    /// spot.
+    /// Answer the client the same either way, and send the mail off the
+    /// request path: how long that takes would tell a caller who times the
+    /// response which mail it was. Revealing the conflict trades that away for
+    /// a form that can say "taken" on the spot.
     pub fn with_signup_conflicts_revealed(mut self) -> Self {
         self.reveal_signup_conflicts = true;
         self
     }
 
     /// Let an impersonated session issue refresh tokens and enrol or delete
-    /// factors.
+    /// passkeys.
+    ///
+    /// These are the credential changes the library itself makes. A handler
+    /// that writes a factor through a `FactorStore`, such as a TOTP
+    /// enrolment, asks
+    /// [`AuthSession::impersonator`](crate::session::extractor::ReadOnlySession::impersonator)
+    /// itself, and this setting does not reach it.
     ///
     /// By default a session `begin_impersonation` made is refused these with
-    /// [`AuthnError::NoFlow`](crate::authn::error::AuthnError::NoFlow) and a
+    /// [`AuthnError::Impersonated`](crate::authn::error::AuthnError::Impersonated) and a
     /// failed audit row naming the administrator as actor: a refresh token
     /// would outlive the impersonation as a credential of the user, and a
     /// factor the administrator enrols is one the user never saw. A support
@@ -699,8 +717,9 @@ where
     /// # Panics
     ///
     /// With the [`AuthnBuildError`] `try_build` would return: a default
-    /// password reset lifetime above the cap, or a setting looser than the
-    /// security profile the builder was put under and not waived by name.
+    /// password reset lifetime above the cap, an OAuth provider without an
+    /// issuer, a session limit without a registry, or a setting looser than
+    /// the security profile the builder was put under and not waived by name.
     pub fn build(self) -> AuthnService<I, F> {
         match self.try_build() {
             Ok(service) => service,
@@ -723,7 +742,11 @@ where
     /// # Errors
     ///
     /// [`AuthnBuildError::PasswordResetTtlAboveCap`] when the default reset
-    /// lifetime is above the cap on reset lifetimes, and
+    /// lifetime is above the cap on reset lifetimes,
+    /// [`AuthnBuildError::ProviderWithoutIssuer`] when a registered OAuth
+    /// provider names no issuer,
+    /// [`AuthnBuildError::SessionLimitWithoutRegistry`] when a session limit
+    /// was set and no registry, and
     /// [`AuthnBuildError::BelowProfileFloor`] when a setting is looser than
     /// the security profile the builder was put under and was not waived
     /// with [`waive_profile_floor`](Self::waive_profile_floor). See

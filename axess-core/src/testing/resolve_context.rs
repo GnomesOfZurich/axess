@@ -68,6 +68,6 @@ impl<'a> ResolveContext<'a> {
     /// The `Set-Cookie` value the resolver left for the response, taken out
     /// of the context.
     pub fn issued_device_cookie(&self) -> Option<HeaderValue> {
-        self.take_device_cookie()
+        self.cookie.take_shared()
     }
 }

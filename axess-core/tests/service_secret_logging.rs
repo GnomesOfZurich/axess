@@ -185,3 +185,83 @@ async fn bad_credentials_are_logged_at_debug_with_their_reason() {
     }
     assert!(events.iter().all(|e| !e.starts_with("WARN")), "{events:?}");
 }
+
+/// How many of `events` start with `level` and name `reason`.
+fn logged(events: &[String], level: &str, reason: &str) -> usize {
+    events
+        .iter()
+        .filter(|e| e.starts_with(level) && e.contains(reason))
+        .count()
+}
+
+/// Replays in one second leave one warning; the rest are `debug`, so a flood
+/// of replays is not a flood of warnings. The next second warns again.
+#[tokio::test]
+async fn replays_in_one_second_warn_once() {
+    let capture = TracingCapture::install();
+    let clock = clock();
+    let app = signed_app(addressed(&clock));
+    let req = || signed(RELAY, EPOCH, Method::POST, "/hook", "x");
+    assert_eq!(send(&app, req()).await.0, StatusCode::OK);
+    for attempt in 1..=3 {
+        assert_eq!(
+            send(&app, req()).await.0,
+            StatusCode::UNAUTHORIZED,
+            "replay {attempt}"
+        );
+    }
+    let events = service_events(&capture);
+    assert_eq!(logged(&events, "WARN", "replay"), 1, "{events:?}");
+    assert_eq!(logged(&events, "DEBUG", "replay"), 2, "{events:?}");
+
+    clock.advance_secs(1);
+    assert_eq!(send(&app, req()).await.0, StatusCode::UNAUTHORIZED);
+    let events = service_events(&capture);
+    assert_eq!(logged(&events, "WARN", "replay"), 2, "{events:?}");
+}
+
+/// A full replay memory refuses good traffic, so it is a warning, and one a
+/// second: the next refusal in that second is `debug`.
+#[tokio::test]
+async fn a_full_replay_memory_warns_once_a_second() {
+    let capture = TracingCapture::install();
+    let clock = clock();
+    let app = signed_app(addressed(&clock).max_remembered(1));
+    let req = |body: &str| signed(RELAY, EPOCH, Method::POST, "/hook", body);
+    assert_eq!(send(&app, req("a")).await.0, StatusCode::OK);
+    for body in ["b", "c"] {
+        assert_eq!(
+            send(&app, req(body)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let events = service_events(&capture);
+    assert_eq!(logged(&events, "WARN", "cache_full"), 1, "{events:?}");
+    assert_eq!(logged(&events, "DEBUG", "cache_full"), 1, "{events:?}");
+}
+
+/// A refusal names the client address the edge resolved, for a presented
+/// secret and for a signed request.
+#[tokio::test]
+async fn a_refusal_names_the_client_address() {
+    let capture = TracingCapture::install();
+    let peer = std::net::SocketAddr::from(([203, 0, 113, 9], 40_000));
+    let secrets: ServiceSecrets = [secret("relay", RELAY)].into_iter().collect();
+    let bearer = app(ServiceSecretCheck::bearer(secrets));
+    let signed_route = signed_app(addressed(&clock()));
+    for app in [&bearer, &signed_route] {
+        let mut req = post_with(None);
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        assert_eq!(send(app, req).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let events = service_events(&capture);
+    for reason in ["no_credential", "malformed"] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains(reason) && e.contains("peer=203.0.113.9")),
+            "{reason} in {events:?}"
+        );
+    }
+}

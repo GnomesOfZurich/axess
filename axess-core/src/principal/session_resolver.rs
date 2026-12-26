@@ -16,7 +16,10 @@ use crate::AuthSession;
 /// Resolver that extracts a [`HumanPrincipal`] from an authenticated
 /// [`AuthSession`]. Returns [`IdentityError::NotAuthenticated`] when
 /// the session is in any state other than
-/// [`Authenticated`](crate::AuthState::Authenticated).
+/// [`Authenticated`](crate::AuthState::Authenticated), and
+/// [`IdentityError::Unavailable`] when the session the request brought could
+/// not be checked
+/// ([`ReadOnlySession::is_unverified`](crate::session::ReadOnlySession::is_unverified)).
 ///
 /// Cheap to construct; clones the session handle (an `Arc`-backed
 /// shared value) so the resolver owns its own view. Per-request
@@ -42,6 +45,11 @@ impl SessionResolver {
 
 impl PrincipalResolver for SessionResolver {
     async fn resolve(&self) -> Result<Principal, IdentityError> {
+        if self.session.is_unverified().await {
+            return Err(IdentityError::Unavailable(
+                crate::authn::SessionUnverified.to_string(),
+            ));
+        }
         let snap = self
             .session
             .snapshot()

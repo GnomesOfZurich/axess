@@ -60,9 +60,11 @@
 //! DELETE FROM sessions WHERE CHAR_LENGTH(id) <> 64;
 //! ```
 
+use crate::session::storage::row_reseal::RowResealReport;
 use crate::session::storage::session_codec::{
     DEFAULT_MAX_PAYLOAD_BYTES, Decoded, SessionCodec, SqlStoreError, expires_at,
 };
+use crate::session::storage::sql_helpers::reseal::{reseal_all_rows, reseal_read_row};
 use crate::session::storage::sql_helpers::{log_cleanup_outcome, require_cleanup_interval};
 use crate::session::{
     data::SessionData,
@@ -76,6 +78,11 @@ use axess_clock::{Clock, SystemClock};
 use sqlx::MySqlPool;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod reseal;
+mod rotation;
+
+use rotation::Rotation;
 
 /// The `sessions` table. `data` is unused and written empty; it stays
 /// `MEDIUMTEXT`, as earlier releases created it: see the module docs.
@@ -115,12 +122,18 @@ pub type MysqlStoreError = SqlStoreError;
 /// development or testing where encryption is not needed, use
 /// [`plaintext_insecure`](MysqlSessionStore::plaintext_insecure) instead.
 ///
-/// ```rust,ignore
-/// use axess::session::SessionCrypto;
+/// ```rust,no_run
+/// use axess_core::MysqlSessionStore;
+/// use axess_core::session::SessionCrypto;
 ///
+/// # async fn start(pool: sqlx::MySqlPool, key: [u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
 /// let store = MysqlSessionStore::new(pool, SessionCrypto::new(key));
 /// store.init_schema().await?;
 /// let cleanup = store.spawn_cleanup_task(std::time::Duration::from_secs(3600));
+/// // ... serve, and at shutdown:
+/// cleanup.abort();
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Clone)]
 pub struct MysqlSessionStore {
@@ -161,10 +174,17 @@ impl MysqlSessionStore {
     }
 
     /// Set the largest encoded session payload a write accepts, in bytes
-    /// (default 64 KiB, as for the Valkey store). `save`, `update`, `cycle`
+    /// (default 256 KiB, as for the Valkey store). `save`, `update`, `cycle`
     /// and the conditional updates return
     /// [`SqlStoreError::PayloadTooLarge`] over it, so session data an
     /// attacker can grow does not grow the row without bound.
+    ///
+    /// Leave room for the custom-data cap
+    /// ([`with_max_custom_bytes`](crate::session::Sessions::with_max_custom_bytes))
+    /// and for what the library itself puts into a row: an assembly refuses
+    /// sessions whose cap does not fit, naming every number
+    /// ([`SessionStore::max_row_bytes`]). Rows stored under a higher limit are
+    /// still read, and cannot be written again until they are shorter.
     pub fn with_max_payload(mut self, max_bytes: usize) -> Self {
         self.max_payload_bytes = max_bytes;
         self
@@ -189,34 +209,34 @@ impl MysqlSessionStore {
         Ok(())
     }
 
+    /// Re-seal, in the current form and under the current key, every session
+    /// that is not at rest there yet: one an earlier release sealed, or one
+    /// sealed under the previous key. For an upgrade or a key rotation,
+    /// where a load re-seals only the rows it meets.
+    ///
+    /// The rows are read a page at a time and each is written on the
+    /// condition that it still holds what was read, so the sweep can run
+    /// beside serving nodes, never overwrites a save and keeps every expiry.
+    /// It can be stopped at any row and run again: a row already moved is
+    /// left alone. An expired session is passed over. A row that cannot be
+    /// read is named in a warning, counted as
+    /// [`refused`](RowResealReport::refused) and left as it is, and so is
+    /// one whose id is no session key, counted as
+    /// [`skipped`](RowResealReport::skipped). A plaintext store seals nothing
+    /// and reports zeroes.
+    ///
+    /// # Errors
+    ///
+    /// [`SqlStoreError::Db`] when the database refuses a read or a write. What was moved before it stays moved.
+    pub async fn reseal_earlier_rows(&self) -> Result<RowResealReport, SqlStoreError> {
+        reseal_all_rows(self, &self.codec, || self.clock.now().unix_seconds()).await
+    }
+
     /// Re-seal in the current form, under the current key, a row the codec
-    /// marked for a re-seal: one whose blob only the previous key opened, or
-    /// one sealed in the form the previous release wrote. Best effort: the
-    /// write is conditional on the row still
-    /// holding exactly the bytes that were read, so a save that landed
-    /// meanwhile is never overwritten, and the row keeps its expiry. A
-    /// failure is logged and the row is re-sealed by its next save.
+    /// marked for a re-seal: one whose blob only the previous key opened. See
+    /// [`reseal_read_row`].
     async fn reseal(&self, key: &SessionKey, data: &SessionData, old: &[u8], now: i64) {
-        let sealed = match self.codec.encode_bytes(key, data) {
-            Ok(sealed) => sealed,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not re-seal a stale session row");
-                return;
-            }
-        };
-        let result = sqlx::query(
-            "UPDATE sessions SET data = '', data_bin = ? \
-             WHERE id = ? AND expires_at > ? AND data_bin = ?",
-        )
-        .bind(&sealed)
-        .bind(key.to_string())
-        .bind(now)
-        .bind(old)
-        .execute(&self.pool)
-        .await;
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "could not re-seal a stale session row");
-        }
+        reseal_read_row(self, &self.codec, key, data, old, now).await;
     }
 
     /// Delete all sessions whose `expires_at` is now or in the past: the
@@ -255,7 +275,17 @@ impl MysqlSessionStore {
     }
 }
 
+/// The row under a key, whether or not one is there: key, sealed blob, expiry.
+const UPSERT: &str = "INSERT INTO sessions (id, data, data_bin, expires_at) VALUES (?, '', ?, ?) \
+     ON DUPLICATE KEY UPDATE data = '', data_bin = VALUES(data_bin), \
+     expires_at = VALUES(expires_at)";
+
 impl SessionStore for MysqlSessionStore {
+    /// The limit set with [`with_max_payload`](Self::with_max_payload).
+    fn max_row_bytes(&self) -> Option<usize> {
+        Some(self.max_payload_bytes)
+    }
+
     /// SQL rows hold the session as one sealed blob with no user column, so
     /// they cannot be listed by user.
     async fn find_sessions_for_user(
@@ -267,6 +297,10 @@ impl SessionStore for MysqlSessionStore {
     }
 
     type Error = SqlStoreError;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        error.is_of_one_row()
+    }
 
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
         let key_text = key.to_string();
@@ -315,18 +349,12 @@ impl SessionStore for MysqlSessionStore {
         // MySQL 8.0.20 in favour of `... AS new ON DUPLICATE KEY UPDATE
         // col = new.col`, but `VALUES(col)` still works and is
         // compatible with MariaDB through 10.x.
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (id, data, data_bin, expires_at)
-            VALUES (?, '', ?, ?)
-            ON DUPLICATE KEY UPDATE data = '', data_bin = VALUES(data_bin), expires_at = VALUES(expires_at)
-            "#,
-        )
-        .bind(&key_text)
-        .bind(&encoded)
-        .bind(exp)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query(UPSERT)
+            .bind(&key_text)
+            .bind(&encoded)
+            .bind(exp)
+            .execute(&self.pool)
+            .await?;
 
         Ok(())
     }
@@ -409,66 +437,15 @@ impl SessionStore for MysqlSessionStore {
         let exp = expires_at(&*self.clock, ttl);
         let now = self.clock.now().unix_seconds();
 
-        let mut tx = self.pool.begin().await?;
-
-        // The delete of the old row comes first and decides whether the
-        // rotation may proceed: it takes the row lock, so a logout that
-        // deleted the row first leaves nothing to remove here, and a logout
-        // that arrives later waits for this transaction. With `require_old`
-        // a delete that removed no live row rolls the transaction back (by
-        // dropping it) instead of writing the authenticated data under the
-        // new key.
-        if old_text == new_text {
-            if require_old {
-                let replaced = sqlx::query(
-                    "UPDATE sessions SET data = '', data_bin = ?, expires_at = ? \
-                     WHERE id = ? AND expires_at > ?",
-                )
-                .bind(&encoded)
-                .bind(exp)
-                .bind(&new_text)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-                if replaced.rows_affected() == 0 {
-                    return Ok(CycleOutcome::SessionGone);
-                }
-                tx.commit().await?;
-                return Ok(CycleOutcome::Rotated);
-            }
-        } else {
-            let removed = sqlx::query("DELETE FROM sessions WHERE id = ? AND expires_at > ?")
-                .bind(&old_text)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            if require_old && removed.rows_affected() == 0 {
-                return Ok(CycleOutcome::SessionGone);
-            }
-            if removed.rows_affected() == 0 {
-                // An expired remnant of the old key is removed too.
-                sqlx::query("DELETE FROM sessions WHERE id = ?")
-                    .bind(&old_text)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (id, data, data_bin, expires_at)
-            VALUES (?, '', ?, ?)
-            ON DUPLICATE KEY UPDATE data = '', data_bin = VALUES(data_bin), expires_at = VALUES(expires_at)
-            "#,
-        )
-        .bind(&new_text)
-        .bind(&encoded)
-        .bind(exp)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        Ok(CycleOutcome::Rotated)
+        let rotation = Rotation {
+            old: &old_text,
+            new: &new_text,
+            sealed: &encoded,
+            expires_at: exp,
+            now,
+            require_old,
+        };
+        Ok(self.rotate_retried(&rotation).await?)
     }
 
     async fn cycle_if_revision(
@@ -555,6 +532,28 @@ impl CasRow for MysqlSessionStore {
             CasWrite::Missed
         })
     }
+
+    /// One transaction, so a new row that cannot be written leaves the old
+    /// one. It runs again when the server refuses it as a deadlock, as
+    /// [`rotate_retried`](Self::rotate_retried) does.
+    async fn move_if(
+        &self,
+        old: &SessionKey,
+        blob: &Self::Seen,
+        new: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<CasWrite, Self::Error> {
+        // Sealed once, whatever the number of runs.
+        let encoded = self
+            .codec
+            .encode_bytes_within(new, data, self.max_payload_bytes)?;
+        let (old, new) = (old.to_string(), new.to_string());
+        let exp = expires_at(&*self.clock, ttl);
+        Ok(self
+            .move_retried((&old, blob), (&new, &encoded, exp))
+            .await?)
+    }
 }
 
 // ── HealthCheck ──────────────────────────────────────────────────────────────
@@ -614,6 +613,9 @@ mod schema_tests;
 
 #[cfg(test)]
 mod live_tests;
+
+#[cfg(test)]
+mod deadlock_tests;
 
 #[cfg(test)]
 mod mysql_tests {
@@ -756,3 +758,6 @@ mod mysql_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod reseal_tests;

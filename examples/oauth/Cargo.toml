@@ -1,6 +1,6 @@
 [package]
 name = "axess-example-oauth"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 publish = false
@@ -16,11 +16,7 @@ workspace = true
 [dependencies]
 # `oauth` + `jwt-rust-crypto` for OIDC; `social` + `memory` for `--bin social`.
 # Demo built on the mock stores and mock provider of `testing`: a debug demo, so a release build of it is refused by the guard.
-axess = { path = "../../axess", version = "=0.21.0", features = ["oauth", "jwt-rust-crypto", "testing", "social", "memory"] }
-# `Algorithm` names the signing algorithm of a `private_key_jwt` key. No crypto
-# backend here: `axess`'s `jwt-rust-crypto` feature picks the one provider, and
-# a second one makes `jsonwebtoken` refuse to choose.
-jsonwebtoken = { version = "12.0.0", default-features = false }
+axess = { path = "../../axess", version = "=0.22.0", features = ["oauth", "jwt-rust-crypto", "testing", "social", "memory"] }
 axum = { version = "0.8.9", features = ["json", "form", "macros"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -29,11 +25,11 @@ tower-cookies = { version = "0.11.0", features = ["axum-core"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # What the examples share (`examples/dev-env`).
-axess-example-dev-env = { path = "../dev-env", version = "=0.21.0" }
+axess-example-dev-env = { path = "../dev-env", version = "=0.22.0" }
 
 [dev-dependencies]
 # `test_session` for the claim-lock test, which is what the library tests use.
-axess-core = { path = "../../axess-core", version = "=0.21.0", features = ["testing", "oauth"] }
+axess-core = { path = "../../axess-core", version = "=0.22.0", features = ["testing", "oauth"] }
 # The tests stand up an OIDC provider in process and sign its tokens.
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # The system generator the IdP's RSA key is made from (`SysRng`, the

@@ -6,7 +6,7 @@
 //! - [`MockResolver`] is a [`PrincipalResolver`] that returns a fixed
 //!   [`Principal`] or [`IdentityError`] on every call.
 //!
-//! ```rust,ignore
+//! ```
 //! use axess_identity::testing;
 //!
 //! let a = testing::tenant("acme");
@@ -77,6 +77,7 @@ pub struct MockResolver {
 enum MockErrorShape {
     NotAuthenticated,
     InvalidComponent(String),
+    Unavailable(String),
 }
 
 impl MockErrorShape {
@@ -84,6 +85,7 @@ impl MockErrorShape {
         match self {
             Self::NotAuthenticated => IdentityError::NotAuthenticated,
             Self::InvalidComponent(msg) => IdentityError::InvalidComponent(msg.clone()),
+            Self::Unavailable(msg) => IdentityError::Unavailable(msg.clone()),
         }
     }
 }
@@ -110,6 +112,14 @@ impl MockResolver {
     pub fn invalid_component(message: impl Into<String>) -> Self {
         Self {
             outcome: Err(MockErrorShape::InvalidComponent(message.into())),
+        }
+    }
+
+    /// Construct a mock that returns [`IdentityError::Unavailable`] with the
+    /// supplied message: a resolver whose backend does not answer.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            outcome: Err(MockErrorShape::Unavailable(message.into())),
         }
     }
 }

@@ -3,8 +3,27 @@
 
 use super::*;
 
-/// A state-changing request the CSRF check refuses.
-pub(super) struct Refused(pub(super) crate::metrics::CsrfRefusal);
+/// A state-changing request the CSRF check does not let through.
+pub(super) enum Refused {
+    /// The request does not pass the check, and this is why.
+    Failed(crate::metrics::CsrfRefusal),
+    /// The session the token is held to could not be checked.
+    Unverified,
+}
+
+impl Refused {
+    /// The answer: 403, counted as a refusal, for a request that failed the
+    /// check, and the 503 of an outage, which refused no one, for the other.
+    pub(super) fn answer(self, config: &CsrfConfig) -> Response<Body> {
+        match self {
+            Self::Failed(reason) => {
+                config.metrics.csrf_rejected(reason);
+                forbidden()
+            }
+            Self::Unverified => crate::unavailable::response(),
+        }
+    }
+}
 
 /// Decide whether a state-changing request carries a valid CSRF token.
 ///
@@ -12,11 +31,14 @@ pub(super) struct Refused(pub(super) crate::metrics::CsrfRefusal);
 /// so the request is refused. The Origin/Referer check runs before any body
 /// is buffered. On success the request is returned with its body intact (a
 /// form-encoded body may have been read to find the token); on failure the
-/// request is refused with [`Refused`].
+/// request is refused with [`Refused`]. A request whose session could not be
+/// checked (`unverified`) is held to the origin, which needs no session, and
+/// then answered as undecided: whether the client is signed in is not known,
+/// so no handler that changes state runs for it.
 pub(super) async fn validate_state_changing(
     mut req: Request<Body>,
     config: &CsrfConfig,
-    session_key: Option<SessionKey>,
+    (session_key, unverified): (Option<SessionKey>, bool),
     cookie_token: Option<&str>,
 ) -> Result<Request<Body>, Refused> {
     let method = req.method().clone();
@@ -32,7 +54,7 @@ pub(super) async fn validate_state_changing(
              without the session the assembly's sessions leave on every request, so a layer \
              rebuilt it without its extensions; refused"
         );
-        return Err(Refused(crate::metrics::CsrfRefusal::NoSession));
+        return Err(Refused::Failed(crate::metrics::CsrfRefusal::NoSession));
     };
 
     // Origin/Referer defence in depth, if configured. Runs
@@ -45,7 +67,17 @@ pub(super) async fn validate_state_changing(
             route = %crate::logged_route::logged_route(req.extensions()),
             "csrf: Origin/Referer validation failed"
         );
-        return Err(Refused(crate::metrics::CsrfRefusal::OriginMismatch));
+        return Err(Refused::Failed(crate::metrics::CsrfRefusal::OriginMismatch));
+    }
+
+    if unverified {
+        tracing::warn!(
+            target: "axess::session",
+            method = %method,
+            route = %crate::logged_route::logged_route(req.extensions()),
+            "csrf: the session of a state-changing request could not be checked; answered 503"
+        );
+        return Err(Refused::Unverified);
     }
 
     // Extract the presented token, possibly by buffering a
@@ -59,7 +91,9 @@ pub(super) async fn validate_state_changing(
                 reason = %reason,
                 "csrf: request rejected during token extraction"
             );
-            return Err(Refused(crate::metrics::CsrfRefusal::TokenUnreadable));
+            return Err(Refused::Failed(
+                crate::metrics::CsrfRefusal::TokenUnreadable,
+            ));
         }
     };
     req = req_after;
@@ -78,7 +112,7 @@ pub(super) async fn validate_state_changing(
             header_or_form_present = presented.is_some(),
             "csrf: token validation failed"
         );
-        return Err(Refused(crate::metrics::CsrfRefusal::TokenInvalid));
+        return Err(Refused::Failed(crate::metrics::CsrfRefusal::TokenInvalid));
     }
     Ok(req)
 }
@@ -86,13 +120,15 @@ pub(super) async fn validate_state_changing(
 pub(super) fn is_state_changing(method: &axum::http::Method) -> bool {
     // A deny-list of the SAFE methods (RFC 9110 §9.2.1), not an allow-list
     // of the unsafe ones: PURGE, MKCOL, LOCK, PROPPATCH and any custom method
-    // change state and were skipped by the old list.
+    // change state and were skipped by the old list. CONNECT opens a socket:
+    // no page can put a token on it, and the Origin gate has judged it.
     !matches!(
         *method,
         axum::http::Method::GET
             | axum::http::Method::HEAD
             | axum::http::Method::OPTIONS
             | axum::http::Method::TRACE
+            | axum::http::Method::CONNECT
     )
 }
 

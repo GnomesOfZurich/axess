@@ -158,3 +158,49 @@ fn entries_that_do_not_parse_are_left_out() {
     );
     assert!(PresentedDevice::parse_all("").is_empty());
 }
+
+/// A cookie given another name is sent under it and read under it, with
+/// everything else as it was configured before.
+#[test]
+fn a_renamed_cookie_is_sent_and_read_under_its_name() {
+    let config = DeviceCookieConfig::default().with_name("__Host-acme_device");
+    assert_eq!(config.name(), "__Host-acme_device");
+    let device = entry("a", 1);
+    let header = config.set_cookie(&device.id, &device.token, &[]).unwrap();
+    let pair = header.to_str().unwrap().split(';').next().unwrap();
+    assert!(pair.starts_with("__Host-acme_device="), "{pair}");
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::COOKIE,
+        HeaderValue::from_str(pair).unwrap(),
+    );
+    assert_eq!(config.presented(&headers), vec![device]);
+    assert!(
+        DeviceCookieConfig::default().presented(&headers).is_empty(),
+        "the default name reads another cookie"
+    );
+
+    let local = DeviceCookieConfig::insecure_for_local_development().with_name("acme_device");
+    let sent = sent(&local);
+    assert!(sent.starts_with("acme_device="), "{sent}");
+    assert!(!sent.contains("Secure"), "{sent}");
+}
+
+/// A cookie that keeps a full profile's devices beside a new one is sent
+/// with the bound of entries and not one more: a reader stops at the bound,
+/// so a further entry would only add bytes to every request.
+#[test]
+fn a_full_cookie_is_sent_with_the_bound_of_entries() {
+    let kept: Vec<PresentedDevice> = (0..MAX_DEVICE_COOKIE_ENTRIES as u64)
+        .map(|n| entry(&format!("d{n}"), n))
+        .collect();
+    let newest = entry("newest", 99);
+    let header = DeviceCookieConfig::default()
+        .set_cookie(&newest.id, &newest.token, &kept)
+        .unwrap();
+    assert_eq!(
+        value_of(&header).split(ENTRY_SEPARATOR).count(),
+        MAX_DEVICE_COOKIE_ENTRIES
+    );
+}

@@ -2,9 +2,13 @@
 //! Input-boundary validation, validated-constructor surface, session-config
 //! builder rejections, and the `MemorySessionStore` auto-purge trigger.
 
+mod hotp_code;
+mod totp_code;
 use axess_core::session::SessionKey;
 use axess_core::testing::fixtures as common;
+use totp_code::generate_totp_code;
 
+use axess_clock::Clock;
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
 use axess_core::authn::{
@@ -19,6 +23,7 @@ use axess_core::testing::{
     mock_authn::{MockFactorStore, MockIdentityStore},
     test_session,
 };
+use axess_core::validation::MAX_OTP_CODE_BYTES;
 use common::{password_config, test_tenant, test_user, tid, totp_config, uid, user_scope};
 
 // ── Input boundaries ────────────────────────────────────────────────────────
@@ -83,9 +88,13 @@ async fn oversized_password_rejected_before_argon2() {
     ));
 }
 
+/// The current code with spaces after it is still the current code, so only
+/// the length limit refuses it: one byte past the limit it is a wrong
+/// credential, at the limit it completes the login.
 #[tokio::test]
 async fn oversized_otp_code_rejected() {
     let clock = common::test_clock();
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
     // Start a password+TOTP flow to get into Authenticating state with TOTP pending.
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
@@ -93,7 +102,7 @@ async fn oversized_otp_code_rejected() {
         .with_user(test_user("u1", "alice"));
     let factors = MockFactorStore::new()
         .with_factor(user_scope(), password_config("secret"))
-        .with_factor(user_scope(), totp_config("JBSWY3DPEHPK3PXP"))
+        .with_factor(user_scope(), totp_config(secret))
         .with_method(
             &uid("u1"),
             AuthMethod::sequential(
@@ -104,6 +113,7 @@ async fn oversized_otp_code_rejected() {
         );
     let service = AuthnService::builder(identity, factors)
         .with_clock(clock.clone())
+        .allow_plaintext_factor_secrets()
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
@@ -120,16 +130,35 @@ async fn oversized_otp_code_rejected() {
         .await
         .unwrap();
 
-    // Now try a 200-byte OTP code (limit is 64).
-    let huge_otp = "1".repeat(200);
+    let padded = |len: usize| {
+        let code = generate_totp_code(secret, clock.now().try_into().unwrap());
+        FactorCredential::OtpCode(format!("{code:<len$}").into())
+    };
     let result = service
-        .verify_factor(&FactorCredential::OtpCode(huge_otp.into()), &session)
+        .verify_factor(&padded(MAX_OTP_CODE_BYTES + 1), &session)
         .await
         .unwrap();
-    assert!(matches!(
-        result,
-        axess_core::authn::service::FactorOutcome::InvalidCredential
-    ));
+    assert!(
+        matches!(
+            result,
+            axess_core::authn::service::FactorOutcome::InvalidCredential
+        ),
+        "{result:?}"
+    );
+
+    // The wrong attempt earned a delay of a second; let it pass.
+    clock.advance_secs(2);
+    let result = service
+        .verify_factor(&padded(MAX_OTP_CODE_BYTES), &session)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            axess_core::authn::service::FactorOutcome::Authenticated
+        ),
+        "{result:?}"
+    );
 }
 
 // ── Newtype invariants ──────────────────────────────────────────────────────

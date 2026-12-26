@@ -194,6 +194,45 @@ async fn a_retry_after_a_concurrent_address_change_delivers_nothing() {
         row.pending_hash.is_none(),
         "no code is held for the new address"
     );
+    assert_eq!(
+        row.pending_until, None,
+        "the slot is free: a code for the new address need not wait"
+    );
+}
+
+/// Another request that took the claim over keeps it: the code of this one is
+/// not sent, and the other's row is not written over. A code stored by the
+/// other request and a claim it took afresh are both told by the row.
+#[tokio::test]
+async fn a_claim_another_request_took_over_is_left_to_it() {
+    let edits: [fn(&mut EmailOtpConfig); 2] = [
+        |cfg| cfg.pending_hash = Some("other".into()),
+        |cfg| cfg.pending_until = Some(axess_clock::Until::Forever),
+    ];
+    for edit in edits {
+        let write = changed(edit);
+        let (svc, factors, _) = world(base());
+        let session = test_session();
+        svc.begin_login("alice", "default", &session).await.unwrap();
+        let theirs = Arc::new(std::sync::Mutex::new(None));
+        let seen = theirs.clone();
+        factors.arm_cas_failures_after(1, 1);
+        factors.arm_concurrent_write_on_lost_swap(move |config| {
+            let written = write(config);
+            *seen.lock().unwrap() = Some(written.clone());
+            written
+        });
+
+        let result = svc.prepare_factor(&session).await;
+
+        assert!(result.is_err(), "a second code was sent: {result:?}");
+        let Some(FactorConfig::EmailOtp(theirs)) = theirs.lock().unwrap().take() else {
+            panic!("the other request wrote nothing");
+        };
+        let row = stored(&factors).await;
+        assert_eq!(row.pending_hash.as_deref(), theirs.pending_hash.as_deref());
+        assert_eq!(row.pending_until, theirs.pending_until);
+    }
 }
 
 #[tokio::test]
@@ -239,6 +278,7 @@ fn any_of_world() -> Svc {
         .with_tenant(test_tenant())
         .with_user(test_user("u1", "alice"));
     let factors = MockFactorStore::new()
+        .with_factor(user_scope(), common::password_config("Sample2+"))
         .with_factor(user_scope(), FactorConfig::EmailOtp(base()))
         .with_method(
             &uid("u1"),
@@ -271,6 +311,29 @@ async fn an_email_code_can_be_issued_when_it_is_not_the_first_choice() {
         .unwrap();
 
     assert!(matches!(issued, PrepareOutcome::SendOtp { .. }));
+}
+
+/// Picking the mail code does not bind the person to it: a password given
+/// after all is checked as the password the step also takes.
+#[tokio::test]
+async fn a_password_is_still_taken_after_the_mail_code_was_picked() {
+    let svc = any_of_world();
+    let session = test_session();
+    svc.begin_login("alice", "default", &session).await.unwrap();
+    svc.prepare_factor_choice(&session, FactorKind::EmailOtp)
+        .await
+        .unwrap();
+
+    let password = FactorCredential::Password("Sample2+".into());
+    let outcome = svc.verify_factor(&password, &session).await.unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            axess_core::authn::service::FactorOutcome::Authenticated
+        ),
+        "{outcome:?}"
+    );
 }
 
 #[tokio::test]

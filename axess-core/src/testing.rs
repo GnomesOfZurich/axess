@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! axess = { version = "0.21.0", features = ["testing"] }
+//! axess = { version = "0.22.0", features = ["testing"] }
 //! ```
 //!
 //! A double for a feature-gated surface also needs that feature (`authz`,
@@ -29,6 +29,11 @@
 //! - `registry_double`: `RegistryDouble`, a session registry that records
 //!   every call and takes a hook before and after each, so a test can delay,
 //!   fail or hold a call, or act the moment one lands.
+//! - `store_double`: `StoreDouble`, the same for a session store.
+//! - `orders`: `every_order` runs two requests at once in every order of
+//!   their session store calls.
+//! - `faults`: `every_fault` runs a scenario once for each session store and
+//!   registry call it makes, with that call failing.
 //! - `valkey_fake` (tests of this crate only, feature `valkey-cache`): an
 //!   in-memory Valkey keyspace
 //!   that logs each command and runs a hook between two of them, so a race
@@ -69,6 +74,8 @@
 //!   address. With `axess_testing::oauth_wiremock`, which stands the
 //!   provider up, it drives the `begin_oauth_login`, `finish_oauth_login`
 //!   and `complete_oauth_login` ceremony with no real provider.
+//!   `leave_finished_login` leaves a session as the callback does, for a test
+//!   of the completion alone.
 //!
 //! The wiremock fixture, the tracing capture, the edge-value tables
 //! (`durations`, `ipv6_forms`) and the cancellation helpers (`stall`) are in
@@ -85,20 +92,43 @@
 //! - `AuthSessionTestExt`: the login-state methods of `AuthSession`, to
 //!   plant a session in a known state.
 
+pub mod faults;
 pub mod fixtures;
 pub mod mock_authn;
 pub mod mock_clock;
 pub mod mock_random;
 pub mod mock_refresh_store;
+pub mod orders;
 
 pub mod recording_metrics;
 pub mod registry_contract;
 pub mod registry_double;
 pub mod store_contract;
+pub mod store_double;
 
 // The crate-private parsers of device keys, for the fuzz crate.
 #[cfg(feature = "device-keys")]
 pub mod device_key_parsers;
+
+// The crate-private codecs of stored rows, for the fuzz crate.
+#[cfg(all(
+    feature = "device",
+    any(
+        feature = "sqlite",
+        feature = "sqlite-unbundled",
+        feature = "postgres",
+        feature = "mysql"
+    )
+))]
+pub mod stored_row_parsers;
+
+// The crate-private decoders of the SPIFFE Workload API, for the fuzz crate.
+#[cfg(feature = "spire")]
+pub mod spire_parsers;
+
+// The crate-private readers of the AWS STS documents, for the fuzz crate.
+#[cfg(feature = "aws-sts")]
+pub mod sts_parsers;
 
 // `ResolveContext::for_test` and its setters: a device resolver's context
 // for a test that has no session layer to build one.
@@ -318,6 +348,24 @@ pub fn test_session_with_rng(
     crate::session::extractor::AuthSession::from_handle(SessionHandle::new(inner))
 }
 
+/// [`test_session`] holding `data`, as a request finds the session whose row
+/// the store answered with it: for a test of what a later request reads off
+/// what another step wrote (a refresh, a migration, a row of an earlier
+/// release). The records the library keeps for the login itself are read as
+/// they are stored, which no edit by key can leave them as.
+pub fn test_session_from(
+    data: crate::session::data::SessionData,
+) -> crate::session::extractor::AuthSession {
+    use crate::session::layer::{SessionHandle, SessionInner};
+    use std::sync::Arc;
+
+    let inner = SessionInner {
+        data: data.into(),
+        ..SessionInner::detached(Arc::new(axess_rng::SystemRng))
+    };
+    crate::session::extractor::AuthSession::from_handle(SessionHandle::new(inner))
+}
+
 /// [`test_session`] that the device subsystem has bound to `device_id`, as the
 /// session layer's device resolver does for a request from that device.
 #[cfg(feature = "device")]
@@ -444,6 +492,8 @@ mod session_ext {
             // method on AuthSession; the trait method body runs
             // inside axess-core where the inherent is visible.
             AuthSession::set_authenticated(self, user_id, tenant_id, authn_time).await;
+            let key = self.session_key().await;
+            AuthSession::sign_in_recorded(self, key).await;
         }
 
         async fn begin_authenticating(
@@ -464,10 +514,14 @@ mod session_ext {
             let proof =
                 crate::authn::assurance::FactorAssurance::for_kind(kind.clone(), authn_time);
             AuthSession::advance_factor(self, proof, &[]).await;
+            let key = self.session_key().await;
+            AuthSession::sign_in_recorded(self, key).await;
         }
 
         async fn advance_factor_with(&self, proof: crate::authn::assurance::FactorAssurance) {
             AuthSession::advance_factor(self, proof, &[]).await;
+            let key = self.session_key().await;
+            AuthSession::sign_in_recorded(self, key).await;
         }
 
         async fn record_attempt_at(&self, now: Timestamp) {

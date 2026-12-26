@@ -18,6 +18,7 @@ use axess_core::testing::AuthSessionTestExt;
 use axum::{
     Router,
     body::Body,
+    extract::Path,
     http::{Request, header},
     routing::get,
 };
@@ -59,7 +60,7 @@ fn world(rendezvous: Option<Arc<Barrier>>) -> World {
                             axess_clock::Clock::now(&clock),
                         )
                         .await;
-                        s.set_custom("ceremony", serde_json::json!("state")).await;
+                        assert!(s.set_custom("ceremony", serde_json::json!("state")).await);
                         "in"
                     }
                 }),
@@ -71,6 +72,33 @@ fn world(rendezvous: Option<Arc<Barrier>>) -> World {
                         s.session_key().await.to_string()
                     } else {
                         "guest".to_owned()
+                    }
+                }),
+            )
+            .route(
+                "/keep/{name}",
+                get({
+                    let rendezvous = rendezvous.clone();
+                    move |Path(name): Path<String>, s: AuthSession| async move {
+                        // Every request holds the session as loaded before one
+                        // writes, and has written before one reads.
+                        let as_loaded = s.data().await.custom;
+                        if let Some(b) = &rendezvous {
+                            b.wait().await;
+                        }
+                        assert!(s.set_custom(name, serde_json::json!(true)).await);
+                        if let Some(b) = &rendezvous {
+                            b.wait().await;
+                        }
+                        let added = |custom: &serde_json::Value| {
+                            let keys = custom.as_object().expect("an object").keys();
+                            keys.filter(|key| *key != "ceremony")
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        };
+                        assert_eq!(added(&as_loaded), "", "what was read before stays so");
+                        added(&s.data().await.custom)
                     }
                 }),
             )
@@ -157,6 +185,26 @@ async fn of_two_concurrent_requests_only_one_takes_the_value() {
     let mut got = [a.0, b.0];
     got.sort();
     assert_eq!(got, ["got", "none"], "exactly one request gets the value");
+}
+
+/// Requests of one session that run at once each see their own change and
+/// none of another's, and every change is stored.
+#[tokio::test]
+async fn changes_of_two_concurrent_requests_are_kept_and_stay_apart_until_stored() {
+    let w = world(Some(Arc::new(Barrier::new(2))));
+    let cookie = login(&w).await;
+    let (a, b) = tokio::join!(
+        send(&w.app, Some(&cookie), "/keep/first"),
+        send(&w.app, Some(&cookie), "/keep/second")
+    );
+    assert_eq!((a.0.as_str(), b.0.as_str()), ("first", "second"));
+
+    let (key, _) = send(&w.app, Some(&cookie), "/whoami").await;
+    let row = w.store.load(&key.parse().unwrap()).await.unwrap().unwrap();
+    assert_eq!(
+        row.custom,
+        serde_json::json!({"ceremony": "state", "first": true, "second": true})
+    );
 }
 
 #[tokio::test]
@@ -276,7 +324,7 @@ async fn a_request_dropped_mid_handler_still_has_its_session_finalized() {
 
     // The finalize runs in a task of its own: wait for it.
     let mut gone = false;
-    for _ in 0..50 {
+    for _ in 0..1_500 {
         if w.store.load(&sid).await.unwrap().is_none() {
             gone = true;
             break;

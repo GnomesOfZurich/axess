@@ -165,10 +165,6 @@ impl Argon2Cost {
     }
 }
 
-fn argon2() -> Argon2<'static> {
-    Argon2Cost::default().argon2()
-}
-
 /// Why [`verify_password`] did not accept a password.
 ///
 /// This is the crate's own type: it does not expose the hashing library's
@@ -204,7 +200,9 @@ impl std::error::Error for PasswordVerifyError {}
 pub fn verify_password(password: impl AsRef<[u8]>, hash: &str) -> Result<(), PasswordVerifyError> {
     #[cfg(any(test, feature = "testing"))]
     recording::note_hash(hash);
-    match argon2().verify_password(password.as_ref(), hash) {
+    // A verification takes the variant, the version and the cost from `hash`,
+    // so the instance it runs on is the library's default.
+    match Argon2::default().verify_password(password.as_ref(), hash) {
         Ok(()) => Ok(()),
         Err(argon2::password_hash::Error::PasswordInvalid) => Err(PasswordVerifyError::Mismatch),
         Err(_) => Err(PasswordVerifyError::Malformed),
@@ -448,7 +446,8 @@ pub enum NewPasswordError {
     /// The password is longer than [`MAX_PASSWORD_BYTES`]; a login would
     /// refuse it before hashing, so its owner could never sign in.
     TooLong,
-    /// The password does not satisfy the [`PasswordRules`].
+    /// The password does not satisfy the [`PasswordRules`]. The refusal does
+    /// not hold them; the rules' own `Display` is what to tell the person.
     RulesNotMet,
     /// The password is known from a data breach; only
     /// [`hash_new_password_checked`] (and the flows built on it) answer this.
@@ -574,6 +573,19 @@ pub struct PasswordConfig {
 }
 
 /// Complexity requirements for passwords.
+///
+/// `Display` writes them as a form tells them to a person, the length and
+/// each class that is on, so the text follows the rules a tenant is given:
+///
+/// ```
+/// use axess_factors::password::PasswordRules;
+///
+/// assert_eq!(
+///     format!("Choose a password of {}.", PasswordRules::default()),
+///     "Choose a password of at least 12 characters, with an upper-case letter, \
+///      a lower-case letter and a digit."
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordRules {
     /// Minimum password length in Unicode scalar values.
@@ -620,6 +632,32 @@ impl PasswordRules {
     }
 }
 
+impl fmt::Display for PasswordRules {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let plural = if self.min_length == 1 { "" } else { "s" };
+        write!(f, "at least {} character{plural}", self.min_length)?;
+        let mut classes = [
+            (self.require_uppercase, "an upper-case letter"),
+            (self.require_lowercase, "a lower-case letter"),
+            (self.require_digit, "a digit"),
+            (self.require_special, "a symbol"),
+        ]
+        .into_iter()
+        .filter_map(|(on, class)| on.then_some(class));
+        let mut before = ", with ";
+        while let Some(class) = classes.next() {
+            write!(f, "{before}{class}")?;
+            let mut after = classes.clone().skip(1);
+            before = if after.next().is_some() {
+                ", "
+            } else {
+                " and "
+            };
+        }
+        Ok(())
+    }
+}
+
 /// How many previous passwords [`PasswordRules::default`] refuses to reuse.
 pub const DEFAULT_PASSWORD_HISTORY: usize = 5;
 
@@ -632,6 +670,11 @@ fn default_breached_check() -> bool {
 }
 
 impl Default for PasswordRules {
+    /// Twelve characters with an upper-case letter, a lower-case letter and a
+    /// digit, none of the last five passwords, and none the configured
+    /// breached-password check knows. A long passphrase in lower case alone
+    /// is refused: a deployment that wants passphrases raises `min_length`
+    /// and turns the classes off.
     fn default() -> Self {
         Self {
             min_length: 12,
@@ -824,5 +867,11 @@ mod recording_tests;
 
 #[cfg(test)]
 mod classify_tests;
+
+#[cfg(test)]
+mod rules_text_tests;
+
+#[cfg(test)]
+mod rules_tests;
 
 pub mod breached;

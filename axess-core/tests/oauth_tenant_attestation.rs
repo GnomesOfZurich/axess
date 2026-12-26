@@ -653,6 +653,30 @@ async fn an_attestation_holds_for_fifteen_minutes() {
     assert!(text.contains("attestation has expired"), "{text}");
 }
 
+/// An attestation dated further ahead than two clocks may differ was made
+/// before the clock was set back, and how old it is cannot be told.
+#[tokio::test]
+async fn an_attestation_made_before_the_clock_was_set_back_does_not_hold() {
+    let clock = common::test_clock();
+    let identity = identity(&clock);
+    let directory = directory(&clock);
+    for (back, holds) in [(60, true), (61, false)] {
+        let attestation = attest(&clock, &identity, &uid("operator-1"), &tid("acme"))
+            .await
+            .unwrap();
+        clock.advance(axess_clock::SignedDuration::seconds(-back));
+        let stored = directory
+            .upsert_attested(record("acme", "sso", ISSUER, "public-app"), attestation)
+            .await;
+        if holds {
+            stored.expect("clocks a minute apart are two that differ");
+        } else {
+            let text = refusal(stored);
+            assert!(text.contains("attestation has expired"), "{text}");
+        }
+    }
+}
+
 /// A hand-over with no request context draws one request id and writes it
 /// on every row it makes, the request and each outcome, so the rows pair
 /// up; a second hand-over draws another.

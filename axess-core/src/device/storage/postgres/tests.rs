@@ -342,6 +342,7 @@ async fn the_family_index_insert_is_idempotent() {
 
 mod create_lock;
 mod isolation;
+mod renew;
 mod reseal;
 
 /// A revocation that commits while a sweep stage is waiting on the row must

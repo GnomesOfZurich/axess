@@ -170,10 +170,10 @@ pub enum ServiceSecretError {
         /// The variable that was read.
         var: String,
     },
-    /// A signed-request route was configured with neither an audience nor an
-    /// unaddressed window, so it would accept nothing.
+    /// A signed-request route was configured with an empty audience, or with
+    /// neither an audience nor an unaddressed window.
     #[error(
-        "signed requests need an `audience` (the name this route is addressed as) or an `accept_unaddressed_until` window"
+        "the `audience` of a signed-request route is empty, or it has neither an `audience` (the name the route is addressed as) nor an `accept_unaddressed_until` window"
     )]
     MissingAudience,
     /// A signed-request route was given a shared replay store that records
@@ -505,14 +505,14 @@ impl ServiceSecretCheck {
     ///
     /// # Errors
     ///
-    /// [`ServiceSecretError::MissingAudience`] when `config` names no
-    /// [`audience`](SignedRequests::audience) and no
+    /// [`ServiceSecretError::MissingAudience`] when `config` names an empty
+    /// [`audience`](SignedRequests::audience), or none and no
     /// [`accept_unaddressed_until`](SignedRequests::accept_unaddressed_until)
     /// window: a route that is not addressed would accept nothing, or only a
     /// signature that can be replayed against any other recipient.
     /// [`ServiceSecretError::ReplayStoreRecordsNothing`] when `config` was
-    /// given a [`replay store`](SignedRequests::with_replay_store) that
-    /// records nothing, which would let every replica accept a replay.
+    /// given a replay store (`SignedRequests::with_replay_store`, with the
+    /// `jwt` feature) that records nothing, which would let every replica accept a replay.
     pub fn signed(
         secrets: ServiceSecrets,
         config: SignedRequests,
@@ -604,14 +604,13 @@ where
             let verifier = Arc::clone(verifier);
             let mode = self.mode.clone();
             return Box::pin(async move {
+                // `404` without a secret; every other refusal is a bare
+                // status, as no scheme names this one for a challenge.
                 if !secrets.is_configured() {
                     return Ok(refusal(&secrets, &mode));
                 }
                 match verifier.verify(&secrets, req).await {
                     Ok(req) => inner.call(req).await,
-                    Err(status) if status == StatusCode::UNAUTHORIZED => {
-                        Ok(refusal(&secrets, &mode))
-                    }
                     Err(status) => Ok(status.into_response()),
                 }
             });

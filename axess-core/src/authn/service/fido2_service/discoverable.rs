@@ -1,6 +1,6 @@
 //! The passwordless (discoverable) passkey login.
 
-use super::{RequestAuthnService, fido2_keys};
+use super::{DiscoverableInFlight, RequestAuthnService, fido2_keys};
 use crate::authn::{
     error::AuthnError,
     event::{AuthEventBuilder, AuthEventType, AuthFailureReason},
@@ -71,7 +71,8 @@ where
     /// The ceremony state is cleared BEFORE the failure is recorded, so a
     /// store error while recording cannot leave it behind. The failure goes
     /// through the canonical helper so counter-store errors are muted (no
-    /// lockout-evading side channel) and the audit row precedes the counter.
+    /// lockout-evading side channel) and the counter moves before the audit
+    /// row is written, so a caller that hangs up cannot guess for free.
     /// A lockout passes its `until` to the caller; every other verdict is
     /// `InvalidAssertion`. A store error from the helper is returned as is.
     async fn discoverable_failure(
@@ -162,6 +163,10 @@ where
     /// unique across tenants, so an unscoped lookup can name another
     /// tenant's user.
     ///
+    /// A handler that drops this future, by a timeout of its own, signs
+    /// nobody in: until the login's audit row is written, the response leaves
+    /// a guest.
+    ///
     /// Whichever way the call ends, the ceremony's state, its stamp and the
     /// tenant it began for are gone from the session.
     #[tracing::instrument(skip(self, assertion, user, credentials, session))]
@@ -172,6 +177,7 @@ where
         credentials: &[crate::authn::factor::Fido2Credential],
         session: &AuthSession,
     ) -> Result<FactorOutcome, AuthnError<I::Error>> {
+        session.require_checked().await?;
         let result = self
             .finish_discoverable_login_gated(assertion, user, credentials, session)
             .await;
@@ -231,8 +237,12 @@ where
         }
         // The lockout the failure counter imposes, before any assertion is
         // verified: a locked account answers `Locked` to a valid passkey
-        // as to an invalid one.
-        if let Some(lock) = self.derived_lockout(&user.id, &user.tenant_id).await? {
+        // as to an invalid one. As at every other login, a device the account
+        // has used passes the lock.
+        if let Some(lock) = self
+            .derived_lockout_for(&user.id, &user.tenant_id, session)
+            .await?
+        {
             self.clear_discoverable_ceremony(session).await;
             self.inner.metrics.auth_flow.account_locked();
             self.emit_audit(
@@ -280,16 +290,18 @@ where
         // stamp behind for the next request to read as a ceremony in
         // progress.
         let state_json = session.take_custom(fido2_keys::DISC_STATE).await;
-        let expected_tenant = session.take_custom(fido2_keys::DISC_TENANT).await;
         self.clear_ceremony_timestamp(session, fido2_keys::DISC_STATE)
             .await;
-        let state_json = match state_json {
-            Some(v) if !v.is_null() => v,
-            _ => return Err(AuthnError::NoFlow),
+        let Some(state_json) = state_json else {
+            return Err(AuthnError::NoFlow);
         };
 
-        let Ok(auth_state) =
-            serde_json::from_value::<webauthn_rs::prelude::DiscoverableAuthentication>(state_json)
+        // State an earlier release wrote does not read, whichever tenant it
+        // was for, and the ceremony begins again.
+        let Ok(DiscoverableInFlight {
+            tenant: expected_tenant,
+            state: auth_state,
+        }) = serde_json::from_value(state_json)
         else {
             return Err(AuthnError::NoFlow);
         };
@@ -297,8 +309,8 @@ where
         // The ceremony's own tenant rail: a ceremony begun for one tenant
         // does not finish a user of another. The store's tenant was settled
         // above, before any gate ran.
-        if let Some(expected) = expected_tenant.as_ref().and_then(|v| v.as_str())
-            && expected != user.tenant_id.to_string()
+        if let Some(expected) = expected_tenant
+            && expected != user.tenant_id
         {
             tracing::warn!(
                 user_id = %user.id,
@@ -357,21 +369,23 @@ where
             .await
     }
 
-    /// The keys the assertion may be verified against: the caller's
-    /// `credentials` narrowed to those the store holds for the user in
-    /// `user_scope`, matched on credential id and public key together.
+    /// The keys the assertion may be verified against: the stored
+    /// credentials of the user in `user_scope`, narrowed to those the
+    /// caller's `credentials` name, matched on credential id and public key
+    /// together. The stored record of each is handed on, so the assertion is
+    /// held to the signature counter the store has now.
     /// A user with no stored passkey yields no keys.
     async fn stored_discoverable_keys(
         &self,
         user_scope: &AuthnScope,
         credentials: &[crate::authn::factor::Fido2Credential],
     ) -> Result<Vec<webauthn_rs::prelude::DiscoverableKey>, AuthnError<I::Error>> {
-        // The assertion is verified against the caller's list, but only the
-        // credentials the store holds for this user, with the key it holds,
-        // may stand in that list. A second account can register a passkey
-        // under a copied credential id; an application that resolves the
-        // user from the user handle and the credential by id can then pass
-        // that other key here, and the stored id alone would let it in.
+        // The assertion is verified against the credentials of the caller's
+        // list that the store holds for this user, with the key it holds. A
+        // second account can register a passkey under a copied credential id;
+        // an application that resolves the user from the user handle and the
+        // credential by id can then pass that other key here, and the stored
+        // id alone would let it in.
         let stored = match self
             .inner
             .factors
@@ -384,18 +398,18 @@ where
         };
         // A security key is not a discoverable credential `webauthn-rs`
         // verifies here; passkeys and attested passkeys are.
-        let keys = credentials
+        let keys = stored
             .iter()
-            .filter_map(|c| {
-                let offered = c.key.passkey()?;
-                stored
+            .filter_map(|s| {
+                let held = s.key.passkey()?;
+                credentials
                     .iter()
-                    .filter_map(|s| s.key.passkey())
-                    .any(|s| {
-                        s.cred_id() == offered.cred_id()
-                            && s.get_public_key() == offered.get_public_key()
+                    .filter_map(|c| c.key.passkey())
+                    .any(|offered| {
+                        held.cred_id() == offered.cred_id()
+                            && held.get_public_key() == offered.get_public_key()
                     })
-                    .then(|| (&offered).into())
+                    .then(|| (&held).into())
             })
             .collect();
         Ok(keys)
@@ -419,12 +433,7 @@ where
             .available_methods(&user.id, &user.tenant_id)
             .await
             .map_err(AuthnError::Store)?;
-        let Some(method) = methods.into_iter().find(|m| {
-            m.is_complete()
-                && m.steps
-                    .first()
-                    .is_some_and(|step| step.accepts(&FactorKind::Fido2))
-        }) else {
+        let Some(method) = methods.into_iter().find(super::begins_with_passkey) else {
             self.emit_audit(
                 AuthEventBuilder::failure(AuthEventType::FactorVerified)
                     .attributed_to(&user.id, &user.tenant_id)
@@ -438,7 +447,16 @@ where
         let epoch = self
             .credential_epoch(&user.id, &user.tenant_id, &method.name)
             .await?;
-        self.stamp_flow(session, &method.name, epoch).await;
+        let refused = AuthEventBuilder::failure(AuthEventType::FactorVerified)
+            .attributed_to(&user.id, &user.tenant_id)
+            .with_factor(FactorKind::Fido2)
+            .with_session(session.session_key().await);
+        let stamp = self
+            .flow_stamp(session, &method.name, epoch, refused)
+            .await?;
+        if !stamp.put_in(session).await {
+            return Err(AuthnError::NoFlow);
+        }
         session
             .begin_authenticating(user.id, user.tenant_id, method.name.clone(), method.steps)
             .await;
@@ -464,7 +482,7 @@ where
         {
             Ok(outcome) => outcome,
             Err(e) => {
-                session.clear().await;
+                self.leave_guest(session).await;
                 return Err(e);
             }
         };

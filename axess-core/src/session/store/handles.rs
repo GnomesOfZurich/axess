@@ -3,7 +3,7 @@
 
 use crate::session::{
     id::SessionKey,
-    store::{Admission, CutOff, MoveOutcome, RegisterOutcome, SessionRegistry},
+    store::{Admission, CutOff, MoveOutcome, RegisterOutcome, SessionRegistry, StandOutcome},
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -12,7 +12,7 @@ use std::pin::Pin;
 // associated `Error` so it is not dyn-safe; `SessionRevoker` narrows to
 // the logout surface (`invalidate_*`) and `SessionRegistryHandle` adds
 // the full registry surface used by `AuthnService`. Error handling is
-// baked in: `is_valid` fails closed, `invalidate_*` report a failed
+// baked in: `liveness` answers `Unknown` on an error, `invalidate_*` report a failed
 // revocation as a [`RevocationError`], `register` returns `bool` (`false`
 // for an error and for a session admitted before the user's sessions were
 // last ended),
@@ -40,10 +40,14 @@ pub struct RevocationError(pub String);
 /// steps that refuse a session, the logout that clears it. Paths that promise
 /// the sessions are gone (an administrator's kick, a suspension, a password
 /// reset) return the error instead.
-pub(crate) fn note_revocation(result: Result<(), RevocationError>, during: &str) {
-    if let Err(e) = result {
-        tracing::warn!(error = %e, during, "the registry did not confirm the revocation");
-    }
+///
+/// Answers what the registry did.
+pub(crate) fn note_revocation<T>(result: Result<T, RevocationError>, during: &str) -> Option<T> {
+    result
+        .inspect_err(|e| {
+            tracing::warn!(error = %e, during, "the registry did not confirm the revocation");
+        })
+        .ok()
 }
 
 /// Dyn-safe narrow handle for session revocation. Implemented by
@@ -62,7 +66,8 @@ pub trait SessionRevoker: Send + Sync + 'static {
         user_id: &'a crate::authn::ids::UserId,
     ) -> Pin<Box<dyn Future<Output = Result<(), RevocationError>> + Send + 'a>>;
 
-    /// Invalidate a single session for the user.
+    /// Invalidate a single session for the user, and answer the key it was
+    /// under: [`SessionRegistry::invalidate_session`].
     ///
     /// # Errors
     ///
@@ -72,7 +77,7 @@ pub trait SessionRevoker: Send + Sync + 'static {
         &'a self,
         user_id: &'a crate::authn::ids::UserId,
         session: &'a SessionKey,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RevocationError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SessionKey>, RevocationError>> + Send + 'a>>;
 
     /// The key the session once under `session` is under now:
     /// [`SessionRegistry::current_key`]. `Ok(None)` when the registry holds
@@ -108,23 +113,11 @@ pub enum SessionLiveness {
 /// registration + validity-check + active-session listing on top of
 /// [`SessionRevoker`].
 pub trait SessionRegistryHandle: SessionRevoker {
-    /// Return `true` if the named session is still valid for the user.
-    /// Fails closed on registry error.
-    fn is_valid<'a>(
-        &'a self,
-        user_id: &'a crate::authn::ids::UserId,
-        session: &'a SessionKey,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
-
-    /// Three-way liveness of a session: [`SessionLiveness::Gone`] only when
-    /// the registry answered that the session is not valid, and
-    /// [`SessionLiveness::Unknown`] when it could not answer. Bookkeeping
-    /// that drops state for ended sessions acts on `Gone` alone.
-    ///
-    /// Required: [`is_valid`](Self::is_valid) fails closed with `false`, so
-    /// it cannot tell an error from a negative answer, and a handle that
-    /// derived `liveness` from it could only ever say `Unknown` for a revoked
-    /// session. [`SessionRegistryAdapter`] reports the exact answer.
+    /// Whether the named session is still valid for the user:
+    /// [`SessionLiveness::Gone`] only when the registry answered that it is
+    /// not, and [`SessionLiveness::Unknown`] when it could not answer. A
+    /// check lets `Valid` alone through; what ends a session, or drops state
+    /// for an ended one, acts on `Gone` alone.
     fn liveness<'a>(
         &'a self,
         user_id: &'a crate::authn::ids::UserId,
@@ -150,6 +143,37 @@ pub trait SessionRegistryHandle: SessionRevoker {
         admission: Admission,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
+    /// Register the session of a login that does not stand yet:
+    /// [`SessionRegistry::register_pending`]. It answers as
+    /// [`register`](Self::register) does. The session layer has the session
+    /// stand ([`stand`](Self::stand)) once it is stored; a handler that signs
+    /// a session in itself uses `register`.
+    ///
+    /// Required: a handle that registered the session as one that stands
+    /// would let a login that comes to nothing end another session under the
+    /// session limit.
+    fn register_pending<'a>(
+        &'a self,
+        user_id: &'a crate::authn::ids::UserId,
+        session: &'a SessionKey,
+        admission: Admission,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+    /// The login of a pending session stands: [`SessionRegistry::stand`].
+    ///
+    /// Required: a session nobody had stand would be left out of the session
+    /// limit for good.
+    ///
+    /// # Errors
+    ///
+    /// [`RevocationError`] when the registry backend failed, so the session
+    /// may still be pending.
+    fn stand<'a>(
+        &'a self,
+        user_id: &'a crate::authn::ids::UserId,
+        session: &'a SessionKey,
+    ) -> Pin<Box<dyn Future<Output = Result<StandOutcome, RevocationError>> + Send + 'a>>;
+
     /// Move the session under `old` to `new` in one step of the registry:
     /// [`SessionRegistry::move_session`].
     ///
@@ -168,7 +192,8 @@ pub trait SessionRegistryHandle: SessionRevoker {
         new: &'a SessionKey,
     ) -> Pin<Box<dyn Future<Output = Result<MoveOutcome, RevocationError>> + Send + 'a>>;
 
-    /// The sessions the registry holds for the user, oldest first, or the
+    /// The sessions the registry holds for the user, in the order of
+    /// [`SessionRegistry::active_sessions`](super::SessionRegistry::active_sessions), or the
     /// error when it could not answer. The paths that must know whose a
     /// session is before acting on it (an administrator's kick of one
     /// session) read this, so an outage refuses rather than passes as
@@ -253,7 +278,8 @@ impl<T: SessionRegistry + 'static> SessionRevoker for SessionRegistryAdapter<T> 
         &'a self,
         user_id: &'a crate::authn::ids::UserId,
         session: &'a SessionKey,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RevocationError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SessionKey>, RevocationError>> + Send + 'a>>
+    {
         Box::pin(async move {
             self.0
                 .invalidate_session(user_id, session)
@@ -288,6 +314,36 @@ impl<T: SessionRegistry + 'static> SessionRevoker for SessionRegistryAdapter<T> 
     }
 }
 
+/// Whether the registry holds the session it was asked to register. A refusal
+/// and a failure are logged.
+fn registered<E: std::fmt::Display>(
+    user_id: &crate::authn::ids::UserId,
+    session: &SessionKey,
+    answer: Result<RegisterOutcome, E>,
+) -> bool {
+    match answer {
+        Ok(RegisterOutcome::Registered) => true,
+        Ok(RegisterOutcome::EndedSince) => {
+            tracing::warn!(
+                user_id = %user_id,
+                session_id = %session.prefix(),
+                "session registry refused a session admitted before the user's \
+                 sessions were ended; caller must clear the session"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                user_id = %user_id,
+                error = %e,
+                "session registry register failed; caller must clear the session \
+                 to avoid an Authenticated-but-untracked outcome"
+            );
+            false
+        }
+    }
+}
+
 impl<T: SessionRegistry + 'static> SessionRegistryHandle for SessionRegistryAdapter<T> {
     fn liveness<'a>(
         &'a self,
@@ -310,26 +366,6 @@ impl<T: SessionRegistry + 'static> SessionRegistryHandle for SessionRegistryAdap
         })
     }
 
-    fn is_valid<'a>(
-        &'a self,
-        user_id: &'a crate::authn::ids::UserId,
-        session: &'a SessionKey,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move {
-            match self.0.is_valid(user_id, session).await {
-                Ok(valid) => valid,
-                Err(e) => {
-                    tracing::warn!(
-                        user_id = %user_id,
-                        error = %e,
-                        "session registry is_valid check failed; failing closed"
-                    );
-                    false
-                }
-            }
-        })
-    }
-
     fn register<'a>(
         &'a self,
         user_id: &'a crate::authn::ids::UserId,
@@ -337,27 +373,43 @@ impl<T: SessionRegistry + 'static> SessionRegistryHandle for SessionRegistryAdap
         admission: Admission,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-            match self.0.register(user_id, session, admission).await {
-                Ok(RegisterOutcome::Registered) => true,
-                Ok(RegisterOutcome::EndedSince) => {
-                    tracing::warn!(
-                        user_id = %user_id,
-                        session_id = %session.prefix(),
-                        "session registry refused a session admitted before the user's \
-                         sessions were ended; caller must clear the session"
-                    );
-                    false
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        user_id = %user_id,
-                        error = %e,
-                        "session registry register failed; caller must clear the session \
-                         to avoid an Authenticated-but-untracked outcome"
-                    );
-                    false
-                }
-            }
+            registered(
+                user_id,
+                session,
+                self.0.register(user_id, session, admission).await,
+            )
+        })
+    }
+
+    fn register_pending<'a>(
+        &'a self,
+        user_id: &'a crate::authn::ids::UserId,
+        session: &'a SessionKey,
+        admission: Admission,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            registered(
+                user_id,
+                session,
+                self.0.register_pending(user_id, session, admission).await,
+            )
+        })
+    }
+
+    fn stand<'a>(
+        &'a self,
+        user_id: &'a crate::authn::ids::UserId,
+        session: &'a SessionKey,
+    ) -> Pin<Box<dyn Future<Output = Result<StandOutcome, RevocationError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.stand(user_id, session).await.map_err(|e| {
+                tracing::warn!(
+                    user_id = %user_id,
+                    error = %e,
+                    "the session registry did not confirm that a login stands"
+                );
+                RevocationError(e.to_string())
+            })
         })
     }
 

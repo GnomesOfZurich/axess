@@ -4,7 +4,7 @@
 //! begin_oauth_login → finish_oauth_login (token exchange + ID token
 //! verification). No external services needed; wiremock serves all endpoints.
 //!
-//! Run with: `cargo test -p axess-core --features oauth,testing --test oauth_wiremock`
+//! Run with: `cargo test -p axess-core --features testing,oauth,jwt-aws-lc --test oauth_wiremock`
 
 #![cfg(all(feature = "oauth", feature = "testing"))]
 
@@ -341,6 +341,13 @@ async fn cross_tenant_user_refused_after_real_finish() {
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
         .with_tenant(test_tenant())
+        // The user's own tenant exists and is active: only the binding of
+        // the ceremony refuses them.
+        .with_tenant(axess_core::authn::types::Tenant {
+            id: common::tid("t2"),
+            identifier: "other".into(),
+            ..test_tenant()
+        })
         .with_user(other_tenant_user.clone());
     let authn = AuthnService::builder(identity, MockFactorStore::new())
         .with_clock(clock.clone())

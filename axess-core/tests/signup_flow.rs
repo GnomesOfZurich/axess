@@ -905,20 +905,42 @@ async fn a_completed_signups_secret_cannot_be_used_again() {
     assert!(matches!(result, Err(AuthnError::NoFlow)), "{result:?}");
 }
 
-/// A signup pending without a stored digest (built by hand) cannot be
-/// completed with any secret.
+/// A signup pending without a stored digest cannot be completed with any
+/// secret, however long the secret would still be accepted.
 #[tokio::test]
 async fn a_pending_signup_without_a_digest_cannot_be_completed() {
     let service = make_service();
-    let user = candidate_user("u1", "a@example.com");
-    service
-        .begin_signup(user.clone(), None, "default", &test_session())
-        .await
-        .unwrap();
-    let session = common::signup_session_for(&user).await;
-    let result = service.complete_signup(&session, "anything").await;
+    let begun = test_session();
+    let secret = begin(&service, &begun, candidate_user("u1", "a@example.com")).await;
+    let AuthState::PendingWorkflow {
+        user_id,
+        tenant_id,
+        workflow,
+    } = begun.auth_state().await
+    else {
+        panic!("pending signup expected");
+    };
+    assert!(workflow.verification_expires_at.is_some());
+
+    // The same live signup, short of its digest alone.
+    let mut without_digest = workflow.clone();
+    without_digest.verification_digest = None;
+    let session = test_session();
+    session
+        .set_pending_workflow(user_id, tenant_id, without_digest)
+        .await;
+    let result = service.complete_signup(&session, &secret).await;
     assert!(
         matches!(result, Err(AuthnError::InvalidAssertion)),
         "{result:?}"
     );
+    assert!(!session.is_authenticated().await);
+
+    // With the digest, the secret completes it.
+    let session = test_session();
+    session
+        .set_pending_workflow(user_id, tenant_id, workflow)
+        .await;
+    service.complete_signup(&session, &secret).await.unwrap();
+    assert!(session.is_authenticated().await);
 }

@@ -20,7 +20,9 @@ finish, apart from any mutant it found missed. The workflow runs every
 lost shard once more in the same run; `--retry DIR2` reads that second
 run, shaped like DIR, and a shard whose second run finished counts as
 finished. `--lost` prints the lost shards of DIR as a JSON list, for the
-job that runs them again, and judges nothing.
+job that runs them again, and judges nothing. That job is one matrix, so
+the list holds at most 256 shards (GitHub's cap); a lost shard past them is
+not run again and stays lost.
 
 The counts go with every verdict: shards planned, finished (and how many
 on the second run), lost; mutants caught, missed, unviable, timed out.
@@ -60,6 +62,8 @@ MISSED = "MissedMutant"
 TIMEOUT = "Timeout"
 UNVIABLE = "Unviable"
 BUCKETS = {CAUGHT: "caught", MISSED: "missed", TIMEOUT: "timeout", UNVIABLE: "unviable"}
+# GitHub's cap on the values of one matrix: the retry job is one matrix.
+MATRIX_CAP = 256
 
 
 class Blind(Exception):
@@ -240,8 +244,14 @@ def run(root: pathlib.Path, shards: int, expected_total: int | None, fail_on_mis
 
 
 def lost_list(root: pathlib.Path, shards: int) -> int:
-    """The lost shards of the first run, as a JSON list for a matrix."""
-    print(json.dumps(sorted(gather(root, shards, None).lost)))
+    """The lost shards of the first run, as a JSON list for a matrix. The
+    retry job is one matrix, so the list stops at MATRIX_CAP: a shard past
+    it is not run again and the summary names it lost in both runs."""
+    lost = sorted(gather(root, shards, None).lost)
+    if len(lost) > MATRIX_CAP:
+        print(f"{len(lost)} shards were lost, more than the {MATRIX_CAP} one matrix holds: shards "
+              f"{lost[MATRIX_CAP]} to {lost[-1]} are not run again and stay lost.", file=sys.stderr)
+    print(json.dumps(lost[:MATRIX_CAP]))
     return 0
 
 
@@ -333,6 +343,27 @@ def lost_self_test(mutant, shard) -> int:
     got = out.getvalue().strip()
     ok = got == "[1, 2, 3]"
     print(f"self-test {'ok' if ok else 'FAILED'}: --lost: {got}, want [1, 2, 3]", file=sys.stderr)
+    return (0 if ok else 1) + lost_cap_self_test(mutant, shard)
+
+
+def lost_cap_self_test(mutant, shard) -> int:
+    """`--lost` hands the retry job no more shards than one matrix holds:
+    with 300 of 400 shards lost it lists the first 256, and the summary then
+    names the other 44 lost in both runs."""
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
+        root = pathlib.Path(tmp)
+        for k in range(300, 400):
+            shard(root, k, [mutant(CAUGHT)])
+        with contextlib.redirect_stderr(io.StringIO()):
+            lost_list(root, 400)
+        listed = json.loads(out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as verdict:
+            got = run(root, 400, 100, False, root / "retry")
+    named = "shard(s) 0, 1, 2" in verdict.getvalue() and ", 299 lost in both runs" in verdict.getvalue()
+    ok = listed == list(range(256)) and got == 1 and named
+    print(f"self-test {'ok' if ok else 'FAILED'}: --lost holds the retry matrix to {MATRIX_CAP} shards: "
+          f"listed {len(listed)} ({listed[:1]}..{listed[-1:]}), verdict exit {got}, want 256 (0..255) and exit 1"
+          + ("" if named else ", the verdict does not name every lost shard"), file=sys.stderr)
     return 0 if ok else 1
 
 

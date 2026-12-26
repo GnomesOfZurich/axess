@@ -10,14 +10,17 @@ use std::time::Duration;
 
 use cedar_policy::{Entities, EntityUid};
 use fred::prelude::*;
+use fred::types::ClusterHash;
+use fred::util::redis_keyslot;
 use tracing::warn;
 
 use self::index_ops::{drain_index, store_indexed, ttl_millis};
 use super::generation::Generations;
-use crate::authz::error::AuthzError;
+use crate::authz::ProviderError;
 use crate::authz::provider::RequestEntityProvider;
 use crate::health::{HealthCheck, HealthStatus};
 use crate::session::ReadOnlySession;
+use crate::valkey_scan::{glob_escape, scan};
 
 pub(crate) mod index_ops;
 
@@ -26,9 +29,13 @@ mod index_tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]
+mod live_index_tests;
+#[cfg(test)]
 mod live_scope_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod refusal_tests;
 #[cfg(test)]
 mod untagged_cluster_tests;
 
@@ -46,16 +53,25 @@ const DEFAULT_TTL_SECS: u64 = 60;
 ///
 /// # Construction
 ///
-/// ```rust,ignore
+/// ```no_run
+/// use axess_core::authz::RequestEntityProvider;
 /// use axess_core::authz::cache::{EntityCache, ValkeyEntityCache};
+/// use fred::prelude::*;
 /// use std::sync::Arc;
 /// use std::time::Duration;
 ///
-/// let provider = MyEntityProvider::new(db);
-/// let provider = ValkeyEntityCache::new(provider, valkey_client)
-///     .with_ttl(Duration::from_secs(60));
-/// let provider = EntityCache::new(provider).with_ttl(Duration::from_secs(5));
-/// let provider: Arc<dyn axess_core::authz::RequestEntityProvider> = Arc::new(provider);
+/// /// `provider` behind both caches: this process's, then the shared one.
+/// async fn cached<P: RequestEntityProvider + 'static>(
+///     provider: P,
+/// ) -> Result<Arc<dyn RequestEntityProvider>, Error> {
+///     let config = Config::from_url("redis://127.0.0.1:6379")?;
+///     let valkey_client = Client::new(config, None, None, None);
+///     valkey_client.init().await?;
+///     let provider =
+///         ValkeyEntityCache::new(provider, valkey_client).with_ttl(Duration::from_secs(60));
+///     let provider = EntityCache::new(provider).with_ttl(Duration::from_secs(5));
+///     Ok(Arc::new(provider))
+/// }
 /// ```
 ///
 /// # Wire format
@@ -87,7 +103,12 @@ const DEFAULT_TTL_SECS: u64 = 60;
 ///
 /// Beside each entry the cache writes, for every entity UID in the entity
 /// set and for the resource, a Valkey SET `{<prefix>}:authz-entities-uid:<uid>`
-/// holding the entry's key, with the same TTL as the entry.
+/// holding the entry's key, which lives as long as the entry at least. A
+/// sorted set beside it (`<that key>:lapses`) holds the time each name
+/// lapses, and each new entry takes up to 256 names of expired entries out of
+/// each index it is named in, so an index that new entries keep alive does
+/// not grow without end. That is one Lua script: a server that refuses
+/// scripts to the cache (an ACL without `@scripting`) makes it store nothing.
 /// [`invalidate_resource`](Self::invalidate_resource) takes the members out
 /// of that SET and deletes the entries they name, so it also drops the
 /// entries built under a parent (a folder, group or role) whose UID is in
@@ -136,9 +157,11 @@ const DEFAULT_TTL_SECS: u64 = 60;
 /// prefix), so the prefix is the hash tag of every entry and index key:
 /// they all hash to one slot, the SCAN of an invalidation reaches every
 /// entry, and its DEL is one slot's. That holds on a cluster for any
-/// prefix, the default included, and costs nothing on a single node. Give
-/// the prefix without braces; one that holds braces of its own still works,
-/// as the text up to its first `}` becomes the tag.
+/// prefix, the default included, and costs nothing on a single node. A
+/// prefix named in braces of its own (`{axess}`) is good practice all the
+/// same: the text up to its first `}` becomes the tag, and its keys share a
+/// slot under every release. Before 0.20.0 a prefix without special
+/// characters was not enough for that.
 ///
 /// A prefix that is empty or begins with `}` leaves the tag empty, and the
 /// entries would spread over the nodes, where the SCAN of an invalidation
@@ -299,6 +322,12 @@ where
         &self.inner
     }
 
+    /// The cluster slot of every key of the cache, by the stem they begin
+    /// with. A single node reads no slot.
+    fn slot(&self) -> ClusterHash {
+        ClusterHash::Custom(redis_keyslot(self.stem.as_bytes()))
+    }
+
     /// The stem as a SCAN pattern reads it literally: a prefix may hold a
     /// glob character (`app[1]`, `app*`), which unescaped would make the
     /// pattern miss this cache's own keys or reach another cache's.
@@ -356,7 +385,9 @@ where
     ///
     /// Uses cursor-based iteration directly (no `Stream` adapter) to
     /// avoid pulling `futures-util` into axess-core's transitive
-    /// surface for one call site.
+    /// surface for one call site. On a cluster the command is sent to the
+    /// node of the slot the keys are in: the pattern hashes to another one
+    /// when the prefix holds a character it escapes.
     async fn scan_and_delete(&self, pattern: &str) -> Result<(), fred::error::Error> {
         if !self.stores_entries() {
             // Nothing was stored, so there is nothing to find.
@@ -364,10 +395,7 @@ where
         }
         let mut cursor: String = "0".to_string();
         loop {
-            let (next_cursor, batch): (String, Vec<String>) = self
-                .client
-                .scan_page(cursor.clone(), pattern, Some(256), None)
-                .await?;
+            let (next_cursor, batch) = scan(&self.client, self.slot(), &cursor, pattern).await?;
             if !batch.is_empty() {
                 let _: () = self.client.del(batch).await?;
             }
@@ -524,21 +552,6 @@ fn has_hash_tag(prefix: &str) -> bool {
         .is_some_and(|len| len > 0)
 }
 
-/// Escape the characters SCAN MATCH reads as a glob (`*`, `?`, `[`, `]`,
-/// `\`), so a prefix such as `app[1]` or a principal such as
-/// `App::User::"a[1]"` matches its own key, and a tenant string of `*`
-/// cannot name every tenant's entries.
-fn glob_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 impl<P> super::invalidator::CacheInvalidator for ValkeyEntityCache<P>
 where
     P: RequestEntityProvider + 'static,
@@ -580,7 +593,7 @@ where
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         Box::pin(async move {
             if !self.stores_entries() {

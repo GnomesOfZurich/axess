@@ -10,7 +10,8 @@
 #![cfg_attr(not(feature = "testing"), doc = "`testing::MockClock`")]
 //! and move time by hand. [`SystemClock`] is the one place the system
 //! clock is read, and [`axess`](https://crates.io/crates/axess) reads time
-//! only through this crate.
+//! only through this crate. [`FixedClock`] always reads the one time it was
+//! made at, for code that judges a value as of a stated time.
 //!
 //! # Time types
 //!
@@ -127,7 +128,8 @@ mod timestamp;
 mod until;
 
 pub use clock::{
-    Clock, SystemClock, epoch_to_rfc3339, now_epoch, now_rfc3339, parse_datetime_flexible,
+    Clock, FixedClock, SystemClock, epoch_to_rfc3339, now_epoch, now_rfc3339,
+    parse_datetime_flexible,
 };
 pub use date::UtcDate;
 pub use duration::SignedDuration;

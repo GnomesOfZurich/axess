@@ -173,32 +173,37 @@ impl TenantBootstrap {
 ///
 /// # Example
 ///
-/// ```no_run
-/// # use axess_core::authn::{
-/// #     provisioning::{TenantBootstrap, create_tenant},
-/// #     types::{EntityState, Tenant},
-/// #     ids::{TenantId, UserId},
-/// # };
-/// # use axess_clock::Clock;
-/// # async fn demo<I, F>(identity: &I, factors: &F, clock: &impl Clock) -> Result<(), Box<dyn std::error::Error>>
-/// # where I: axess_core::authn::store::IdentityStore,
-/// #       F: axess_core::authn::store::FactorStore<Error = I::Error>,
-/// # {
-/// let now = clock.now();
-/// let tenant = Tenant {
-///     id: axess_identity::testing::tenant("acme"),
-///     identifier: "acme".into(),
-///     display_name: "Acme Family Office".into(),
-///     status: EntityState::Active,
-///     created_by: UserId::system(),
-///     created_at: now,
-///     updated_by: UserId::system(),
-///     updated_at: now,
+#[cfg_attr(feature = "testing", doc = "```")]
+#[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+/// use axess_core::authn::provisioning::{TenantBootstrap, create_tenant};
+/// use axess_core::authn::{
+///     AuthnScope, EntityState, FactorKind, FactorStore, IdentityLookup, Tenant, TenantId, UserId,
 /// };
+///
+/// # use axess_core::Clock;
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let store = axess_core::InMemoryBackend::new();
+/// # let (identity, factors) = (&store, &store);
+/// # let clock = axess_core::MockClock::at_reference();
+/// # let rng = &axess_core::MockRng::new(1);
+/// let tenant = Tenant::new(
+///     TenantId::new(rng).to_string(),
+///     "acme",
+///     "Acme",
+///     EntityState::Active,
+///     UserId::system(),
+///     clock.now(),
+/// )?;
 /// let bootstrap = TenantBootstrap::minimal(tenant);
-/// let (persisted, method) = create_tenant(identity, factors, bootstrap).await?;
+/// let (tenant, method) = create_tenant(identity, factors, bootstrap).await?;
+///
+/// // The tenant is found by its identifier, and a password signs its users in.
 /// assert_eq!(method.name.as_ref(), "default");
-/// # let _ = persisted;
+/// let found = identity.find_tenant("acme").await?;
+/// assert_eq!(found.map(|found| found.id), Some(tenant.id));
+/// let scope = AuthnScope::Tenant(tenant.id);
+/// assert!(factors.load_factor(&scope, FactorKind::Password).await?.is_some());
 /// # Ok(())
 /// # }
 /// ```

@@ -28,6 +28,8 @@ mod login;
 mod refresh;
 mod scoped;
 pub use login::OAuthCallbackRoute;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use login::leave_finished_for;
 pub use scoped::ScopedOAuth;
 mod tokens;
 pub use tokens::OAUTH_REVOCATION_REQUESTED_REASON;

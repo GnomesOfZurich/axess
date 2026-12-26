@@ -306,6 +306,58 @@ async fn the_same_pending_state_as_a_signup_completes() {
     assert!(session.is_authenticated().await);
 }
 
+/// A secret for an hour completes the signup a millisecond before the hour
+/// is up, and no longer at the instant it is.
+#[tokio::test]
+async fn a_secret_is_spent_at_the_instant_it_expires() {
+    let user = newcomer("alice@example.com", "Alice");
+    for (left, completes) in [(1, true), (0, false)] {
+        let clock = common::test_clock();
+        let identity = MockIdentityStore::new()
+            .with_clock(clock.clone())
+            .with_tenant(test_tenant())
+            .with_user(user.clone());
+        let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+            .with_clock(clock.clone())
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+        let session = pending(WorkflowKind::Signup, &user, "the-secret").await;
+        clock.advance(axess_clock::SignedDuration::milliseconds(3_600_000 - left));
+
+        let result = service.complete_signup(&session, "the-secret").await;
+
+        assert_eq!(result.is_ok(), completes, "{left} ms left: {result:?}");
+        assert_eq!(session.is_authenticated().await, completes);
+        let status = identity.account_status(&user.id).await.unwrap();
+        assert_eq!(status.is_active(), completes, "{status:?}");
+    }
+}
+
+/// A tenant suspended while a signup is pending ends that signup: the
+/// session is cleared, not left able to try again, and one failed row names
+/// the tenant and the reason.
+#[tokio::test]
+async fn a_tenant_suspended_meanwhile_ends_the_pending_signup() {
+    let user = newcomer("alice@example.com", "Alice");
+    let mut tenant = test_tenant();
+    tenant.status = EntityState::Suspended(StatusDetail::administrative("hold", common::start()));
+    let (service, identity) = rig(tenant);
+    let identity = identity.with_user(user.clone());
+    let session = pending(WorkflowKind::Signup, &user, "the-secret").await;
+
+    let result = service.complete_signup(&session, "the-secret").await;
+
+    assert!(
+        matches!(result, Err(AuthnError::NotActive(_))),
+        "{result:?}"
+    );
+    assert!(matches!(session.auth_state().await, AuthState::Guest));
+    assert_eq!(
+        refusals(&identity),
+        vec![("tenant_not_active".to_owned(), Some(tid("t1")))]
+    );
+}
+
 // ── A registry that cannot register, a store that cannot activate ────────────
 
 /// A session registry that registers nothing while `refusing` is set, and is

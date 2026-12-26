@@ -13,7 +13,7 @@ use axess::{
     AuthGate, AuthSession, MemorySessionRegistry, MemorySessionStore, ReadOnlySession,
     SessionRegistry, Sessions, require_authz,
 };
-use axess_core::authz::AuthzError;
+use axess_core::authz::ProviderError;
 use axum::{
     Router,
     body::Body,
@@ -74,7 +74,7 @@ impl RequestEntityProvider for Provider {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         let principal = principal.clone();
         let resource = resource.clone();
@@ -85,10 +85,10 @@ impl RequestEntityProvider for Provider {
                     HashMap::<String, RestrictedExpression>::new(),
                     HashSet::new(),
                 )
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
             };
             Entities::from_entities(vec![build(principal)?, build(resource)?], None)
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }

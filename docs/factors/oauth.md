@@ -72,9 +72,15 @@ Your integration owns three:
 them may fetch the JWKS, run discovery or call the token endpoint. You do not
 normally implement it: `OAuthProviderConfig::discover` reads the IdP's
 discovery document into a builder, and `build` checks the settings and returns
-the provider.
+the provider. The exception is a server
+[without OIDC](#social-login-without-oidc).
 
-```rust,ignore
+```rust,no_run
+use axess::federation::oauth::OAuthProviderConfig;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (client_id, client_secret) = ("example-api", "example-secret");
 let provider = OAuthProviderConfig::discover(
     "google",
     "https://accounts.google.com",
@@ -84,6 +90,8 @@ let provider = OAuthProviderConfig::discover(
 )
 .await?
 .build()?;
+# Ok(())
+# }
 ```
 
 The provider's HTTP client runs on the rustls crypto provider the process
@@ -104,8 +112,8 @@ The discovery document must name the authorization endpoint and the JWKS URI.
 endpoints when named, checks the transport of each, and loads the IdP's
 signing keys into the JWKS cache. A call that needs an endpoint the document
 did not name fails when made. The cache is single-flight (concurrent misses
-make one request) and debounced (it refreshes at most once every few
-seconds), so a flood of unknown `kid`s cannot force constant fetches.
+make one request) and debounced (it refreshes at most once a minute, and
+every five seconds after a refresh that failed), so a flood of unknown `kid`s cannot force constant fetches.
 
 `discover` returns an `OAuthProviderBuilder`. Its `with_*` methods record a
 setting each, in any order; a later call to the same setting replaces an
@@ -141,10 +149,14 @@ Each assertion lives 60 seconds and carries a fresh `jti`, so nothing the IdP
 could leak is replayable. Microsoft Entra requires it for a certificate
 credential; FAPI 2.0 allows only it or mTLS.
 
-```rust,ignore
-use axess::federation::oauth::{ClientAssertionSigner, OAuthProviderConfig};
+```rust,no_run
+use axess::federation::oauth::{Algorithm, ClientAssertionSigner, OAuthProviderConfig};
 
-let signer = ClientAssertionSigner::from_pem(client_id, &private_key_pem, jsonwebtoken::Algorithm::PS256)?
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (client_id, certificate_thumbprint) = ("example-api", "x5t");
+let private_key_pem = std::fs::read_to_string("client-key.pem")?;
+let signer = ClientAssertionSigner::from_pem(client_id, &private_key_pem, Algorithm::PS256)?
     .with_key_id("2026-10")                 // IdPs that pick the key by kid
     .with_x5t_s256(certificate_thumbprint); // Entra: the certificate's SHA-256 thumbprint
 
@@ -156,7 +168,13 @@ let provider = OAuthProviderConfig::discover_with_private_key_jwt(
 )
 .await?
 .build()?;
+# Ok(())
+# }
 ```
+
+`Algorithm` is the type of `jsonwebtoken` 12. An application that also calls
+that crate depends on it with `default-features = false`, so the backend stays
+the one that `axess` was built with.
 
 `with_private_key_jwt` on the builder `discover` returns does the same and
 drops the secret: while a signer is set, no request carries a
@@ -340,19 +358,43 @@ such a provider, accept the attestation alone:
 For a free pair the probe makes up to four requests (discovery, the first
 control, the client's request, the second control) from your deployment's
 address on each call; an `upsert` of a held pair is refused before any proof
-runs. Rate-limit registrations per tenant on the path that accepts them:
+runs. Rate-limit registrations per tenant on the path that accepts them. The
+limiter counts in its own process, so each instance allows the limit again:
 
-```rust,ignore
+```rust
+use axess::{AuthGate, RateLimitConfig, RateLimiter, RouterGates};
+# use axess::{MemorySessionStore, testing::test_signing_key};
+# use axess_check_book::setup::sessions::{Browser, application, backend, routes, serve};
+# use axum::{Router, body::Body, http::{Request, StatusCode}, routing::post};
+# use std::time::Duration;
+
 /// Tenant OAuth registrations a tenant may make per hour; each may send
 /// four requests to the identity provider it names.
 pub const TENANT_OAUTH_REGISTRATIONS_PER_HOUR: u32 = 10;
 
-let made = registrations.count_in_last_hour(&tenant_id).await?;
-anyhow::ensure!(
-    made < TENANT_OAUTH_REGISTRATIONS_PER_HOUR,
-    "too many identity provider registrations this hour"
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let register = || async {};
+let per_tenant = RateLimiter::by_tenant(
+    RateLimitConfig::builder()
+        .max_requests(TENANT_OAUTH_REGISTRATIONS_PER_HOUR)
+        .window(Duration::from_secs(3600))
+        .build(),
 );
-tenants.upsert(record).await?;
+let registrations = Router::new()
+    .route("/identity-provider", post(register)) // calls `tenants.upsert(record)`
+    .gate_routes(AuthGate::authenticated().then(per_tenant));
+# let state = application(backend());
+# let sessions = state.authn.sessions(MemorySessionStore::new(), test_signing_key(1))?;
+# let mut browser = Browser::new(serve(routes().merge(registrations), state, sessions)?);
+# browser.get("/sign-in").await?;
+# let mut register = async || browser.send(Request::post("/identity-provider").body(Body::empty())?).await;
+# for _ in 0..TENANT_OAUTH_REGISTRATIONS_PER_HOUR {
+#     assert_eq!(register().await?.status(), StatusCode::OK);
+# }
+# assert_eq!(register().await?.status(), StatusCode::TOO_MANY_REQUESTS);
+# Ok(())
+# }
 ```
 
 **`OperatorAttestation`** holds when the write carries an
@@ -412,14 +454,31 @@ The service refuses, each with a failure row:
 
 #### Wiring it up
 
-```rust,ignore
+```rust
+use axess::authn::{AuthnService, FactorSecretCipher};
 use axess::federation::oauth::{
-    OperatorAttestation, OwnershipProofs, OwnershipPurpose, SqliteTenantOAuthProviderStore,
-    StoredTenantOAuthProviders, TokenEndpointProbe,
+    OAuthLoginOptions, OperatorAttestation, OwnershipProofs, OwnershipPurpose,
+    SqliteTenantOAuthProviderStore, StoredTenantOAuthProviders, TokenEndpointProbe,
 };
+use std::sync::Arc;
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::authn::{AuditContext, RequestAudit};
+# use axess_check_book::setup::{oauth::{CLIENT_ID, CLIENT_SECRET, Idp, with_operator}, sessions::backend};
+# let (idp, backend) = (Idp::start().await?, backend());
+# let (identity, operator) = with_operator(&backend).await?;
+# let (factors, tenant_id) = (backend.factor_store().clone(), axess::testing::tenant("acme"));
+# let record = idp.record(tenant_id, "sso", (CLIENT_ID, CLIENT_SECRET));
+# let public_record = idp.record(tenant_id, "public", ("example-public", ""));
+# let audit = RequestAudit::for_test(AuditContext::default());
+# let session = axess::testing::test_session();
+# let key = std::array::from_fn(|byte| byte as u8);
+# let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
 let store = SqliteTenantOAuthProviderStore::new(pool);
 store.init_schema().await?;
+// The cipher of the OTP secrets, over a key of 32 random bytes.
+let cipher = Arc::new(FactorSecretCipher::try_new(key)?);
 // Confidential clients prove themselves to their IdP; an operator attests
 // a public one.
 let ownership = OwnershipProofs::accept(TokenEndpointProbe::new()).or_accept(OperatorAttestation);
@@ -427,6 +486,7 @@ let ownership = OwnershipProofs::accept(TokenEndpointProbe::new()).or_accept(Ope
 // cannot open.
 let tenants = Arc::new(
     StoredTenantOAuthProviders::new(store, cipher, ownership)
+#         .with_egress_policy(Idp::egress())
         .started()
         .await?,
 );
@@ -446,9 +506,12 @@ let attestation = authn
 tenants.upsert_attested(public_record, attestation).await?;
 
 // Login: the tenant comes from the route or the host, never the body.
-let (url, _state) = authn
+let (url, _) = authn
     .begin_oauth_login_with_tenant_provider("sso", &OAuthLoginOptions::default(), &tenant_id, &session)
     .await?;
+# assert!(url.as_str().starts_with(idp.issuer()), "{url}");
+# Ok(())
+# }
 ```
 
 `begin_oauth_login_with_tenant_provider` takes the arguments of
@@ -469,16 +532,27 @@ name alone does not tell their callbacks apart. Give each record a
 at the tenant's IdP, and mount one route for the shape. The handler reads both
 segments from the routed path, never from a query or body:
 
-```rust,ignore
+```rust
+# use axess::authn::{RequestAudit, TenantId};
+use axess::federation::oauth::OAuthCallbackRoute;
+# use axess::{App, AuthSession};
+# use axess_check_book::setup::oauth::{AppState, Idp, linked_user_of, login_routes, round_trip, serve, tenants};
+# use axum::{extract::{Path, Query}, http::StatusCode, response::Redirect, routing::get};
+# #[derive(serde::Deserialize)]
+# struct CallbackQuery { code: String, state: String, iss: Option<String> }
+# fn unauthorized(error: impl std::fmt::Display) -> (StatusCode, String) {
+#     (StatusCode::UNAUTHORIZED, error.to_string())
+# }
+
 async fn tenant_callback(
     session: AuthSession,
-    App(authn): App<Arc<AuthnService<...>>>,
+    App(state): App<AppState>,
     Path((tenant, provider)): Path<(TenantId, String)>,
     Query(callback): Query<CallbackQuery>,
     audit: RequestAudit,
-) -> impl IntoResponse {
+) -> Result<Redirect, (StatusCode, String)> {
+    let authn = state.authn.with_audit_context(audit);
     let claims = authn
-        .with_audit_context(audit)
         .finish_oauth_login(
             OAuthCallbackRoute::of_tenant(&tenant, &provider),
             &callback.code,
@@ -486,9 +560,26 @@ async fn tenant_callback(
             callback.iss.as_deref(),
             &session,
         )
-        .await?;
-    // resolve the local user, then complete_oauth_login
+        .await
+        .map_err(unauthorized)?;
+    // Your lookup of this tenant's user by issuer and subject.
+    let user = linked_user_of(&state, &tenant, &claims)
+        .await
+        .ok_or_else(|| unauthorized("no account for this identity"))?;
+    authn.complete_oauth_login(&user, &claims, &session).await.map_err(unauthorized)?;
+    Ok(Redirect::to("/dashboard"))
 }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let idp = Idp::start().await?;
+# let acme = axess::testing::tenant("acme");
+# let state = AppState::with_tenants(tenants(&idp, acme).await?);
+# let routes = login_routes().route("/auth/callback/{tenant}/{provider}", get(tenant_callback));
+# let mut browser = serve(routes, state)?;
+# assert_eq!(round_trip(&mut browser, &idp, &format!("{acme}/sso")).await?, "/dashboard");
+# assert_eq!(browser.get("/whoami").await?, "alice");
+# Ok(())
+# }
 ```
 
 `finish_oauth_login` refuses, before the code is exchanged, a callback on any
@@ -527,21 +618,35 @@ came from the tenant's IdP. A session whose login-tenant record does not read
 name (`ScopedOAuth::is_refused`). A single-tenant product writes
 `oauth_for_session(&session)` in a request and `oauth_global()` in a worker.
 
-```rust,ignore
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::authn::{AuditContext, RequestAudit};
+# use axess_check_book::setup::oauth::{AppState, Idp, tenants};
+# let (idp, session) = (Idp::start().await?, axess::testing::test_session());
+# let tenant_id = axess::testing::tenant("acme");
+# let state = AppState::with_tenants(tenants(&idp, tenant_id).await?);
+# let claims = state.sign_in(&idp, "sso", Some(&tenant_id), &session).await?;
+# let refresh_token = claims.refresh_token.clone().ok_or("a refresh token")?;
+# let (subject, nonce, key) = (claims.subject, claims.nonce, claims.dpop_key);
+# let (authn, audit) = (state.authn, RequestAudit::for_test(AuditContext::default()));
 let authn = authn.with_audit_context(audit);
 
 // A request of a signed-in tenant user.
 let outcome = authn
     .oauth_for_session(&session)
     .await
-    .refresh_oauth_token("sso", &refresh_token, &subject, nonce.as_deref(), key.as_ref())
+    .refresh_oauth_token("sso", &refresh_token, &subject, nonce.as_deref(), key.as_deref())
     .await?;
 
 // A worker that holds the tenant id.
 let info = authn
     .oauth_in_tenant(&tenant_id)
-    .fetch_userinfo("sso", &access_token, &subject, key.as_ref())
+    .fetch_userinfo("sso", &outcome.access_token, &subject, key.as_deref())
     .await?;
+assert_eq!(info.sub, subject);
+# Ok(())
+# }
 ```
 
 #### Audit rows of these calls
@@ -581,17 +686,49 @@ An IdP-initiated logout arrives with only an issuer: no session, no tenant.
 Build the back-channel handler with the tenant source so it finds the
 provider by issuer:
 
-```rust,ignore
+```rust
+use axess::federation::oauth::BackChannelLogoutHandler;
+use axess::{SessionRegistryAdapter, SystemClock};
+use axum::{Router, routing::post};
+use std::sync::Arc;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess_check_book::setup::oauth::{AppState, Idp, tenants};
+# let (idp, session) = (Idp::start().await?, axess::testing::test_session());
+# let tenant_id = axess::testing::tenant("acme");
+# let state = AppState::with_tenants(tenants(&idp, tenant_id).await?);
+# state.sign_in(&idp, "sso", Some(&tenant_id), &session).await?;
+# let alice = session.user_id().await.ok_or("a signed-in user")?;
+# let (authn, registry) = (state.authn, state.registry);
 let handler = BackChannelLogoutHandler::for_tenants(
-    authn.tenant_oauth_providers().expect("configured"),
-    registry,
+    authn.tenant_oauth_providers().ok_or("no tenant providers")?,
+    Arc::new(SessionRegistryAdapter(registry)), // the registry of `authn`
     authn.sid_map(),
-    clock,
+    Arc::new(SystemClock),
 )
 .with_audit(authn.backchannel_logout_audit());
-// Or, beside global providers:
-// BackChannelLogoutHandler::new(&providers, registry, sid_map, clock)?
-//     .with_tenant_providers(source)
+// Or, beside the service's global providers:
+// BackChannelLogoutHandler::for_live_providers(
+//     authn.live_oauth_providers(), registry, authn.sid_map(), clock,
+// )
+// .with_tenant_providers(source)
+
+let app: Router = Router::new()
+    .route(
+        "/auth/backchannel-logout",
+        post(BackChannelLogoutHandler::handle_backchannel_logout),
+    )
+    .with_state(handler);
+# let form = format!("logout_token={}", idp.logout_token());
+# let request = axum::http::Request::post("/auth/backchannel-logout")
+#     .header("content-type", "application/x-www-form-urlencoded")
+#     .body(axum::body::Body::from(form))?;
+# assert_eq!(authn.active_sessions(&alice).await?.len(), 1);
+# assert!(tower::ServiceExt::oneshot(app, request).await?.status().is_success());
+# assert!(authn.active_sessions(&alice).await?.is_empty());
+# Ok(())
+# }
 ```
 
 The handler asks the source for every tenant provider of the token's issuer;
@@ -651,7 +788,22 @@ another instance, which finds no mapping, answers `200` (the OpenID Connect
 answer for an unknown session) and leaves the session valid. A shared store
 and a shared replay log close that:
 
-```rust,ignore
+```rust,no_run
+use axess::authn::AuthnService;
+use axess::federation::oauth::{
+    BackChannelLogoutHandler, SidStore, ValkeyReplayLog, ValkeySidStore,
+};
+use fred::interfaces::ClientLike;
+use std::sync::Arc;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::{MemorySessionRegistry, SessionRegistryAdapter, SystemClock};
+# use axess_check_book::setup::{oauth::{Idp, tenants}, sessions::backend};
+# let (config, identity, factors) = (Default::default(), backend(), backend());
+# let source = tenants(&Idp::start().await?, axess::testing::tenant("acme")).await?;
+# let registry = Arc::new(SessionRegistryAdapter(MemorySessionRegistry::new()));
+# let (clock, session_metrics) = (Arc::new(SystemClock), Arc::new(axess::NoopMetrics));
 let client = fred::prelude::Client::new(config, None, None, None);
 client.init().await?;
 let store: Arc<dyn SidStore> = Arc::new(ValkeySidStore::new(client.clone()));
@@ -667,28 +819,86 @@ let handler = BackChannelLogoutHandler::for_tenants(source, registry, authn.sid_
     .with_sid_store(authn.sid_store())
     .with_replay_log(Arc::new(ValkeyReplayLog::new(client)))
     .with_metrics(session_metrics);
+# Ok(())
+# }
 ```
 
 `SidStore` and `LogoutReplayLog` are traits, so a store of your own (SQL, say)
 plugs in the same way. A sid store names a session by its `SessionKey`, so no
-record holds a value a cookie could carry.
+record holds a value a cookie could carry. `look_up` answers more than `get`:
+it tells a `sid` recorded for another tenant (`SidLookup::OutOfScope`) from one
+that maps to nothing, on which a logout token that names the `sid` goes by its
+subject and ends every session of theirs in its own tenant. `note_logout` keeps
+who a logout named, and when, for an hour, and `logout_noted_after` finds it
+for a login whose callback came before: the login has no session yet that the
+logout could end. A store that wraps another (metrics, a retry) passes every
+method on. Keep the `sid` that
+`register_subject_session` is given with the subject record, and answer it from
+`subject_sessions`: the mapping of a `sid` may expire or be another login's
+while the session lives.
 
 It also keeps the sessions owed an end. A login that displaces another
 session's mapping ends that session afterwards, on a task a crash can take
 with it, so `insert_displacing` records the displaced session as owed in the
 same step; `settle_owed_end` drops the record once the session has ended, and
-`restore_if_vacant` drops it with the mapping it puts back. Every login reads
+`restore_if_vacant` drops it with the mapping it puts back. That mapping goes
+back also when its session has ended meanwhile (`RestoreOutcome::Gone`), or a
+logout token sent again would find the `sid` unmapped. Every login reads
 records older than five minutes (`owed_ends_before`) and ends those sessions,
 so a store that outlives the process carries the end through a crash. Call
 `AuthnService::drain_owed_ends` in a graceful shutdown (`OPERATIONS.md`).
 
+A mapping is kept for as long as its session may live, in both stores, whether
+or not the session has ended: seven days and an hour (`DEFAULT_SID_TTL`),
+which is longer than a session at the default cap on its age
+(`max_authenticated_age`).
+
+The in-process map keeps the mapping of a session in use however old. A login
+that carries a `sid` takes the mappings that are a day old, at most 128, asks
+the session registry for each, and sets those whose session is gone apart:
+they stay on record for their time, and no longer count toward
+`with_sid_map_capacity`. Of ended sessions it keeps up to 10,000 mappings, or
+as many as it has of live ones where that is more; the oldest go first.
+
 `ValkeySidStore` ages keys out by time (`with_sid_ttl`, `with_subject_ttl`),
-so `with_sid_map_capacity` does not apply to it. Its scripts address a
+so `with_sid_map_capacity` does not apply to it. A mapping there is not
+renewed: it lives for `with_sid_ttl` from the login. With a longer cap on the
+age of a session, or none, raise it to match: a session that outlives its
+mapping is found by a logout that names the `sub`, and not by one that names
+the `sid` alone. Its scripts address a
 session's records together, so it wraps its whole prefix in a hash tag: every
 key begins `{<prefix>}:v2:` and shares one slot on any cluster, with no hash
 tag of yours. A prefix that is empty or begins with `}` would split them, and
 `with_prefix` refuses it with `SidPrefixError`. The replay log's keys
-(`<prefix>:jti:...`) need no shared slot: each script takes one key.
+(`<prefix>:jti:...`) need no shared slot: each script takes one key. A Valkey
+user restricted by command or key needs
+[the rights of both](../sessions/backends.md#what-the-valkey-user-needs).
+
+A token with a `sid` ends the session that `sid` maps to and, when it names the
+`sub` as well, older logins of the same `sid`; the subject's other sessions stay.
+The mapping outlives the session, until it ages out or a login
+takes the `sid` over, because the provider sends one token to each of its
+clients and sends one again that got no answer. A `sid` that maps to nothing
+falls back to the `sub`, which ends every session of the subject: the mapping
+may have been dropped at capacity while its session is live.
+
+A provider's logout ends sessions, not the refresh tokens the service issued
+to the user (`issue_refresh_token`), which go on making new ones. Where the
+provider's logout has to end those too, revoke them in a `LogoutAudit` of your
+own, which is told the user of every session that ended.
+
+A logout can also arrive while a login has no session yet: after
+`finish_oauth_login`, while the application resolves the user or shows a sign-up
+page. The back-channel handler notes every logout (`note_logout`), and
+`complete_oauth_login` asks for one later than its callback
+(`logout_noted_after`) and is refused with `AuthnError::NoFlow` when it finds
+one; a session whose `sid` that login had taken over ends as well. The store
+keeps a note for an hour, so a login has to be completed within 59 minutes of
+its callback and is refused the same way after that: a sign-up page that takes
+longer sends the user to the provider again. A front-channel logout, which
+nothing signs, leaves no note. Neither method has a default, so a store of your
+own writes both. The times are the instances' own: keep their clocks
+synchronised.
 
 A login whose subject record or `sid` mapping the sid store cannot write is
 refused (`AuthnError::NoFlow`) and its session ended, as is a login the
@@ -736,25 +946,38 @@ The handler that starts the login stores the PKCE verifier, the CSRF state and
 the nonce on the session and redirects to the IdP's authorize URL with them
 bound in.
 
-```rust,ignore
+```rust
 use axess::federation::oauth::OAuthLoginOptions;
-use axess::authn::AuthnService;
 use axess::{App, AuthSession};
+use axum::extract::Path;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect};
+# use axess_check_book::setup::oauth::{AppState, Idp, redirect, serve};
 
 async fn begin_oauth_login(
     session: AuthSession,
-    App(service): App<Arc<AuthnService<...>>>,
+    App(state): App<AppState>, // its `authn` is the `Arc<AuthnService<..>>`
     Path(provider_name): Path<String>,
 ) -> impl IntoResponse {
-    match service
+    match state
+        .authn
         .begin_oauth_login(&provider_name, &OAuthLoginOptions::default(), &session)
         .await
     {
-        Ok((auth_url, _state)) => Redirect::to(auth_url.as_str()).into_response(),
+        Ok((auth_url, _)) => Redirect::to(auth_url.as_str()).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
     }
 }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let idp = Idp::start().await?;
+# let state = AppState::with_provider(idp.discover("sso").await?.build()?);
+# let begin = axum::routing::get(begin_oauth_login);
+# let mut browser = serve(axum::Router::new().route("/auth/login/{provider}", begin), state)?;
+# let to_idp = redirect(&mut browser, "/auth/login/sso").await?;
+# assert!(to_idp.starts_with(&format!("{}/authorize?", idp.issuer())), "{to_idp}");
+# Ok(())
+# }
 ```
 
 `begin_oauth_login` does three things:
@@ -767,10 +990,10 @@ async fn begin_oauth_login(
    challenge, state and nonce, and returns it.
 
 The ceremony goes into the session's custom data in one write held to its cap
-(`max_custom_bytes`, 64 KiB by default). A ceremony that does not fit is
-refused with `OAuthError::CeremonyTooLarge` before the user leaves for the
-IdP; otherwise the write would clear the over-cap data, ceremony and all, and
-the callback would find nothing. The begin also calls
+(`max_custom_bytes`, 64 KiB by default) and to what the session store's row
+can hold. A ceremony that does not fit is refused with
+`OAuthError::CeremonyTooLarge` before the user leaves for the IdP, since the
+callback would find nothing. The begin also calls
 `AuthSession::must_persist`: if the session cannot be stored, the redirect
 becomes a 500, so the user does not return from the IdP to `OAuthError::NoFlow`.
 
@@ -811,16 +1034,24 @@ Axess checks the state against the session (against CSRF), the route and
 `iss` against the login's registration (against mix-up), and exchanges the
 code.
 
-```rust,ignore
+```rust
+use axess::authn::RequestAudit;
+use axess::federation::oauth::OAuthCallbackRoute;
+use axess::{App, AuthSession};
+use axum::extract::{Path, Query};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect, Response};
+# use axess_check_book::setup::oauth::{AppState, Idp, linked_user, login_routes, round_trip, serve};
+
 async fn oauth_callback(
     session: AuthSession,
-    App(service): App<Arc<AuthnService<...>>>,
+    App(state): App<AppState>,
     Path(provider_name): Path<String>,
     Query(callback): Query<CallbackQuery>,
     audit: RequestAudit,
-) -> impl IntoResponse {
-    let authn = service.with_audit_context(audit);
-    match authn
+) -> Response {
+    let authn = state.authn.with_audit_context(audit);
+    let finished = authn
         .finish_oauth_login(
             OAuthCallbackRoute::global(&provider_name),
             &callback.code,
@@ -828,12 +1059,19 @@ async fn oauth_callback(
             callback.iss.as_deref(),
             &session,
         )
-        .await
-    {
-        // Not signed in yet: resolve the local user from the claims,
-        // then `authn.complete_oauth_login(&user, &claims, &session)`.
-        Ok(claims) => todo!("resolve the user, complete the login, redirect"),
-        Err(e) => (StatusCode::UNAUTHORIZED, format!("{e}")).into_response(),
+        .await;
+    let claims = match finished {
+        Ok(claims) => claims,
+        Err(e) => return (StatusCode::UNAUTHORIZED, format!("{e}")).into_response(),
+    };
+    // Not signed in yet: `linked_user` is your lookup of the local user by
+    // the issuer and `claims.subject`.
+    let Some(user) = linked_user(&state, &claims).await else {
+        return (StatusCode::FORBIDDEN, "no account for this identity").into_response();
+    };
+    match authn.complete_oauth_login(&user, &claims, &session).await {
+        Ok(()) => Redirect::to("/dashboard").into_response(),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -843,6 +1081,16 @@ struct CallbackQuery {
     state: String,
     iss: Option<String>,
 }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let idp = Idp::start().await?;
+# let state = AppState::with_provider(idp.discover("sso").await?.build()?);
+# let callback = axum::routing::get(oauth_callback);
+# let mut browser = serve(login_routes().route("/auth/callback/{provider}", callback), state)?;
+# assert_eq!(round_trip(&mut browser, &idp, "sso").await?, "/dashboard");
+# assert_eq!(browser.get("/whoami").await?, "alice");
+# Ok(())
+# }
 ```
 
 `finish_oauth_login` does six things:
@@ -865,15 +1113,62 @@ struct CallbackQuery {
 5. Validates the ID token: signature against the cached JWKS, issuer,
    audience, `azp` when present, nonce and expiry.
 6. Clears the ceremony from the session, records the login attempt, then
-   leaves a claim lock bound to this provider, subject and session, and
-   returns the `OAuthClaims`. A finish whose audit row cannot be written
-   fails with `OAuthError::AuditStore` and leaves no lock.
+   leaves a claim lock bound to this provider, subject and session, in one
+   value with the tenant the login was begun for, and returns the
+   `OAuthClaims`. A finish whose audit row cannot be written fails with
+   `OAuthError::AuditStore` and leaves no lock.
 
 The session is not signed in yet. The application resolves the local user
 from the claims (find or create) and calls
 `complete_oauth_login(&user, &claims, &session)`, which checks the claim lock
 and the ceremony's tenant and moves the session to `Authenticated`.
 `fetch_userinfo` fetches claims the ID token does not carry.
+
+**Which tenant to look in.** A login begun with `begin_oauth_login_in_tenant`
+is held to that tenant: `complete_oauth_login` refuses a user of another. The
+callback cannot read the tenant back, though. `OAuthClaims` does not name it,
+and `pending_tenant_id` answers `None`, since no factor login is pending. An
+application with several tenants keeps the id beside the ceremony and reads it
+in the callback to resolve the user:
+
+```rust
+use axess::authn::TenantId;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::authn::{AuditContext, IdentityLookup, RequestAudit};
+# use axess::federation::oauth::{OAuthCallbackRoute, OAuthLoginOptions};
+# use axess_check_book::setup::oauth::{AppState, Idp, linked_user_of};
+# let (idp, session) = (Idp::start().await?, axess::testing::test_session());
+# let state = AppState::with_provider(idp.discover("sso").await?.build()?);
+# let (tenant, options) = (state.accounts.default_tenant().await?, OAuthLoginOptions::default());
+# let authn = state.authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+
+// Begin the login, and keep the tenant before the redirect.
+let (url, _) = authn
+    .begin_oauth_login_in_tenant("sso", &options, &tenant.id, &session)
+    .await?;
+if !session.set_custom("oauth_tenant", tenant.id.to_string().into()).await {
+    return Err("over the custom data's cap: begin again".into());
+}
+# let (back, route) = (idp.sign_in(url.as_str())?, OAuthCallbackRoute::global("sso"));
+# let iss = Some(back.iss.as_str());
+# let claims = authn.finish_oauth_login(route, &back.code, &back.state, iss, &session).await?;
+
+// In the callback, before `complete_oauth_login` clears the custom data.
+let tenant = session
+    .get_custom("oauth_tenant")
+    .await
+    .and_then(|id| TenantId::try_new(id.as_str()?).ok())
+    .ok_or("no login of a tenant began here")?;
+let user = linked_user_of(&state, &tenant, &claims).await.ok_or("no account")?;
+authn.complete_oauth_login(&user, &claims, &session).await?;
+# assert!(session.is_authenticated().await);
+# Ok(())
+# }
+```
+
+A tenant in the callback's path or query is the caller's word and not this
+login's.
 
 If any step fails, `finish_oauth_login` returns an `OAuthError`. A failed token
 exchange or ID token check is `OAuthError::TokenExchange`; the provider's own
@@ -908,8 +1203,8 @@ stops a token issued for one client being replayed at another.
 **Nonce.** `nonce` must exactly match the nonce `begin_oauth_login` stored in
 the session, so a captured ID token cannot be reused.
 
-**Expiry.** `exp` must be in the future, with a small clock-skew allowance, on
-the injected `Clock`, so simulation tests can drive expiry deterministically.
+**Expiry.** `exp` must be in the future, with no clock-skew allowance, on the
+injected `Clock`, so simulation tests can drive expiry deterministically.
 
 There is no age bound on `iat`: `openidconnect` accepts any, and axess relies
 on the single-use code, the session-bound nonce, the ceremony timeout and
@@ -933,6 +1228,37 @@ on the single-use code, the session-bound nonce, the ceremony timeout and
 
 Both refusals are recorded as a `provider_mismatch` login failure and clear the
 ceremony.
+
+## Social login without OIDC
+
+Some providers offer OAuth 2.0 and no OIDC: GitHub user login, Discord,
+Twitter/X, Reddit. `axess::social::SocialProvider` (feature `social`) runs that
+flow: the redirect with a state and PKCE, the code exchange, and a request to
+the provider's userinfo endpoint whose answer your mapper turns into
+`SocialClaims`. Those claims are trusted through TLS and not through a
+signature, so use OIDC wherever the provider has it.
+
+**`SocialClaims` alone sign no one in.** No call of `AuthnService` takes them.
+The login of this chapter does, and asks its provider for no more than the
+`OAuthProvider` trait, so implement the trait over the `SocialProvider` and
+register it with `with_oauth_provider`. The begin, the callback and the
+completion are then those above, with the same state, claim lock, tenant check,
+session registration and audit rows. From `examples/oauth/src/social_login.rs`,
+whose test runs it against a mock provider:
+
+```rust,ignore
+{{#include ../../examples/oauth/src/social_login.rs:adapter}}
+```
+
+- **Name an issuer.** The callback is held to the issuer the login began with,
+  so `try_build` refuses a provider whose `issuer()` is `None`, the trait's
+  default, with `AuthnBuildError::ProviderWithoutIssuer`. One that a reload
+  or a tenant's configuration brings in is not checked there, and each login
+  through it is refused at the callback. Use the issuer the server publishes or
+  sends as `iss`, or its origin.
+- **Leave PKCE on.** A ceremony without a verifier is refused.
+- **Link on `(issuer, subject)`**, as for OIDC, and use the provider's stable
+  id as the subject, never a user name or an address.
 
 ## Refreshing tokens
 
@@ -982,7 +1308,9 @@ What a bound provider does:
 - `begin_oauth_login` makes a key for the login and keeps it with the
   ceremony. The code exchange carries a proof signed by it; a response whose
   `token_type` is not `DPoP`, or whose access token names another key in
-  `cnf.jkt`, is refused. The key comes back in `OAuthClaims::dpop_key`.
+  `cnf.jkt`, is refused. The key comes back in `OAuthClaims::dpop_key`. A
+  provider that sends no proof takes a `Bearer` token only, whatever the
+  grant.
 - Every later call with the tokens takes the key: the `dpop_key` argument of
   `refresh_oauth_token` and `fetch_userinfo`, the `dpop` argument of the
   provider's client credentials and device grants. A call given `None` is
@@ -1000,22 +1328,38 @@ does not match tokens already issued. Store its bytes beside the refresh
 token, as secret as the token, and restore it in whichever process refreshes.
 The bytes name the curve, so a key comes back as it was:
 
-```rust,ignore
+```rust
 use axess::federation::oauth::DpopKey;
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::authn::{AuditContext, RequestAudit};
+# use axess_check_book::setup::oauth::{AppState, Idp};
+# let (idp, session) = (Idp::start().await?, axess::testing::test_session());
+# let state = AppState::with_provider(idp.discover("sso").await?.build()?);
+# let claims = state.sign_in(&idp, "sso", None, &session).await?;
+# let authn = state.authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+# let refresh_token = claims.refresh_token.clone().ok_or("a refresh token")?;
+# let (subject, nonce) = (&claims.subject, claims.nonce.clone());
 // After the login: keep the key's bytes with the refresh token.
-let bytes = claims.dpop_key.as_ref().map(|key| key.to_bytes());
+let stored_bytes = claims.dpop_key.as_ref().map(|key| key.to_bytes());
 
 // Later, in any process: restore it and refresh with it.
-let key = stored_bytes.as_deref().and_then(DpopKey::from_bytes);
+let key = stored_bytes.as_deref().map(|bytes| DpopKey::from_bytes(bytes)).transpose()?;
 let outcome = authn
     .oauth_global() // or `oauth_in_tenant(&tenant)` for a tenant's provider
-    .refresh_oauth_token("idp", &refresh_token, &subject, nonce.as_deref(), key.as_ref())
+    .refresh_oauth_token("sso", &refresh_token, subject, nonce.as_deref(), key.as_ref())
     .await?;
+# assert_eq!(&*outcome.refresh_token, "refresh-2");
+# Ok(())
+# }
 ```
 
-A P-256 key stored by 0.20 as its bare 32-byte seed reads back through
-`DpopKey::from_seed` until 0.22. The OAuth example keeps the key beside the
+Stored bytes that are not read are an error (`StoredDpopKeyError`), never an
+absent key: the tokens are bound to that key. A P-256 key stored by 0.20 as
+its bare 32-byte seed is refused as `StoredDpopKeyError::Untagged`;
+`DpopKey::tag_stored_seed` gives the bytes to store in its place, and the
+migration page *0.21.0 to 0.22.0* shows the sweep. The OAuth example keeps the key beside the
 refresh token, in a store keyed by the session
 (`examples/oauth/src/refresh_tokens.rs`).
 
@@ -1033,18 +1377,24 @@ gives up the binding; use it only there.
 does not advertise it, so an IdP that loses DPoP fails at startup instead of
 issuing Bearer tokens. The later of the two settings wins.
 
-```rust,ignore
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::federation::oauth::OAuthProvider;
+# use axess_check_book::setup::oauth::Idp;
+# let idp = Idp::start().await?;
+# let discovered = async || idp.discover("sso").await;
+// `discovered()` is `OAuthProviderConfig::discover(..)`.
 // Resource servers that take only Bearer tokens:
-let provider = OAuthProviderConfig::discover("idp", issuer, client_id, secret, redirect)
-    .await?
-    .without_dpop()
-    .build()?;
+let provider = discovered().await?.without_dpop().build()?;
+assert!(!provider.binds_to_dpop());
 
 // DPoP or nothing:
-let provider = OAuthProviderConfig::discover("idp", issuer, client_id, secret, redirect)
-    .await?
-    .with_dpop()
-    .build()?;
+let provider = discovered().await?.with_dpop().build()?;
+assert!(provider.binds_to_dpop());
+# assert!(discovered().await?.without_dpop().with_dpop().build()?.binds_to_dpop());
+# Ok(())
+# }
 ```
 
 Without PAR the authorization request does not name the key, so the code is
@@ -1059,8 +1409,12 @@ Every endpoint that receives a client secret, a token or a code (token,
 userinfo, revocation, PAR, device authorization) must be HTTPS; plain HTTP is
 allowed only for `localhost`, `127.0.0.1` and `[::1]`. Discovery refuses a
 remote plain-HTTP endpoint, and `build` refuses one set by hand. The optional
-endpoints (`end_session_endpoint`, `revocation_endpoint`, PAR) are read from
-the raw discovery document, since the typed metadata drops them.
+endpoints (`end_session_endpoint`, `revocation_endpoint`, PAR, device
+authorization) are read from the raw discovery document, since the typed
+metadata drops them. A setter of `OAuthProviderBuilder`, such as
+`with_device_authorization_endpoint`, names one the document leaves out, or
+replaces the one it names. Under FAPI with mTLS an advertised alias wins over
+both ([FAPI 2.0](fapi.md)).
 
 ## Logging out
 
@@ -1068,7 +1422,12 @@ the raw discovery document, since the typed metadata drops them.
 
 An IdP that supports OIDC back-channel logout POSTs a `logout_token` to your
 registered logout endpoint; the application validates it and ends the
-session. `OAuthProvider::verify_logout_jwt` validates and returns the claims:
+session. Build the handler with
+`BackChannelLogoutHandler::for_live_providers(authn.live_oauth_providers(), ..)`:
+a token is then verified by the providers in force when it arrives, a
+reloaded one included. `BackChannelLogoutHandler::new` keeps the providers it
+is given, and refuses the tokens of one installed later.
+`OAuthProvider::verify_logout_jwt` validates and returns the claims:
 
 - the issuer check, as for ID tokens;
 - `aud` contains the client id; a present `azp` equals it; a multi-valued
@@ -1082,8 +1441,14 @@ session. `OAuthProvider::verify_logout_jwt` validates and returns the claims:
   tolerance may be at most `MAX_LEEWAY` (300 s), in whole seconds; a larger or
   fractional setting is refused before any token is read.
 
-A token with a `sid` ends the one session the `sid` maps to; the subject's
-other sessions end only when there is no `sid` or it maps to nothing.
+A token with a `sid` ends the one session the `sid` maps to and, when it names
+the `sub` as well, older logins of that `sid`, whose own mapping expired or was
+dropped for room; the subject's other sessions end only when there is no `sid`
+or it maps to nothing. Tenants
+that share an issuer share its sessions: when the `sid` maps to a login of
+another tenant, that login stays, and of the subject's sessions in the tenant
+whose provider signed the token those end whose login carried the `sid`, or
+carried none that is on record.
 Providers that share an issuer are told apart by the client id in `aud`. The
 `jti` replay log is bounded per issuer: when an issuer's share is full of live
 entries, its tokens are answered 503 (retry later), nothing is evicted, and
@@ -1093,9 +1458,12 @@ The sid store keeps the key the login registered, and finds the session by it
 for its whole life: after a step-up, `rotate_session` or `regenerate`, the
 registry returns the current key (`SessionRevoker::current_key`) and ends that
 session. So a logout by `sid` or `sub`, back-channel or front-channel, ends a
-rotated session. A logout for a session already ended ends nothing: no
-`SessionInvalidated` row, the session's records go, and the token counts as
-unmatched (`back_channel_logout_unmatched`).
+rotated session. A back-channel logout that arrives between a login's callback
+and its completion refuses the completion: send the user to the provider again.
+A logout for a session already ended ends nothing: no `SessionInvalidated` row,
+and the token counts as unmatched (`back_channel_logout_unmatched`). A session a
+logout ended, by its `sid` or by its `sub`, leaves its subject's record, and the
+`sid` stays on record until it ages out.
 
 ### RP-Initiated Logout
 

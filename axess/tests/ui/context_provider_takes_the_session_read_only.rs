@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use axess::authz::{AuthzError, ContextRequest, RequestContextProvider};
+use axess::authz::{ContextRequest, ProviderError, RequestContextProvider};
 use cedar_policy::Context;
 
 struct WritesThroughItsRequest;
@@ -14,7 +14,7 @@ impl RequestContextProvider for WritesThroughItsRequest {
     fn context_for<'a>(
         &'a self,
         request: &'a ContextRequest<'_>,
-    ) -> Pin<Box<dyn Future<Output = Result<Context, AuthzError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Context, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
             request.session().clear().await;
             Ok(Context::empty())

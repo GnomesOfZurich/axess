@@ -100,7 +100,13 @@ impl Idp {
     /// have used and handed back while a request of its own was still on
     /// the way; that request would then count among this IdP's, and the
     /// tests here count the requests an IdP received.
+    ///
+    /// A client that reaches the IdP is built only in a process that
+    /// installed a rustls provider, so this installs the default one, as an
+    /// application does at start: a test passes in a process of its own and
+    /// not only after one that installed it.
     pub async fn start(label: &str, client_id: &str) -> Self {
+        axess_core::tls::install_default_provider().expect("the default provider is in force");
         let server = MockServer::builder().start().await;
         let uri = server.uri();
         let mut doc = oauth_discovery_document(&uri);
@@ -328,6 +334,8 @@ pub struct World {
     pub clock: axess_clock::testing::MockClock,
     pub acme: Idp,
     pub beta: Idp,
+    /// The tenants' provider configurations the service reads.
+    pub directory: Arc<Directory>,
     pub authn: Authn,
     pub registry: MemorySessionRegistry,
     pub identity: MockIdentityStore,
@@ -339,19 +347,52 @@ pub async fn world() -> World {
 
 /// The world, with beta's provider configured with `kind`.
 pub async fn world_with_beta_kind(kind: Option<FederatedProvider>) -> World {
-    assemble(kind, |builder| builder).await
+    assemble(kind, |builder, _| builder).await
 }
 
 /// The world, with `global` registered beside the tenants' providers.
 pub async fn world_beside_global(global: impl axess_factors::oauth::OAuthProvider) -> World {
-    assemble(None, move |builder| builder.with_oauth_provider(global)).await
+    world_beside_global_on(|_| global).await
+}
+
+/// [`world_beside_global`], with the global provider made on the world's clock.
+pub async fn world_beside_global_on<P: axess_factors::oauth::OAuthProvider>(
+    global: impl FnOnce(&axess_clock::testing::MockClock) -> P,
+) -> World {
+    assemble(None, |builder, clock| {
+        builder.with_oauth_provider(global(clock))
+    })
+    .await
 }
 
 type Builder = axess_core::authn::service::AuthnServiceBuilder<MockIdentityStore, MockFactorStore>;
 
+/// The session of a login of acme's whose provider has no name, which leaves a
+/// record that names none.
+pub async fn nameless_login(w: &World) -> AuthSession {
+    use axess_core::testing::oauth_provider::{BegunFor, FinishedLogin, leave_finished_login};
+    let login = tenant_login(&w.authn, &w.acme, "acme", "alice").await;
+    let (session, mut claims) = (test_session(), login.claims);
+    claims.provider = Arc::from("");
+    let nameless = FinishedLogin {
+        claims: &claims,
+        at: axess_clock::Clock::now(&w.clock),
+        issuer: None,
+        kind: FederatedProvider::Custom(String::new()),
+        begun_for: BegunFor::TenantProvider(tenant("acme")),
+    };
+    leave_finished_login(&session, nameless).await;
+    let completed = w.authn.complete_oauth_login(&login.user, &claims, &session);
+    completed.await.expect("complete");
+    session
+}
+
 /// The world, with beta's provider configured with `kind` and the
 /// service's builder passed through `add` before it is built.
-async fn assemble(kind: Option<FederatedProvider>, add: impl FnOnce(Builder) -> Builder) -> World {
+async fn assemble(
+    kind: Option<FederatedProvider>,
+    add: impl FnOnce(Builder, &axess_clock::testing::MockClock) -> Builder,
+) -> World {
     let clock = frozen_clock();
     let acme = Idp::start("acme", "client-acme").await;
     let beta = Idp::start("beta", "client-beta").await;
@@ -383,15 +424,16 @@ async fn assemble(kind: Option<FederatedProvider>, add: impl FnOnce(Builder) -> 
         .with_user(user("bob", "beta"));
     let builder = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
-        .with_tenant_oauth_providers(directory)
+        .with_tenant_oauth_providers(directory.clone())
         .with_registry(registry.clone());
-    let authn = add(builder)
+    let authn = add(builder, &clock)
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     World {
         clock,
         acme,
         beta,
+        directory,
         authn,
         registry,
         identity,
@@ -400,4 +442,24 @@ async fn assemble(kind: Option<FederatedProvider>, add: impl FnOnce(Builder) -> 
 
 pub fn path_of(call: &(String, String)) -> &str {
     &call.1
+}
+
+/// How many requests `idp` has received at `endpoint` carrying `token`, in
+/// the form or the `Authorization` header: the requests of one call.
+pub async fn requests_carrying(idp: &Idp, endpoint: &str, token: &str) -> usize {
+    idp.server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == endpoint)
+        .filter(|request| {
+            String::from_utf8_lossy(&request.body).contains(token)
+                || request
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.contains(token))
+        })
+        .count()
 }

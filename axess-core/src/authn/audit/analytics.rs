@@ -77,7 +77,7 @@ pub struct UserAgentSummary {
 ///
 /// All fields are rkyv-derivable under the `rkyv` feature. Adopters
 /// streaming to Apache Iggy / Kafka / similar can serialise with
-/// `rkyv::to_bytes::<_, 1024>(&event)` and consume zero-copy on the
+/// `rkyv::to_bytes::<rkyv::rancor::Error>(&event)` and consume zero-copy on the
 /// downstream side. The schema is intentionally stable: adding new
 /// fields is a non-breaking change as long as they are `Option<T>` or
 /// have a `Default`.
@@ -251,6 +251,9 @@ enum Message {
     Event(Box<AuthEvent>),
     /// Acknowledged once every event queued before it has been handled.
     Flush(tokio::sync::oneshot::Sender<()>),
+    /// As `Flush`, after closing the queue: the worker handles what is left
+    /// in it and finishes.
+    Shutdown(tokio::sync::oneshot::Sender<()>),
 }
 
 /// The analytics queue or its worker is gone.
@@ -275,32 +278,79 @@ pub struct AnalyticsClosed;
 /// and counts it ([`dropped_events`](Self::dropped_events)); a warning is
 /// logged at the first drop and each time the total reaches a power of two.
 ///
+/// Over a full identity store it is one itself, so it takes that store's
+/// place in [`AuthnService::builder`](crate::authn::service::AuthnService::builder).
+///
 /// [`new`](Self::new) returns the decorator and an [`AnalyticsWorker`] that
 /// the caller runs, so its lifetime is the caller's: spawn it with
 /// [`AnalyticsWorker::spawn`] and keep the handle. The worker ends, after
-/// handling everything still queued, when every decorator handle is dropped;
-/// [`flush`](Self::flush) waits for the queue to empty and
-/// [`shutdown`](Self::shutdown) does both ends of a graceful stop.
+/// handling everything still queued, when the log is dropped or
+/// [`shutdown`](Self::shutdown) is called; [`flush`](Self::flush) waits for
+/// the queue to empty. A service owns the log it was built over, so there the
+/// three are reached through
+/// [`AuthnService::identity_store`](crate::authn::service::AuthnService::identity_store).
 ///
-/// ```rust,ignore
-/// use axess_core::authn::audit::analytics::{AuditLogWithAnalytics, RichAuthnEvent};
+#[cfg_attr(feature = "testing", doc = "```")]
+#[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+/// use axess_core::authn::audit::analytics::{
+///     AuditLogWithAnalytics, AuthnAnalyticsSink, RichAuthnEvent, UserAgentSummary,
+/// };
+/// # use axess_core::authn::{AuthEventBuilder, AuthEventType, IdentityAuthnLog};
+/// # use axess_core::testing::{MockClock, MockIdentityStore};
+/// # use std::{convert::Infallible, sync::Mutex};
 ///
+/// /// Keeps the country of each event. Yours writes the event to a stream.
+/// #[derive(Default)]
+/// struct Countries(Mutex<Vec<Option<String>>>);
+///
+/// impl AuthnAnalyticsSink for Countries {
+///     type Error = Infallible;
+///
+///     async fn record_rich(&self, event: RichAuthnEvent) -> Result<(), Infallible> {
+///         if let Ok(mut seen) = self.0.lock() {
+///             seen.push(event.geo_country);
+///         }
+///         Ok(())
+///     }
+///
+///     fn name(&self) -> &'static str {
+///         "countries"
+///     }
+/// }
+/// # async fn parse_ua(header: Option<&str>) -> UserAgentSummary {
+/// #     UserAgentSummary { browser_family: header.map(str::to_owned), ..Default::default() }
+/// # }
+/// # async fn country_of(address: Option<std::net::IpAddr>) -> &'static str {
+/// #     if address.is_some() { "SE" } else { "unknown" }
+/// # }
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let store = MockIdentityStore::new();
+/// # let event = AuthEventBuilder::success(AuthEventType::LoginAttempt)
+/// #     .build_at(MockClock::reference_time());
+///
+/// // `store` is the application's identity store, `parse_ua` and `country_of`
+/// // its own lookups.
 /// let (log, worker) = AuditLogWithAnalytics::new(
-///     postgres_backend,
-///     iggy_sink,
-///     |event| async move {
+///     store,
+///     Countries::default(),
+///     |event: axess_core::authn::AuthEvent| async move {
 ///         let ua = parse_ua(event.user_agent.as_deref()).await;
-///         let geo = geoip_lookup(event.ip_address).await;
+///         let country = country_of(event.ip_address).await;
 ///         RichAuthnEvent::from_event(event)
 ///             .with_user_agent_summary(ua)
-///             .with_geo_country(geo.country)
-///             .with_geo_asn(geo.asn)
+///             .with_geo_country(country)
 ///     },
 /// );
 /// let drain = worker.spawn();
-/// // ... serve ...
+/// # let sink = log.sink().clone();
+/// # log.record_event(event).await?;
+/// // Serve, and at the end wait for what is still queued.
 /// log.shutdown().await;
-/// drain.await.ok();
+/// drain.await?;
+/// # assert_eq!(*sink.0.lock().map_err(|_| "poisoned")?, [Some("unknown".to_owned())]);
+/// # Ok(())
+/// # }
 /// ```
 pub struct AuditLogWithAnalytics<L, S, E> {
     inner: L,
@@ -372,25 +422,39 @@ where
     ///
     /// Events dropped for want of queue space are not recoverable and are not
     /// waited for. Fails with [`AnalyticsClosed`] if the worker has been
-    /// dropped or has finished. If the worker exists but is not being run,
+    /// dropped or has finished, and after [`shutdown`](Self::shutdown). If the worker exists but is not being run,
     /// this waits until it is.
     pub async fn flush(&self) -> Result<(), AnalyticsClosed> {
-        let (ack, done) = tokio::sync::oneshot::channel();
-        self.queue
-            .send(Message::Flush(ack))
-            .await
-            .map_err(|_| AnalyticsClosed)?;
-        done.await.map_err(|_| AnalyticsClosed)
+        self.send_and_wait(Message::Flush).await
     }
 
-    /// Flush the queue and release this handle. Once the last handle is gone
-    /// the worker finishes; await the handle [`AnalyticsWorker::spawn`]
-    /// returned to know the sink has seen everything.
+    /// Flush the queue and end the worker, also while a service still holds
+    /// the log. Await the handle [`AnalyticsWorker::spawn`] returned to know
+    /// the sink has seen everything.
+    ///
+    /// The log goes on writing the regulatory record. The analytics copy of
+    /// an event recorded afterwards is dropped and counted
+    /// ([`dropped_events`](Self::dropped_events)). A second call, or one after
+    /// the worker ended, does nothing.
     ///
     /// Like [`flush`](Self::flush), this waits for as long as the worker exists
     /// but is not being run.
-    pub async fn shutdown(self) {
-        let _ = self.flush().await;
+    pub async fn shutdown(&self) {
+        // `Err` says that the worker has ended already, which is the aim.
+        let _ = self.send_and_wait(Message::Shutdown).await;
+    }
+
+    /// Queue the message `of` makes and wait until the worker comes to it.
+    async fn send_and_wait(
+        &self,
+        of: fn(tokio::sync::oneshot::Sender<()>) -> Message,
+    ) -> Result<(), AnalyticsClosed> {
+        let (ack, done) = tokio::sync::oneshot::channel();
+        self.queue
+            .send(of(ack))
+            .await
+            .map_err(|_| AnalyticsClosed)?;
+        done.await.map_err(|_| AnalyticsClosed)
     }
 
     /// Place `event` on the queue without waiting.
@@ -433,12 +497,17 @@ where
     E: Fn(AuthEvent) -> EFut + Send + Sync + 'static,
     EFut: std::future::Future<Output = RichAuthnEvent> + Send + 'static,
 {
-    /// Handle queued events until every [`AuditLogWithAnalytics`] handle has
-    /// been dropped and the queue is empty.
+    /// Handle queued events until the [`AuditLogWithAnalytics`] has been
+    /// dropped or shut down and the queue is empty.
     pub async fn run(mut self) {
         while let Some(message) = self.rx.recv().await {
             match message {
                 Message::Flush(ack) => {
+                    let _ = ack.send(());
+                }
+                Message::Shutdown(ack) => {
+                    // What was queued behind this message is still handled.
+                    self.rx.close();
                     let _ = ack.send(());
                 }
                 Message::Event(event) => {
@@ -478,7 +547,8 @@ where
 // compiler holds every forward in place; the two derived lookups
 // (`get_user_tenant`, `get_user_in_tenant`) are forwarded too, so an inner
 // store's narrower query is kept. The analytics-side spawn lives in
-// `record_event` only; lookups and admin-side calls are unaffected.
+// `record_event` only; lookups and admin-side calls (`forward.rs`) are
+// unaffected.
 impl<L, S, E, EFut> crate::authn::store::IdentityLookup for AuditLogWithAnalytics<L, S, E>
 where
     L: crate::authn::store::IdentityAuthnLog,
@@ -694,5 +764,8 @@ where
     }
 }
 
+mod forward;
+#[cfg(all(test, feature = "memory"))]
+mod service_tests;
 #[cfg(test)]
 mod tests;

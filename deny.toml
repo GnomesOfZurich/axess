@@ -78,30 +78,27 @@ ignore = [
     #
     # Where it is used. No axess signature names it: the time types are
     # axess-clock's own, on the standard library. It reaches the tree
-    # through cedar-policy-core (`authz`, on by default in the `axess`
-    # facade), and oauth2 and openidconnect (`oidc`, `oauth`); directly
-    # only as axess-factors' private boundary with openidconnect, behind
-    # `oauth`, and as axess-clock's dev-dependency for its tests.
+    # through oauth2 and openidconnect (`oidc`, `oauth`); directly only as
+    # axess-factors' private boundary with openidconnect, behind `oauth`,
+    # and as axess-clock's dev-dependency for its tests.
     # scripts/check-chrono-edges.sh refuses any other edge from a workspace
-    # crate. cargo-deny holds the ignore to these five dependents, so any
+    # crate. cargo-deny holds the ignore to these four dependents, so any
     # other crate that depends on chrono in the all-features graph, upstream
     # or in the workspace, fails `cargo deny check advisories`. cargo-audit
     # cannot scope an ignore, so its entry covers the whole lockfile.
     #
     # Resolution: the entry goes when no crate in the lock depends on
-    # chrono. cedar-policy-core 4.16.0 drops it, and the workspace stays on
-    # 4.15.0 until that release is past the seven-day cooldown; oauth2 5.0.0
-    # and openidconnect 4.1.0, their newest releases, still hold it.
+    # chrono. oauth2 5.0.0 and openidconnect 4.1.0, their newest releases,
+    # still hold it.
     # axess-factors' `oauth` boundary and axess-clock's dev-dependency go
     # with them, and serde_with must leave too: its weak `chrono_0_4?`
     # features keep chrono in Cargo.lock although nothing turns them on.
     # cargo-audit reads Cargo.lock and cargo-deny the resolved graph, so the
     # two may stop matching on different days. No chrono release fixes the
     # advisory, so the weekly `advisory-fix-watch` workflow watches the
-    # dependents: it opens an issue when the newest release of
-    # cedar-policy-core, oauth2 or openidconnect no longer depends on
-    # chrono.
-    { id = "RUSTSEC-2026-0543", allow = ["axess-clock", "axess-factors", "cedar-policy-core", "oauth2", "openidconnect"] },
+    # dependents: it opens an issue when the newest release of oauth2 or
+    # openidconnect no longer depends on chrono.
+    { id = "RUSTSEC-2026-0543", allow = ["axess-clock", "axess-factors", "oauth2", "openidconnect"] },
 ]
 
 [licenses]
@@ -232,18 +229,18 @@ skip-tree = [
     # in its tree.
     { crate = "sqlx@0.9.1", reason = "its tree holds the newer half of hashbrown, hmac, sha2, sha1, rand, rand_core, synstructure, getrandom, base64, socket2, untrusted, thiserror, windows-sys and the digest 0.11 cohort, and both syn lines, beside the older halves openidconnect, oauth2, axum's `ws` stack, x509-parser, webauthn-rs, fred, ring and aws-lc-rs hold" },
 
-    # cedar-policy-core 4.15.0 (`authz`) links miette 7.6.0, which is on
+    # cedar-policy-core 4.16.0 (`authz`) links miette 7.6.0, which is on
     # unicode-width 0.1 at run time, beside the 0.2 of cedar-policy-formatter's
-    # pretty. Its build dependency lalrpop 0.22.2 brings itertools 0.14
-    # (openidconnect's too) beside cedar's own 0.15, and bit-set and bit-vec
-    # 0.8, whose other versions only dev-dependencies reach. Its serde_with
-    # (`json`) is on the base64 0.23 axess uses, beside webauthn-rs's 0.21.
-    # Like sqlx's, its tree reaches thiserror 2, syn 2 and 3, hashbrown 0.17,
-    # and through stacker windows-sys 0.61 and, by cc, getrandom 0.4 and
-    # rand_core 0.10. lalrpop's sha3 0.10 brings the digest 0.10 cohort
-    # (digest 0.10, block-buffer 0.10, crypto-common 0.1, const-oid 0.9,
-    # cpufeatures 0.2), the older half of the one sqlx's tree holds.
-    { crate = "cedar-policy-core@4.15.0", reason = "miette's unicode-width 0.1 at run time, beside 0.2; lalrpop's itertools 0.14, bit-set and bit-vec 0.8 and the digest 0.10 cohort at build time; base64 0.23 beside webauthn-rs's 0.21; thiserror 2, syn, windows-sys, getrandom 0.4 and rand_core 0.10 as under sqlx" },
+    # pretty. It and its build dependency lalrpop 0.23.2 are on itertools
+    # 0.15, beside openidconnect's 0.14, and lalrpop's petgraph brings
+    # hashbrown 0.15 and foldhash 0.1 at build time, beside the 0.17 and 0.2
+    # the rest of the graph uses. Its serde_with (`json`) is on the base64
+    # 0.23 axess uses, beside webauthn-rs's 0.21. Like sqlx's, its tree
+    # reaches thiserror 2, syn 2 and 3, hashbrown 0.17, and through stacker
+    # windows-sys 0.61 and, by cc, getrandom 0.4 and rand_core 0.10.
+    # lalrpop's sha3 0.12 is on the digest 0.11 cohort, the newer half of the
+    # one sqlx's tree holds too.
+    { crate = "cedar-policy-core@4.16.0", reason = "miette's unicode-width 0.1 at run time, beside 0.2; itertools 0.15 beside openidconnect's 0.14; petgraph's hashbrown 0.15 and foldhash 0.1 at build time; base64 0.23 beside webauthn-rs's 0.21; thiserror 2, syn, windows-sys, getrandom 0.4, rand_core 0.10 and the digest 0.11 cohort as under sqlx" },
 ]
 
 [sources]

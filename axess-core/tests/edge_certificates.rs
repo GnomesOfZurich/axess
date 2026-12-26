@@ -3,11 +3,16 @@
 
 #![cfg(all(feature = "mtls", feature = "testing"))]
 
+use axess_core::TenantId;
 use axess_core::client_address::TrustedProxies;
+use axess_core::principal::{
+    AuthWorkloadPrincipal, CliResolver, MockResolver, Presented, Principal, TrustDomain,
+    WorkloadSteps,
+};
 use axess_core::stack::prelude::*;
 use axess_core::stack::{
     AuthStack, CertificateDer, CertifiedPeer, Edge, IpPeer, Peer, PeerCertificates, Sessionless,
-    Stacked, gate_fn,
+    Stacked, gate_fn, level,
 };
 use axum::Router;
 use axum::body::Body;
@@ -18,8 +23,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use http_body_util::BodyExt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 /// The terminator in front, the only peer whose header `f` reads.
@@ -259,4 +264,54 @@ async fn an_edge_slot_gate_reads_the_chain() {
         (StatusCode::OK, "through".to_owned())
     );
     assert_eq!(send(app, "/", None, None).await.0, StatusCode::UNAUTHORIZED);
+}
+
+/// A certificate step is handed the chain the request presented, and a
+/// request that presented none, or an empty one, passes the step without a
+/// call: it resolves no workload and is answered 401.
+#[tokio::test]
+async fn a_certificate_step_is_handed_the_chain_the_request_presented_and_no_other() {
+    let chains = Arc::new(Mutex::new(Vec::new()));
+    let seen = chains.clone();
+    let billing = CliResolver::builder()
+        .trust_domain(TrustDomain::new("example.org").expect("a trust domain"))
+        .service_name("billing")
+        .tenant_id(TenantId::from_bytes([7u8; 16]))
+        .tenant_slug("acme")
+        .build()
+        .expect("a workload");
+    let steps = WorkloadSteps::with_certificates(
+        move |_: &Presented<'_>, chain: &[CertificateDer<'static>]| {
+            let shown: Vec<Vec<u8>> = chain.iter().map(|c| c.as_ref().to_vec()).collect();
+            seen.lock().unwrap().push(shown);
+            Some(MockResolver::new(Principal::Workload(
+                billing.workload().clone(),
+            )))
+        },
+    );
+    let edge = Edge::new(TrustedProxies::default()).supplied_certificates(from_terminator);
+    let stack = AuthStack::new((), edge);
+    let routes: Router<Stacked<level::Workload, (), Supplied>> = Router::new().route(
+        "/",
+        get(|workload: AuthWorkloadPrincipal| async move { workload.tenant_slug.clone() }),
+    );
+    let routes = stack.workloads(steps, routes);
+    let app = stack
+        .edge(routes)
+        .serve()
+        .into_test_router(TERMINATOR.parse().unwrap());
+
+    assert_eq!(
+        send(app.clone(), "/", None, Some("leaf")).await,
+        (StatusCode::OK, "acme".to_owned())
+    );
+    assert_eq!(*chains.lock().unwrap(), [vec![b"leaf".to_vec()]]);
+    for cert in [None, Some("empty")] {
+        assert_eq!(
+            send(app.clone(), "/", None, cert).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{cert:?}"
+        );
+    }
+    assert_eq!(chains.lock().unwrap().len(), 1, "no chain, no call");
 }

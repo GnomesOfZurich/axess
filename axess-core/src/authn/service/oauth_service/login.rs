@@ -27,5 +27,7 @@ mod route;
 mod state;
 mod tenant;
 
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use complete::claim_lock::leave_finished_for;
 pub use route::OAuthCallbackRoute;
 pub(super) use state::CeremonyTenant;

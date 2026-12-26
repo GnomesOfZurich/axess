@@ -1,6 +1,6 @@
 //! Valkey-backed [`DeviceStore`].
 //!
-//! Mirrors the shape of [`super::sqlite::SqliteDeviceStore`] over a
+//! Mirrors the shape of `SqliteDeviceStore` over a
 //! Redis-compatible KV store. Uses native key TTLs to back the
 //! retention ladder so revoked devices can age out without an
 //! application-side cron.
@@ -161,6 +161,7 @@ mod index;
 mod owner_lookup;
 mod policy;
 mod read;
+mod renew;
 mod row;
 mod scripts;
 mod slots;
@@ -169,7 +170,7 @@ mod sweep;
 mod tests;
 
 use apply::{Applied, Step};
-use row::{device_key, family_index_key, tenant_index_key, user_index_key};
+use row::{device_key, tenant_index_key};
 
 /// Bound on re-read/retry rounds when a concurrent writer keeps changing a
 /// row between our read and our compare-and-swap.
@@ -225,6 +226,24 @@ pub enum ValkeyDeviceStoreError {
         tenant_id: String,
         /// Opaque device id of the row.
         device_id: String,
+    },
+
+    /// A revocation found a row that opens in no form under the configured
+    /// keys, so nothing was written and the device is not revoked. The row
+    /// is one value that holds the trust level with the rest: save a revoked
+    /// copy of the device, which replaces it, or delete the device.
+    #[error(
+        "the device is NOT revoked, since its row cannot be read; save a revoked copy of it or \
+         delete it: tenant={tenant_id} id={device_id}: {reason}"
+    )]
+    NotRevoked {
+        /// Tenant scope of the row.
+        tenant_id: String,
+        /// Opaque device id of the row.
+        device_id: String,
+        /// Why the row cannot be read.
+        #[source]
+        reason: Box<ValkeyDeviceStoreError>,
     },
 
     /// A store script answered with a reply this version does not know.
@@ -426,23 +445,6 @@ impl ValkeyDeviceStore {
         self.legacy_fingerprint_keys = true;
         self
     }
-
-    /// Helper: do a single round-trip GET for a device by composite key.
-    async fn get_device(
-        &self,
-        tenant: &str,
-        id: &str,
-    ) -> Result<Option<Device>, ValkeyDeviceStoreError> {
-        match self.get_row_checked(tenant, id).await? {
-            Some((device, raw, stale)) => {
-                if stale {
-                    self.reseal_row(&device, &raw).await;
-                }
-                Ok(Some(device))
-            }
-            None => Ok(None),
-        }
-    }
 }
 
 impl ValkeyDeviceStore {
@@ -464,6 +466,10 @@ impl DeviceStore for ValkeyDeviceStore {
         self.load(tenant_id, id)
     }
     type Error = ValkeyDeviceStoreError;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        error.is_of_one_row()
+    }
 
     fn load(
         &self,
@@ -502,10 +508,7 @@ impl DeviceStore for ValkeyDeviceStore {
         let tenant = tenant_id.to_string();
         let user = *user_id;
         async move {
-            let idx = user_index_key(&store.prefix, &tenant, &user.to_string());
-            let mut out = store
-                .read_index(&idx, &tenant, |d| d.user_id.as_ref() == Some(&user))
-                .await?;
+            let mut out = store.user_devices(&tenant, &user).await?;
             // Newest-sighted first; matches Memory + SQL impls.
             out.sort_by(order_newest_first);
             out.truncate(limit);
@@ -542,17 +545,20 @@ impl DeviceStore for ValkeyDeviceStore {
         let tenant = tenant_id.to_string();
         let family = family_id.to_string();
         async move {
-            let idx = family_index_key(&store.prefix, &tenant, &family);
-            let mut out = store
-                .read_index(&idx, &tenant, |d| {
-                    d.bindings.iter().any(|b| {
-                        matches!(b, DeviceBinding::Refresh { family_id: f, .. } if *f == family)
-                    })
-                })
-                .await?;
+            let mut out = store.family_devices(&tenant, &family).await?;
             out.sort_by(order_newest_first);
             Ok(out)
         }
+    }
+
+    fn find_ids_by_refresh_family(
+        &self,
+        tenant_id: &TenantId,
+        family_id: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        let store = self.clone();
+        let (tenant, family) = (tenant_id.to_string(), family_id.to_string());
+        async move { store.family_ids(&tenant, &family).await }
     }
 
     fn save(
@@ -624,7 +630,7 @@ impl DeviceStore for ValkeyDeviceStore {
         let now = whole_second(now);
         async move {
             let applied = store
-                .apply(&tenant, &device_id, now, |d| {
+                .apply_level(&tenant, &device_id, now, level, |d| {
                     let mut next = d.clone();
                     next.demoted_at = demotion_stamp(d.trust_level, level, d.demoted_at, now);
                     next.trust_level = level;
@@ -657,7 +663,7 @@ impl DeviceStore for ValkeyDeviceStore {
             // the write makes the swap conflict and the check run again on
             // the revoked row; it is refused, never overwritten.
             let applied = store
-                .apply(&tenant, &device_id, now, |d| {
+                .apply_level(&tenant, &device_id, now, level, |d| {
                     if d.trust_level != expected {
                         return Step::Skip;
                     }

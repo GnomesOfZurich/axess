@@ -1,8 +1,8 @@
 //! The configured key is not used as a key itself: the direct layout and the
 //! record-subkey derivation each run under a key of their own, HKDF-Expand
 //! outputs of the configured key under distinct labels. A blob sealed by an
-//! earlier release under the configured key itself still opens, flagged for
-//! a re-seal.
+//! earlier release under the configured key itself is refused with an error
+//! that says so, and only a re-seal reads it.
 
 use super::*;
 use hmac::Mac;
@@ -134,11 +134,18 @@ fn a_bound_blob_is_marked_apart_from_the_earlier_subkeyed_layout() {
     assert_eq!(sealed[..3], *b"AXS");
 }
 
-/// A session an earlier release sealed in the per-record-subkey layout opens
-/// for its row, under every legacy policy, and is flagged for a re-seal;
-/// under another row it does not open.
+/// Whether `error` says the blob is in a form an earlier release sealed, and
+/// what carries it over.
+fn says_how_to_carry_it_over(error: &CryptoError) -> bool {
+    let text = error.to_string();
+    text.contains("an earlier release") && text.contains("reseal_earlier_rows")
+}
+
+/// A row an earlier release sealed in the per-record-subkey layout is refused
+/// by both opens, under every legacy policy, with an error of its own; so is
+/// a copy of it under another row.
 #[test]
-fn a_row_sealed_in_the_earlier_subkeyed_layout_opens_and_is_stale() {
+fn a_row_sealed_in_the_earlier_subkeyed_layout_is_refused_by_name() {
     let blob = earlier_subkeyed_session(ROW, b"from an earlier release");
     let far = axess_clock::Timestamp::from_unix_seconds(4_000_000_000).expect("a valid instant");
     for policy in [
@@ -147,62 +154,187 @@ fn a_row_sealed_in_the_earlier_subkeyed_layout_opens_and_is_stale() {
         LegacyBlobs::Accept,
     ] {
         let crypto = SessionCrypto::new(KEY).with_legacy_blobs(policy);
+        for row in [ROW, b"session-b"] {
+            let answers = [
+                crypto.open_current(BoundFormat::SESSION, row, &blob),
+                crypto.open_bound(BoundFormat::SESSION, row, &[], &blob),
+            ];
+            for answer in answers {
+                let Err(error) = answer else {
+                    panic!("the earlier layout opened under {policy:?}");
+                };
+                assert!(says_how_to_carry_it_over(&error), "{error} ({policy:?})");
+            }
+        }
+    }
+}
+
+/// The re-seal reads that row for its own id alone, under the current key
+/// and after a rotation under the previous one, and gives the current form.
+#[test]
+fn a_row_sealed_in_the_earlier_subkeyed_layout_is_resealed_for_its_row() {
+    let blob = earlier_subkeyed_session(ROW, b"carried over");
+    let rotated = SessionCrypto::new(crate::testing::test_key(9)).with_previous_key(KEY);
+    for crypto in [SessionCrypto::new(KEY), rotated] {
+        let resealed = crypto
+            .reseal_bound(BoundFormat::SESSION, ROW, &blob)
+            .expect("it opens for its row")
+            .expect("it is not in the current form");
         let opened = crypto
-            .open_current(BoundFormat::SESSION, ROW, &blob)
-            .expect("the earlier subkeyed layout opens");
-        assert_eq!(opened.plaintext, b"from an earlier release");
-        assert!(
-            opened.stale,
-            "the earlier layout is re-sealed under {policy:?}"
+            .open_current(BoundFormat::SESSION, ROW, &resealed)
+            .expect("the current form opens");
+        assert_eq!(opened.plaintext, b"carried over");
+        assert!(!opened.stale);
+        assert_eq!(
+            crypto
+                .reseal_bound(BoundFormat::SESSION, ROW, &resealed)
+                .expect("reads"),
+            None,
+            "a second run leaves it"
         );
-        let through_legacy_open = crypto
-            .open_bound(BoundFormat::SESSION, ROW, &[], &blob)
-            .expect("the device open reads it too");
-        assert!(through_legacy_open.stale);
-        assert_eq!(through_legacy_open.binding, Binding::Current);
         assert!(
             crypto
-                .open_current(BoundFormat::SESSION, b"session-b", &blob)
-                .is_err()
+                .reseal_bound(BoundFormat::SESSION, b"session-b", &blob)
+                .is_err(),
+            "a copy under another row is not bound to it"
         );
     }
 }
 
-/// The same blob opens under the previous key after a rotation, and is
-/// stale there too.
-#[test]
-fn a_row_sealed_in_the_earlier_subkeyed_layout_opens_under_the_previous_key() {
-    let blob = earlier_subkeyed_session(ROW, b"rotated");
-    let rotated = SessionCrypto::new(crate::testing::test_key(9)).with_previous_key(KEY);
-    let opened = rotated
-        .open_current(BoundFormat::SESSION, ROW, &blob)
-        .expect("the previous key opens it");
-    assert_eq!(opened.plaintext, b"rotated");
-    assert!(opened.stale);
+/// `payload` as the public seal of 0.20.0 sealed it: under the configured key
+/// itself.
+fn public_seal_of_0_20(payload: &[u8]) -> Vec<u8> {
+    SessionCrypto::new(KEY)
+        .seal_as_earlier_release(b"app.v1", payload)
+        .expect("a seal")
 }
 
-/// What an earlier release sealed with the public seal, under the configured
-/// key itself, still opens through the public open.
+/// What the public seal of an earlier release sealed, under the configured
+/// key itself, is refused by the public open with an error of its own, also
+/// where the configured key is the previous one. A blob that opens under
+/// neither key, or under another AAD, is refused as any other.
 #[test]
-fn a_public_seal_of_an_earlier_release_still_opens() {
-    let cipher = Aes256Gcm::new_from_slice(&KEY).expect("a 32-byte key");
-    let nonce = [0x24u8; NONCE_LEN];
-    let mut blob = nonce.to_vec();
-    blob.extend_from_slice(
-        &cipher
-            .encrypt(
-                &Nonce::try_from(&nonce[..]).expect("a 12-byte nonce"),
-                Payload {
-                    msg: b"an application's data",
-                    aad: b"app.v1",
-                },
-            )
-            .expect("a seal"),
-    );
-    assert_eq!(
-        SessionCrypto::new(KEY)
+fn a_public_seal_of_an_earlier_release_is_refused_by_name() {
+    let blob = public_seal_of_0_20(b"an application's data");
+    let rotated = SessionCrypto::new(crate::testing::test_key(9)).with_previous_key(KEY);
+    for crypto in [SessionCrypto::new(KEY), rotated] {
+        let error = crypto
             .decrypt_with_aad(b"app.v1", &blob)
-            .unwrap(),
-        b"an application's data"
+            .expect_err("refused");
+        assert!(says_how_to_carry_it_over(&error), "{error}");
+        let other = crypto
+            .decrypt_with_aad(b"app.v2", &blob)
+            .expect_err("refused");
+        assert!(!says_how_to_carry_it_over(&other), "{other}");
+    }
+    let stranger = SessionCrypto::new(crate::testing::test_key(3));
+    let error = stranger
+        .decrypt_with_aad(b"app.v1", &blob)
+        .expect_err("refused");
+    assert!(!says_how_to_carry_it_over(&error), "{error}");
+}
+
+/// The re-seal reads such a blob under its own AAD alone and gives what the
+/// public open reads; what that gives, run again, is left as it is.
+#[test]
+fn a_public_seal_of_an_earlier_release_is_resealed_once() {
+    let blob = public_seal_of_0_20(b"an application's data");
+    let rotated = SessionCrypto::new(crate::testing::test_key(9)).with_previous_key(KEY);
+    for crypto in [SessionCrypto::new(KEY), rotated] {
+        let resealed = crypto
+            .reseal_with_aad(b"app.v1", &blob)
+            .expect("opens")
+            .expect("is not at rest under the seal's own key");
+        assert_eq!(
+            crypto
+                .decrypt_with_aad(b"app.v1", &resealed)
+                .expect("opens"),
+            b"an application's data"
+        );
+        assert_eq!(
+            crypto.reseal_with_aad(b"app.v1", &resealed).expect("opens"),
+            None
+        );
+        for (aad, data) in [
+            (&b"app.v2"[..], &blob[..]),
+            (b"", &blob),
+            (b"app.v1", b"short"),
+        ] {
+            assert_eq!(
+                crypto.reseal_with_aad(aad, data),
+                Err(CryptoError::Failed),
+                "{aad:?}"
+            );
+        }
+    }
+}
+
+/// A blob the public seal of this release made under the previous key is
+/// moved to the current one, so the previous key can be dropped.
+#[test]
+fn a_public_seal_under_the_previous_key_is_resealed_under_the_current_one() {
+    let old = SessionCrypto::new(KEY)
+        .encrypt_with_aad(b"app.v1", b"payload")
+        .expect("seals");
+    let current = crate::testing::test_key(9);
+    let moved = SessionCrypto::new(current)
+        .with_previous_key(KEY)
+        .reseal_with_aad(b"app.v1", &old)
+        .expect("opens")
+        .expect("is under the previous key");
+    let opened = SessionCrypto::new(current).decrypt_with_aad(b"app.v1", &moved);
+    assert_eq!(opened.expect("the current key alone opens it"), b"payload");
+}
+
+/// A row sealed before row binding, with an empty AAD, is no blob of the
+/// application's: the public open refuses it as any other that fails.
+#[test]
+fn a_row_sealed_without_a_binding_is_no_public_seal() {
+    let row = SessionCrypto::new(KEY)
+        .encrypt_unbound(b"a device row")
+        .expect("seals");
+    let crypto = SessionCrypto::new(KEY);
+    assert_eq!(
+        crypto.decrypt_with_aad(b"app.v1", &row),
+        Err(CryptoError::Failed)
     );
+}
+
+/// A blob in a form 0.20.0 sealed is refused for its form, and nothing is
+/// logged of damage or of a wrong key, which an operator would look for: not
+/// by the public open, and not by the open of a device row that reads legacy
+/// blobs. One that no key opens is logged so by both.
+#[test]
+fn a_refusal_for_the_form_is_not_logged_as_damage() {
+    let rotated = SessionCrypto::new(crate::testing::test_key(9))
+        .with_previous_key(KEY)
+        .with_legacy_blobs(LegacyBlobs::Accept);
+    let alone = SessionCrypto::new(KEY).with_legacy_blobs(LegacyBlobs::Accept);
+    let failures = |crypto: &SessionCrypto, blob: &[u8], row: &[u8]| {
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
+        let errors = [
+            crypto.decrypt_with_aad(b"app.v1", blob).err(),
+            crypto.open_bound(BoundFormat::SESSION, ROW, &[], row).err(),
+        ];
+        let logged = ["possible data corruption", "no previous key configured"]
+            .map(|line| capture.contains(line));
+        (errors, logged.contains(&true))
+    };
+    let (blob, row) = (
+        public_seal_of_0_20(b"an application's data"),
+        earlier_subkeyed_session(ROW, b"a row"),
+    );
+    let earlier = || Some(CryptoError::EarlierForm);
+    let failed = || Some(CryptoError::Failed);
+    for crypto in [&rotated, &alone] {
+        assert_eq!(
+            failures(crypto, &blob, &row),
+            ([earlier(), earlier()], false)
+        );
+        let damaged = [0x5a; 64];
+        assert_eq!(
+            failures(crypto, &damaged, &damaged),
+            ([failed(), failed()], true)
+        );
+    }
 }

@@ -12,19 +12,22 @@ use std::sync::{Arc, Mutex};
 
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
+use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::{
     FactorConfig, FactorCredential, FactorKind, FactorStep, Fido2Config, Fido2Credential,
 };
 use axess_core::authn::ids::DeviceId;
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
-use axess_core::authn::store::AuthMethod;
-use axess_core::authn::types::AuthnScope;
+use axess_core::authn::store::{AuthMethod, IdentityAuthnLog};
+use axess_core::authn::types::{AuthnScope, LockoutPolicy};
+use axess_core::device::types::{Device, FingerprintHash};
 use axess_core::session::extractor::AuthSession;
 use axess_core::testing::{
     AuthSessionTestExt,
     mock_authn::{MockFactorStore, MockIdentityStore},
     test_session_on_device, test_session_on_unproven_device,
 };
+use axess_core::{DeviceStore, DeviceTrustLevel, MemoryDeviceStore};
 use axess_factors::fido2::{
     DefaultFido2Provider, Fido2Authentication, Fido2Ceremony, Fido2Key, Fido2Provider,
     Fido2Registration,
@@ -162,12 +165,20 @@ impl Fido2Provider for RecordingProvider {
     }
 }
 
+type Service = RequestAuthnService<MockIdentityStore, MockFactorStore>;
+
 /// Alice, with the passkey `AAAA` and a passkey-only login method, and the
 /// devices the hook was handed.
-fn service() -> (
-    RequestAuthnService<MockIdentityStore, MockFactorStore>,
-    Arc<Mutex<Vec<DeviceId>>>,
-) {
+fn service() -> (Service, Arc<Mutex<Vec<DeviceId>>>) {
+    let (service, used, _) = service_with(MemoryDeviceStore::new());
+    (service, used)
+}
+
+/// [`service`] with `devices` as the store of the devices accounts use, and
+/// the identity store it reads.
+fn service_with(
+    devices: MemoryDeviceStore,
+) -> (Service, Arc<Mutex<Vec<DeviceId>>>, MockIdentityStore) {
     let user = alice();
     let scope = AuthnScope::User {
         tenant_id: user.tenant_id,
@@ -197,17 +208,23 @@ fn service() -> (
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
         .with_default_tenant(test_tenant())
-        .with_user(user);
+        .with_user(user)
+        .with_lockout_policy(LockoutPolicy {
+            max_attempts: 1,
+            duration: Some(std::time::Duration::from_secs(900)),
+            ..LockoutPolicy::default()
+        });
     let used = Arc::new(Mutex::new(Vec::new()));
-    let service = AuthnService::builder(identity, factors)
+    let service = AuthnService::builder(identity.clone(), factors)
         .with_fido2(RecordingProvider {
             inner: DefaultFido2Provider::new(webauthn),
             used: used.clone(),
         })
+        .with_device_store(devices)
         .with_clock(clock)
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
-    (service, used)
+    (service, used, identity)
 }
 
 fn device() -> DeviceId {
@@ -271,5 +288,47 @@ async fn a_registration_hands_the_hook_the_device_the_request_proved() {
             .await
             .unwrap();
         assert_eq!(*used.lock().unwrap(), expected);
+    }
+}
+
+/// The lock a stranger's guesses put on an account keeps the stranger out and
+/// not the owner: a passkey-first login from a device the account has used
+/// passes it, as a password login from there does.
+#[tokio::test]
+async fn a_locked_account_still_opens_for_a_passkey_on_its_own_device() {
+    for (session, passes) in [
+        (test_session_on_device(device()), true),
+        (test_session_on_unproven_device(device()), false),
+    ] {
+        let devices = MemoryDeviceStore::new();
+        let own = Device {
+            id: device(),
+            tenant_id: alice().tenant_id,
+            user_id: Some(uid("u1")),
+            trust_level: DeviceTrustLevel::Seen,
+            fingerprint_hash: FingerprintHash::from_bytes([1; 32]),
+            first_seen_at: start(),
+            last_seen_at: start(),
+            revoked_at: None,
+            demoted_at: None,
+            bindings: Vec::new(),
+        };
+        devices.save(&own, start()).await.expect("saved");
+        let (service, _, identity) = service_with(devices);
+        IdentityAuthnLog::record_failed_attempt(&identity, &uid("u1"), &LockoutPolicy::default())
+            .await
+            .expect("counted");
+        service.begin_discoverable_login(&session).await.unwrap();
+        let stored = vec![Fido2Credential::new(passkey(AAAA), "first", start())];
+
+        let answered = service
+            .finish_discoverable_login(&assertion(), &alice(), &stored, &session)
+            .await;
+
+        assert_eq!(answered.is_ok(), passes, "{answered:?}");
+        assert_eq!(session.is_authenticated().await, passes);
+        if !passes {
+            assert!(matches!(answered, Err(AuthnError::Locked { .. })));
+        }
     }
 }

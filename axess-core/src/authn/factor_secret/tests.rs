@@ -490,3 +490,33 @@ fn a_ciphertext_shorter_than_a_tag_is_refused_before_decrypting() {
     }
     assert_eq!(too_short(), 3, "{:?}", capture.events());
 }
+
+/// With a previous key configured, a key id that is neither the current nor
+/// the previous one is still an unknown key: the operator is told that a key
+/// is missing, not that the row is damaged, and a blob whose id was changed
+/// is not opened under the previous key.
+#[test]
+fn a_key_id_that_is_neither_key_is_unknown_during_a_rotation() {
+    const THIRD: [u8; 32] = *b"00112233445566778899aabbccddeeff";
+    let scope = scope("t1", "u1");
+    let binding = FactorSecretBinding::new(&scope, &FactorKind::Totp);
+    let rotating = FactorSecretCipher::new(OTHER).with_previous_key(KEY);
+
+    let foreign = FactorSecretCipher::new(THIRD)
+        .seal("JBSWY3DPEHPK3PXP", binding)
+        .unwrap();
+    assert_eq!(
+        rotating.open(&foreign, binding).err(),
+        Some(FactorSecretError::UnknownKey)
+    );
+
+    let mut renamed = FactorSecretCipher::new(KEY)
+        .seal("JBSWY3DPEHPK3PXP", binding)
+        .unwrap();
+    assert!(rotating.open(&renamed, binding).is_ok());
+    renamed.key_id = foreign.key_id;
+    assert_eq!(
+        rotating.open(&renamed, binding).err(),
+        Some(FactorSecretError::UnknownKey)
+    );
+}

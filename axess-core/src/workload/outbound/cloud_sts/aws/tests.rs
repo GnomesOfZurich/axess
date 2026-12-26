@@ -173,7 +173,7 @@ async fn invalid_identity_token_surfaces_structured_error() {
     }
 }
 
-/// An error document whose message runs past the 1 KiB kept for a message
+/// An error document whose message runs past the 512 bytes kept for a message
 /// is read whole and keeps its code; the message that reaches the error is
 /// still cut.
 #[tokio::test]

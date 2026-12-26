@@ -532,16 +532,19 @@ fn der_take(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     let (len, rest) = if len_byte < 0x80 {
         (usize::from(len_byte), rest)
     } else {
+        // The long form: how many bytes the length is written in, at most
+        // four here, then the length, big-endian.
         let n = usize::from(len_byte & 0x7f);
-        if n == 0 || n > 4 || rest.len() < n {
+        if n == 0 {
             return None;
         }
-        let len = rest[..n]
-            .iter()
-            .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
-        (len, &rest[n..])
+        let (written, rest) = rest.split_at_checked(n)?;
+        let mut len = [0; 4];
+        len.get_mut(4_usize.checked_sub(n)?..)?
+            .copy_from_slice(written);
+        (usize::try_from(u32::from_be_bytes(len)).ok()?, rest)
     };
-    (rest.len() >= len).then(|| rest.split_at(len))
+    rest.split_at_checked(len)
 }
 
 /// Whether `algorithm` signs with an RSA key.
@@ -591,4 +594,4 @@ fn pkcs8_private_key(der: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

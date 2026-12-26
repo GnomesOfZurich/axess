@@ -47,9 +47,11 @@
 //! DELETE FROM sessions WHERE length(id) <> 64;
 //! ```
 
+use crate::session::storage::row_reseal::RowResealReport;
 use crate::session::storage::session_codec::{
     DEFAULT_MAX_PAYLOAD_BYTES, Decoded, SessionCodec, SqlStoreError, expires_at,
 };
+use crate::session::storage::sql_helpers::reseal::{reseal_all_rows, reseal_read_row};
 use crate::session::storage::sql_helpers::{log_cleanup_outcome, require_cleanup_interval};
 use crate::session::{
     data::SessionData,
@@ -63,6 +65,8 @@ use axess_clock::{Clock, SystemClock};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod reseal;
 
 /// [`SqlStoreError`] under the name of this store.
 pub type SqliteStoreError = SqlStoreError;
@@ -87,14 +91,30 @@ pub type SqliteStoreError = SqlStoreError;
 /// explicit opt-out so that production code never accidentally stores
 /// sessions unencrypted.
 ///
-/// ```rust,ignore
-/// use axess::session::SessionCrypto;
+/// ```rust
+/// use axess_core::SqliteSessionStore;
+/// use axess_core::session::SessionCrypto;
 ///
+/// # use axess_core::{SessionData, SessionId, SessionKey, SessionStore};
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
+/// # let key: [u8; 32] = std::array::from_fn(|i| i as u8);
 /// // Production: encrypted (required).
-/// let store = SqliteSessionStore::new(pool, SessionCrypto::new(key));
+/// let store = SqliteSessionStore::new(pool.clone(), SessionCrypto::new(key));
+/// # store.init_schema().await?;
+/// # let session = SessionKey::of(&SessionId::new(&axess_rng::SystemRng));
+/// # let data = SessionData { custom: "a draft".into(), ..SessionData::default() };
+/// # store.save(&session, &data, std::time::Duration::from_secs(60)).await?;
+/// # assert_eq!(store.load(&session).await?.map(|read| read.custom), Some(data.custom));
+/// # let row: Vec<u8> = sqlx::query_scalar("SELECT data_bin FROM sessions").fetch_one(&pool).await?;
+/// # assert!(!row.windows(7).any(|bytes| bytes == b"a draft"), "sealed at rest");
 ///
 /// // Development only: plaintext (explicit opt-out).
 /// let store = SqliteSessionStore::plaintext_insecure(pool);
+/// # assert!(store.load(&session).await.is_err(), "it opens no sealed row");
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Clone)]
 pub struct SqliteSessionStore {
@@ -135,10 +155,17 @@ impl SqliteSessionStore {
     }
 
     /// Set the largest encoded session payload a write accepts, in bytes
-    /// (default 64 KiB, as for the Valkey store). `save`, `update`, `cycle`
+    /// (default 256 KiB, as for the Valkey store). `save`, `update`, `cycle`
     /// and the conditional updates return
     /// [`SqlStoreError::PayloadTooLarge`] over it, so session data an
     /// attacker can grow does not grow the row without bound.
+    ///
+    /// Leave room for the custom-data cap
+    /// ([`with_max_custom_bytes`](crate::session::Sessions::with_max_custom_bytes))
+    /// and for what the library itself puts into a row: an assembly refuses
+    /// sessions whose cap does not fit, naming every number
+    /// ([`SessionStore::max_row_bytes`]). Rows stored under a higher limit are
+    /// still read, and cannot be written again until they are shorter.
     pub fn with_max_payload(mut self, max_bytes: usize) -> Self {
         self.max_payload_bytes = max_bytes;
         self
@@ -177,34 +204,34 @@ impl SqliteSessionStore {
         Ok(())
     }
 
+    /// Re-seal, in the current form and under the current key, every session
+    /// that is not at rest there yet: one an earlier release sealed, or one
+    /// sealed under the previous key. For an upgrade or a key rotation,
+    /// where a load re-seals only the rows it meets.
+    ///
+    /// The rows are read a page at a time and each is written on the
+    /// condition that it still holds what was read, so the sweep can run
+    /// beside serving nodes, never overwrites a save and keeps every expiry.
+    /// It can be stopped at any row and run again: a row already moved is
+    /// left alone. An expired session is passed over. A row that cannot be
+    /// read is named in a warning, counted as
+    /// [`refused`](RowResealReport::refused) and left as it is, and so is
+    /// one whose id is no session key, counted as
+    /// [`skipped`](RowResealReport::skipped). A plaintext store seals nothing
+    /// and reports zeroes.
+    ///
+    /// # Errors
+    ///
+    /// [`SqlStoreError::Db`] when the database refuses a read or a write. What was moved before it stays moved.
+    pub async fn reseal_earlier_rows(&self) -> Result<RowResealReport, SqlStoreError> {
+        reseal_all_rows(self, &self.codec, || self.clock.now().unix_seconds()).await
+    }
+
     /// Re-seal in the current form, under the current key, a row the codec
-    /// marked for a re-seal: one whose blob only the previous key opened, or
-    /// one sealed in the form the previous release wrote. Best effort: the
-    /// write is conditional on the row still
-    /// holding exactly the bytes that were read, so a save that landed
-    /// meanwhile is never overwritten, and the row keeps its expiry. A
-    /// failure is logged and the row is re-sealed by its next save.
+    /// marked for a re-seal: one whose blob only the previous key opened. See
+    /// [`reseal_read_row`].
     async fn reseal(&self, key: &SessionKey, data: &SessionData, old: &[u8], now: i64) {
-        let sealed = match self.codec.encode_bytes(key, data) {
-            Ok(sealed) => sealed,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not re-seal a stale session row");
-                return;
-            }
-        };
-        let result = sqlx::query(
-            "UPDATE sessions SET data = '', data_bin = ?1 \
-             WHERE id = ?2 AND expires_at > ?3 AND data_bin = ?4",
-        )
-        .bind(&sealed)
-        .bind(key.to_string())
-        .bind(now)
-        .bind(old)
-        .execute(&self.pool)
-        .await;
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "could not re-seal a stale session row");
-        }
+        reseal_read_row(self, &self.codec, key, data, old, now).await;
     }
 
     /// Delete all sessions whose `expires_at` is now or in the past: the
@@ -237,10 +264,19 @@ impl SqliteSessionStore {
     /// the loop keeps running so a single transient DB blip does not
     /// silently halt cleanup forever.
     ///
-    /// ```rust,ignore
+    /// ```rust
+    /// # use axess_core::{SqliteSessionStore, session::SessionCrypto};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
+    /// # let crypto = SessionCrypto::new(std::array::from_fn(|i| i as u8));
     /// let store = SqliteSessionStore::new(pool, crypto);
     /// store.init_schema().await?;
     /// let cleanup = store.spawn_cleanup_task(std::time::Duration::from_secs(3600));
+    /// // ... serve, and at shutdown:
+    /// cleanup.abort();
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn spawn_cleanup_task(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         require_cleanup_interval("sqlite", interval);
@@ -263,7 +299,17 @@ impl SqliteSessionStore {
     }
 }
 
+/// The row under a key, whether or not one is there: key, sealed blob, expiry.
+const UPSERT: &str = "INSERT INTO sessions (id, data, data_bin, expires_at) VALUES (?1, '', ?2, ?3) \
+     ON CONFLICT(id) DO UPDATE SET data = '', data_bin = excluded.data_bin, \
+     expires_at = excluded.expires_at";
+
 impl SessionStore for SqliteSessionStore {
+    /// The limit set with [`with_max_payload`](Self::with_max_payload).
+    fn max_row_bytes(&self) -> Option<usize> {
+        Some(self.max_payload_bytes)
+    }
+
     /// SQL rows hold the session as one sealed blob with no user column, so
     /// they cannot be listed by user.
     async fn find_sessions_for_user(
@@ -275,6 +321,10 @@ impl SessionStore for SqliteSessionStore {
     }
 
     type Error = SqlStoreError;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        error.is_of_one_row()
+    }
 
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
         let key_text = key.to_string();
@@ -317,18 +367,12 @@ impl SessionStore for SqliteSessionStore {
             .encode_bytes_within(key, data, self.max_payload_bytes)?;
         let exp = expires_at(&*self.clock, ttl);
 
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (id, data, data_bin, expires_at)
-            VALUES (?1, '', ?2, ?3)
-            ON CONFLICT(id) DO UPDATE SET data = '', data_bin = excluded.data_bin, expires_at = excluded.expires_at
-            "#,
-        )
-        .bind(&key_text)
-        .bind(&encoded)
-        .bind(exp)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query(UPSERT)
+            .bind(&key_text)
+            .bind(&encoded)
+            .bind(exp)
+            .execute(&self.pool)
+            .await?;
 
         Ok(())
     }
@@ -460,18 +504,12 @@ impl SessionStore for SqliteSessionStore {
             }
         }
 
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (id, data, data_bin, expires_at)
-            VALUES (?1, '', ?2, ?3)
-            ON CONFLICT(id) DO UPDATE SET data = '', data_bin = excluded.data_bin, expires_at = excluded.expires_at
-            "#,
-        )
-        .bind(&new_text)
-        .bind(&encoded)
-        .bind(exp)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query(UPSERT)
+            .bind(&new_text)
+            .bind(&encoded)
+            .bind(exp)
+            .execute(&mut *tx)
+            .await?;
 
         tx.commit().await?;
         Ok(CycleOutcome::Rotated)
@@ -566,6 +604,38 @@ impl CasRow for SqliteSessionStore {
             CasWrite::Missed
         })
     }
+
+    /// One transaction, so a new row that cannot be written leaves the old
+    /// one.
+    async fn move_if(
+        &self,
+        old: &SessionKey,
+        blob: &Self::Seen,
+        new: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<CasWrite, Self::Error> {
+        let encoded = self
+            .codec
+            .encode_bytes_within(new, data, self.max_payload_bytes)?;
+        let mut tx = self.pool.begin().await?;
+        let removed = sqlx::query("DELETE FROM sessions WHERE id = ?1 AND data_bin = ?2")
+            .bind(old.to_string())
+            .bind(blob)
+            .execute(&mut *tx)
+            .await?;
+        if removed.rows_affected() == 0 {
+            return Ok(CasWrite::Missed);
+        }
+        sqlx::query(UPSERT)
+            .bind(new.to_string())
+            .bind(&encoded)
+            .bind(expires_at(&*self.clock, ttl))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(CasWrite::Done)
+    }
 }
 
 // ── HealthCheck ──────────────────────────────────────────────────────────────
@@ -633,3 +703,6 @@ mod binary_column_tests;
 mod binding_tests;
 #[cfg(test)]
 mod stored_form_tests;
+
+#[cfg(test)]
+mod reseal_tests;

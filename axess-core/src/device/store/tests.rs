@@ -797,6 +797,10 @@ struct RequiredOnly<S>(S);
 impl<S: DeviceStore> DeviceStore for RequiredOnly<S> {
     type Error = S::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        S::is_unreadable_row(error)
+    }
+
     fn load_fresh(
         &self,
         t: &TenantId,
@@ -826,6 +830,13 @@ impl<S: DeviceStore> DeviceStore for RequiredOnly<S> {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
         self.0.find_for_user(t, u, limit)
+    }
+    fn find_ids_by_refresh_family(
+        &self,
+        t: &TenantId,
+        f: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        self.0.find_ids_by_refresh_family(t, f)
     }
     fn find_by_refresh_family(
         &self,

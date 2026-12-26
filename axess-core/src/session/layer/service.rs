@@ -12,14 +12,18 @@ use crate::session::config::SessionConfig;
 use crate::session::layer::SessionsLayer;
 #[cfg(feature = "device-keys")]
 use crate::session::layer::device_keys;
-use crate::session::layer::handle::{ConsumeTarget, HandleShared, SessionHandle, SessionInner};
+use crate::session::layer::entries::{EntryLedger, RowFate};
+use crate::session::layer::handle::{
+    Arrived, ConsumeTarget, HandleShared, SessionHandle, SessionInner, SettledBy, SignIn,
+};
 use crate::session::layer::lifecycle::ending::join_step;
 use crate::session::layer::lifecycle::{
-    FinalizeOutcome, Fingerprints, LoadPolicy, Reporting, UncheckedBinding, apply_session_cookie,
-    finalize_session, load_session, release_entries, settle_registry,
+    FinalizeOutcome, Fingerprints, LoadPolicy, Reporting, Settled, UncheckedBinding,
+    apply_session_cookie, end_signed_out_rows, entries_left, finalize_session, load_session,
+    record_ending, release_entries, settle_registry,
 };
 use crate::session::layer::signing::SigningKeyRing;
-use crate::session::store::SessionStore;
+use crate::session::store::{SessionRegistryHandle, SessionStore};
 use axum::{body::Body, http::Request, response::Response};
 use std::{
     future::Future,
@@ -28,6 +32,7 @@ use std::{
     task::{Context, Poll},
 };
 use tower::{Layer, Service};
+use tracing::Instrument;
 
 /// Tower service wrapping an inner service with session management: what
 /// [`SessionsLayer`] wraps a session assembly's routes in.
@@ -45,7 +50,7 @@ pub(crate) struct SessionService<S, Inner> {
     /// handle.
     shared: Arc<HandleShared>,
     clock: Arc<dyn axess_clock::Clock>,
-    registry: Option<Arc<dyn crate::session::store::SessionRegistryHandle>>,
+    registry: Option<Arc<dyn SessionRegistryHandle>>,
     unknown_liveness: crate::session::layer::UnknownLiveness,
     audit: Arc<dyn crate::session::layer::SessionEndAudit>,
     websocket_origins: Arc<[Arc<str>]>,
@@ -287,7 +292,7 @@ where
                 },
                 &*shared.rng,
                 &LoadPolicy {
-                    registry: registry.as_deref(),
+                    registry: registry.as_ref(),
                     unknown: unknown_liveness,
                     clock: &*clock,
                     metrics: metrics.as_ref(),
@@ -313,21 +318,18 @@ where
             #[cfg(not(feature = "device"))]
             let device_changed = false;
 
-            // 2. Insert SessionHandle into request extensions. With a binding and no
-            //    fingerprint on the session yet, pass the pre-computed one so the
-            //    extractor applies it when the session becomes Authenticated.
-            let pending_fp = if bound && load.data.fingerprint.is_none() {
-                current_fingerprint.clone()
-            } else {
-                None
-            };
+            // 2. Insert SessionHandle into request extensions. With a binding,
+            //    pass the pre-computed fingerprint so the extractor applies it
+            //    to a session that has none when it leaves Guest: also to one
+            //    that arrived bound and was cleared by the handler since.
+            let pending_fp = current_fingerprint.clone().filter(|_| bound);
 
             let stored = load.stored;
             #[cfg(feature = "device-keys")]
             let due = device_keys::OfferDue::before(&load.data, device_changed);
             let inner_state = seed_session_state(
                 load,
-                (device_changed, registry.is_some()),
+                (device_changed, registry),
                 pending_fp,
                 &config,
                 shared.clone(),
@@ -347,7 +349,6 @@ where
                 metrics,
                 clock,
                 shared,
-                registry,
                 unknown_liveness,
                 audit,
                 handle: handle.clone(),
@@ -380,7 +381,7 @@ where
                 &signing_keys,
                 &config,
                 &outcome,
-                registered,
+                (registered, handle.drops_client_cookie()),
                 response.headers_mut(),
             );
             #[cfg(feature = "device-keys")]
@@ -408,12 +409,12 @@ where
 /// row yet is carried in memory and persisted only when something else saves
 /// the session, so a cookieless request stores nothing.
 ///
-/// The registry entry the request knows of is the one the loaded row stands
+/// The registry entries the request knows of are those the loaded row stands
 /// for: a signed-in row is registered under the key the request arrived
-/// with. `layer_moves_registry` says whether this layer has a registry.
+/// with. `registry` is the layer's own, when it has one.
 fn seed_session_state<S>(
     load: crate::session::layer::lifecycle::LoadOutcome,
-    (device_changed, layer_moves_registry): (bool, bool),
+    (device_changed, registry): (bool, Option<Arc<dyn SessionRegistryHandle>>),
     pending_fingerprint: Option<String>,
     config: &SessionConfig,
     shared: Arc<HandleShared>,
@@ -426,15 +427,20 @@ where
     let row_stored = load.stored;
     // The state as loaded is the state the device resolver ran on.
     let device_resolved_for = load.data.auth_state.person_at_browser();
-    let registered = load
+    let entries = load
         .loaded_row
         .as_ref()
-        .and_then(|row| row.auth_state.signed_in())
-        .map(|signed_in| (*signed_in.user_id, *load.session.key()));
+        .map(|row| entries_left(row, *load.session.key()))
+        .unwrap_or_default();
+    let settled_by = match &registry {
+        Some(_) => SettledBy::LayerRegistry,
+        None => SettledBy::Finish,
+    };
     SessionInner {
         session: load.session,
         data: load.data,
         device_resolved_for,
+        missing_key_proof: load.missing_key_proof,
         modified: load.binding_invalidated
             || (device_changed && row_stored)
             || load.rotation_fallback_used
@@ -443,16 +449,21 @@ where
         regenerate: load.binding_invalidated,
         pre_cycle: None,
         pending_fingerprint,
-        max_custom_bytes: config.max_custom_bytes,
+        custom_limits: config.custom_limits(),
+        custom_lost: false,
         shared,
         consume: Some(ConsumeTarget {
             store,
             ttl: config.ttl,
             loaded: load.loaded_row,
         }),
-        registered,
-        layer_moves_registry,
+        entries: EntryLedger::of(entries, registry),
+        settled_by,
         owed_ending: None,
+        unverified: load.unverified,
+        sign_in: SignIn::None,
+        login_claim: None,
+        arrived: Arrived::Carried,
     }
 }
 
@@ -469,7 +480,8 @@ struct ResolvedDevice {
 
 /// [`finish_in_task`] for a request whose handler answered `response`: when
 /// the handler required the session to be stored and the finish did not
-/// store it as the request left it, a 500 takes the response's place
+/// store it as the request left it, a 500 takes the response's place, or a
+/// 503 where the request's session could not be checked
 /// ([`SessionHandle::lost_required_write`]).
 async fn finish_answering<S, B>(
     finish: Finish<S>,
@@ -488,8 +500,8 @@ where
     settled
 }
 
-/// Run the owed [`Finish`] in a task of its own, so that dropping the caller
-/// cannot cut it short. A task that panicked (in a store or a sink the
+/// Run the owed [`Finish`] in a task of its own, in the request's tracing
+/// span, so that dropping the caller cannot cut it short. A task that panicked (in a store or a sink the
 /// application supplies) is logged at `error` and settles as one the
 /// shutdown of the runtime cancelled: nothing is known to be stored, so no
 /// cookie is set.
@@ -498,19 +510,23 @@ where
     S: SessionStore + Clone + Send + Sync + 'static,
     S::Error: Send + Sync + 'static,
 {
-    let task = tokio::spawn(finish.run());
+    // Boxed: the runtime moves a future it is handed several times on the way
+    // into its task, and this one is moved by its address.
+    let task = tokio::spawn(Box::pin(finish.run()).in_current_span());
     match join_step(task, "finishing a request's session").await {
         Some(settled) => settled,
         None => {
             // Nothing was settled, so no cookie is set for a session that
-            // may not be stored.
+            // may not be stored, and a mark the task left before it panicked
+            // does not stand.
+            handle.note_ended();
             let session = handle.0.read().await.session;
             (
                 FinalizeOutcome {
                     session,
                     session_changed: false,
                     rotation: None,
-                    released: Vec::new(),
+                    row: RowFate::Kept,
                 },
                 false,
             )
@@ -526,7 +542,6 @@ struct Finish<S> {
     metrics: Option<crate::metrics::MetricSinks>,
     clock: Arc<dyn axess_clock::Clock>,
     shared: Arc<HandleShared>,
-    registry: Option<Arc<dyn crate::session::store::SessionRegistryHandle>>,
     unknown_liveness: crate::session::layer::UnknownLiveness,
     /// Told of a session the finish ends (a rotation the registry cannot
     /// track, or one the store cannot make) before its row is removed.
@@ -545,17 +560,25 @@ where
     S::Error: Send + Sync + 'static,
 {
     async fn run(self) -> (FinalizeOutcome, bool) {
+        // Before anything is done for the person signed in: a login that was
+        // given up is nobody's.
+        let given_up = self.handle.0.write().await.settle_given_up();
+        record_ending(&*self.audit, given_up.sign_in.as_ref()).await;
         // A fresh session on a request that proved its device by key is
         // bound to the key, in the write that follows. The binding this
         // request made, here or at the registration path, is noted before
         // the write, and its row waits for the write to land.
+        // Nothing of a session that could not be checked is stored, so no
+        // key is bound to it.
+        #[cfg(feature = "device-keys")]
+        let unverified = self.handle.is_unverified().await;
         #[cfg(feature = "device-keys")]
         let added = match &self.key_binding {
-            Some(gate) => {
+            Some(gate) if !unverified => {
                 device_keys::bind_after_handler(gate, &self.handle).await;
                 device_keys::added_binding(&self.handle).await
             }
-            None => None,
+            _ => None,
         };
         let outcome = finalize_session(
             &self.store,
@@ -570,94 +593,46 @@ where
             &*self.shared.rng,
         )
         .await;
+        if matches!(outcome.row, RowFate::Stands(_) | RowFate::Retired) {
+            record_ending(&*self.audit, given_up.before.as_ref()).await;
+        }
         #[cfg(feature = "device-keys")]
         if let (Some(gate), Some(added)) = (&self.key_binding, added) {
             device_keys::record_binding(gate, &self.handle, &outcome, added).await;
         }
-        let registered = settle_registry(
+        let registry = self.handle.0.read().await.entries.registry();
+        let settled = settle_registry(
             &self.store,
-            self.registry.as_deref(),
+            registry.as_ref(),
             (self.unknown_liveness, &*self.audit),
             (self.clock.now(), self.config.ttl),
             &outcome,
         )
         .await;
-        // A session that ended leaves the registry, as a last step that
-        // cannot undo the ending: the entries of a stored session this finish
-        // ended, and the entry the request knew of when the response does
-        // not leave the session signed in as that entry's user (a sign-out,
-        // another person's sign-in, an ending a handler asked for).
-        let mut released = outcome.released.clone();
-        {
-            let guard = self.handle.0.read().await;
-            if let Some((user, key)) = guard.registered
-                && guard
-                    .data
-                    .auth_state
-                    .signed_in()
-                    .map(|signed_in| *signed_in.user_id)
-                    != Some(user)
-            {
-                released.push((user, key));
-            }
+        if settled != Settled::Stands {
+            self.handle.note_ended();
         }
-        release_entries(self.registry.as_deref(), &released).await;
-        (outcome, registered)
-    }
-}
-
-/// Runs the owed [`Finish`] in a task of its own when the request future is
-/// dropped before the handler returned.
-///
-/// The task goes to the runtime the drop happens in, else to the one the
-/// sessions were built in (held with the handles' shared state, and read
-/// only here), so a future dropped off every runtime context (a server's
-/// executor that drops it on a plain thread) is finished while that runtime
-/// lives. With neither, nothing can run it: the request's writes are not
-/// saved, and a registry entry it made stays until the registry's lifetime
-/// of an entry passes.
-struct FinishGuard<S>
-where
-    S: SessionStore + Clone + Send + Sync + 'static,
-    S::Error: Send + Sync + 'static,
-{
-    finish: Option<Finish<S>>,
-}
-
-impl<S> FinishGuard<S>
-where
-    S: SessionStore + Clone + Send + Sync + 'static,
-    S::Error: Send + Sync + 'static,
-{
-    fn new(finish: Finish<S>) -> Self {
-        Self {
-            finish: Some(finish),
-        }
-    }
-}
-
-impl<S> Drop for FinishGuard<S>
-where
-    S: SessionStore + Clone + Send + Sync + 'static,
-    S::Error: Send + Sync + 'static,
-{
-    fn drop(&mut self) {
-        let Some(finish) = self.finish.take() else {
-            return;
+        // The entries that name no session go, as a last step that cannot undo
+        // what was written.
+        let fate = if settled.keeps_cookie() {
+            outcome.row
+        } else {
+            RowFate::Retired
         };
-        match tokio::runtime::Handle::try_current()
-            .ok()
-            .or_else(|| finish.shared.runtime.clone())
-        {
-            Some(runtime) => {
-                runtime.spawn(finish.run());
-            }
-            None => tracing::error!(
-                "a request was dropped outside every runtime; its session was not finalized: its \
-                 writes are not saved, and a registry entry it made stays until the registry's \
-                 lifetime of an entry passes"
-            ),
+        let released = {
+            let guard = self.handle.0.read().await;
+            guard.entries.settle(fate, &guard.data)
+        };
+        let ended = release_entries(registry.as_deref(), &released).await;
+        let guard = self.handle.0.read().await;
+        let what = (&guard.entries, outcome.row, ended);
+        end_signed_out_rows(&self.store, what, (self.clock.now(), self.config.ttl)).await;
+        drop(guard);
+        let left = self.handle.0.write().await.entries.take_after_finish();
+        if let Some(left) = left {
+            left().await;
         }
+        (outcome, settled.keeps_cookie())
     }
 }
 
@@ -737,13 +712,12 @@ async fn resolve_device(
                         .for_device(&binding.tenant_id, &binding.device_id)
                         .copied()
                 });
-            load.data.device_proven =
-                matches!(resolved, Some(crate::device::BoundDevice::Proven(_)))
-                    || bound_key.is_some();
+            let device_proven = matches!(resolved, Some(crate::device::BoundDevice::Proven(_)))
+                || bound_key.is_some();
             // The proven key as the layer verified it, tenant included: a
             // resolver's word for a key the request's own check did not
             // prove is not taken.
-            load.data.device_key = match resolved {
+            let device_key = match resolved {
                 Some(crate::device::BoundDevice::Proven(proven)) => match proven.proof() {
                     crate::device_key::DeviceProof::Key(thumbprint) => {
                         cx.keys().key_of(&proven.id(), &thumbprint)
@@ -753,6 +727,7 @@ async fn resolve_device(
                 _ => None,
             }
             .or(bound_key);
+            load.set_device_proof(device_proven, device_key);
             let changed = id != load.data.device_id;
             if changed {
                 load.data.device_id = id;
@@ -776,9 +751,16 @@ async fn resolve_device(
 /// request's login named, and this request may complete another person's
 /// login: it is cleared, never a hint. Says whether it cleared one.
 #[cfg(feature = "device")]
-fn forget_device_held_for_nobody(data: &mut crate::session::SessionData) -> bool {
-    data.auth_state.person_at_browser().is_none() && data.device_id.take().is_some()
+fn forget_device_held_for_nobody(data: &mut crate::session::layer::held::HeldData) -> bool {
+    let held = data.auth_state.person_at_browser().is_none() && data.device_id.is_some();
+    if held {
+        data.device_id = None;
+    }
+    held
 }
+
+mod finish_guard;
+use finish_guard::FinishGuard;
 
 #[cfg(test)]
 mod tests;

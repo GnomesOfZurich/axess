@@ -8,7 +8,7 @@ use super::*;
 use crate::session::store::{CutOff, MemorySessionRegistry, MoveOutcome};
 use crate::testing::registry_double::{RegistryCall, RegistryDouble, Step};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -42,7 +42,7 @@ fn open<R: SessionRegistry>(
     options: WatchOptions,
 ) -> JoinHandle<Ending> {
     let registry = registry.clone();
-    tokio::spawn(async move { supervise(&registry, &user, &key, options).await })
+    tokio::spawn(async move { supervise(&registry, &user, &key, None, options).await })
 }
 
 /// Another request rotates the session: the registry's one move.
@@ -80,12 +80,17 @@ struct Unreachable;
 /// it names and the key the session was under; the end of a user's sessions
 /// tells every watcher of the user; a move tells nothing; a recheck (a
 /// dropped message, a degraded poll) ends every watch whose key is no longer
-/// live. `asking_fails` makes `current_key` answer an error.
+/// live. `asking_fails` makes `current_key` answer an error, `asking_hangs`
+/// makes it wait for ever, and `poll_hangs` keeps `is_valid` from answering.
+/// `watches` counts the watches that were started.
 #[derive(Clone)]
 struct Pushing {
     inner: MemorySessionRegistry,
     told: broadcast::Sender<Told>,
     asking_fails: Arc<AtomicBool>,
+    poll_hangs: bool,
+    asking_hangs: Arc<AtomicBool>,
+    watches: Arc<AtomicUsize>,
 }
 
 impl Pushing {
@@ -94,6 +99,9 @@ impl Pushing {
             inner: MemorySessionRegistry::new(),
             told: broadcast::channel(16).0,
             asking_fails: Arc::new(AtomicBool::new(false)),
+            poll_hangs: false,
+            asking_hangs: Arc::default(),
+            watches: Arc::default(),
         }
     }
 
@@ -122,7 +130,30 @@ impl SessionRegistry for Pushing {
             .map_err(|_| Unreachable)
     }
 
+    async fn register_pending(
+        &self,
+        user: &UserId,
+        key: &SessionKey,
+        admission: crate::Admission,
+    ) -> Result<crate::RegisterOutcome, Unreachable> {
+        self.inner
+            .register_pending(user, key, admission)
+            .await
+            .map_err(|_| Unreachable)
+    }
+
+    async fn stand(
+        &self,
+        user: &UserId,
+        key: &SessionKey,
+    ) -> Result<crate::StandOutcome, Unreachable> {
+        self.inner.stand(user, key).await.map_err(|_| Unreachable)
+    }
+
     async fn is_valid(&self, user: &UserId, key: &SessionKey) -> Result<bool, Unreachable> {
+        if self.poll_hangs {
+            return std::future::pending().await;
+        }
         self.inner
             .is_valid(user, key)
             .await
@@ -138,13 +169,13 @@ impl SessionRegistry for Pushing {
         Ok(())
     }
 
-    async fn invalidate_session(&self, user: &UserId, key: &SessionKey) -> Result<(), Unreachable> {
+    async fn invalidate_session(
+        &self,
+        user: &UserId,
+        key: &SessionKey,
+    ) -> Result<Option<SessionKey>, Unreachable> {
         let target = self
             .inner
-            .current_key(user, key)
-            .await
-            .map_err(|_| Unreachable)?;
-        self.inner
             .invalidate_session(user, key)
             .await
             .map_err(|_| Unreachable)?;
@@ -152,7 +183,7 @@ impl SessionRegistry for Pushing {
         if let Some(target) = target {
             self.tell(Told::Ended(target));
         }
-        Ok(())
+        Ok(target)
     }
 
     async fn invalidate_other_sessions(
@@ -190,6 +221,9 @@ impl SessionRegistry for Pushing {
         user: &UserId,
         key: &SessionKey,
     ) -> Result<Option<SessionKey>, Unreachable> {
+        if self.asking_hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.asking_fails.load(Ordering::SeqCst) {
             return Err(Unreachable);
         }
@@ -207,6 +241,7 @@ impl SessionRegistry for Pushing {
     }
 
     async fn watch_revocation(&self, user: &UserId, key: &SessionKey) {
+        self.watches.fetch_add(1, Ordering::SeqCst);
         let mut told = self.told.subscribe();
         // As the Valkey watcher: listening first, then one check, so an
         // ending between the two is not missed.
@@ -509,4 +544,215 @@ async fn a_rotation_the_registry_cannot_place_follows_the_fail_closed_option() {
         assert!(socket.is_finished(), "the rotated session's end closes it");
         assert_eq!(socket.await.expect("socket"), Ending::Revoked);
     }
+}
+
+/// A registry that takes a question and never answers it is one that cannot
+/// answer: the socket closes as unverified when it fails closed.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_is_never_answered_closes_the_socket_as_unverified() {
+    let (user, key, _) = ids();
+    let registry =
+        RegistryDouble::new().before(|_, _| async { std::future::pending::<Step>().await });
+
+    let ending = tokio::time::timeout(4 * EVERY, open(&registry, user, key, options(true)))
+        .await
+        .expect("the socket waits for an answer that never comes")
+        .expect("the supervisor runs");
+
+    assert_eq!(ending, Ending::Unverified);
+}
+
+/// Neither does such a registry extend the maximum lifetime of a socket that
+/// stays open without an answer.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_is_never_answered_does_not_extend_the_lifetime() {
+    let (user, key, _) = ids();
+    let registry =
+        RegistryDouble::new().before(|_, _| async { std::future::pending::<Step>().await });
+    let options = WatchOptions {
+        max_lifetime: Some(EVERY + Duration::from_secs(1)),
+        ..options(false)
+    };
+
+    // The first poll starts at `EVERY` and would be given up a full `EVERY`
+    // later; the lifetime runs out before that.
+    let ending = tokio::time::timeout(
+        EVERY + Duration::from_secs(2),
+        open(&registry, user, key, options),
+    )
+    .await
+    .expect("the socket outlives its lifetime")
+    .expect("the supervisor runs");
+
+    assert_eq!(ending, Ending::LifetimeReached);
+}
+
+/// A push that arrives while the registry holds a poll closes the socket at
+/// once, not when the poll is given up.
+#[tokio::test(start_paused = true)]
+async fn a_push_during_a_poll_that_hangs_closes_the_socket_at_once() {
+    let (user, key, _) = ids();
+    let registry = Pushing {
+        poll_hangs: true,
+        ..Pushing::new()
+    };
+    registry
+        .register(&user, &key, crate::Admission::immediate())
+        .await
+        .expect("registered");
+    let socket = open(&registry, user, key, options(false));
+    // The first poll starts at `EVERY` and holds on for another `EVERY`.
+    tokio::time::sleep(EVERY + Duration::from_secs(1)).await;
+    assert!(!socket.is_finished(), "the poll is under way");
+
+    registry.invalidate_session(&user, &key).await.expect("end");
+    tokio::time::sleep(SETTLE).await;
+    assert!(socket.is_finished(), "the push closes it");
+    assert_eq!(socket.await.expect("socket"), Ending::Revoked);
+}
+
+/// A socket opened under an impersonation of `ids()`'s user, with the entry
+/// of the administrator registered beside the session's own.
+async fn impersonated<R: SessionRegistry>(
+    registry: &R,
+    options: WatchOptions,
+) -> (JoinHandle<Ending>, Anchor) {
+    let (user, key, _) = ids();
+    let anchor = Anchor {
+        admin: axess_identity::testing::user("ws-admin"),
+        key: SessionKey::from_bytes([3; 32]),
+    };
+    for (who, entry) in [(user, key), (anchor.admin, anchor.key)] {
+        let admission = crate::Admission::immediate();
+        let entered = registry.register(&who, &entry, admission).await;
+        assert!(entered.is_ok(), "the entry is registered");
+    }
+    let watched = registry.clone();
+    let socket =
+        tokio::spawn(async move { supervise(&watched, &user, &key, Some(&anchor), options).await });
+    tokio::time::sleep(SETTLE).await;
+    (socket, anchor)
+}
+
+/// The end of the administrator's sessions is pushed to a socket opened under
+/// their impersonation, which does not wait for the poll.
+#[tokio::test(start_paused = true)]
+async fn the_push_closes_the_socket_of_an_impersonation_whose_administrator_is_ended() {
+    let registry = Pushing::new();
+    let (socket, anchor) = impersonated(&registry, options(true)).await;
+    assert!(!socket.is_finished(), "both entries stand");
+    registry.invalidate_user(&anchor.admin).await.unwrap();
+    tokio::time::sleep(SETTLE).await;
+    assert!(socket.is_finished(), "closed before the next poll");
+    assert_eq!(socket.await.unwrap(), Ending::Revoked);
+}
+
+/// An impersonation whose two entries stand stays open over many polls, and
+/// closes at the next one once the administrator's is gone.
+#[tokio::test(start_paused = true)]
+async fn the_poll_reads_the_administrators_entry_of_an_impersonation() {
+    let memory = MemorySessionRegistry::new();
+    let (socket, anchor) = impersonated(&memory, options(true)).await;
+    tokio::time::sleep(EVERY * 10).await;
+    assert!(!socket.is_finished(), "both entries stand");
+    memory.invalidate_user(&anchor.admin).await.unwrap();
+    tokio::time::sleep(EVERY * 2).await;
+    assert_eq!(socket.await.unwrap(), Ending::Revoked);
+}
+
+/// An administrator's entry that cannot be read is no more an answer than the
+/// session's own: the socket closes as unverified where the options fail
+/// closed, and stays open where they do not.
+#[tokio::test(start_paused = true)]
+async fn an_administrators_entry_that_cannot_be_read_follows_the_options() {
+    for fail_closed in [true, false] {
+        let registry = RegistryDouble::new().before(|call, _| async move {
+            let admin = axess_identity::testing::user("ws-admin");
+            match call {
+                RegistryCall::IsValid { user, .. } if user == admin => {
+                    Step::Fail("registry unreachable")
+                }
+                _ => Step::Forward,
+            }
+        });
+        let (socket, _) = impersonated(&registry, options(fail_closed)).await;
+        tokio::time::sleep(EVERY * 2).await;
+        assert_eq!(socket.is_finished(), fail_closed, "{fail_closed}");
+        if fail_closed {
+            assert_eq!(socket.await.unwrap(), Ending::Unverified);
+        }
+    }
+}
+
+/// A poll that finds the session under the key the socket watches keeps the
+/// watch it has, so no notice falls between two watches; only a rotation
+/// replaces it, once.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_finds_the_watched_key_live_keeps_the_watch() {
+    let registry = Pushing::new();
+    let (user, opened, rotated) = ids();
+    registry
+        .register(&user, &opened, crate::Admission::immediate())
+        .await
+        .expect("register");
+    let socket = open(&registry, user, opened, options(true));
+
+    tokio::time::sleep(EVERY * 3 + SETTLE).await;
+    assert!(!socket.is_finished(), "a live session stays open");
+    assert_eq!(registry.watches.load(Ordering::SeqCst), 1);
+
+    rotate(&registry, &user, &opened, &rotated).await;
+    tokio::time::sleep(EVERY * 2 + SETTLE).await;
+    assert!(!socket.is_finished(), "a rotated session stays open");
+    assert_eq!(
+        registry.watches.load(Ordering::SeqCst),
+        2,
+        "one more watch, on the rotated key"
+    );
+    socket.abort();
+}
+
+/// A push says that the watched key ended, so a registry that then does not
+/// say where the session is now closes the socket as revoked.
+#[tokio::test(start_paused = true)]
+async fn a_push_whose_question_is_never_answered_closes_the_socket_as_revoked() {
+    let (user, opened, _) = ids();
+    let registry = Pushing::new();
+    registry
+        .register(&user, &opened, crate::Admission::immediate())
+        .await
+        .expect("register");
+    registry.asking_hangs.store(true, Ordering::SeqCst);
+    let socket = open(&registry, user, opened, options(false));
+    tokio::time::sleep(SETTLE).await;
+    registry.tell(Told::Ended(opened));
+    tokio::time::sleep(EVERY + SETTLE).await;
+    assert!(socket.is_finished(), "the question was given one interval");
+    assert_eq!(socket.await.expect("the supervisor"), Ending::Revoked);
+}
+
+/// Nor does it get the time of a poll: with a poll interval of an hour, a
+/// registry that answers nothing keeps the socket for seconds.
+#[tokio::test(start_paused = true)]
+async fn a_push_is_not_held_for_a_long_poll_interval() {
+    let (user, opened, _) = ids();
+    let registry = Pushing {
+        poll_hangs: true,
+        ..Pushing::new()
+    };
+    registry
+        .register(&user, &opened, crate::Admission::immediate())
+        .await
+        .expect("register");
+    registry.asking_hangs.store(true, Ordering::SeqCst);
+    let hourly = WatchOptions {
+        poll_interval: Duration::from_secs(3_600),
+        ..options(true)
+    };
+    let socket = open(&registry, user, opened, hourly);
+    tokio::time::sleep(SETTLE).await;
+    registry.tell(Told::Ended(opened));
+    tokio::time::sleep(MIN_ANSWER_TIMEOUT + SETTLE).await;
+    assert!(socket.is_finished(), "the push closes it within seconds");
+    assert_eq!(socket.await.expect("the supervisor"), Ending::Revoked);
 }

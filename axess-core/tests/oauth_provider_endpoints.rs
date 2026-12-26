@@ -2,11 +2,12 @@
 //! discovery advertises, the ones configuration supplies, the post-logout
 //! redirect allowlist.
 //!
-//! Run with: `cargo test -p axess-core --features testing,oauth --test oauth_provider_endpoints`
+//! Run with: `cargo test -p axess-core --features testing,oauth,jwt-aws-lc --test oauth_provider_endpoints`
 
 #![cfg(all(feature = "testing", feature = "oauth"))]
 
 use axess_clock::testing::MockClock;
+use axess_factors::egress::EgressPolicy;
 use axess_factors::oauth::{OAuthError, OAuthProvider, OAuthProviderBuilder, OAuthProviderConfig};
 use axess_testing::oauth_wiremock::{oauth_discovery_document, oauth_generate_rsa_keypair};
 use serde_json::json;
@@ -40,6 +41,19 @@ async fn discover(
     clock: &MockClock,
     server: &MockServer,
 ) -> Result<OAuthProviderBuilder, OAuthError> {
+    discover_under(
+        EgressPolicy::screened_allowing_loopback_http(),
+        clock,
+        server,
+    )
+    .await
+}
+
+async fn discover_under(
+    policy: EgressPolicy,
+    clock: &MockClock,
+    server: &MockServer,
+) -> Result<OAuthProviderBuilder, OAuthError> {
     axess_core::tls::install_default_provider().expect("the default provider is in force");
     OAuthProviderConfig::discover_screened(
         "test",
@@ -47,7 +61,7 @@ async fn discover(
         "test-client-id",
         "test-secret",
         "http://localhost:3000/callback",
-        axess_factors::egress::EgressPolicy::screened_allowing_loopback_http(),
+        policy,
     )
     .await
     .map(|b| b.with_clock(std::sync::Arc::new(clock.clone())))
@@ -79,6 +93,56 @@ async fn discovery_reads_the_optional_endpoints_from_the_raw_document() {
         .expect("end_session_endpoint was discovered");
     assert_eq!(url.path(), "/logout");
     assert!(provider.authorization_response_iss_required());
+}
+
+/// Answers the device authorization request at `at` with the user code
+/// `user_code`.
+async fn mount_device_endpoint(server: &MockServer, at: &str, user_code: &str) {
+    Mock::given(method("POST"))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dc-1",
+            "user_code": user_code,
+            "verification_uri": "https://idp.example/device",
+            "expires_in": 600,
+        })))
+        .mount(server)
+        .await;
+}
+
+/// The device authorization endpoint is the one the IdP's metadata names
+/// (RFC 8628 section 4), without a setter; a setter replaces it; and a
+/// provider with neither names what is missing.
+#[tokio::test]
+async fn the_device_authorization_endpoint_is_read_from_the_metadata() {
+    let clock = MockClock::at_reference();
+    let named = MockServer::start().await;
+    mount_device_endpoint(&named, "/named", "FROM-METADATA").await;
+    mount_device_endpoint(&named, "/set", "FROM-SETTER").await;
+    let endpoint = format!("{}/named", named.uri());
+    let server = idp_with(json!({ "device_authorization_endpoint": endpoint })).await;
+    let user_code = async |builder: OAuthProviderBuilder| {
+        let provider = builder.build().unwrap();
+        provider.request_device_code(&["openid"]).await
+    };
+
+    let builder = discover(&clock, &server).await.unwrap();
+    let from_metadata = user_code(builder).await.expect("the endpoint is named");
+    assert_eq!(from_metadata.user_code, "FROM-METADATA");
+
+    let set = format!("{}/set", named.uri());
+    let builder = discover(&clock, &server).await.unwrap();
+    let from_setter = user_code(builder.with_device_authorization_endpoint(set)).await;
+    assert_eq!(from_setter.unwrap().user_code, "FROM-SETTER");
+
+    let silent = idp_with(json!({})).await;
+    let refused = user_code(discover(&clock, &silent).await.unwrap()).await;
+    let message = refused.unwrap_err().to_string();
+    assert!(message.contains("metadata"), "{message}");
+    assert!(
+        message.contains("with_device_authorization_endpoint"),
+        "{message}"
+    );
 }
 
 /// An IdP that advertises no `iss` parameter support does not make callers
@@ -142,6 +206,17 @@ async fn plain_http_endpoints_to_remote_hosts_are_refused() {
     assert!(
         matches!(&err, OAuthError::Config(m) if m.contains("token_endpoint")),
         "got {err:?}"
+    );
+    let device = json!({ "device_authorization_endpoint": "http://idp.example.net/device" });
+    // The screen of the egress policy refuses it too, so without one: the
+    // document is refused for it when it is fetched.
+    let server = idp_with(device).await;
+    let refused = discover_under(EgressPolicy::unscreened(), &clock, &server)
+        .await
+        .err();
+    assert!(
+        matches!(&refused, Some(OAuthError::Discovery(m)) if m.contains("http://idp.example.net/device")),
+        "got {refused:?}"
     );
 
     // Setters: `build` refuses each, naming it.

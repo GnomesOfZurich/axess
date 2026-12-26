@@ -151,10 +151,10 @@ fn hybrid() -> CryptoProvider {
 /// The signature limit holds for every certificate in the peer's chain
 /// and for the peer's own handshake signature. A peer whose key, or whose
 /// chain's signatures, are ECDSA on another curve or with another hash,
-/// Ed25519 or RSA does not complete a handshake: SPIRE's default P-256
-/// SVIDs among them. rustls's aws-lc-rs verifiers hold RSA to no key size
-/// floor above 2048 bits, so the strict provider verifies no RSA
-/// signature.
+/// Ed25519 or RSA does not complete a handshake: the P-256 SVIDs that
+/// SPIRE issues by default before 1.17 among them. rustls's aws-lc-rs
+/// verifiers hold RSA to no key size floor above 2048 bits, so the strict
+/// provider verifies no RSA signature.
 ///
 /// Each call makes a new value. Pass it to a configuration that takes a
 /// provider, or install it for the HTTP and LDAP clients with

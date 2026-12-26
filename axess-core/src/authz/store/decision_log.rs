@@ -62,3 +62,37 @@ fn a_listener_receives_the_subject_of_the_decision() {
         );
     }
 }
+
+/// The event names the policies that made the decision: the `permit` of an
+/// allow, the `forbid` of a deny and not the `permit` it overrides, and none
+/// for a deny no policy made.
+#[test]
+fn a_listener_receives_the_policies_that_decided() {
+    let forbidden = format!("{POLICY} forbid(principal, action, resource);");
+    let unmatched = r#"permit(principal == TestApp::User::"bob", action, resource);"#;
+    for (policies, decision, reasons) in [
+        (POLICY, "decision=allow", r#"reasons=["policy0"]"#),
+        (
+            forbidden.as_str(),
+            "decision=deny",
+            r#"reasons=["policy1"]"#,
+        ),
+        (unmatched, "decision=deny", "reasons=[]"),
+    ] {
+        let store = PolicyStore::from_text(policies, SCHEMA).unwrap();
+        let capture = TracingCapture::install();
+        decide(&store);
+        let event = capture
+            .events()
+            .into_iter()
+            .find(|e| e.target == "axess::authz::decision")
+            .expect("decision event");
+        for needle in [decision, reasons] {
+            assert!(
+                event.message.contains(needle),
+                "{needle}: {}",
+                event.message
+            );
+        }
+    }
+}

@@ -31,15 +31,19 @@ and, where the answer changes over time, one source.
 
 The client is built for an endpoint and a trust domain.
 
-```rust,ignore
+```rust,no_run
 use axess::workload::spire::{Endpoint, SpireClient};
-use axess_identity::TrustDomain;
+use axess::workload::TrustDomain;
 
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 let client = SpireClient::builder(
     Endpoint::from_env()?,                    // SPIFFE_ENDPOINT_SOCKET
     TrustDomain::new("prod.example.com")?,
 )
 .build();
+# drop(client);
+# Ok(())
+# }
 ```
 
 `Endpoint::from_env` reads `SPIFFE_ENDPOINT_SOCKET`, and
@@ -119,11 +123,25 @@ workload that acts under two identities builds two clients.
 
 A `fetch_*` method asks the agent once and returns what it holds now.
 
-```rust,ignore
+```rust
+# use axess::testing::spire_agent::WorkloadApiMethod;
+# use axess::workload::spire::{GrpcCode, SpireError};
+# use axess_check_book::setup::workload::spire::Node;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let client = &node.client;
 let svid = client.fetch_x509_svid().await?;
 println!("{} until {}", svid.spiffe_id(), svid.not_after());
 
 let token = client.fetch_jwt_svid(["https://api.partner.example"]).await?;
+# assert_eq!(token.spiffe_id(), svid.spiffe_id());
+# assert!(client.fetch_jwt_svid(["https://api.example.org"]).await.is_err());
+# node.agent.refuse(WorkloadApiMethod::FetchX509Svid, 7, "no identity issued");
+# let refused = client.fetch_x509_svid().await;
+# assert!(matches!(refused, Err(SpireError::Status { code: GrpcCode::PermissionDenied, .. })));
+# Ok(())
+# }
 ```
 
 An agent that has no identity for the workload answers
@@ -139,11 +157,20 @@ A `watch_*` method starts a task on the current tokio runtime and
 returns a source: a handle on what the task last accepted from the
 agent. Called outside a runtime it answers `SpireError::NoRuntime`.
 
-```rust,ignore
+```rust
+# use std::time::Duration;
+# use axess_check_book::setup::workload::spire::Node;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let client = &node.client;
 let x509 = client.watch_x509()?;
 x509.ready_within(Duration::from_secs(30)).await?; // the first SVID, or why none came
 
 let svid = x509.svid()?;            // the current one, at once
+# assert_eq!(svid.spiffe_id().as_str(), "spiffe://prod.example.com/billing/acme");
+# Ok(())
+# }
 ```
 
 A source makes four promises.
@@ -295,11 +322,46 @@ source is still serving; for an expiry or a bundle set going stale, the
 instant; for a withdrawal grace, the instant it ends; for a bundle
 entry that was left out, its key and the error.
 
-```rust,ignore
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axess::workload::spire::{SpireClient, WorkloadApiEvent, WorkloadApiListener};
+
+/// Counts the times the workload was left without an identity.
+#[derive(Default)]
+struct Outages(AtomicU64);
+
+impl WorkloadApiListener for Outages {
+    fn on_event(&self, event: &WorkloadApiEvent<'_>) {
+        if matches!(event, WorkloadApiEvent::Expired { .. } | WorkloadApiEvent::Withdrawn { .. }) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+# use axess::{testing::spire_agent::WorkloadApiMethod, workload::TrustDomain};
+# use axess_check_book::setup::workload::spire::Node;
+# use std::time::Duration;
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let (endpoint, trust_domain) = (node.agent.endpoint(), TrustDomain::new("prod.example.com")?);
+# let sinks = axess::MetricSinks::default();
+let outages = Arc::new(Outages::default());
 let client = SpireClient::builder(endpoint, trust_domain)
     .with_metrics(sinks.clone())
-    .with_listener(Arc::new(my_listener))
+    .with_listener(outages.clone())
     .build();
+# let x509 = client.watch_x509()?;
+# x509.ready_within(Duration::from_secs(30)).await?;
+# assert_eq!(outages.0.load(Ordering::Relaxed), 0);
+# node.agent.refuse(WorkloadApiMethod::FetchX509Svid, 7, "no identity issued");
+# tokio::time::timeout(Duration::from_secs(30), x509.updated(1)).await?;
+# assert!(x509.svid().is_err());
+# assert_eq!(outages.0.load(Ordering::Relaxed), 1);
+# Ok(())
+# }
 ```
 
 ## Where the credentials go
@@ -312,7 +374,15 @@ Each thing the client fetches has a place in the rest of axess.
 configuration that presents the source's SVID and verifies servers
 against the source's bundles.
 
-```rust,ignore
+```rust
+use axess::workload::TrustDomain;
+
+# use axess_check_book::setup::workload::spire::Node;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let payments = node.neighbour("spiffe://prod.example.com/payments/acme")?.serve().await?;
+# let x509 = node.x509().await?;
 let config = x509.rustls_client_config(
     axess::tls::default_provider(),
     [TrustDomain::new("prod.example.com")?],   // the servers admitted
@@ -320,6 +390,20 @@ let config = x509.rustls_client_config(
 let http = reqwest::Client::builder()
     .tls_backend_preconfigured(config)
     .build()?;
+
+// `payments` is the base URL of a service that answers with its caller's identity.
+let caller = http.get(format!("{payments}/data")).send().await?.text().await?;
+assert_eq!(caller, "spiffe://prod.example.com/billing/acme");
+
+// The same service, where only servers of another trust domain are admitted.
+let config = x509.rustls_client_config(
+    axess::tls::default_provider(),
+    [TrustDomain::new("partner.example")?],
+)?;
+let http = reqwest::Client::builder().tls_backend_preconfigured(config).build()?;
+assert!(http.get(format!("{payments}/data")).send().await.is_err());
+# Ok(())
+# }
 ```
 
 Each configuration, and each verifier and resolver below, takes the
@@ -358,7 +442,8 @@ cannot build a TLS 1.3 configuration is refused with
 `SvidCertResolver` and the two verifiers takes whichever versions it is
 given. The strict provider, `axess::tls::cnsa_transition_provider()`,
 verifies only ECDSA P-384 with SHA-384 and ML-DSA-87 signatures, so it
-refuses SPIRE's default P-256 SVIDs. A deployment on it issues P-384:
+refuses the P-256 SVIDs that SPIRE issues by default before 1.17. A
+deployment on it issues P-384, the default from 1.17 on:
 `ca_key_type = "ec-p384"` on the SPIRE server and
 `workload_x509_svid_key_type = "ec-p384"` on the agent. The server's
 JWT SVIDs are then ES384 as well, unless its `jwt_key_type` names
@@ -383,11 +468,19 @@ IDs it names, for a client that calls known services, and
 `X509Source::rustls_client_config_with` builds the configuration on
 such a verifier:
 
-```rust,ignore
+```rust
 use std::sync::Arc;
 
 use axess::workload::spire::SpiffeServerCertVerifier;
+use axess::workload::{TrustDomain, WorkloadId};
 
+# use axess_check_book::setup::workload::spire::Node;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let payments = node.neighbour("spiffe://prod.example.com/payments/acme")?.serve().await?;
+# let reports = node.neighbour("spiffe://prod.example.com/reports/acme")?.serve().await?;
+# let x509 = node.x509().await?;
 let provider = axess::tls::default_provider();
 let verifier = SpiffeServerCertVerifier::new(
     Arc::new(x509.clone()),
@@ -396,6 +489,11 @@ let verifier = SpiffeServerCertVerifier::new(
 )
 .with_peer_ids([WorkloadId::parse("spiffe://prod.example.com/payments/acme")?]);
 let config = x509.rustls_client_config_with(provider, verifier)?;
+# let http = reqwest::Client::builder().tls_backend_preconfigured(config).build()?;
+# assert!(http.get(format!("{payments}/data")).send().await.is_ok());
+# assert!(http.get(format!("{reports}/data")).send().await.is_err());
+# Ok(())
+# }
 ```
 
 `OutboundMtlsClient` takes the SVID as well, for a downstream that is
@@ -415,23 +513,41 @@ A JWT SVID is a bearer credential for the audience it was minted for.
 `JwtSvidSource::token` gives the current one wherever the outbound
 paths take a token.
 
-```rust,ignore
+```rust
+use std::time::Duration;
+
+use axess::workload::outbound::cloud_sts::aws::AssumeRoleWithWebIdentityRequest;
+
+# use axess_check_book::setup::workload::spire::Node;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let node = Node::start()?;
+# let (client, http) = (&node.client, reqwest::Client::new());
 let partner = client.watch_jwt_svid(["https://api.partner.example"])?;
 partner.ready_within(Duration::from_secs(30)).await?;
 
 // As a bearer token:
-let response = http
+let request = http
     .get("https://api.partner.example/v1/reports")
-    .bearer_auth(partner.token()?.as_str())
-    .send()
-    .await?;
+    .bearer_auth(partner.token()?.as_str());
+# let sent = request.build()?;
+# assert_eq!(sent.headers()["authorization"], format!("Bearer {}", partner.svid()?.token()));
 
-// As the workload's own token in a cloud STS exchange:
+# node.issue_for("sts.amazonaws.com");
+// As the workload's own token in a cloud STS exchange, from a source of its
+// own: the partner could present the token it was sent to AWS as well.
+let aws = client.watch_jwt_svid(["sts.amazonaws.com"])?;
+aws.ready_within(Duration::from_secs(30)).await?;
 let request = AssumeRoleWithWebIdentityRequest::new(
     "arn:aws:iam::123456789012:role/billing-api-prod",
     "billing-api",
-    partner.token()?.as_str(),
+    aws.token()?.as_str(),
 );
+# assert_eq!(&*request.web_identity_token, aws.svid()?.token());
+# assert_ne!(aws.svid()?.token(), partner.svid()?.token());
+# Ok(())
+# }
 ```
 
 `GcpStsClient::exchange_token` and `AzureFicRequest::new` take the
@@ -446,9 +562,18 @@ domain as the shared key set a `JwtVerifier` is built on. The watcher
 rewrites the set with every bundle set the agent sends, so a verifier
 built once follows the agent's key rotation.
 
-```rust,ignore
-use axess::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
+```rust
+use std::{sync::Arc, time::Duration};
 
+use axess::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
+use axess::workload::{PrincipalResolver, TrustDomain};
+
+# use axess_check_book::setup::workload::{billing_svid, spire::Node, tenants};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let (client, token, tenants) = (&node.client, &node.token, tenants("acme"));
+# let trust_domain = TrustDomain::new("prod.example.com")?;
 let bundles = client.watch_jwt_bundles()?;
 bundles.ready_within(Duration::from_secs(30)).await?;
 
@@ -460,15 +585,25 @@ let verifier = Arc::new(
 
 // Per request, as in *Inbound: JWT-SVID*:
 let principal = JwtSvidResolver::new(verifier.clone(), trust_domain.clone(), token)
-    .with_tenant_lookup(|slug| tenants.id_of(slug))
+    .with_tenant_lookup(move |slug| tenants.get(slug).copied())
     .resolve()
     .await?;
+# assert_eq!(principal.tenant_id(), &axess::testing::tenant("acme"));
+# let (_, of_another_issuer) = billing_svid();
+# let resolver = JwtSvidResolver::new(verifier, trust_domain, of_another_issuer)
+#     .without_tenant_cross_check();
+# assert!(resolver.resolve().await.is_err());
+# Ok(())
+# }
 ```
 
 Verification itself is unchanged; it is the `JwtVerifier` and the
 `JwtSvidResolver` of *Inbound: JWT-SVID*. What changes is where the
 keys come from. Points to know:
 
+- The key set does not keep its source running. Keep a clone of `bundles`
+  for as long as the verifier is in use: once the last one is dropped, the
+  key set holds no key and every token is refused.
 - `JwtSvidResolver` requires a verifier that pins the audience, and
   that pins the issuer or waives it by name. The JWT-SVID standard
   defines `sub`, `aud` and `exp` and no `iss` (section 3), so an SVID
@@ -517,11 +652,30 @@ certificate against the bundle of the trust domain it names (see
 *Inbound: mTLS-SVID*, on the root store). `SpiffeClientCertVerifier`
 is that verifier for rustls, on the agent's bundles.
 
-```rust,ignore
+```rust
+use axess::workload::TrustDomain;
+
+# use axess_check_book::setup::workload::{spire::Node, tls::serve};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let x509 = node.x509().await?;
 let config = x509.rustls_server_config(
     axess::tls::default_provider(),
     [TrustDomain::new("prod.example.com")?],   // the clients admitted
 )?;
+# let api = serve(config.into()).await?;
+# let neighbour = node.neighbour("spiffe://prod.example.com/reports/acme")?;
+# let stranger = Node::start()?; // of the same name, under another authority
+# let ours = [TrustDomain::new("prod.example.com")?];
+# for (caller, admitted) in [(neighbour, true), (stranger, false)] {
+#     let source = caller.x509().await?;
+#     let config = source.rustls_client_config(axess::tls::default_provider(), ours.clone())?;
+#     let http = reqwest::Client::builder().tls_backend_preconfigured(config).build()?;
+#     assert_eq!(http.get(format!("{api}/data")).send().await.is_ok(), admitted);
+# }
+# Ok(())
+# }
 ```
 
 The configuration presents the source's SVID as the server
@@ -541,11 +695,17 @@ builds the configuration on it with
 admitted trust domain whose SPIFFE ID is not listed is refused in the
 handshake, before any handler runs; an empty list admits no client.
 
-```rust,ignore
+```rust
 use std::sync::Arc;
 
 use axess::workload::spire::SpiffeClientCertVerifier;
+use axess::workload::{TrustDomain, WorkloadId};
 
+# use axess_check_book::setup::workload::{spire::Node, tls::serve};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let x509 = node.x509().await?;
 let provider = axess::tls::default_provider();
 let verifier = SpiffeClientCertVerifier::new(
     Arc::new(x509.clone()),
@@ -557,6 +717,17 @@ let verifier = SpiffeClientCertVerifier::new(
     WorkloadId::parse("spiffe://prod.example.com/reports/acme")?,
 ]);
 let config = x509.rustls_server_config_with(provider, verifier)?;
+# let api = serve(config.into()).await?;
+# for (caller, admitted) in [("reports", true), ("payroll", false)] {
+#     let caller = node.neighbour(&format!("spiffe://prod.example.com/{caller}/acme"))?;
+#     let ours = [TrustDomain::new("prod.example.com")?];
+#     let config = caller.x509().await?
+#         .rustls_client_config(axess::tls::default_provider(), ours)?;
+#     let http = reqwest::Client::builder().tls_backend_preconfigured(config).build()?;
+#     assert_eq!(http.get(format!("{api}/data")).send().await.is_ok(), admitted);
+# }
+# Ok(())
+# }
 ```
 
 A service that presents no X.509 SVID of its own builds the verifier
@@ -574,19 +745,33 @@ question: the claims must name the SPIFFE ID the agent states in
 refused (`SpireError::Refused`). `AgentJwtSvidResolver` turns that into
 a `Principal::Workload`.
 
-```rust,ignore
+```rust
 use axess::workload::spire::AgentJwtSvidResolver;
-use axess_identity::PrincipalResolver;
+use axess::workload::{PrincipalResolver, TrustDomain};
 
+# use axess::testing::spire_agent::WorkloadApiMethod;
+# use axess_check_book::setup::workload::{spire::Node, tenants};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let (client, token, tenants) = (&node.client, &node.token, tenants("acme"));
+# let trust_domain = TrustDomain::new("prod.example.com")?;
 let principal = AgentJwtSvidResolver::new(
     client.clone(),
     "https://api.example.com",          // the audience this service is
     trust_domain.clone(),               // the trust domain admitted
-    token,
-    move |slug| tenants.id_of(slug),
+    token.as_str(),
+    move |slug| tenants.get(slug).copied(),
 )
 .resolve()
 .await?;
+# assert_eq!(principal.tenant_id(), &axess::testing::tenant("acme"));
+# node.agent.refuse(WorkloadApiMethod::ValidateJwtSvid, 3, "token is expired");
+# let refused = AgentJwtSvidResolver::new(client.clone(), "https://api.example.com",
+#     trust_domain, token.as_str(), |_| Some(axess::testing::tenant("acme")));
+# assert!(refused.resolve().await.is_err());
+# Ok(())
+# }
 ```
 
 The process then holds no key set at all, and the token needs no
@@ -595,9 +780,11 @@ socket. After the agent's check the resolver does what the other
 SVID resolvers do: it pins the trust domain, reads
 `spiffe://<trust_domain>/<service>/<tenant_slug>` out of the SPIFFE
 ID, takes the tenant from the lookup, and refuses a `tid` claim that
-names another tenant. Every refusal by the agent, and an agent that
-cannot be reached, is `IdentityError::NotAuthenticated`, with the
-cause logged at `debug`.
+names another tenant. Every refusal by the agent is
+`IdentityError::NotAuthenticated`, with the cause logged at `debug`. An
+agent that cannot be reached or does not answer in time has refused
+nothing: it is `IdentityError::Unavailable`, which the principal
+extractors answer 503 with a `Retry-After`.
 
 An agent that does not offer the method answers `UNIMPLEMENTED`
 (`GrpcCode::Unimplemented`), which the resolver reports as any other
@@ -831,10 +1018,10 @@ Run the client against your own agent before relying on it. The
   the verifier is built on has none, so `JwtSvidResolver` refuses a
   JWT SVID signed with it. The agent's own validation is not
   affected. The roadmap has the entry, under *Awaiting upstream*.
-- **ML-DSA JWT SVIDs.** SPIRE's main branch adds `ml-dsa-*` key
-  types, which no SPIRE release has. A server whose `jwt_key_type`, or
-  failing that `ca_key_type`, is one signs JWT SVIDs that
-  `JwtSvidResolver` refuses, for the same reason;
+- **ML-DSA JWT SVIDs.** SPIRE has `ml-dsa-*` key types from
+  1.16.1 on. A server whose `jwt_key_type`, or failing that
+  `ca_key_type`, is one signs JWT SVIDs that `JwtSvidResolver`
+  refuses, for the same reason;
   `AgentJwtSvidResolver` is not affected. The roadmap has the entry.
 - **Revocation lists.** The agent may send certificate revocation
   lists with the bundles. They are handed on by
@@ -852,28 +1039,48 @@ bundles to serve, changes them to play a rotation, drops its
 connections to play a restart, and reads back what the client asked
 for.
 
-```rust,ignore
-use axess::testing::spire_agent::{FakeSpireAgent, FakeJwtSvid};
-use axess::testing::MockClock;
+```rust,test_harness
+use std::sync::Arc;
+use std::time::Duration;
+
+use axess::local_idp::{LocalIdpFixture, MintClaims};
+use axess::testing::spire_agent::{FakeJwtSvid, FakeSpireAgent};
+use axess::testing::{MockClock, Shift};
+use axess::workload::{TrustDomain, spire::SpireClient};
+use axess::{Clock, SignedDuration};
+
+const BILLING: &str = "spiffe://prod.example.com/billing/acme";
+const PARTNER: &str = "https://api.partner.example";
+
+/// A token of the workload for the partner, valid for five minutes from now.
+fn minted(clock: &MockClock) -> FakeJwtSvid {
+    let claims = MintClaims::new(BILLING, clock.now().plus(SignedDuration::minutes(5)))
+        .with_audience(PARTNER)
+        .with_issued_at(clock.now());
+    let issuer = LocalIdpFixture::new("https://spire.prod.example.com").with_clock(clock.clone());
+    FakeJwtSvid { spiffe_id: BILLING.into(), token: issuer.mint(&claims), hint: String::new() }
+}
 
 #[tokio::test]
 async fn the_partner_token_is_rotated() {
     let dir = tempfile::tempdir().unwrap();
     let agent = FakeSpireAgent::start(dir.path().join("agent.sock")).unwrap();
     let clock = MockClock::at_reference();
-    let client = SpireClient::builder(agent.endpoint(), trust_domain())
+    let trust_domain = TrustDomain::new("prod.example.com").unwrap();
+    let client = SpireClient::builder(agent.endpoint(), trust_domain)
         .with_clock(Arc::new(clock.clone()))
         .with_check_interval(Duration::from_millis(10))
         .build();
 
-    agent.set_jwt_svids(&[FakeJwtSvid { spiffe_id: id(), token: first(), hint: String::new() }]);
-    let source = client.watch_jwt_svid(["https://api.partner.example"]).unwrap();
+    agent.set_jwt_svids(&[minted(&clock)]);
+    let source = client.watch_jwt_svid([PARTNER]).unwrap();
     source.ready_within(Duration::from_secs(5)).await.unwrap();
 
-    agent.set_jwt_svids(&[FakeJwtSvid { spiffe_id: id(), token: second(), hint: String::new() }]);
     clock.advance_secs(200);            // past the refresh point
+    let second = minted(&clock);
+    agent.set_jwt_svids(std::slice::from_ref(&second));
     source.updated(1).await;
-    assert_eq!(source.token().unwrap().as_str(), second());
+    assert_eq!(source.token().unwrap().as_str(), second.token);
 }
 ```
 

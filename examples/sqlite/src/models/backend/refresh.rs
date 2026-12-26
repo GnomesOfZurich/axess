@@ -27,8 +27,9 @@ impl RefreshTokenStore for OurBackend {
         sqlx::query(
             "INSERT INTO refresh_tokens
                  (id, user_id, tenant_id, token_hash, family_id, device_id,
-                  device_info, issued_at, expires_at, revoked, authn_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  device_info, issued_at, expires_at, revoked, authn_time,
+                  tenant_provider)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .bind(token.id.to_string())
         .bind(token.user_id.to_string())
@@ -41,6 +42,7 @@ impl RefreshTokenStore for OurBackend {
         .bind(token.expires_at.to_timestamp().to_rfc3339_numeric_offset())
         .bind(i64::from(token.revoked))
         .bind(token.authn_time.map(|t| t.to_rfc3339_numeric_offset()))
+        .bind(token.tenant_provider.as_deref())
         .execute(self.pool())
         .await?;
         Ok(())
@@ -50,7 +52,7 @@ impl RefreshTokenStore for OurBackend {
         let row = sqlx::query(
             "SELECT id, user_id, tenant_id, token_hash, family_id, device_id,
                     device_info, issued_at, expires_at, revoked, authn_time,
-                    revoked_reason, revoked_at
+                    revoked_reason, revoked_at, tenant_provider
                FROM refresh_tokens
               WHERE token_hash = ?1",
         )
@@ -140,7 +142,7 @@ impl RefreshTokenStore for OurBackend {
         let rows = sqlx::query(
             "SELECT id, user_id, tenant_id, token_hash, family_id, device_id,
                     device_info, issued_at, expires_at, revoked, authn_time,
-                    revoked_reason, revoked_at
+                    revoked_reason, revoked_at, tenant_provider
                FROM refresh_tokens
               WHERE user_id = ?1 AND revoked = 0
               ORDER BY issued_at ASC",
@@ -182,8 +184,9 @@ impl RefreshTokenStore for OurBackend {
         sqlx::query(
             "INSERT INTO refresh_tokens
                  (id, user_id, tenant_id, token_hash, family_id, device_id,
-                  device_info, issued_at, expires_at, revoked, authn_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  device_info, issued_at, expires_at, revoked, authn_time,
+                  tenant_provider)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .bind(new_token.id.to_string())
         .bind(new_token.user_id.to_string())
@@ -201,6 +204,7 @@ impl RefreshTokenStore for OurBackend {
         )
         .bind(i64::from(new_token.revoked))
         .bind(new_token.authn_time.map(|t| t.to_rfc3339_numeric_offset()))
+        .bind(new_token.tenant_provider.as_deref())
         .execute(&mut *tx)
         .await?;
 
@@ -237,8 +241,9 @@ impl RefreshTokenStore for OurBackend {
         sqlx::query(
             "INSERT INTO refresh_tokens
                  (id, user_id, tenant_id, token_hash, family_id, device_id,
-                  device_info, issued_at, expires_at, revoked, authn_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  device_info, issued_at, expires_at, revoked, authn_time,
+                  tenant_provider)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .bind(new_token.id.to_string())
         .bind(new_token.user_id.to_string())
@@ -256,6 +261,7 @@ impl RefreshTokenStore for OurBackend {
         )
         .bind(i64::from(new_token.revoked))
         .bind(new_token.authn_time.map(|t| t.to_rfc3339_numeric_offset()))
+        .bind(new_token.tenant_provider.as_deref())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -278,6 +284,7 @@ struct RawRefreshRow {
     authn_time: Option<String>,
     revoked_reason: Option<String>,
     revoked_at: Option<String>,
+    tenant_provider: Option<String>,
 }
 
 /// Hydrate a `RefreshToken` from a `refresh_tokens` row.
@@ -296,6 +303,7 @@ fn refresh_token_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RefreshToken,
         authn_time: row.get("authn_time"),
         revoked_reason: row.get("revoked_reason"),
         revoked_at: row.get("revoked_at"),
+        tenant_provider: row.get("tenant_provider"),
     }
     .decode()
 }
@@ -305,11 +313,7 @@ fn refresh_token_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RefreshToken,
 /// back to the current time would hand back a token that is neither expired
 /// nor ageing, and the caller would honour it.
 fn strict_datetime(column: &str, value: &str) -> Result<axess::Timestamp, BackendError> {
-    if let Ok(dt) = axess::Timestamp::parse_rfc3339(value) {
-        return Ok(dt);
-    }
-    super::sqlite_default_datetime(value)
-        .ok_or_else(|| BackendError::Backend(format!("refresh_tokens.{column} is not a timestamp")))
+    super::db_datetime(&format!("refresh_tokens.{column}"), value)
 }
 
 impl RawRefreshRow {
@@ -356,6 +360,7 @@ impl RawRefreshRow {
                 .revoked_at
                 .as_deref()
                 .and_then(|t| strict_datetime("revoked_at", t).ok()),
+            tenant_provider: self.tenant_provider,
         })
     }
 }
@@ -379,6 +384,7 @@ mod tests {
             authn_time: Some("2030-01-01T00:00:00Z".into()),
             revoked_reason: None,
             revoked_at: None,
+            tenant_provider: None,
         }
     }
 

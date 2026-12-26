@@ -287,3 +287,30 @@ fn the_unspecified_and_loopback_addresses_are_not_read_as_ipv4_clients() {
         );
     }
 }
+
+/// A failure stamped ahead of the clock, as after the clock was set back,
+/// never makes a guess wait longer than the largest delay. Further ahead than
+/// that it is no state at all, so the owner does not wait out the step.
+#[test]
+fn a_clock_set_back_never_makes_a_wait_longer_than_the_largest_delay() {
+    let throttle = Throttle::default();
+    let largest = Some(throttle.max_delay);
+    for ahead in [0, 1, 63, 64] {
+        assert_eq!(
+            throttle.retry_after(Some(&state(9, ahead)), at(0)),
+            largest,
+            "{ahead} s ahead"
+        );
+    }
+    assert_eq!(
+        throttle.retry_after(Some(&state(1, 5)), at(0)),
+        Some(Duration::from_secs(6))
+    );
+    for ahead in [65, 3600] {
+        assert!(
+            throttle.is_stale(&state(9, ahead), at(0)),
+            "{ahead} s ahead"
+        );
+        assert_eq!(throttle.retry_after(Some(&state(9, ahead)), at(0)), None);
+    }
+}

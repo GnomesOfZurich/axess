@@ -37,6 +37,11 @@ pub(super) fn guest() -> AuthSession {
     AuthSession::from_handle(SessionHandle::new(inner))
 }
 
+/// The guest of a request whose session could not be checked.
+pub(super) fn unverified() -> AuthSession {
+    AuthSession::from_handle(SessionHandle::new(SessionInner::detached_unverified()))
+}
+
 pub(super) async fn signed_in(user: &str, tenant: &str) -> AuthSession {
     let session = guest();
     session

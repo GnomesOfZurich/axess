@@ -1,24 +1,24 @@
 {
-  "date": "2026-10-30 20:57",
+  "date": "2026-12-26 04:43",
   "plans": [
     {
-      "against": "the tree that became axess 0.14.0",
-      "date": "2026-10-30 21:00",
+      "against": "the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05)",
+      "date": "2026-12-26 04:46",
       "key": "basic",
       "modules": [
         {
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=0fvSbGXF9VAoY8P3VHtWPJa6iqn27p3t9mtxH9RdzzY&code_challenge=S4XvGYCPRFW_VJyOQMBvD9XCYfdrxaw2QFQOLG6EzDA&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=0IeV1Vn218xwz3GYuqW1STIvOLWcpMW9FDeZO_KVY50 -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=0fvSbGXF9VAoY8P3VHtWPJa6iqn27p3t9mtxH9RdzzY&code=x64wgpYCeSL8aCrxnDNGOnxeAYXnkgQq -> 303",
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=ZRgE_rSVkg0RZPDHmF6rOkyoxpkcCT5ZvO3PjCmOwtA&code_challenge=NuMsUVNf4lGBVj_R4ID6x9MZsoVFUKxCUQ0XU6XMch8&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=4WXCYWyF5XTlQfdWmwXmR2dcX2P4glQdQRJBzir8Dmo -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=ZRgE_rSVkg0RZPDHmF6rOkyoxpkcCT5ZvO3PjCmOwtA&code=zyzIGLQQY8HBIUtOM8yQEnCc2BGMmjHO -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "Cv2Ku4XMpwgm1T6",
+          "id": "4wnm6loh1XwHCql",
           "module": "oidcc-client-test",
           "result": "PASSED",
-          "seconds": 1.6,
+          "seconds": 4.1,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -30,14 +30,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=TQWRxiHWg9mBvw60vYmKRmHvkyj9b8OIUyWBsZyGbnw&code_challenge=eqpAVbDjZ38A6RtbX-N_bG4x6TBoi1QPEo6Vo37s0Xk&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=CxjDJ2DUopeK7avOs4F7JMugdmzZlL_h5OVm7iS2_4o -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=TQWRxiHWg9mBvw60vYmKRmHvkyj9b8OIUyWBsZyGbnw&code=yxsaW65312Gxktj8eYvCRbhNy59xHAIf -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=Lm0Bl0_gmTVCqBcYEKrDjWtqrb3N3riBGE6p4gVP9Mw&code_challenge=rhRK1LYh5ulkE3Yns1CU1pgNPcbAM1ADLulT45iIbTs&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=HuI9HCivjF-OsBnQIYosQTf1u6KmlC7Ueo1Te8vx7-k -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=Lm0Bl0_gmTVCqBcYEKrDjWtqrb3N3riBGE6p4gVP9Mw&code=vt5GSKvAYDrUwJRXoZfjisaCDGzcILgR -> 400"
           ],
           "findings": [],
-          "id": "1Ysva0lhIubhfl1",
+          "id": "P8PUhr5iSFEuoR0",
           "module": "oidcc-client-test-invalid-iss",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.1,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -49,14 +49,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=QKzt-0eaek9w6i0OsIFahb8E5CYknTwBNAOiCHgH5a8&code_challenge=KilfJH7AVHwSdUeKOvBSoYyILeTLmx0SWCEhqL2Hgg8&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=2mOCKgFS4_zHUn8Kz_DES2HJhg6IC0ulG4fQCc_MWcY -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=QKzt-0eaek9w6i0OsIFahb8E5CYknTwBNAOiCHgH5a8&code=OZFnu5fgl63MtVAmdiHfqghpRul8wZhu -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=-IgYkrSvRFy3mfwwfrhSRdcpeXlv-dONO1Iwl8uijwQ&code_challenge=ODJi85Z9EspPgfuVRTk-rfEVoSrEWLRyMi7QxLbtPOs&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=JeY82_lgcIUbAcetb7cMLrJXDdRl6RuJNyKYH3y6QAY -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=-IgYkrSvRFy3mfwwfrhSRdcpeXlv-dONO1Iwl8uijwQ&code=Nq0iUv31rTi0JGNOKHje4NWJDtZkPOLj -> 400"
           ],
           "findings": [],
-          "id": "qbfha9vsE39Rp36",
+          "id": "Yhq00dzZVBe5kHv",
           "module": "oidcc-client-test-missing-sub",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.4,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -68,14 +68,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=PmJxk9X6Oxj6EUu57gO-1mOhafXzkWirXrZ4GwdpjB0&code_challenge=rbPF9JK45AcDJtWp7L5iKbqQz4laBq-wfX-ca0LmKmg&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=X4UOFqLYEOm8PurVbmp-zcJwUs47dRmALgyAdPEzEBA -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=PmJxk9X6Oxj6EUu57gO-1mOhafXzkWirXrZ4GwdpjB0&code=IsbvHZnH3NdsGdxjEhgHh1jNF07PxecE -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=qQHIyCSQLHCmayUaGXpdMsKET36LawRfrbnofkehLlk&code_challenge=XvUFI6_FecJSv9tKA3VzjPHLAoeVqPhCKRBJam3JKMc&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=vamNfxdSbShm2PtAYmNzx2Bsce_jp9Lk2I-cacbnUAQ -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=qQHIyCSQLHCmayUaGXpdMsKET36LawRfrbnofkehLlk&code=qtfeXU4EoGa6cRAvKrTESLcHwh1bateN -> 400"
           ],
           "findings": [],
-          "id": "LEPVpJtM6t1e73Z",
+          "id": "0BtTAyOb65jwZZK",
           "module": "oidcc-client-test-invalid-aud",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.1,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -87,14 +87,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=ea1cdRUcrWbyF5tKnEe_M_ULuLQlqYPRWXcpdV5vRbY&code_challenge=CmEe7j8pRCaPvPCImBpJHkJHqK1d4Np_VB_3zDXoNp0&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=HD_KNKxRM9iCK2WJfUz2pIuW0oklrb9dhFQ-T8Ys_yU -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=ea1cdRUcrWbyF5tKnEe_M_ULuLQlqYPRWXcpdV5vRbY&code=HZKSEOsxpliNVGDvnip0WwbnjxqDCfch -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=9yXIZepKTr1xfzr34NN47atMuS5Zp46IeXGdH7rGD2E&code_challenge=CKc_SvYCUz-WYlTXzugAiTeFsstSpa1OFyUzIHjVgOw&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=0n40RTeBhGSjRcmhQUmVFByBwDH1XBODYu1Q9b0iUfw -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=9yXIZepKTr1xfzr34NN47atMuS5Zp46IeXGdH7rGD2E&code=pjl0OCXfUAy5MYVlq9qEci2UQw9PyZ61 -> 400"
           ],
           "findings": [],
-          "id": "jx4KRsfUUUb744R",
+          "id": "XVAdAAtNJz6IZAe",
           "module": "oidcc-client-test-missing-iat",
           "result": "PASSED",
-          "seconds": 20.8,
+          "seconds": 21.4,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -106,15 +106,15 @@
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=Rnkh_iivSxOBcReNTMbm31pIbeF67TDdYs4Sr9SaMA0&code_challenge=NgDjkEVZSW_aUSLArMhXeh6AQxGRlsAT1mDtN6xQYic&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=KudKrxPmAKgtJRcUnQjlWJOCi9yTR4AWgcUzFPOwk_E -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=Rnkh_iivSxOBcReNTMbm31pIbeF67TDdYs4Sr9SaMA0&code=YUtzCGyWC2xNciM2ePh8cv3GywmC7Lts -> 303",
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=UivlpSk5GTcDKYFrpai20RstZCGor1seHSm1L8TeRqA&code_challenge=c0H8sHXPEfDRK9frsEsVipFAPUOVxvE-7iTHq_Fu42M&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=kU1dTI4EEZ691PGQ1SGPW-GfviK95ep_AT-HaLkX3VM -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=UivlpSk5GTcDKYFrpai20RstZCGor1seHSm1L8TeRqA&code=rJrbY3yKeNAPROM0KqVa4mYeXqOavcq1 -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "bVFkepjNFkse8ny",
+          "id": "TOCNQ3GJTEOXUDa",
           "module": "oidcc-client-test-kid-absent-single-jwks",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -126,14 +126,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=BgexGb7kZBhIDtFnuuS9IDmHTJNXXPbtqQ1pKOHjCx4&code_challenge=ApJO-s6Zl0eRQZPeGx2PEIBs0FLKo98O9QtIQFldc60&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=6FgUgEpuDBRJzRKlfZLXEgCcsLhTefbRKf1jkAzgAew -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=BgexGb7kZBhIDtFnuuS9IDmHTJNXXPbtqQ1pKOHjCx4&code=0BiWQAzPVdPRDYSt0VjFergQRhWSH6Yq -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=QGR3pbyBsJ4h3r6PAOBuMbiWrkqJZV2xf9XD6WpSUUc&code_challenge=dbucLbc3Rv3cO5oIZM17TR0w-Vj9vkuV6Y38RdiWo3A&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=K7XBpz0GWZL0wlkKMKvHNqjm3lTIUMcDl3QAmruLAb0 -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=QGR3pbyBsJ4h3r6PAOBuMbiWrkqJZV2xf9XD6WpSUUc&code=y6f9cHBRzWGxZFwEik9sgUkaBw3vzS18 -> 400"
           ],
           "findings": [],
-          "id": "Jf7NoqbVZgzrlMf",
+          "id": "svkKM1qyjhCoUQt",
           "module": "oidcc-client-test-kid-absent-multiple-jwks",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.2,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -145,15 +145,15 @@
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=bw-Hi06W9kL8SXRBOd-8Kf_zIx87p15wnK_nw_JQQEI&code_challenge=7pLLEGazAIwAczqp46wYc5d8-qItqF1xUlLKUaE3iU8&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=vyc-sRYl2FlUENZrXrjFHqgqyxWgFInOfNdGQ0qFTKM -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=bw-Hi06W9kL8SXRBOd-8Kf_zIx87p15wnK_nw_JQQEI&code=bHknz9mOx58U4XLfh3MNKpg10hPitAib -> 303",
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=Ry5cUAK2tUZuqtDbJuwgAqwxvXo4pk9mBAT4m9cxfSA&code_challenge=IPkgB7RV126FO1TEIgbHqACKNKKa2IAXD6649dK5UYw&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=7669Aga4BcQeEMfsFZf9Yj6-W8kCIHRLh3RFUWxddSk -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=Ry5cUAK2tUZuqtDbJuwgAqwxvXo4pk9mBAT4m9cxfSA&code=UAXU0OglUJqFgkb4JzW2AYFFKj3sjnr6 -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "8k0Chb8QqeB8QHu",
+          "id": "uIl6kcNVWOYJURg",
           "module": "oidcc-client-test-idtoken-sig-rs256",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -165,14 +165,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=WycGTeqXv_-QtU9GYrYU6spiflbEFXYn9gACZWbTaDU&code_challenge=aQ471jEW-d6y2qqpTNVG-G8A02J-kcKh4dgZWF3NLl0&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=ttP5x0lX8Bfnq--2Nq68aK1ZV3CRGOHLayHgJnSp3CI -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=WycGTeqXv_-QtU9GYrYU6spiflbEFXYn9gACZWbTaDU&code=R3dZFhOmXy7plIpQnsDwv8pcIJtt22oQ -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=-Dc8NJPP28mN4ucM6hNMdoNKpJhVqGV2w0YRMwNMSSA&code_challenge=By2OJ5KHYUVnYFwu5r6hBnbNSpwh6NhVVAr6rRv399Y&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=xZ-kADggW_Zjxh3YGJBbwzTl_QwfpQaTw88N24472E8 -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=-Dc8NJPP28mN4ucM6hNMdoNKpJhVqGV2w0YRMwNMSSA&code=looR9fjKzs5G6AzELglwr3yf7vgITdQW -> 400"
           ],
           "findings": [],
-          "id": "8Et7E5oS4XgE8sg",
+          "id": "j1dcp5jW3XF2DVm",
           "module": "oidcc-client-test-idtoken-sig-none",
           "result": "SKIPPED",
-          "seconds": 20.9,
+          "seconds": 21.2,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -184,14 +184,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=NMMhqZxCYdVLsUnjMgZlYj7PAPaQSsJfo7ny05D7RmU&code_challenge=TOb6svBSUk0SDbp7B6hSTafbVGu4qdtepyioGzkTD2E&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=gtgyM2nuJyftr_KB0vcOY9ciHnRa6zv26GNoMGObh_Q -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=NMMhqZxCYdVLsUnjMgZlYj7PAPaQSsJfo7ny05D7RmU&code=EMA1KTTPgB2mFTHWQ8hm0Xwe3cqJHIYt -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=IoJ3wLssux_qAW0aM-OYjOJF3B6O-dc9hdEMabMjCVQ&code_challenge=Wzs50XFaHRGfBlYLCbkVKBzvQgnzqvx8T_RoJ47Og5M&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=S0WlYwH3BNxttYpiuWf-BFB3Upulh6nkJjyzgmJrabA -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=IoJ3wLssux_qAW0aM-OYjOJF3B6O-dc9hdEMabMjCVQ&code=rMuX7GGM9ao2LE9MeAzZU5Ymdp0Gcyvy -> 400"
           ],
           "findings": [],
-          "id": "0zvzu3PJ2EYOCqh",
+          "id": "vxu93TY5VIPEzML",
           "module": "oidcc-client-test-invalid-sig-rs256",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.2,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -203,14 +203,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=hQIL8tluDs8FKGRag2K3zaswHyyx_rdNKA-iTgjrWX8&code_challenge=dOoFVd0SXwvOSgztiXd_FLdwMMUs_NUrSAdM1TPYvN0&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=X4fBwMNXim73IPuVl-Vu5mKUiqXS7imTuLtNhOee9gE -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=hQIL8tluDs8FKGRag2K3zaswHyyx_rdNKA-iTgjrWX8&code=2KaUyaSPCuBuu6KDMuZN46ucgL2jV9O2 -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=gSHCYYwhGQ-iMsN5plT4sPBu4R2WzjTpRDNljEmPzRo&code_challenge=8_GoehMdZgYaMUfixJmF6YXRWgYj01Db1-LpQuJ04cc&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=UeT3YeR496loBLd0k7HcL2Vk8O7eOKrqqD_VZlYDCdk -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=gSHCYYwhGQ-iMsN5plT4sPBu4R2WzjTpRDNljEmPzRo&code=y2zSoUlmagfhmkLiTeaLWOXW3jtnDWtJ -> 400"
           ],
           "findings": [],
-          "id": "Ob0PFnzgEbtabJU",
+          "id": "YDzTfRVR8ZfjFms",
           "module": "oidcc-client-test-userinfo-invalid-sub",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 0.9,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -222,14 +222,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=5VDNTt9wKaO3khbXOUx88TxEAMK1eD9TrF9-sb5q6H0&code_challenge=8m6JPgQQzFx5yj6fg1Cuz6jnDRdrXmzL8Cdw6zIok9Y&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=VvYtULt8vW9Dh0QV-T2hKYFrIWJnntV0pM6BjV7of0s -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=5VDNTt9wKaO3khbXOUx88TxEAMK1eD9TrF9-sb5q6H0&code=uQJsIRXb3x6ZhxzW8aMeff5mdpN7hyTC -> 400"
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=2PMR81Xj7iw0I0ql6KHocYKHoLS-zf6-n_5-0QMcuxE&code_challenge=55GPD0E_whWVUIL7c3npQrWtV-DuWdd3GtN0F8ANvjk&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=zIBVjfPXaZ2tiv_PfJGvUNk7n2C_CAMAxT1tSNh7vgA -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=2PMR81Xj7iw0I0ql6KHocYKHoLS-zf6-n_5-0QMcuxE&code=j6fRuiut3x8hPL8ZcMQC42BiG49wvucq -> 400"
           ],
           "findings": [],
-          "id": "qFiwvLmY62kLnz1",
+          "id": "ZZRpivlXJx5229I",
           "module": "oidcc-client-test-nonce-invalid",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.2,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -241,15 +241,15 @@
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=W0uZhllm9_U-hyjGmSIcksjLGJX4_5V5_TYxPvRa3Gk&code_challenge=7PS8gPfTSdoo9o2MqsATlfztN_dRJN9kGOEh6gocecY&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=ouDA92NrENFRXuRtSEJtq1dK-fp-LDsiKalW5-E1Hk0 -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=W0uZhllm9_U-hyjGmSIcksjLGJX4_5V5_TYxPvRa3Gk&code=g2LHWaIc35JNgva3ycAaf1MbUUZQlNGp -> 303",
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=cexvjX_TiJhcBWidkLM48rI78aeBlY18ePUgRY0jfBg&code_challenge=w9UZToHZGGK6r9EwxwH6ugKlnSLrOdZyG0ITbril7ak&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=G8FEnrNi6sVUW8sKR4uxde0Shpca26k-bmnDcGRgslw -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=cexvjX_TiJhcBWidkLM48rI78aeBlY18ePUgRY0jfBg&code=x4OLvLBbiRg5NJE753wUXgKtkUVu3DDK -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "NF999UoQ063LOHV",
+          "id": "DoPnnqHM3C3JeFQ",
           "module": "oidcc-client-test-scope-userinfo-claims",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -261,15 +261,15 @@
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=AxtVXFQYwaaVh85H5-d8z-X-JlxJ1pDeGM1hC0JiF08&code_challenge=ftN8fzyS5siINa4_a3oTpLKpTE2-c6AsPCi032N5uco&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=P3U9CHhgqPzvYH061HhpK2o4LcGYB-ROTBl4AXS0Q3o -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=AxtVXFQYwaaVh85H5-d8z-X-JlxJ1pDeGM1hC0JiF08&code=uTK9n8aahDv1cjlBdrqogM9RFfe4mAfb -> 303",
+            "GET http://localhost:9080/test/a/axess-basic/authorize?response_type=code&client_id=axess-conformance-rp&state=E0eHBXvqfVpjvaRpyH5eL4UgaU4qrdDt9lwiAiou1kg&code_challenge=-aL2bJmXPjnWK1LNn0rtTryjFYHicBt9o8JKIejuiN4&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=TjaJhflX374vIU8i51mmFbcgwTaOGC9gyx5a--gtAdg -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=E0eHBXvqfVpjvaRpyH5eL4UgaU4qrdDt9lwiAiou1kg&code=h8fnYgf04e8dGvOqbcWSTc0nAaT7qN5Q -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "YY1mW1Iwb1YTsUB",
+          "id": "ZyruOwAYxVq1KUj",
           "module": "oidcc-client-test-client-secret-basic",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "client_auth_type": "client_secret_basic",
@@ -280,33 +280,33 @@
       ],
       "modules_in_plan": 14,
       "plan": "oidcc-client-basic-certification-test-plan",
-      "plan_id": "FMiwfJiShcsd6",
+      "plan_id": "z4KuWyCmoDF4m",
       "variant": {
         "client_registration": "static_client",
         "request_type": "plain_http_request"
       }
     },
     {
-      "against": "the tree that became axess 0.14.0",
-      "date": "2026-10-30 21:00",
+      "against": "the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05)",
+      "date": "2026-12-26 04:46",
       "key": "rpinit",
       "modules": [
         {
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-rpinit/authorize?response_type=code&client_id=axess-conformance-rp&state=m0Uc2InVEWkgbSoSEwaeEawZPWqPAJFclcJ0ZrUCYbM&code_challenge=6a5yf2WTPMHWmHq5BxbyeQNPifdkXFA7ymHM3VeqDME&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=HFblwGo98SPj8Q1iOelqlNsNbXWS94tfMJQwxfa-TWQ -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=m0Uc2InVEWkgbSoSEwaeEawZPWqPAJFclcJ0ZrUCYbM&code=6GpxlITV3sc2DQfVCIgAZR9cLb4EuPSs&session_state=dQvuLt67H3ydOs_YsNEM1Aev7ElpmdSeIrNwLd3zZF0.NU5ncrHopEEiK22MsKTihJp6CYQgN9meIWlAqyUKgLl5qiBc2T -> 303",
+            "GET http://localhost:9080/test/a/axess-rpinit/authorize?response_type=code&client_id=axess-conformance-rp&state=zd5mZ3f4p8XtSq00HqSHeaj-J1IgyWcZxbmWB0s6NW0&code_challenge=Lpta9HL8dv3gKdAoSq-9eoN5Qpr_od8rRBNZvh62nLU&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=rW-kZ_nGyaaIsu0r4_FqgyZ8_JcRSivs-3oFSH6Ko_s -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=zd5mZ3f4p8XtSq00HqSHeaj-J1IgyWcZxbmWB0s6NW0&code=EvGKeTI0bcOI6VlZxi8fc0ZoZkskxePt&session_state=bVLzbvuX8tBHLHYCnP1GGmN0K3O3QJz-OeYWCOhDQBY.mQkoypsoBmXkV5JoGEgb0MvePPctY3ngiTg5swjStijdThiFKn -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-rpinit/end_session_endpoint?id_token_hint=eyJraWQiOiJlZjBiZmY1MS1jNTBmLTQ3NjEtODA0MC01NjFmOWQwZmQ2NTUiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiNDRNVFQ1YzBtYzB1aEgzcXlKNHJNQSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLXJwaW5pdC8iLCJleHAiOjE3OTMzOTQzNDUsIm5vbmNlIjoiSEZibHdHbzk4U1BqOFExaU9lbHFsTnNOYlhXUzk0dGZNSlF3eGZhLVRXUSIsImlhdCI6MTc5MzM5NDA0NSwic2lkIjoiVFVUSnl5WFJaYU1HQ01IR292Ymc2ODcyMDQyMDkxP3t7Ji8ifQ.JX0e-yXDjPV6qxJOpOZjb_5rbEN8ScgKYgPcy6w69WNGM24xMHMngBBMXbwFjNs1JU2gbFu0Ae7tGud7oMZmEkawRVGrA_7IhFF9KwgTjSI9be_UvBOPPAELAVdBril7YuYXoOURB_HEPsymimh16RYFPnSo0R8d7syC--2HghzJUJA4EgUcQbGaKSj5GWPLoYvzNuQi-UN-dECae-R3MsTTVaTnqilydEHKbTd0yqaxroNgpLGse0MfCUmXkjMoFih79lK1qUaStrIo6_KAkNbXD8j-bMvG3LSMIXmiI1fuWvqceXrKudHsYEynwzERaAhys9b9EehFF3HxoP66vg&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=bad9d8b150a7949c60e1f2beddc4f567 -> 303",
-            "GET http://localhost:9300/?state=bad9d8b150a7949c60e1f2beddc4f567 -> 200"
+            "GET http://localhost:9080/test/a/axess-rpinit/end_session_endpoint?id_token_hint=eyJraWQiOiJkOTgzZjE3Ny01ZmYwLTRmMzEtODk3NC1iNGU3YmE4NTE3OWQiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoid0RTNkJiRHpzOGdXUXhwUkFBcFNpQSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLXJwaW5pdC8iLCJleHAiOjE3OTgyNjA2NzEsIm5vbmNlIjoiclcta1pfbkd5YWFJc3UwcjRfRnFneVo4X0pjUlNpdnMtM29GU0g2S29fcyIsImlhdCI6MTc5ODI2MDM3MSwic2lkIjoicmZ3am9mTHdNakhLWlluRXZpUG45Mzc4NjA0OTkyJWAoIygifQ.Cgb_iLpXJI5MDkc0KKWR0NFtBcitb4YjiGu-wtbEkEMs5AJga81xBfC8vlfibuNIOowDmomPRFpHbLy-9J5u_V1lm3Ud5hWn5LL2WGDtDqRxArW8Qtw-7sfUfQm52jkYCLWry4ROIFPjC8ygUTLfjiLh1q_x8NPnlAlafaHKtGW17_3-YqPahzk2qwZS5Fn3lEiJ4dAX86MWnr5O_qH37ZT3Wo-YXMcjjciYXiwPMLMheWInOHwdePt7-TZqMfCe9-SbFfTic8cuR-ytj-nO09bGXh-IWFX2JKB5-UlwpLXaOOMEUN3GBMd6qSJptHgfxOHzSkA6UzsHvRPH0WUgNQ&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=74318807f89744cd14c99fd9e7ba5d19 -> 303",
+            "GET http://localhost:9300/?state=74318807f89744cd14c99fd9e7ba5d19 -> 200"
           ],
           "findings": [],
-          "id": "Pw08gzru0dPSDpJ",
+          "id": "k4Hj0pKQNyWSOzw",
           "module": "oidcc-client-test-rp-init-logout",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.1,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -316,18 +316,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-rpinit/authorize?response_type=code&client_id=axess-conformance-rp&state=UaCVhi4JSWH043UdIWcm518Kr3gnif8DryO_7aezKiw&code_challenge=oQZsE8Hw_OVOBzgoo4cxiYTi74Z7NsYlb_x-rV_kGR0&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=OGQvfCFkdhLklw9re8rWGeu55YrWYJepn1aWLP5Rxxo -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=UaCVhi4JSWH043UdIWcm518Kr3gnif8DryO_7aezKiw&code=4NOQ3UNWyJilPWI4r32dVmR1uQfgfVyY&session_state=rWq01rY8ZJNVYT6wY7ON-uhqi5x1HFKo38KT3QKJ2AY.KcV73qpMtfirCo9HeafDYqyEryoWApnlcDWWr6CVPOfyWDybr3 -> 303",
+            "GET http://localhost:9080/test/a/axess-rpinit/authorize?response_type=code&client_id=axess-conformance-rp&state=i4t4gXDC7lkkOkCWCAUwBC5RUMvB6WTQvwnhW-CvbiQ&code_challenge=FMmzHqSXbBUQTt_INgPf_CRlxGgWLiDCj1qC0yhYeeI&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=_4281Ek1maTXLck_pLclkb8fqOEH9SLfYYKHhv7skiA -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=i4t4gXDC7lkkOkCWCAUwBC5RUMvB6WTQvwnhW-CvbiQ&code=jUsNaOZ1rDKAnAWVMjGU9HIi3Qc6iEIO&session_state=lTEKFx46CsS2YdiIgtT3o92tI6iKMIdn6cBv4CaZq-s.oqABe8e55GKZfD9pzX7vyj4yFIn5mI7QuToX79mVonqQPC7uER -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-rpinit/end_session_endpoint?id_token_hint=eyJraWQiOiI5ODE0ODM0MS1kM2VkLTQ1M2MtOTllOC00NzEyMjQ5YWU2MWUiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoibDhOd1FBcHhKWVFtWGtBVzhSVV9zZyIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLXJwaW5pdC8iLCJleHAiOjE3OTMzOTQzNDYsIm5vbmNlIjoiT0dRdmZDRmtkaExrbHc5cmU4cldHZXU1NVlyV1lKZXBuMWFXTFA1Unh4byIsImlhdCI6MTc5MzM5NDA0Niwic2lkIjoiY2d2UW9vQmJRZHV4dFpQdmZwRUs5OTY3NzU3NjQyLik-PF8ifQ.oJl9nSqzazjc_lFwlZyZdsebyQTcV29pnGMIyCxgsfrBob1DrFFmhvSTonveQUHbLOWD17ekdwilnjHNEWFiywYoumEuxy2zyLO6LRq00Kb6g20JzLDpdMO2JAS6TuWcv-VBOcozLuUKqFSl451DxWcCH35P4JfI4Tt-DNw4V5R97W4wP5bYTgpu2JPyHC2sRgVURMnvXXFqFKclKQ-3orO0T4tvf4l0b82n34t-mxkmpRMbqYIaVd2bawpfC3_m_0qZTMWT_luzGnvupIVNHlh1v5__ykeejT6zyJA48Z8Av_2u-kKKpNdyg2A32azEIKNie-RvJ9o2F7KGMws25A&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=c3fd784225a038425bf80e0a362804be -> 303",
-            "GET http://localhost:9300/?state=c3fd784225a038425bf80e0a362804be_INVALID -> 200"
+            "GET http://localhost:9080/test/a/axess-rpinit/end_session_endpoint?id_token_hint=eyJraWQiOiJiZWQ4MGZhZC0zMTFlLTQ5MzEtYTcwYS0zMGQzOWQzNTVkZTkiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiOE40MHh2bThLUi1ndWVJYmkzNElmUSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLXJwaW5pdC8iLCJleHAiOjE3OTgyNjA2NzIsIm5vbmNlIjoiXzQyODFFazFtYVRYTGNrX3BMY2xrYjhmcU9FSDlTTGZZWUtIaHY3c2tpQSIsImlhdCI6MTc5ODI2MDM3Miwic2lkIjoiQ2ZDbEhTUkdQc3FwZ0V6UURzS0czOTkzNzc5Mzg0PiBAKiAifQ.c-g2dSRuiFxc22egc-Ceenc8q5sJF_aqt3vlKw7PZSnRGjJIgn5ZHo0wRv0iZJv-1NpH2hijflKgYLoYzWXKIDWfbU7P7ad3URiE6n_ATcvQRJsXtDEI3RVyfxulix_w-abj07kHLJwiQOEhgLzw_9QGw_da-XpRKohLqQ6YA1Mq97TlpD9sT5Hq585vmE6sVG5T5G_sZ_Gscy9DgDBSYpy5q721oVwdnHHPfrN87S0VVFlf7E6l6VBBLD7PlUfmCkaFXSn0vT0w5EUxIWzg74ARjYTm3jDkDdH2qWsJ8KKZV7JtX4uJ5dQ3ZbMLFHzM77juyJA0QLJP3gbROdpi2A&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=cd9dc7fc8d79f2b9eba451964469a743 -> 303",
+            "GET http://localhost:9300/?state=cd9dc7fc8d79f2b9eba451964469a743_INVALID -> 200"
           ],
           "findings": [],
-          "id": "Vzj6vY0IYqAukqG",
+          "id": "8u7gVGIDOXVj0BA",
           "module": "oidcc-client-test-rp-init-logout-other-state",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -337,18 +337,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-rpinit/authorize?response_type=code&client_id=axess-conformance-rp&state=F6fo5rhZf1gxRrh2zFoSBFXcnsdclFY5FrNliiac8rw&code_challenge=isKZMwVSwGko8aVdnLGa3jZRIdjF6LWKCdpdZUKax0g&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=11Hw3ADzKZKeP8IJZHOv-bF0qlPCqxWIJF4NGsli_8o -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=F6fo5rhZf1gxRrh2zFoSBFXcnsdclFY5FrNliiac8rw&code=NKDGumsCQDxgdvLuacmMqzt6oHRYywZc&session_state=AEj42HmGdAddpzdMGKKmsBDImC052zNlcWlwubGDlsk.clOZKvlTD3HijoA6l0JnY9JTfvqcstla5skjVPBXLtlaG6j3De -> 303",
+            "GET http://localhost:9080/test/a/axess-rpinit/authorize?response_type=code&client_id=axess-conformance-rp&state=utt9XKZQihV7_Fu1JAf3asSaE13l4Cb3mN60ezYEv_A&code_challenge=NaX5qBL90lN5iS08wW32rhJRu2Gy8oNu_pFewqRiVEg&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=5CxzcyExau6cQ4M55GgSfCSRdzgY8YLNt3olKcEnSpg -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=utt9XKZQihV7_Fu1JAf3asSaE13l4Cb3mN60ezYEv_A&code=bQteDKBJHIilYbRYlOgVihhDGjfRwt7H&session_state=mZsT_W0ptOFAO3xYYzl6BjTO5BnKHf7hx4Uz4Iz43-k.ryBFj8NwDGw9zfa2T6IP2aOb86FclLZLznwq4ATkEGd6p62IOq -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-rpinit/end_session_endpoint?id_token_hint=eyJraWQiOiJiZWRjZTc1Yi1mOWM1LTRjOTMtYmQwMi03MjZhZDkwMTkzMTAiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoib2phTXlXNXkwV29LOGctQlBBeV84dyIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLXJwaW5pdC8iLCJleHAiOjE3OTMzOTQzNDcsIm5vbmNlIjoiMTFIdzNBRHpLWktlUDhJSlpIT3YtYkYwcWxQQ3F4V0lKRjROR3NsaV84byIsImlhdCI6MTc5MzM5NDA0Nywic2lkIjoiQXdTT2RYTW1sdWNZTEZWZXp0enQxOTEwMzc3NDM3YEBdOyAifQ.mmIItBnskuyqk6mdPhIBMeIrX20ghwxMFwGUAn8UhA9pRP-4jCl9DdausLx2-lxJ2v8PGyF4sR4lqaPuTw8OHUl_QFUW4oll_17cGeSJS0_2T1NHh4C7Jk1mx1tHA-HNiuduGEz1gsIGX5ED-tfpWTN8i7r4hzeXrCIJttU47PPY0ivb29x-L561yMiC33t2hU21pcYW1pi3cuTPlZMZ2rxxQBUwQlUDiZyzvjfvLeFHQgtiAVoBJWyEtcrbD4iGgbyWQTKILSWlDlcJ68pcrgUXse5GHb4yTkpGjVvQhCaYkWeSxrrSinDNHCSGb857Vox3Y9gwp1gcXovj9AIqAg&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=fd3ec59b2aee170dac6c2d31a860fc1f -> 303",
+            "GET http://localhost:9080/test/a/axess-rpinit/end_session_endpoint?id_token_hint=eyJraWQiOiI2ODkxOTQ4NC1iM2M5LTQ5MjktYTdiOC0zMTE1MjU2ZjAwYjUiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiYmR3SVBSZjY2S1VRVWxkZXB3bmRCdyIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLXJwaW5pdC8iLCJleHAiOjE3OTgyNjA2NzMsIm5vbmNlIjoiNUN4emN5RXhhdTZjUTRNNTVHZ1NmQ1NSZHpnWThZTE50M29sS2NFblNwZyIsImlhdCI6MTc5ODI2MDM3Mywic2lkIjoiYWlRdlphY2phdndGSWNtSWJmR2s4MjkwNTQwNjIwXCJAIyh9In0.OS8EDyBPYygvq-0J-Py9_IvKpGo1Vo_owRpq-7VXWICF59bAKJBYxNmkaaCZQWOoN5Yc_dVz7vh2PxTL_R5AzM3pZTdBYIhrNmGTsGiGgo7nEW8mR7w_ABn4ntzFwI3mL0qA1tCBgJ-RNecjKowroswLIVr1YUEMixlvb3uCvLCXtZbNhoC9lxhDD6_6d4Z4llOSHYulDs9XF6o1Y-vtbq5RxYpps1Q682mhORVyKjE1hQBFR6G7yZSWTUmBN7FJoy9_JAt93N7GMnbCzPCeq50_0UvNxVLkFVgDWFWJpR9QrivOqKOASUMmr1vA-Cga_5-F0upquC-NIrWhYgDSAA&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=9d8c142ec2da1719d2c392f258ad1ad7 -> 303",
             "GET http://localhost:9300/ -> 200"
           ],
           "findings": [],
-          "id": "3vhWMJ6qWUc2gWs",
+          "id": "dxWoPqXbcYV8VXN",
           "module": "oidcc-client-test-rp-init-logout-no-state",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -357,7 +357,7 @@
       ],
       "modules_in_plan": 3,
       "plan": "oidcc-client-rp-initiated-logout-rp-basic",
-      "plan_id": "tdAcaxOGfrfDi",
+      "plan_id": "E9rXbYZuxBwtk",
       "variant": {
         "client_auth_type": "client_secret_basic",
         "client_registration": "static_client",
@@ -366,26 +366,26 @@
       }
     },
     {
-      "against": "the tree that became axess 0.14.0",
-      "date": "2026-10-30 21:00",
+      "against": "the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05)",
+      "date": "2026-12-26 04:46",
       "key": "bcl",
       "modules": [
         {
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=av3n_iX4F9Rmzz9TA1ewemHSfwzYYH1YjLWElbwf5AI&code_challenge=ElbWSCZtqMmug0sgv-mSrvyj61kfeAQlVbilNBPj6Vo&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=A6GQMqkQZHw-ZjpggI_nh1KUMI8TtrOp_lA28YgxZ_0 -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=av3n_iX4F9Rmzz9TA1ewemHSfwzYYH1YjLWElbwf5AI&code=QyhPs4nLq94T81wg5Eu2DDBwbKhGKjye&session_state=9oxnP7IlOMrBU4arbsesEedMLcXU6m2cHGWwdEtHvnY.rWrNDilSWSVXgXh1qrfzM8KO4nCfxOcw6kJgl5Ff1J5SsSo1AU -> 303",
+            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=xC8QMb-FnjTcRmo9GbnbTxdplfUXkTyJWKGcB8aIScs&code_challenge=24p6NU9lxDkIDEJeuZhADWwCVU8NPfMNElJlBywiHKA&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=9ALOdvNICYGZCqppx39_iEMRK1GUGF2deUzcE-XXu5k -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=xC8QMb-FnjTcRmo9GbnbTxdplfUXkTyJWKGcB8aIScs&code=hJywDZDSzsbR3QpX4u7YGq3yQuHYahbP&session_state=wJ8PsOchMpNRhJOe4OrA9uFhRheTXOei6qLHBaPJtrY.Cl8n9QPZjHFM18foZWuYhkMaDIQ0y6OJpUtBdpgFBnUqYA7YK6 -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiI0OGE4ZDJlNy04MTcwLTQzOGMtODA4Zi0zODU4ZmFhMGM3YzYiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiV3p1ekFzQVN6dzVvdFA5elB2anR6dyIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTMzOTQzNDgsIm5vbmNlIjoiQTZHUU1xa1FaSHctWmpwZ2dJX25oMUtVTUk4VHRyT3BfbEEyOFlneFpfMCIsImlhdCI6MTc5MzM5NDA0OCwic2lkIjoiSEp6d2JDT1NQSmZxVmNabHJzcGcxMTM0ODc3MzQzXS98JCYifQ.XdYNJ9WTXRUazcumoT_nw8C34D0Nfv7d8xZCdYYX3ppHMQ5U0afXRJUJMsejs8t8gbSp8ev4yUkaaktRrZKIMdgoFffeSvXjt1m0Pb0bcwLC2diiXaZ1YQStGIzl4ez5UYWqo7smpLfQxn1YxW024hB_EMmcG5QYZFBnX1M2yhzv73W8jyq8wZZKl7t2JUyNpY6faHDzyIUXT52YHgsS0_qXfd1fLAs4nCCro8_HEzDznNLr7vFXupGf6dIxwYm9C1QTrKPZQ1kNaQmmXF9JHGzOAtdGa_w8Rj-Ta3g006i_5eqZZELFfKg393M0kFU1r96hD-9RkIln9041Vjkd9w&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=f1f396e21c0cab0ce20e76cf9ae99ede -> 303",
-            "GET http://localhost:9300/?state=f1f396e21c0cab0ce20e76cf9ae99ede -> 200"
+            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiJiOGFkODVkMi03MzRkLTQ5MTctOWY5ZS1hYjE1NjEyNDY5N2IiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiYjZtaU50cXIxYkRXZ2hGbF9FVXc5USIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTgyNjA2NzQsIm5vbmNlIjoiOUFMT2R2TklDWUdaQ3FwcHgzOV9pRU1SSzFHVUdGMmRlVXpjRS1YWHU1ayIsImlhdCI6MTc5ODI2MDM3NCwic2lkIjoiQXZBeHZPbUlkZG9qTW9MSFVkdnc2MzYyOTYxNTI3OyQ6Lz8ifQ.JHAUHnRSGriRTKgXZFB4-ZOGtRkrG6VsqmeA_-jCzMB_DuDc11tyQUd2IAAln8tiPw540l4iDfkKwnH85IhNybDqNdaG2r1G_Zb5mzfNC-vUYsSYMe-T-KhO02tlDVMAXq6ARS-iwdNF4Le_uZiMb2-_ZpCgqkrARey1N3hssZhiOIgSjtwFVHZcJBp5AO-EWNPO2f0O5YCERkBaIilKzgSnN2wzi-YmqbigqIa5LjB7HvgLW71jOiDU8i5sdRZQCGcapnDYR7Vi_oXK_5oUKRiDx1jbuZRDlUN_dns_hr7qiQFc94O7ZZUZVeOfxygd9Dq0mbagUET6BYC6z5zpKw&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=972cfcb133eefab6fe88574aec8a45c7 -> 303",
+            "GET http://localhost:9300/?state=972cfcb133eefab6fe88574aec8a45c7 -> 200"
           ],
           "findings": [],
-          "id": "VcFTdS2VFJXEs3a",
+          "id": "8cQ7Mt06wasftmw",
           "module": "oidcc-client-test-rp-backchannel-rpinitlogout",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -395,18 +395,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=K4WyKxd5TcD2fYFvLQjDugyNWE-e8IdaIPFC6xWDG-s&code_challenge=Lj-lPMPpgF4MkL9967I5lmLfmUr3JneG5aj8kC2WlUE&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=CEGjiISZUhADQ8dFg7liIs1d0REvtVLKC1XQvV5vL08 -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=K4WyKxd5TcD2fYFvLQjDugyNWE-e8IdaIPFC6xWDG-s&code=XivJoUw7B5LWhfxu84wSOvd2S47DtEfk&session_state=bS36EQYKW3mRPfl1FhMn5FP5iml-YOYxRofBl8bT1I4.WGOu773bD9JffoakRGZVqmHs5e3uZDM9F0zVx94quDTSCaaACf -> 303",
+            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=qlbHWGEgcbL9gcuP5c6ZQdjLaHuqskAiINKQJVNbdl0&code_challenge=0UYfsGtCzaHcNNw1z7r6VIXKW9sLXbA49ekK3EmfPvs&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=0UQCaEHTcqckkKtX5Ik7ObUShrBCBJVRTQ1WUI1GG_M -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=qlbHWGEgcbL9gcuP5c6ZQdjLaHuqskAiINKQJVNbdl0&code=8iLS1A7nx94IZuWXmGa3RV7E1nYRjgry&session_state=CH5ey8EXi7IyrFfQ3a2DFBcAPpv74V7pphja_BUxD8U.S3mSDgobACtwNQrUKDZUI1FaxS2CpCx5CzsfA9VDW9bTY8i64V -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiI1ZDZhYzIxNC01YjBlLTQ3NzQtODM1OC1lY2FkZTg3Yjc4ZmMiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiRkVYdGJxV1FDS1BwODAwRV9XWlhPUSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTMzOTQzNDksIm5vbmNlIjoiQ0VHamlJU1pVaEFEUThkRmc3bGlJczFkMFJFdnRWTEtDMVhRdlY1dkwwOCIsImlhdCI6MTc5MzM5NDA0OSwic2lkIjoiUmlYRGZYVGd6WGdaRW1PeW5BSVY3NDE4NTk4NTU5PmAhLSkifQ.YZ4j0Uskl-N40J2n_ohceS0IoZZvGosZHlHqN42sXQXeKvwQIYA_6G0dBSpJGhBlgj274sZolHn71AnILL6ypcQeMClR_mw9UH4Lxu_1z5UYwkkhetQkm48k19DP0R9SkxhKlqjLOKzS3BwVkoGdNvXlj48_-3E5I-NGz6gy1jv0BBtuKxdZTXRvXbFF8j94bdGTgJm3zKEaYCX7geugn_zaLGbZrZvyufIyYe76gbk8f2_4jsqO4QeASYNd1DzOIC_uR-ad3j9xclJnRFqrkyMbYKxmfhFstn9744BnLcUinftwjdBL8em4VXHuD5HVW91VfZeHEZc8o3uZMy0DoA&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=4da84922b30b0ea04164e1d4943ff9a8 -> 303",
-            "GET http://localhost:9300/?state=4da84922b30b0ea04164e1d4943ff9a8 -> 200"
+            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiI0MGRjNDQyYy01OTI2LTQ1M2ItYTA5ZC0yMDA1Y2MwOWM0NjMiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoia0NSOGExQlBBUzM4REh0ekpzMzNRZyIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTgyNjA2NzUsIm5vbmNlIjoiMFVRQ2FFSFRjcWNra0t0WDVJazdPYlVTaHJCQ0JKVlJUUTFXVUkxR0dfTSIsImlhdCI6MTc5ODI2MDM3NSwic2lkIjoiTXZGcU9sb3RMeURSdER3UnZoZms0Nzk3NjYwOTM1XFxefC9gIn0.keXRj_6uYRqGfMbrlKJi7fptHGXjDqZ32OW7KZdTfAdpyTd4b0emqXWWD-Zhp1abW3Ee1aAl4R_folfNqyqiLPIY-jTvswAP74GK5a2AcKfGNqUzkzIuivV7Op4cuKxkd5MGWJLKhOnpamd09dvn39pFk9Ji_CrqjhQhM8_EfJjbjS0Aup5rhJ-5krKA4koSUs0LjbAIwJ72S9j0FtV2hdeae1hvdEjpUcm9yi2THyhEuVpiCWJl1O0tq2ujP57JD8DQGh2jNQ_DCNBhtJdLXoLnbpdFlzEs0ZgI7lGk81yXRfUFlmSo-6sdIQO_l_ytfGhJleJOspDyiwifD53lyg&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=ed915e288928390ed39e4511dd80d378 -> 303",
+            "GET http://localhost:9300/?state=ed915e288928390ed39e4511dd80d378 -> 200"
           ],
           "findings": [],
-          "id": "TWvj4bGwcSAXktK",
+          "id": "jwBGYNqVqwbp7uH",
           "module": "oidcc-client-test-rp-backchannel-rpinitlogout-alg-none",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -416,18 +416,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=GxjzmpTbnvHwZv2j5crVwBOMKA7vk6rnybEUYb8rduk&code_challenge=Q9nRYwGqYORLH6kDZfpI4CUcNqpHnyBycF-gc7Y57cw&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=StNJm-yCC2qHyhGkBVD64LT2qxS4PPT05OJUur7uXBs -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=GxjzmpTbnvHwZv2j5crVwBOMKA7vk6rnybEUYb8rduk&code=2cM4HriIqN0xpTJZkUOoOCePL4CgTm2d&session_state=1IfdgKQB64V4PNYSHK4m5zlzBk1GxWc36FQ2WvVKLPA.bobvuT6RBeEpFMpCtH9zgB8UFgPaepuI2ZZfT9vZjq6NqlHlLr -> 303",
+            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=ZujgZI-Lvm0r0E1JeAxsJyXLY2hAeKAnI6IEwgRpusQ&code_challenge=4ryd-N1TASVvcs97AUudhtv5NjkWI_JjvXG2_17P6R4&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=ydMqUbSUL8Swzm31me8nTFHz3H6e2TdyzBBe8jksRBU -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=ZujgZI-Lvm0r0E1JeAxsJyXLY2hAeKAnI6IEwgRpusQ&code=q4Gmu8WL2vXtkl5FxGlRwyjqfnvhbaUC&session_state=IHbp160JqufDaKVf89SCamoxpsFsT9ihPYZNApEu0uU.aV0dyUwq6HtlUD1kp7V7Q28HiZVEHPKZwWh1OpiAOQ7yakdVjf -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiIyY2EzYTA1ZC05ZjFjLTQxZjctYWQ5Zi1mZDU3MGRkMzY0OGYiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoieVgtSEM0NzRqZXBaRFBNcGdNWV9RdyIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTMzOTQzNDksIm5vbmNlIjoiU3ROSm0teUNDMnFIeWhHa0JWRDY0TFQycXhTNFBQVDA1T0pVdXI3dVhCcyIsImlhdCI6MTc5MzM5NDA0OSwic2lkIjoiQU5NeUx5QkJQY2FqdVlVcXhaS243MTg5MjE5NjU3fTs_LCYifQ.Yq0UW7goJW1U05XIbWKH8Gtv72WtXrUY-IgVJy6hO6gd4O7WbT0Mn6PPFFu6xndqtCgTOoPYlNffNjGs8ZqS3_Vyyec0HJDCqVdxbd_o_E1x_Gb-aLqvUPhf60Jadtcplsv-NHmRLzQql9VlC20bnAAXWzPxSfs1ccu43vFB6lGHrB2nnzIrqVqnQYGzawlK9q0Mk_mE0LfHbpyoiuWH29D0-QfCks9VQVW43gTaqBsO2b48afx77WHvT96x6PO0M8Ps7wBoeK6phBOARANKZ5epTB9ACvV7JvyyfsnKviMbRmOB9dmyzOTgruWnAHBjw8YWdSnnPJaiUPGmmTKHbA&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=a55dcb80715eef220c8add09a4dbef8f -> 303",
-            "GET http://localhost:9300/?state=a55dcb80715eef220c8add09a4dbef8f -> 200"
+            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiI3ZGVjNWFmOS02MDU2LTRiODgtYjg3OS1mY2QxMjc5OGM1ZGEiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiN2dIVFZIbXpHdmROSy1KbjJ0Q3lXdyIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTgyNjA2NzYsIm5vbmNlIjoieWRNcVViU1VMOFN3em0zMW1lOG5URkh6M0g2ZTJUZHl6QkJlOGprc1JCVSIsImlhdCI6MTc5ODI2MDM3Niwic2lkIjoiRllsRWpCSExIemhNeGt0QlhGYmY0ODEwOTAwMTM4fSQ8LTwifQ.1yISVuLE5bHZ5gcV6ZNtMVsrj6Tvz1fZgFnmvkUWCqrpSyUEODLCkeSuVduLHTm8bsOJaveSy7a427V0CYWezxc1aEKM_Cbp5U1xYncX4ngXW9_zT-SF4DaVrL33IZKhUG7YrtWuMzbl1jHtxZ-NMhS4u0EN6Ovc_3qpPfGMsfEAkS44Rx8_cyeSq2knwFrdaY4UT2nHIDw580GLLR1MnJFUZav-sn7bpivGgpR4FPhSuXVCo4G0hb9wV6AYITyt8EnnkbYbSls-GL7xYDnwag0ln87qeK2FvnsvcZm_gvUcQoilSrIf2Y0KMZrFXgJRGbrsrtGfY3XIgfT0weIOIA&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=5f014fb8326589016ff6f412f1fc91ee -> 303",
+            "GET http://localhost:9300/?state=5f014fb8326589016ff6f412f1fc91ee -> 200"
           ],
           "findings": [],
-          "id": "JuWg8l0Gg9qqxdI",
+          "id": "52OCckOTe12Ovb0",
           "module": "oidcc-client-test-rp-backchannel-rpinitlogout-no-event",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -437,18 +437,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=_KXOkx5F-Wdwp7Dl7eLJuA_XvBBpMRzy82SVFmNyLow&code_challenge=hmy2fqFclm3B16dDHb93xKBJEOtaxs3ierP4snj0xqU&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=nbxD3kKSQGe69kE6fAsHWU-J6kNSKtNHhlBKm5vMUCQ -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=_KXOkx5F-Wdwp7Dl7eLJuA_XvBBpMRzy82SVFmNyLow&code=hTiOrIb5cgP7NcJVyNsihP9mYrjg1zDO&session_state=Id_dfWW4aqNBkIh3U-km_fA82B0lfLivG7wlnTdHCV4.pHNa5Hl2CQzvDQSBOr93LqYtIWZTZCXv9zaABL7VmpyLARfDSY -> 303",
+            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=5GA9KejDJLxc2s76VMqlKA_A7Z72dBMemuY4Xl28iV8&code_challenge=c0CPqQ4hsO8uPhlI_JSi200lK3qocjf5fJq320u9CZ8&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=40O4amwLeFG3UsoAFgQMqyDMBWYjB5SK_2zoNWWVpc0 -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=5GA9KejDJLxc2s76VMqlKA_A7Z72dBMemuY4Xl28iV8&code=uESsA8Io6aNNpq59cuC4285t3CHYFI90&session_state=vIvmRpXT8InCBKt71_hiBugzMSpm-tsYcpNHs6LKxhA.KD2tuRJtQcZt7kRW1VoNzWFgK5wZ9UQAiN6LJim555qM4nj5dt -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiJiYzVkMjM2OC04MTNjLTQyYjUtYTI5Yy1iM2IyODNiOTc2NDMiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoidW5FSWRHLXhJcHhrWDQ2eGVoZXYyQSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTMzOTQzNTAsIm5vbmNlIjoibmJ4RDNrS1NRR2U2OWtFNmZBc0hXVS1KNmtOU0t0TkhobEJLbTV2TVVDUSIsImlhdCI6MTc5MzM5NDA1MCwic2lkIjoiZ3BNeVJhZVpVRFlYd3lHQ2JqQWU1NjQxNDM1NDUzKV1-LD0ifQ.B-aLDf_tiOsX_sZmSOVzW-ZLMh6jiIS7CK7YP121yYahR5v0bYummZQ3dnb-U1R6CelfLijVIGL1cnQiNQiffI5gThIO3upjrGxW7GWK_xuqJDMk_LXSku_eUQvtPnAd4zZ9O9rjhWDPYXAU5hAEFGqKlxWmtFH3hyUnNDTiUZiZF8nKqiPJLpCsM9LdyJgUZMwaevt-jHRsgHf8A7umLLLYdemNCW4rOHpXi5lm3JO3m3lUQVVjcRGKwviAUEG8xdMr8k1PjSMl3VitqAZXgddfxnl04Dl87v0Kfom1x7ypPgwF7noxhn4NUMrraJEHyCq-m2dCrkRmI2kQr7DsKg&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=34117ff1422f3f8323ea42adaa5d3bbc -> 303",
-            "GET http://localhost:9300/?state=34117ff1422f3f8323ea42adaa5d3bbc -> 200"
+            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiI2YTA3Y2U0MS1kYTFlLTRjNjAtOTA1Ny1kMTY0MmE3YjdmN2QiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiUGVaa25iWGV2a1VRQUhPck9ucUNGUSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTgyNjA2NzcsIm5vbmNlIjoiNDBPNGFtd0xlRkczVXNvQUZnUU1xeURNQldZakI1U0tfMnpvTldXVnBjMCIsImlhdCI6MTc5ODI2MDM3Nywic2lkIjoiWnlBZHlZbE5kYnNqTUZWenNJU200MjgyNTI0MDEwPi1cXC1cXCJ9.q1MHlAY1LN8KAX1AzFZQZTeomcQgrjIsNid6STA9WvVMW6ef4GTZgeEvuAwxlZXErQUulRMX_43Ol_iPPZ9PKkNDZRxnTTaScr4Jt9sdh2mxJ8xv3VW7C5i_Db8xcr9r8Tuag0F-SMpjiTcmZgOxbvBhDFokMvTRS10neTBz6RXJl1aCm5Z6jj8fqvkqJGSbLa2bPJukljcycD-AUBYa7JrGGM5Mfv5tlRZnSsF-qpaAnxRePZhFgAwF2WoOhN0l8_ETt-miHC4j5WptZ1gwRXdTghBtiDmIsp9Q3KRfd6BGrs0t8pHWfGIKijD7RfxosHxb_QligBMAwDk5CUIXQw&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=5176bea5add95f288754187ac47151ff -> 303",
+            "GET http://localhost:9300/?state=5176bea5add95f288754187ac47151ff -> 200"
           ],
           "findings": [],
-          "id": "ZJmWS8NLPmoxUh9",
+          "id": "pHZDWDjqBzM2Y0Z",
           "module": "oidcc-client-test-rp-backchannel-rpinitlogout-with-nonce",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -458,18 +458,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=fiRml-ZwU0v_8WLA7UwUG0xQdSFsbM0voGpWd_Tnqio&code_challenge=5xe9hTeGeymIXIODhi4FcQzFO5N_7JzNlICaxdZseF0&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=leiWq-qcLg6xYbu_8eJFF2TP9xak3D4YPXcbXRe0vYg -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=fiRml-ZwU0v_8WLA7UwUG0xQdSFsbM0voGpWd_Tnqio&code=tFbuU1FG8Zm4MFYGlhE24kvRXFYjoa6c&session_state=pyspBgzIbg9i_r92RA7KdfVeqg0JYO0HI2zLBFLcS_o.vwP0v4qbi1MnDgGSvcNwaDEXwYMRMggt79fKf89Fy66salnr8K -> 303",
+            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=Tbemyw5WNiN3vXetoWQaewyXROZjn7CPt3O_iC4h2ss&code_challenge=yrtqB_W-dVeUJp5FOWdu-LvnGyt_GF9qsxsQJGKtFK8&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=pid7K9AUaw9_fM03UcX41GnlltFoEMu0qtBmuepxKHY -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=Tbemyw5WNiN3vXetoWQaewyXROZjn7CPt3O_iC4h2ss&code=RUeXktGZlJ1j2lJHj95ld6sZ2IzPhsyF&session_state=fdjK4BvU1RR7gsn5dOILdSUwGuGPDBzP7EgNjjfIglE.uQW5EpPBFuus0w0Jcz1O7XG9KRKJLLP89ozf5TuA1hbapkF52W -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiJlZjUzOTA3Ny03MDYwLTQ4MjAtYmZmNy01NmI4MWVjY2UwMTAiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiTEJzNnE0WnZoX1JaX09UZ2c5VEtZUSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTMzOTQzNTEsIm5vbmNlIjoibGVpV3EtcWNMZzZ4WWJ1XzhlSkZGMlRQOXhhazNENFlQWGNiWFJlMHZZZyIsImlhdCI6MTc5MzM5NDA1MSwic2lkIjoiZHB3Q2hHU2JlVEtoUGRZV1ZQam0yOTYyMzM4NzczX1wie348In0.OKzlDhdE6zToqewmLgYHu0pytt62FRLLmL-Vxc_wR2Jhs2BsDcPCRDmEq284nfOIyMgbvGISHd7OmYJSqhDEYS-ndvHbxen3fSaCH8kmaH3sQw5rS9r2XOtI3RYi_m24AB9CUPL7TyTY9jLfDAhZHat1q6UAOhqYesAc8pY3XUoi3Vf_nt7DVPoT5e917zKn7E2No2p5VOQFrKk3Sd_sWVXhJ6PBhjumddQDODsLN2h_Qdc_sqUZPFf1YbrMhfuEFdCbA-vZ9UaOZA9JbFIsK40ci9NonQOma0t4cA2b3rzGeUFgVFfBlf-Zg97Em-QvCB7-zwwKMkkgsr-LlXBPkA&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=69dc5aa3d495badda975c5554144f47c -> 303",
-            "GET http://localhost:9300/?state=69dc5aa3d495badda975c5554144f47c -> 200"
+            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiIyZDY5OWZhYS1lNjNkLTRjNjQtOWRkMi05YzBhZWFmZGY0ODEiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiN3d2TWxaNThvMV9JV3FmV1lEMWFSZyIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTgyNjA2NzgsIm5vbmNlIjoicGlkN0s5QVVhdzlfZk0wM1VjWDQxR25sbHRGb0VNdTBxdEJtdWVweEtIWSIsImlhdCI6MTc5ODI2MDM3OCwic2lkIjoibUFBc2RDYUtlZFNDUm13bVVteVcxNDQ3OTA5MDM3QCg-OykifQ.XIOfbFIIkabe3SqhuUJFukTIaPTGNma918qwb5BUu4-Tghfoq57_oHqFMpmz8hzqO-59rJRm92CccM0_fCdBCu5bbyD50kb_VOla0UpEbxYD8o58jMYbWAclRARk6DevB1hbhJ7W-unIteHMwHoj_QrhqHENa-8Ch3e_2YhuN-YJPdNgEhPF2TYDUxAYT0OBB6LowRTOxkgjTfHITJ_lu1J6ioSBEz6PBg-JSVKBqRlIvB4iRMxXL2SEQaUpCdwp89Wv8a3buqs08-2tdYp9iIHc_B3PR2Sv-8B9Nmc64nx4MbIBPNbZdj5XREN-oZvzfdCahInbL5OT-_RNO5PrCQ&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=b1b781af64e113604d00e891dff02ee8 -> 303",
+            "GET http://localhost:9300/?state=b1b781af64e113604d00e891dff02ee8 -> 200"
           ],
           "findings": [],
-          "id": "asRmSxgVZUYPKYV",
+          "id": "hNy0TuccH6wT3CC",
           "module": "oidcc-client-test-rp-backchannel-rpinitlogout-wrong-alg",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.1,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -479,18 +479,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=vBXUNXoCSQZir3aWIeP-b50KVmlANcSWMHum945ZfM4&code_challenge=_olDPPvaQia17vJkVp4BQjcOAT1mmqcAI0DTvAKRV0M&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=b80gUaI7bdo9VIv1Mux_8tOVFDuTmZzTJ4iPLd9sHAc -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=vBXUNXoCSQZir3aWIeP-b50KVmlANcSWMHum945ZfM4&code=ZQhhPADEoyiMWQhM9ywKjejXvtjCvYuc&session_state=9GdxVTmZhjhv3eKFuYevOI7us0IXwao1khBOVIPshLM.QJt6Y6ffn1jeDuKGEhSGqRPkBD0JRG6xxD9PIQqnBxI4xzxlEU -> 303",
+            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=_LWcqJu38knQ35QxB7rqkvm0OSzOkJd6d2mBesHMqGI&code_challenge=PpywudV9Tb3MhWEFrrRQMkS7jaYND4Tr73SWgyKGc_I&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=iWjgQ_YQEtUCSLPsL5q0y9R-hOCk5z73y4bRVovLjTY -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=_LWcqJu38knQ35QxB7rqkvm0OSzOkJd6d2mBesHMqGI&code=pDvVZSK2ju4fzfhPRhTHHE2NbG4ZWjPq&session_state=KSB_E4ZD-JjOW0rwGcdA4Ax3k3b14ZTSFz-tdoJ9D50.Xp7QG8Jy7M8DrUpXcBUYHsSW4RxepFGas4lCb0o1tmAjVGsMnr -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiJlNDZmNDA1MC0zOWM4LTQ0MjQtODM1NS1kOWFkZmUwYTQ4ZTkiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoialZWcEZFcXBxcTF1OFVzOV9vRmtpUSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTMzOTQzNTIsIm5vbmNlIjoiYjgwZ1VhSTdiZG85Vkl2MU11eF84dE9WRkR1VG1aelRKNGlQTGQ5c0hBYyIsImlhdCI6MTc5MzM5NDA1Miwic2lkIjoicHVSTkJWdmlRZmxKU1lZV1l2S1c5NjQ3MTgyMzcyKn18ezoifQ.ZWMdxQ4Oz7Ul3tzfFATicjqvSQjOKvyUQKvvvcmR_e302O-WdVhSo01jnWhRWYB7F_-YELk3ryPyveWTg13wAWwtaOMnAUgA6lLwtqDz9NP9w82s_oqGnTtVq6gH_dAytU_c50jxB2R5rKfpUqRDf_bcQWbG0OBKzintbyfsAYOXF_rGH7xPVTG8eQDgzQb1iYX5yV0unUXv9-5MIEVEh6LKmo_nfrsLYWzvj6tp_TwEnQt8etKY4Ppml6DJbjMo5O5zQtMtZX77zprX3EW6mV11cHd9G3uCB-LUFYaS1_KlR2vyhlKf2Z-aswRRX-lvJeayvqzti0YUFCRc81AA7A&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=abac182829e79cccdb3e621a009576fb -> 303",
-            "GET http://localhost:9300/?state=abac182829e79cccdb3e621a009576fb -> 200"
+            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiIxYjg3YTRiOC0xOWQ0LTRkZTItOTU5Yy0xMTRhMjE0ZDM3NTciLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiUWJBWnQ4WlZSbnZsQy1IN1c4V1JQQSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTgyNjA2NzksIm5vbmNlIjoiaVdqZ1FfWVFFdFVDU0xQc0w1cTB5OVItaE9DazV6NzN5NGJSVm92TGpUWSIsImlhdCI6MTc5ODI2MDM3OSwic2lkIjoiTEFhR1hDaWhFZVVEZ3NCTlZYeUk0MzIyODYwMDIzfXsrLlxcIn0.a9wZpzqQdN3R0lWlYhoKFf2c8XuT2XFCTfaEQvUN9HvQh7DRQtY-v_jtezzMobZTef11_A3MBEliJK1nC1Z861ZtMfQ7_Cv8_q242Vn7Ai1FG3bs2oxvsgKA2L2cSlq7__yh2aew6ZtAZODoUQj1Q4KtBJikgh33l2o47wKX_OJTX3kx4YMGz9TB2OHpSPHqswyxkqL7hsOzqQDSxIt9DASwPPTG-dg5wVFEwrRuhOjAo0aV4DkIxcpTBaymcSA04vTQyU3J7O0KrUBbfefE5MahQxqVbghqUz_A4I24zYX292Z88uuwGfJDCP7RufbPXZ_A6zTN4u9s3-Ri6ILP9A&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=7a9509fb8ca5c07a81cebce4a171acc0 -> 303",
+            "GET http://localhost:9300/?state=7a9509fb8ca5c07a81cebce4a171acc0 -> 200"
           ],
           "findings": [],
-          "id": "6ibV88GCqXfyecC",
+          "id": "LQTVvqnN6D3NFd3",
           "module": "oidcc-client-test-rp-backchannel-rpinitlogout-wrong-aud",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -500,18 +500,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=feeLWiDL_EqyJrZE96O2Ig9WohEkHZXwmShqJ7jxE6U&code_challenge=n7ZML3IpQ3pAx7_LNHUFIq2UaERz9X0TGJhSkfZfr1g&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=A3xrRVDGpseHoCM4YBdiQDT2Sk2-Zshi4RfIzEbicA0 -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=feeLWiDL_EqyJrZE96O2Ig9WohEkHZXwmShqJ7jxE6U&code=Faaq5jvQ6Zh3kglC7w7E9ORu6gMxusPy&session_state=eFaFLql7DuVPl5by5585WjJjmwAsl9KmUoa81fzI7xE.8oHKJ9ZosUIhNvSublKL93F2ZnChJ17VePaIxHOhTXH9PD2GFt -> 303",
+            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=xfvJ9qtrFo-i1tsYRk8aISElaGnBX83KQ59dYzuKs64&code_challenge=u5PSdLK0XgPjoln43zthWHGATnxuVBxYWIbQ7VIkX1Q&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=7gVUQoTw1zcRWwVJ8vYORaZoM70PzyK5MQPtK5HhTD8 -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=xfvJ9qtrFo-i1tsYRk8aISElaGnBX83KQ59dYzuKs64&code=1TMhTy8BAuKbqr6jZYZbHy6D3WUitzOr&session_state=7sVBIL0F48vkUDkyebDY_sOfuh_vZFy3lK7MWBcjFhw.T79o3FGrOnAukt0ViD0MsYggfsWTyUvdyvmqVZvdpohGFSoymI -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiJiMGM0NzQ4ZS1mNGNkLTQ2YjMtYWViMy04NGM0MDc5OWFlZTciLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiVS1kMW9OS3VMSzNSczBYemlYSmY5QSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTMzOTQzNTIsIm5vbmNlIjoiQTN4clJWREdwc2VIb0NNNFlCZGlRRFQyU2syLVpzaGk0UmZJekViaWNBMCIsImlhdCI6MTc5MzM5NDA1Miwic2lkIjoidmZSTkVYenF6anFjZnVZa2ZMb1EwMTQ0NzE2Mzc1Li0vficifQ.HIug9ZH1J8HC7FP1hIccJL_r2kWcQxrbdoZXzN42MzZjN-2M5tVmCpz9o3jtzFUhWfy5QQcE9m7GwL6vHFKXuIwBBJ33Sux3GZqt_-kur_XkL2c5UfTHey8R8m657bZVCIKllN2V8YEqn3djwapNiKk5jbTdeArfldJr_K7lwnwIIaXVW1G2d9S7xHXz4TlMlYc6xkINUE3FOux3tFC7cVIWvk4kRhdwlNStOgK0pXKGgauqkDdHzTezOnbS_EjV-lynHmy-2KRLLcZrrINSIVDNiDf9OEuaeGyN-J95eSH7OcMBwL3l_tVRwTQjGi80T1otxZVPeRWi6N4o4QtLXQ&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=d60b694c32db32b727e0a5629d1b23ca -> 303",
-            "GET http://localhost:9300/?state=d60b694c32db32b727e0a5629d1b23ca -> 200"
+            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiI3MDZkZDViMC05ODdiLTRhZmMtYjViYS1hNmU0ZDk0MjAyZjciLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiY3p3Zl9wbEZzNktwT09IRG91NERJUSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTgyNjA2ODAsIm5vbmNlIjoiN2dWVVFvVHcxemNSV3dWSjh2WU9SYVpvTTcwUHp5SzVNUVB0SzVIaFREOCIsImlhdCI6MTc5ODI2MDM4MCwic2lkIjoidnR3SlRuSFlOY2RVaW5WYU5tUEkzNjg2ODc5MTQ4Jy1cIiA6In0.Z263ag25mSDonlnknXG1y1biniBVtYZX6wQ63PCMvYoj-576Y7cqBDMq28i-3lI0kjY-T998GMSnDGgO9OoR9UfX3tFrPlUSUBcPV-b_tyPw8pvbaEXr-HJV1wZX5d3zb3aLLhAyjnDhk9y6CxvWzM_GyeXSkY6IGnp6CWJPXlum17ToamzDjo6_PSFdWRiErTU2lDodAF8BnmJ8d4tWpJJV5-gu3Qg9f2XWZhjuSfmPphrfIzCaWGdxGm6U0Bikm6j-I_yRsEFBNKvRq8D8QPsMUGfk2LV2gvFUN6S3qxuT_bDhzcDpWYM26bvyxh7Gu7Wi-j1wiqCeQaW9xNyQKA&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=a2d4304c0057315dbada2a69427faa8f -> 303",
+            "GET http://localhost:9300/?state=a2d4304c0057315dbada2a69427faa8f -> 200"
           ],
           "findings": [],
-          "id": "rB7Bk88xqfGXvHh",
+          "id": "rYah0osNTsGkLPw",
           "module": "oidcc-client-test-rp-backchannel-rpinitlogout-wrong-event",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -521,18 +521,18 @@
           "client_note": "login ended with HTTP 200 (signed in); logout ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=p1UyFkvK2ffGVEBja0Dq--kWP04bQJ-R3_iflYaQMH8&code_challenge=flgmDuYS9_xSD24s2BTEwoQjl_VLJt36QAbw6j4r9NA&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=i5CjFxLEWErboiFfOQ3oie8hk6N6-CWKgy1lwH7xqAA -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=p1UyFkvK2ffGVEBja0Dq--kWP04bQJ-R3_iflYaQMH8&code=lRWeW2HgeboO7uIp8hEoqPQxA7QTLJZl&session_state=kaiEiDlgQnVX_nrN7hTGP17bjs2g4pyTrpotISZpt_0.ZYhm6AlRQEPTLXdqQnqjmplHBTRQfACEXhOReng1JDgl3MWBmp -> 303",
+            "GET http://localhost:9080/test/a/axess-bcl/authorize?response_type=code&client_id=axess-conformance-rp&state=wvVvKx1S1Wgl5KSX0H3sCuCU7nP_MXRVHSyUxMMbvUg&code_challenge=wBZtCk5NRxq-B-WJyjj6nUfx44sDzeN_Bv6Bps49T9Q&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=oq2iues4R26mzwWrydKBZbu9WoUOekR4g1p-1jbNa_k -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=wvVvKx1S1Wgl5KSX0H3sCuCU7nP_MXRVHSyUxMMbvUg&code=pQWr2tnT9FWPu8JZa4Jwzsc7DYV8qjVA&session_state=PVSnpLfi7W0URKmG1IuBmBGhNo1noCHLGhESxrWRJHU.zBz4s1iY0KvYSIxEs5FsdQUNSLEI4oiZ0FfNl3kpzDS4PBh86u -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/logout -> 303",
-            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiI4NGZhODQyYS1mMTRhLTQ3NTAtYTAxNy1iNDgzOWJjN2I5OWEiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoiVndjd0FrcFBEdWd5UTZ0akZYUGxzQSIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTMzOTQzNTMsIm5vbmNlIjoiaTVDakZ4TEVXRXJib2lGZk9RM29pZThoazZONi1DV0tneTFsd0g3eHFBQSIsImlhdCI6MTc5MzM5NDA1Mywic2lkIjoiS1lQR1V6WHdXbU92WlhSSXJrRHg3OTA2Njk2NjI3KCYvXTwifQ.dtmNZ0lBU6ehLYxG-5KeW4rlVm2MHzIs8bcV4q_GrCqrG4skiTjP3F1KUyjiskGwi9UQstqXJ10dImq2v_5Po2AEG5xuXVT9V5shSrNza3PnnK3ewAVyVacEoB9sgxD73hCUkLi8GxtK5sNC6B451uYBUguobU3N_dbE2yazObzkcKA6IR-qhLAfm8xEAMS7e_9eD7BwawaOY6BJQcapdmsVAF2TzeVVbzcO_ki2YUuiOrzT3NhdAlcKPSrGJqVzfrE88nR2HM0xiOLOq_fO2RDFfZ4B0egGvjZX6vDAadbrunwBvH-66X9bAz85zrwj-cPTC7ZDut4xIn8Vf_KTOQ&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=891f2dd0acfc62ee2909705ef4568256 -> 303",
-            "GET http://localhost:9300/?state=891f2dd0acfc62ee2909705ef4568256 -> 200"
+            "GET http://localhost:9080/test/a/axess-bcl/end_session_endpoint?id_token_hint=eyJraWQiOiI2MmM2OWJjNS04YzczLTQzMzUtOTRjNS00N2I5N2QxZWQyYTkiLCJhbGciOiJSUzI1NiJ9.eyJhdF9oYXNoIjoienF3eGl3X01ueWx0RE92SUxWc204USIsInN1YiI6InVzZXItc3ViamVjdC0xMjM0NTMxIiwiYXVkIjoiYXhlc3MtY29uZm9ybWFuY2UtcnAiLCJpc3MiOiJodHRwOi8vbG9jYWxob3N0OjkwODAvdGVzdC9hL2F4ZXNzLWJjbC8iLCJleHAiOjE3OTgyNjA2ODIsIm5vbmNlIjoib3EyaXVlczRSMjZtendXcnlkS0JaYnU5V29VT2VrUjRnMXAtMWpiTmFfayIsImlhdCI6MTc5ODI2MDM4Miwic2lkIjoiZ0pPWWdrVlNlVHhmQXZyRVRKZXQ5NjMzNjA3NzM0PyhgQCkifQ.q2CPt-LteTjQdI0GRcdwsnko75lKydLg13Wor73kIZq6I8mdCWOFK7uI31u8m1HBQJZAm97h18ZuRYxbj-uu6tBz8QsxWmgu1nn_Q2gFw7wKaMbi9mIvw0Z39MviT3KNkt7UbpwdUybU5RdFkhVemW3HQPm4er_Wh3gjoWZHK3ahuE0IwqkWj_NSA0BW7kRZ_mykywLFkq4vK7FnREu5VM6eYoLGm__PyejMI7IBOT9tiCbYP4ot6kiisHQUVmHBGObye8-WPwL7KM4rMs65VtCSrlhy25CMI7rIokAx5_K0i38o1SnGZVa-rmYx8eRV9yS3AcbJLq0fTxA_R4iYSQ&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A9300%2F&state=f067720c72aa2f8bf0c77030785a330c -> 303",
+            "GET http://localhost:9300/?state=f067720c72aa2f8bf0c77030785a330c -> 200"
           ],
           "findings": [],
-          "id": "bjBR6w9OChh1wtr",
+          "id": "K95RJehUwK62eGT",
           "module": "oidcc-client-test-rp-backchannel-rpinitlogout-wrong-iss",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": {
             "response_type": "code"
@@ -541,7 +541,7 @@
       ],
       "modules_in_plan": 8,
       "plan": "oidcc-client-back-channel-logout-rp-basic",
-      "plan_id": "nGpvoHrgPXbhf",
+      "plan_id": "crNdVqx3wmGpg",
       "variant": {
         "client_auth_type": "client_secret_basic",
         "client_registration": "static_client",
@@ -550,24 +550,24 @@
       }
     },
     {
-      "against": "the tree that became axess 0.14.0",
-      "date": "2026-10-30 21:01",
+      "against": "the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05)",
+      "date": "2026-12-26 04:47",
       "key": "refresh",
       "modules": [
         {
           "client_note": "login ended with HTTP 200 (signed in); refresh ended with HTTP 200",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-refresh/authorize?response_type=code&client_id=axess-conformance-rp&state=0ch0IoOhsYpdxy2ANPcn8Ny5Gbxs_XEEoaiCL-tSmWQ&code_challenge=BluweP1Ehp8jiIGnqUgTTA3siwmDYu5FptvAPMghHUg&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=0UZMGPekjHdeUFIojN3XbhDyyBLo7acpHsag0ur0lKw -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=0ch0IoOhsYpdxy2ANPcn8Ny5Gbxs_XEEoaiCL-tSmWQ&code=OshjTf6kFhLFMzhjbfVTZdyafMkLeCKo -> 303",
+            "GET http://localhost:9080/test/a/axess-refresh/authorize?response_type=code&client_id=axess-conformance-rp&state=pbiuwXhL1ekXsEL8qIurI4HADZxCpVQrx_vGZQqAN2Y&code_challenge=jlCxBbrBqmxwtLWib7ADxgujv4MDfilx5txTmi7VJaU&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=b0p2u7ASl2TwEnAIuXn-Rlq_fnuFOqoXZtLXMprSX9U -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=pbiuwXhL1ekXsEL8qIurI4HADZxCpVQrx_vGZQqAN2Y&code=vv924HLtwkHgYOTxijchs6yoTkKCEFFN -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/refresh -> 200"
           ],
           "findings": [],
-          "id": "iBqOmKmLn7Y1ZRr",
+          "id": "y4fLVEfFacafbXE",
           "module": "oidcc-client-test-refresh-token",
           "result": "PASSED",
-          "seconds": 0.7,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": null
         },
@@ -575,16 +575,16 @@
           "client_note": "login ended with HTTP 200 (signed in); refresh ended with HTTP 502",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-refresh/authorize?response_type=code&client_id=axess-conformance-rp&state=p4CokFRtD9iplmi_9_FL0H_kBjRv8l-JX8GLSRTAYYk&code_challenge=9k6R1nFg2xV16WQqsI-CvHqBMLIL5aqjLRDCHqGmPZM&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=fLvULZ6qJ2DeSoG1inUp1xqC2_SqywKAaGYH_BKLCas -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=p4CokFRtD9iplmi_9_FL0H_kBjRv8l-JX8GLSRTAYYk&code=pNwmvqQrqrlmGQZF4UM9tDOTNk116jtG -> 303",
+            "GET http://localhost:9080/test/a/axess-refresh/authorize?response_type=code&client_id=axess-conformance-rp&state=8jXKOySChMG3jjYp19b1uO0LTkbaXOOxThZBRTJXokc&code_challenge=UrBtnNYhuxSJJt0YLHITkHOVFRMUQrwjVdeMqs0UXwQ&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=oKCIucElZSCvrw4JJ7y1B3MfwzUAw8zcMU1vFDPkMwQ -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=8jXKOySChMG3jjYp19b1uO0LTkbaXOOxThZBRTJXokc&code=QhvhRVt0nlOx2aYBaBn3ImeT0t6sBuD2 -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/refresh -> 502"
           ],
           "findings": [],
-          "id": "n3zPsJhskzDAK4h",
+          "id": "yiBM5pJnlphUtRr",
           "module": "oidcc-client-test-refresh-token-invalid-issuer",
           "result": "PASSED",
-          "seconds": 20.8,
+          "seconds": 21.3,
           "status": "FINISHED",
           "variant": null
         },
@@ -592,23 +592,23 @@
           "client_note": "login ended with HTTP 200 (signed in); refresh ended with HTTP 502",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-refresh/authorize?response_type=code&client_id=axess-conformance-rp&state=mcbDxHcIbHbTRMnefwkbqJQR3VMebVP5a6nEXW9_lYE&code_challenge=Mh3n-8C-CcfcH16xGHkkcB6lYXukv8d7ayoDrrByKxk&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=Z-lOqFy5YDaoD73AJVI7vRwBcMloUnT0qpoFXRgjc8w -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=mcbDxHcIbHbTRMnefwkbqJQR3VMebVP5a6nEXW9_lYE&code=bsfuQgbqfYewL4MOQoyIicgRIMatG0Ap -> 303",
+            "GET http://localhost:9080/test/a/axess-refresh/authorize?response_type=code&client_id=axess-conformance-rp&state=X6qrQyinKytPfq__dr3mue6LsmvLDTClfu8e9GsYchA&code_challenge=UUX7AOckmgrVtin8EX7_4V5xUncqtCGP_HIxfsRMz5w&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=sO75wDnkwd4rcBgcTTpJqxGodRd046Wmr-czZ2SQbQY -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=X6qrQyinKytPfq__dr3mue6LsmvLDTClfu8e9GsYchA&code=6okFNWxAVZ7bncvoKR3TWLSJb4jmqY3w -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200",
             "POST http://localhost:9300/auth/refresh -> 502"
           ],
           "findings": [],
-          "id": "BQhfZLi0Vo8pg7W",
+          "id": "1e81NWRJkk6Sjlo",
           "module": "oidcc-client-test-refresh-token-invalid-sub",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.3,
           "status": "FINISHED",
           "variant": null
         }
       ],
       "modules_in_plan": 3,
       "plan": "oidcc-client-refreshtoken-test-plan",
-      "plan_id": "EYHuS18d2vgVc",
+      "plan_id": "aJWEaqS6bav7o",
       "variant": {
         "client_auth_type": "client_secret_basic",
         "client_registration": "static_client",
@@ -618,23 +618,23 @@
       }
     },
     {
-      "against": "the tree that became axess 0.14.0",
-      "date": "2026-10-30 21:04",
+      "against": "the tree that became axess 0.22.0, built with rustc 1.100.1 (20ddd0171 2026-11-25) and cargo 1.100.1 (3acc79c0c 2026-11-05)",
+      "date": "2026-12-26 04:50",
       "key": "basic-private-key-jwt",
       "modules": [
         {
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=DYGdcXk-YgtTyD_gsuGMGYcXzVYyzw32pyR2OS91Ef8&code_challenge=r2kAWco3aCFZuAEUXVrGpON_ISAqDIqzdeu9Juw0Qig&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=fxRRMQrnU5sv5Hk0SHWsY365Xnq27ulC9jWVqBQnPXQ -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=DYGdcXk-YgtTyD_gsuGMGYcXzVYyzw32pyR2OS91Ef8&code=nZB1jHmW528bDYyReEuTiabnv2YlYvSL -> 303",
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=Z6kSnSZrBOJ1Xih3vsKZAj10HXgKuc5vYDBL2IUxCx0&code_challenge=cazSiNbPdIaC7gs5jKeylWkCLcC5uuagvp-o5Q5Vy2o&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=_9BXmFR4iTqXN8GQo7JRy8Mel_6hyO51gxT0GaUPRKE -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=Z6kSnSZrBOJ1Xih3vsKZAj10HXgKuc5vYDBL2IUxCx0&code=TjcUyBA9Mbgmuw0De02uIMJygpJZz20F -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "D743K6XZduXnnGY",
+          "id": "MW1JRdMyspzf9LY",
           "module": "oidcc-client-test",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": null
         },
@@ -642,14 +642,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=FDkcY_JOzAqSPDMWOh6h2sqxG7-2oAp8rW3u8YHsSDg&code_challenge=DPGyssfoCvVRtPqxCClu7TjGjMOdAMcH4bUF1mkIKW4&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=8GgokC3074ZiXUJ68fwPZP9N-9t4ul8BHWcJ0UQSrqw -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=FDkcY_JOzAqSPDMWOh6h2sqxG7-2oAp8rW3u8YHsSDg&code=RcFJHfHrYO2hEtNI5zuDf5oK08Cu5kNr -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=4cXNq01nf_WRz5baIwQ9cK62sqLt655RNfNbls53ttQ&code_challenge=bwPMo1Pa7pOvXjsCCwDoN4EDa8YFXz9Ri_S0yxbewLc&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=mO1R8SJYhT-7UHMlicJLx_yhf6jxoLTTtHcpPmIU6Bs -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=4cXNq01nf_WRz5baIwQ9cK62sqLt655RNfNbls53ttQ&code=OGFzBAXIPvDht6yK3r2znTtA8FQbfUXH -> 400"
           ],
           "findings": [],
-          "id": "SZratJmsq53Nf9P",
+          "id": "Hkv2U8cs9cEkesw",
           "module": "oidcc-client-test-nonce-invalid",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.2,
           "status": "FINISHED",
           "variant": null
         },
@@ -657,8 +657,8 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=KwtFH6KfFVDVk5pi3m3lH-90uSs_TD-GFSvC2tO0Skk&code_challenge=Z7Sk0aowH8-EtBE6zV6rhf5xkAY4n7OzhXeZ8MKwugA&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=-f7-odYDbAK9fhhDRKyUgyWuSpwr4qD3-RHO38tbEqs -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=KwtFH6KfFVDVk5pi3m3lH-90uSs_TD-GFSvC2tO0Skk&code=ihQHrelHXRt7lsw1I5SJeURYd1ziM3Zo -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=vpW00OEQxIjgzXH9sgulbBFQtJKpNt2GFKJc1nXEVIs&code_challenge=PNECyNgQ2sDxnsEnEtwO5OmDcYCERWu2xMd4BhqaJPU&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=01MZVJEPWc_3NEiICx63Xt5y2mXuIXx6LtmyBymeAl8 -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=vpW00OEQxIjgzXH9sgulbBFQtJKpNt2GFKJc1nXEVIs&code=CZ30PDgYjlfyImRSMGuroYCABE3PByHV -> 400"
           ],
           "findings": [
             {
@@ -676,10 +676,10 @@
               "src": "oidcc-client-test-client-secret-basic"
             }
           ],
-          "id": "fEzCnuie4y5fRgE",
+          "id": "gIcksXTm3UkSGfU",
           "module": "oidcc-client-test-client-secret-basic",
           "result": "FAILED",
-          "seconds": 0.8,
+          "seconds": 0.9,
           "status": "INTERRUPTED",
           "variant": null
         },
@@ -687,15 +687,15 @@
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=cOqp9omGYCB70MV5intx720daKAC5bsPlEpI6f4RBds&code_challenge=pMZSAYhbgPRITlYVp0ulv9e1mMSTupoDGU55YZv_Buw&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=7HTYKNA1sXuWbixNKwnTvKTizLvYOSX4W6mCW8_gX4U -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=cOqp9omGYCB70MV5intx720daKAC5bsPlEpI6f4RBds&code=OMU0XV2SZjIVu8hu0ln6Q5VrX5Ch5Fts -> 303",
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=3D2vreVIfcWf--3aub9Lb-XSP_a_u9klzwruAhWa_2w&code_challenge=avka4dz2Ao4y2w5Cmzy9afKynRNXdxIc2FRsy_gh6AM&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=EGsL37kRFlHwcTOpLUWhN8oLFXEQ3-61CuPVdrPDsIQ -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=3D2vreVIfcWf--3aub9Lb-XSP_a_u9klzwruAhWa_2w&code=Qj3rmsjl2u1WI0nKHRGyikTvkhzzo9Xh -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "3yJkfsLHuww4qXa",
+          "id": "ZS3PqjY1CGULFcT",
           "module": "oidcc-client-test-scope-userinfo-claims",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": null
         },
@@ -703,15 +703,15 @@
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=wnvmUUFKraZciSG9hbCJu0JlCQeeEATZI6UJViJffVA&code_challenge=nmHJdNyUMi_yYzXs3aP4uI6IWE-5FZA7xwr5C3QGHNs&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=pTzr3PFNHh59yNSoHucePBSj-hGlxQGlAYL3zuMu-jk -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=wnvmUUFKraZciSG9hbCJu0JlCQeeEATZI6UJViJffVA&code=epRiHY2mtlHCc9ZPps3jelMFb6J4VEn6 -> 303",
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=JI6RH-ZVPi8ZRUUUXiyAH1VtzJbgQswMyvf25rrQKQU&code_challenge=B_lwLcbvgC9I5iU-F57qAPWNy7IQuuEK5YHSZgRBjMk&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=uTXRKBY0lJfLD9LPdO3eg4NJpqiOHpO-rNI1ePjDXhc -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=JI6RH-ZVPi8ZRUUUXiyAH1VtzJbgQswMyvf25rrQKQU&code=eaSAcO8e9pg7RzBEJBbkAUMDEjJe34Co -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "wWh5tKt2htZxlmI",
+          "id": "JV1JXD1E9C1m9ft",
           "module": "oidcc-client-test-kid-absent-single-jwks",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": null
         },
@@ -719,14 +719,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=BuWmDBnU_femfxsGo52W0xknu8V5eaQYOmK2AiBJtOs&code_challenge=QsQkTUIY8lXbrlm-VTsQ_r49Nn5DXbGORjm0sSSNbjA&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=a5I7D8ojdQ6eAX1nLNdUxQdu4Y_mT41x8BrytizJnGM -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=BuWmDBnU_femfxsGo52W0xknu8V5eaQYOmK2AiBJtOs&code=sBrW6FECGn4AYxAgAnWW2ffCiroH4WUX -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=x8nQa4o3MTL_-w12GZGuCwfx6-Wuqf_429clFjyUIeA&code_challenge=Ip-9BANmKf3hkU0j1GaRYjwppk_VLCuX68ugqIDy8zY&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=t2zjqEENSl1FA5AJ33-C28Mo-Td_xzhhXtGBqV2n1xw -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=x8nQa4o3MTL_-w12GZGuCwfx6-Wuqf_429clFjyUIeA&code=SAbtWDiGG5OoFI9QdazZF0Rl7RiecX7B -> 400"
           ],
           "findings": [],
-          "id": "vSNzg98kUcUxnpt",
+          "id": "GpAiToWw65NZjFB",
           "module": "oidcc-client-test-kid-absent-multiple-jwks",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.2,
           "status": "FINISHED",
           "variant": null
         },
@@ -734,14 +734,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=5R_kLRxvO6mQJ0-aMopvbO5TjzyVuRpVK0KVzDDY4gI&code_challenge=8UKsuA1c_6uV75cD4lMGqhbN51eLVu3C12WkDVcd4RA&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=SXl59LQP1QnQEI19-eclFRgB4skNkrmR3wW-pyP-T1w -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=5R_kLRxvO6mQJ0-aMopvbO5TjzyVuRpVK0KVzDDY4gI&code=gbjsRLJQZP4Mk6k3u3THPhNxTJplQjyz -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=YsaZzMMUplsCkP5sOEeT7p52B6wo8AgEkjdZyrnIGxw&code_challenge=Szy7fFzlQR9OVPJdspCtJvMfePCgWy1qABBBe3sNNmk&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=G87XRwLcKJ8hRRgauQpLNH75BtmBp8R9ZbJlyQ7luVA -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=YsaZzMMUplsCkP5sOEeT7p52B6wo8AgEkjdZyrnIGxw&code=E894YIFOygaZItWd36D3ziDsvd3mzgBP -> 400"
           ],
           "findings": [],
-          "id": "4bzhSxbTwksVwGP",
+          "id": "lEZblQIDPwcvcjP",
           "module": "oidcc-client-test-missing-iat",
           "result": "PASSED",
-          "seconds": 20.9,
+          "seconds": 21.1,
           "status": "FINISHED",
           "variant": null
         },
@@ -749,11 +749,11 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=LAmhAoSLY59bCIc9B-riUP3SiwWgiNz3h3Yo3mT8XIo&code_challenge=kF1Gt4CsMdGYymsOyEkXln3my6Zt9dnmMighurte9YM&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=XRq1SLmwzgX9ZQvD48K1MjLuyA5qVoHpIGM4Ecwh-Cc -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=LAmhAoSLY59bCIc9B-riUP3SiwWgiNz3h3Yo3mT8XIo&code=YtHjhOaCc74pX39nB85lbl1SSHMI6vxY -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=dhoghIfDkpzml5A0JlEU1fsBw-TGY0E9JAu_LuRzGa4&code_challenge=hleeM-YKvuIeGcKuXX319zSCY-1l_VHEcvXjVcB7cn8&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=FgbQzgNxhu_VlO3t4-mEoTxeX-WJ8evHL2vxRM6kcoY -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=dhoghIfDkpzml5A0JlEU1fsBw-TGY0E9JAu_LuRzGa4&code=shlPmAwN2SauyunRJdmh0D73qNjEsT8h -> 400"
           ],
           "findings": [],
-          "id": "eBSAZXcAgXOBRBw",
+          "id": "j3YopbpK4jCtjlZ",
           "module": "oidcc-client-test-invalid-aud",
           "result": "PASSED",
           "seconds": 20.9,
@@ -764,14 +764,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=Oq2bov0ocbmkZM11U-GrG2q3A7QrJRXgz0k9j4wGWUc&code_challenge=zXj8DPOayvWQFT3OSPSE0d8Dbjn8yY2uGo3rvV9ILVE&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=KeSXy7iGYvF3_1-VFITxA_Vn6LN5sAcoJ3FZL4xAM7I -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=Oq2bov0ocbmkZM11U-GrG2q3A7QrJRXgz0k9j4wGWUc&code=3vLEf4tq1yAU0108bWg2GTS3fsRRz2Ov -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=0_ZkuwFuc5206apPcvk3EYkpSqXIvAH0tuX2XHPaj94&code_challenge=-yi_8MTY-YclTk5H-7MHE36c-Dq6A8Q1eQ6QUlZKpYM&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=5g2E8b6lXAhNl8yKs9CYJHC5h2L0kzjOJOdXZbPeA1k -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=0_ZkuwFuc5206apPcvk3EYkpSqXIvAH0tuX2XHPaj94&code=kxMLCbLuwKwp5FHQ2o2u0xnVudsqNAuG -> 400"
           ],
           "findings": [],
-          "id": "aKTvmcVJ49mDRAs",
+          "id": "WjjSCmzr188mjqB",
           "module": "oidcc-client-test-idtoken-sig-none",
           "result": "SKIPPED",
-          "seconds": 20.9,
+          "seconds": 21.1,
           "status": "FINISHED",
           "variant": null
         },
@@ -779,15 +779,15 @@
           "client_note": "login ended with HTTP 200 (signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=gXPr0gnupj0Ff3BW8fAVXjgl_iW7rDEa3SZa9n-Td2M&code_challenge=j1cHWLGSdAjOGxtUr2L2uv3f2nEFvBEGzQSnJtBnqh0&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=cAQDRfnTGUfks6xSAYaqU2RPDaqBPiEh9Dl98f-Ynvs -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=gXPr0gnupj0Ff3BW8fAVXjgl_iW7rDEa3SZa9n-Td2M&code=NqQTkmaAFijmXmLJDYNjWHmi6rLuDegO -> 303",
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=RmuCiEl7VZn6aLJPRD4ugaRsipeVeoJGLOCdwR0NyMk&code_challenge=bE_tAoEcX8L4I6SMV6AaWlql46lXQGjWccYYUMBjSNY&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=8RW6sDMK_YVkpIiOg2_wERQtYJZmvj0xGGuHVt5qRsI -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=RmuCiEl7VZn6aLJPRD4ugaRsipeVeoJGLOCdwR0NyMk&code=tbSTmcrY7H3t5nSq5lA9oc106F9G1XG6 -> 303",
             "GET http://localhost:9300/profile?welcome=1 -> 200"
           ],
           "findings": [],
-          "id": "y10wforrEND5hPB",
+          "id": "yze8g7YJTnwyevP",
           "module": "oidcc-client-test-idtoken-sig-rs256",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": null
         },
@@ -795,14 +795,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=na_YGwZTnzrFIu4P0WiIH_P_WxOBAp4nK9QsUmTWym8&code_challenge=s0Yut6A1J7DW3teEbVOWQ1zCdU4NcY88Zt5qI5jF0r0&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=SzuIvmJ2tuGgCzqU09YH1NNG7iAx0zeeLN7WlC3OQtw -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=na_YGwZTnzrFIu4P0WiIH_P_WxOBAp4nK9QsUmTWym8&code=GFtQvNxqe7UK4yfNr2EDXjFGuutWDi92 -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=882CT_4No0Rz5kLCS6oyYNrS70yF8d1qugAQ8jDtHUA&code_challenge=T52pr4doIMF8tZfo5L7oalzYvYRRBBLpt2fwdlIRWF0&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=DbOJSuFz2QAeSy6wFLI2Uz_ARNdNcWL1IwY5yvtwuR8 -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=882CT_4No0Rz5kLCS6oyYNrS70yF8d1qugAQ8jDtHUA&code=JjWOdNcIWCq1Xbqdi7D65uWMtqkXfTXH -> 400"
           ],
           "findings": [],
-          "id": "UWgnXAFQunMWhd6",
+          "id": "OP5N5bdlR5FSSoU",
           "module": "oidcc-client-test-missing-sub",
           "result": "PASSED",
-          "seconds": 21.0,
+          "seconds": 21.1,
           "status": "FINISHED",
           "variant": null
         },
@@ -810,14 +810,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=5exTshyI7Ra_HaxaI0feEn382Se3fuaHEMmk4ROTXGE&code_challenge=3BHrw5jsUFT_smdbyvdQQ6bvmPph-vEQmjA51P_-YZs&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=psI2rRTbf05GZuYxANbiIh3fQ8-hkx9a5itYn8wedfw -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=5exTshyI7Ra_HaxaI0feEn382Se3fuaHEMmk4ROTXGE&code=lzGe006tEtsaqNIwTmQfmutAAFG4frxx -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=nvd8Kz-sJ47XMbOCpm5aZ6EEnv5mCvdPy6uHlLQZ9z0&code_challenge=t40gnDSflD2235pFbY5c5KexfrTj4KUf7ky3Z19PVzA&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=F5GX8urBHBqx_u-q4Ys2kgq9l1V3DzbPgXXE40uLuR8 -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=nvd8Kz-sJ47XMbOCpm5aZ6EEnv5mCvdPy6uHlLQZ9z0&code=tmpnOks9uAl4VA2szZa2PKzGP9i3SN1E -> 400"
           ],
           "findings": [],
-          "id": "1OjeACcpikt4hWu",
+          "id": "BLHZ81ndM4lA11m",
           "module": "oidcc-client-test-invalid-sig-rs256",
           "result": "PASSED",
-          "seconds": 21.0,
+          "seconds": 21.1,
           "status": "FINISHED",
           "variant": null
         },
@@ -825,14 +825,14 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=MNUnIgIKgkEQ25SWgfj4ZJgbdPLgKzLYiTV4Ls7Iy2c&code_challenge=_8iYOSunHWMt5_vBZCECPb0Py4s1lHLa-nz_U3JCvoM&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=suktftZiRMe1Zy6JmA4t1vpDUYMmJVnsiPUBvThk80I -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=MNUnIgIKgkEQ25SWgfj4ZJgbdPLgKzLYiTV4Ls7Iy2c&code=4YT9wq1Vrow3wyYXpdPnqf2pJ2S9L2cb -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=_Fvr0kWPeE3vXfDheJDnHH8_Txim7TgeV4_IjgQYKaQ&code_challenge=Rr6kKoEPQQAexQs4FzM5n9nZL1BsIvDafAWULGogFeI&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=N2V1_eIhMVLShoHBjd-A1JeachjUGKoP5XuSBcvj0ks -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=_Fvr0kWPeE3vXfDheJDnHH8_Txim7TgeV4_IjgQYKaQ&code=44DnTQ19Fm9NVLbB9RipRKSoNkBkt08R -> 400"
           ],
           "findings": [],
-          "id": "0959rzs8M5WKSB6",
+          "id": "6nBzluFYKx53S6c",
           "module": "oidcc-client-test-invalid-iss",
           "result": "PASSED",
-          "seconds": 21.0,
+          "seconds": 21.1,
           "status": "FINISHED",
           "variant": null
         },
@@ -840,22 +840,22 @@
           "client_note": "login ended with HTTP 400 (not signed in)",
           "client_trail": [
             "GET http://localhost:9300/auth/login/suite -> 307",
-            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=ye8OfioSYmyVO4cBoEev-CkQ4TFsSDlmGXp7tJ8TH_4&code_challenge=gNY01VC_v6CMwLanfrbhoqIAUT6Qx-zBfmo0VNNnZrk&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=3iWgjJZxCu1KUOlf3h9yxvvKnKlajC6j6YxDA0uIwrw -> 303",
-            "GET http://localhost:9300/auth/callback/suite?state=ye8OfioSYmyVO4cBoEev-CkQ4TFsSDlmGXp7tJ8TH_4&code=xjdJ7AfgeXVQwCR5HxZZ0VH0CrgKTo77 -> 400"
+            "GET http://localhost:9080/test/a/axess-basic-pkjwt/authorize?response_type=code&client_id=axess-conformance-rp&state=wOmWiShYKhEwg5RV95gsS7onhMlRD6KKMvIg3ELdMgY&code_challenge=dG9yWjOlC13P4J_CiL83gZejEKpvYGlZdqDJCm27HaY&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A9300%2Fauth%2Fcallback%2Fsuite&scope=openid+openid+email+profile&nonce=L_vkHwPEGcabjNK0-g-NV2nb6Kw_LI1sEgREjQiBE8Y -> 303",
+            "GET http://localhost:9300/auth/callback/suite?state=wOmWiShYKhEwg5RV95gsS7onhMlRD6KKMvIg3ELdMgY&code=vaUs8iMxRRtSCeB7o9UkxW4Whxsoz1Vr -> 400"
           ],
           "findings": [],
-          "id": "cwDjgS5ERWEKI9e",
+          "id": "itdVQrX6dNYlUHs",
           "module": "oidcc-client-test-userinfo-invalid-sub",
           "result": "PASSED",
-          "seconds": 0.8,
+          "seconds": 1.0,
           "status": "FINISHED",
           "variant": null
         }
       ],
       "modules_in_plan": 28,
       "plan": "oidcc-client-test-plan",
-      "plan_id": "bZaePN8cR8J4Y",
-      "signing_key": "a 2048-bit RSA key (RS256), which `examples/oauth` accepted then",
+      "plan_id": "hMaX3nlpmB5TK",
+      "signing_key": "a P-256 key (ES256)",
       "title_suffix": " (client_auth_type `private_key_jwt`)",
       "variant": {
         "client_auth_type": "private_key_jwt",
@@ -866,6 +866,6 @@
       }
     }
   ],
-  "suite_image": "registry.gitlab.com/openid/conformance-suite@sha256:ad39ddfcab955805327f3a4c75fc4f2999dfe6b740ca5cc87a96b2690ea98009",
-  "suite_version": "5.3.4"
+  "suite_image": "registry.gitlab.com/openid/conformance-suite@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961",
+  "suite_version": "5.3.5"
 }

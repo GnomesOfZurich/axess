@@ -1,6 +1,6 @@
 //! A device row's key in the forms the stores write: a row written before
-//! P-384 keys reads as the P-256 key it held, and a key of either curve
-//! reads back as itself.
+//! P-384 keys names no curve and is refused with an error that says so, and a
+//! key of either curve reads back as itself.
 
 use axess_core::device_key::DevicePublicKey;
 use serde::Serialize;
@@ -26,18 +26,22 @@ const P256: DevicePublicKey = DevicePublicKey::P256 {
 };
 
 #[test]
-fn a_device_row_written_by_0_20_reads_as_a_p256_key() {
+fn a_device_row_written_by_0_20_is_refused_and_the_error_names_the_way_over() {
     let json = serde_json::to_value(written_by_0_20()).expect("JSON");
-    assert_eq!(
-        serde_json::from_value::<DevicePublicKey>(json).expect("reads"),
-        P256
-    );
+    let from_json = serde_json::from_value::<DevicePublicKey>(json)
+        .expect_err("a key without a curve is refused")
+        .to_string();
     // The stores write MessagePack with field names.
     let bytes = rmp_serde::to_vec_named(&written_by_0_20()).expect("MessagePack");
-    assert_eq!(
-        rmp_serde::from_slice::<DevicePublicKey>(&bytes).expect("reads"),
-        P256
-    );
+    let from_a_row = rmp_serde::from_slice::<DevicePublicKey>(&bytes)
+        .expect_err("a key without a curve is refused")
+        .to_string();
+    for error in [from_json, from_a_row] {
+        assert!(error.contains("names no curve"), "{error}");
+        assert!(error.contains("reseal_earlier_rows"), "{error}");
+        // No store's sweep reaches a key the application keeps itself.
+        assert!(error.contains("a `crv` of `P-256`"), "{error}");
+    }
 }
 
 #[test]

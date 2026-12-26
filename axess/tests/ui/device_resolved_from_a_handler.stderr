@@ -11,5 +11,7 @@ error[E0308]: mismatched types
 note: method defined here
   --> $WORKSPACE/axess-core/src/device/resolver.rs
    |
+   | pub trait DeviceResolver: Send + Sync + 'static {
+...
    |     fn resolve(
    |        ^^^^^^^

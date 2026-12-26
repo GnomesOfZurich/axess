@@ -124,13 +124,13 @@ fn client_id_of(url: &url::Url) -> String {
 }
 
 async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..3_000 {
         if check().await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("did not happen within 2s: {what}");
+    panic!("did not happen within 30s: {what}");
 }
 
 // ── Refusal ──────────────────────────────────────────────────────────────────

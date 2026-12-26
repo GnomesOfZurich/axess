@@ -236,8 +236,8 @@ async fn debounce_window_follows_the_injected_clock() {
     cache.refresh().await.expect("first fetches");
     clock.advance_secs(59);
     cache.refresh().await.expect("inside the window: coalesced");
-    clock.advance_secs(2);
-    cache.refresh().await.expect("past the window: fetches");
+    clock.advance_secs(1);
+    cache.refresh().await.expect("the window is over: fetches");
     cache.refresh().await.expect("and the new window coalesces");
 }
 
@@ -256,7 +256,7 @@ async fn failure_backoff_follows_the_injected_clock() {
     cache.refresh().await.expect_err("fetch fails");
     clock.advance_secs(4);
     cache.refresh().await.expect_err("suppressed, no request");
-    clock.advance_secs(2);
+    clock.advance_secs(1);
     cache
         .refresh()
         .await
@@ -352,10 +352,23 @@ async fn max_age_is_configurable() {
     let clock = mock_clock();
     let cache =
         cache_on(&server, clock.clone()).with_max_age(std::time::Duration::from_secs(10 * 60));
-    clock.advance_secs(9 * 60);
-    cache.ensure_fresh().expect("inside 10 minutes");
-    clock.advance_secs(2 * 60);
+    clock.advance_secs(10 * 60);
+    cache.ensure_fresh().expect("at 10 minutes");
+    clock.advance_secs(1);
     cache.ensure_fresh().expect_err("past 10 minutes");
+}
+
+/// The bound is one mebibyte, and the cache's rendering names its URL and
+/// none of the keys it holds.
+#[test]
+fn the_size_bound_and_the_rendering_are_fixed() {
+    assert_eq!(MAX_JWKS_BYTES, 1_048_576);
+    let seed: JwkSet = serde_json::from_value(sample_jwks_json()).unwrap();
+    let cache = seeded("https://idp.example.com/jwks.json", seed);
+    assert_eq!(
+        format!("{cache:?}"),
+        r#"JwksCache { jwks_uri: "https://idp.example.com/jwks.json", .. }"#
+    );
 }
 
 /// A clock that steps backwards does not make the key set look old.
@@ -559,4 +572,29 @@ async fn a_cache_from_parts_with_a_screened_client_refreshes_through_it() {
 /// start: every client the egress policy builds runs on it.
 fn install_provider() {
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// A key-set URL is remote text: the log carries it escaped, on one line.
+#[tokio::test]
+async fn a_refresh_logs_the_key_set_url_escaped() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sample_jwks_json()))
+        .mount(&server)
+        .await;
+    let url = format!("{}/jwks\n.json", server.uri());
+    let cache = seeded(url.clone(), JwkSet { keys: vec![] });
+    assert_eq!(cache.jwks_uri(), url);
+
+    let log = axess_testing::mock_tracing::TracingCapture::install();
+    cache.refresh().await.expect("refresh ok");
+    let lines: Vec<String> = log
+        .events()
+        .into_iter()
+        .map(|event| event.message)
+        .filter(|line| line.contains("JWKS refreshed"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("jwks\\n.json"), "{lines:?}");
+    assert!(!lines[0].contains('\n'), "{lines:?}");
 }

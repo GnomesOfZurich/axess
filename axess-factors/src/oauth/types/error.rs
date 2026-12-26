@@ -47,6 +47,13 @@ pub enum OAuthError {
     #[error("no OAuth flow in progress")]
     NoFlow,
 
+    /// The session the request brought could not be checked, as a store did
+    /// not answer, so whether it holds a ceremony is not known. Nothing was
+    /// begun, sent or ended: answered `503 Service Unavailable`, and the same
+    /// request may pass a moment later, a callback included.
+    #[error("the session could not be checked: a store did not answer")]
+    SessionUnverified,
+
     /// In-progress flow exceeded its TTL before the user completed the IdP redirect.
     #[error("OAuth ceremony expired")]
     Expired,
@@ -220,9 +227,9 @@ impl OAuthError {
     ///
     /// The caller owns the backoff and must cap the attempts:
     ///
-    /// ```ignore
-    /// use std::time::Duration;
+    /// ```
     /// use axess_factors::oauth::OAuthError;
+    /// use std::time::Duration;
     ///
     /// async fn with_retry<T, F, Fut>(mut op: F) -> Result<T, OAuthError>
     /// where
@@ -231,18 +238,31 @@ impl OAuthError {
     /// {
     ///     const MAX_ATTEMPTS: u32 = 4;
     ///     let mut delay = Duration::from_millis(250);
-    ///     for attempt in 1..=MAX_ATTEMPTS {
+    ///     let mut attempt = 1;
+    ///     loop {
     ///         match op().await {
-    ///             Ok(v) => return Ok(v),
     ///             Err(e) if e.is_transient() && attempt < MAX_ATTEMPTS => {
     ///                 tokio::time::sleep(delay).await;
     ///                 delay = delay.saturating_mul(2); // 250ms, 500ms, 1s
+    ///                 attempt += 1;
     ///             }
-    ///             Err(e) => return Err(e), // permanent OR cap exhausted
+    ///             done => return done, // success, a refusal, or the cap
     ///         }
     ///     }
-    ///     unreachable!() // loop body always returns
     /// }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// # let calls = std::cell::Cell::new(0);
+    /// # let down_once = || async { match calls.replace(calls.get() + 1) {
+    /// #     0 => Err(OAuthError::Discovery("connection reset".into())),
+    /// #     _ => Ok("discovered"),
+    /// # } };
+    /// # assert!(matches!(with_retry(down_once).await, Ok("discovered")));
+    /// # assert_eq!(calls.replace(0), 2);
+    /// # let refused = || async { calls.set(calls.get() + 1); Err::<(), _>(OAuthError::CsrfMismatch) };
+    /// # assert!(with_retry(refused).await.is_err());
+    /// # assert_eq!(calls.get(), 1);
+    /// # }
     /// ```
     ///
     /// A misbehaving server can answer transiently for ever, so never retry
@@ -270,6 +290,9 @@ impl OAuthError {
             // fault does not, but the two share the variant and a capped
             // retry costs little.
             Self::Store(_) => true,
+
+            // Nothing was done, and the store answers again once it recovers.
+            Self::SessionUnverified => true,
 
             // Permanent / semantic rejections; retrying the same input
             // produces the same outcome.

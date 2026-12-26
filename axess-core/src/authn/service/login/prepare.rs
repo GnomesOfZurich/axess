@@ -137,3 +137,33 @@ where
         }))
     }
 }
+
+#[cfg(test)]
+mod chosen_factor_tests {
+    use super::*;
+    use crate::authn::service::RequestAuthnService;
+    use crate::testing::mock_authn::{MockFactorStore, MockIdentityStore};
+
+    type Service = RequestAuthnService<MockIdentityStore, MockFactorStore>;
+
+    /// A pick belongs to one person at one step: it is read back for them
+    /// there, and for nobody else and at no other step.
+    #[tokio::test]
+    async fn a_pick_is_read_back_for_its_person_and_step_only() {
+        let session = crate::testing::test_session();
+        let alice = axess_identity::testing::user("alice");
+        let bob = axess_identity::testing::user("bob");
+        let kept =
+            Service::record_chosen_factor(&session, &alice, 2, Some(&FactorKind::EmailOtp)).await;
+        assert!(kept);
+
+        for (user, steps_left, expected) in [
+            (&alice, 2, Some(FactorKind::EmailOtp)),
+            (&alice, 1, None),
+            (&bob, 2, None),
+        ] {
+            let read = Service::chosen_factor(&session, user, steps_left).await;
+            assert_eq!(read, expected, "{user} with {steps_left} steps left");
+        }
+    }
+}

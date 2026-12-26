@@ -4,6 +4,7 @@
 
 use super::super::scoped::Scope;
 use super::state::CeremonyTenant;
+use crate::authn::factor::FederatedProvider;
 use crate::authn::ids::TenantId;
 use crate::authn::service::AuthnService;
 use crate::authn::store::{FactorStore, IdentityStore};
@@ -78,6 +79,61 @@ where
     /// configured or the tenant has no provider by that name; the source's
     /// own error when it fails; everything
     /// [`begin_oauth_login`](Self::begin_oauth_login) reports.
+    ///
+    /// # Example
+    ///
+    /// A login through the provider `acme` brought, from its route to the
+    /// signed-in session:
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "testing"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "testing")]
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use axess_core::authn::service::OAuthCallbackRoute;
+    /// use axess_factors::oauth::OAuthLoginOptions;
+    /// # use axess_core::authn::{AuditContext, AuthnService, IdentityLookup, RequestAudit, factor::FederatedProvider};
+    /// # use axess_core::federation::oauth_tenant::LiveTenantOAuthProviders;
+    /// # use axess_core::{InMemoryBackend, testing::{fixtures::provider_admin, test_session}};
+    /// # use axess_factors::oauth::{MockOAuthProvider, OAuthError};
+    /// # let backend = InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme Inc.")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// # let tenant = backend.default_tenant().await?.id;
+    /// # let authn = AuthnService::builder_from_backend(backend.clone())
+    /// #     .with_live_tenant_oauth_providers(LiveTenantOAuthProviders::new().into())
+    /// #     .build();
+    /// # // In a handler: `authn.with_audit_context(audit)`, `audit` its extractor.
+    /// # let service = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let built = async {
+    /// #     let idp = MockOAuthProvider::new("sso").with_issuer("https://login.acme.example.com");
+    /// #     Ok::<_, OAuthError>(idp.with_user("idp-alice", "alice@example.com", vec![], vec![]))
+    /// # };
+    /// # let kind = FederatedProvider::Custom("sso".into());
+    /// # service.reload_tenant_oauth_provider_as(&provider_admin(), &tenant, "sso", kind, built).await?;
+    /// # let session = test_session();
+    ///
+    /// // `/login/{tenant}/sso`, with the tenant the route named:
+    /// let options = OAuthLoginOptions::default();
+    /// let (idp_url, state) = service
+    ///     .begin_oauth_login_with_tenant_provider("sso", &options, &tenant, &session)
+    ///     .await?;
+    /// assert_eq!(idp_url.host_str(), Some("login.acme.example.com"));
+    /// # let (code, iss) = ("code-from-the-idp", Some("https://login.acme.example.com"));
+    ///
+    /// // `/callback/{tenant}/sso?code=..&state=..&iss=..`, in the same session:
+    /// let route = OAuthCallbackRoute::of_tenant(&tenant, "sso");
+    /// let claims = service.finish_oauth_login(route, code, &state, iss, &session).await?;
+    /// assert_eq!(claims.subject, "idp-alice");
+    ///
+    /// // The application finds its user of this tenant by issuer and subject.
+    /// # let user = backend.find_user("alice", &tenant).await?.ok_or("a user")?;
+    /// service.complete_oauth_login(&user, &claims, &session).await?;
+    /// assert_eq!(session.user_id().await, Some(user.id));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(
         skip(self, provider_name, options, session),
         fields(provider_name = %super::super::logged_provider_name(provider_name))
@@ -89,6 +145,7 @@ where
         tenant: &TenantId,
         session: &AuthSession,
     ) -> Result<(url::Url, String), OAuthError> {
+        session.require_checked().await?;
         let binding = CeremonyTenant {
             tenant: *tenant,
             provider_from_tenant: true,
@@ -100,28 +157,25 @@ where
             .await
     }
 
-    /// The provider an in-flight ceremony runs against, resolved the way
+    /// The provider a ceremony bound by `binding` runs against, resolved the way
     /// [`scoped_provider`](Self::scoped_provider) resolves every by-name
     /// helper: the tenant's when the ceremony was begun with
     /// [`begin_oauth_login_with_tenant_provider`](Self::begin_oauth_login_with_tenant_provider),
-    /// the global registration otherwise. A tenant binding that does not
-    /// read is [`OAuthError::NoFlow`].
+    /// the global registration otherwise.
     ///
     /// The kind the provider's configuration names is read with it, in one
-    /// read, and recorded in `session`: the rows of the ceremony that
-    /// follow, the login's row and the session's assurance name that kind,
-    /// so a change of the configuration after this read cannot have them
-    /// name another. A session whose custom data cannot hold the kind is
-    /// [`OAuthError::NoFlow`] too: the login could not record what it ran
+    /// read, and returned for the login's row and the session's assurance; it
+    /// is recorded in `session` for the failure rows of the ceremony that
+    /// follow. So a change of the configuration after this read cannot have
+    /// them name another. A session whose custom data cannot hold the kind is
+    /// [`OAuthError::NoFlow`]: the login could not record what it ran
     /// against.
     pub(super) async fn ceremony_provider(
         &self,
-        session: &AuthSession,
+        binding: Option<CeremonyTenant>,
         provider_name: &str,
-    ) -> Result<Arc<dyn OAuthProvider>, OAuthError> {
-        let binding = super::state::ceremony_tenant(session)
-            .await
-            .map_err(|super::state::UnreadableBinding| OAuthError::NoFlow)?;
+        session: &AuthSession,
+    ) -> Result<CeremonyProvider, OAuthError> {
         let scope = match binding {
             Some(binding) => Scope::ceremony(binding, provider_name),
             None => Scope::global(),
@@ -132,6 +186,13 @@ where
         if !super::state::record_ceremony_kind(session, &kind).await {
             return Err(OAuthError::NoFlow);
         }
-        Ok(provider)
+        Ok(CeremonyProvider { provider, kind })
     }
+}
+
+/// The provider a callback runs against, and the kind its configuration
+/// named when it was resolved.
+pub(super) struct CeremonyProvider {
+    pub(super) provider: Arc<dyn OAuthProvider>,
+    pub(super) kind: FederatedProvider,
 }

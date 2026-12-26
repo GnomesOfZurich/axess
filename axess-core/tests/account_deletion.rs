@@ -67,6 +67,7 @@ async fn deleting_a_user_ends_their_sessions_and_tokens_then_audits() {
             tenant_id: &tid("t1"),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &config,
         &refresh,

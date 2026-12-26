@@ -8,6 +8,7 @@ use crate::authn::{
     store::{FactorStore, IdentityStore},
     types::AuthnScope,
 };
+use crate::session::age::is_within;
 use crate::session::extractor::AuthSession;
 
 /// Bound on compare-and-swap retries when updating a user's passkey list.
@@ -23,16 +24,13 @@ mod registration;
 pub use discoverable::DiscoverableLogin;
 
 pub(crate) mod fido2_keys {
-    pub const AUTH_STATE: &str = "axess.fido2.auth_state";
+    pub const AUTH_STATE: &str = crate::session::data::FIDO2_AUTH_STATE_KEY;
     pub const REG_STATE: &str = "axess.fido2.reg_state";
     pub const DISC_STATE: &str = "axess.fido2.disc_state";
     /// When the authentication ceremony began; paired with [`AUTH_STATE`].
-    pub const AUTH_STARTED: &str = "axess.fido2.auth_started";
+    pub const AUTH_STARTED: &str = crate::session::data::FIDO2_AUTH_STARTED_KEY;
     /// When the registration ceremony began; paired with [`REG_STATE`].
     pub const REG_STARTED: &str = "axess.fido2.reg_started";
-    /// The tenant a discoverable ceremony was begun for, when it was begun
-    /// with the tenant rail.
-    pub const DISC_TENANT: &str = "axess.fido2.disc_tenant";
     /// When the discoverable ceremony began; paired with [`DISC_STATE`].
     pub const DISC_STARTED: &str = "axess.fido2.disc_started";
 
@@ -46,6 +44,45 @@ pub(crate) mod fido2_keys {
             _ => DISC_STARTED,
         }
     }
+}
+
+/// Whether a passwordless login can begin `method`: it can be run as defined,
+/// and its first step accepts a passkey.
+fn begins_with_passkey(method: &crate::authn::store::AuthMethod) -> bool {
+    method.is_complete()
+        && method
+            .steps
+            .first()
+            .is_some_and(|step| step.accepts(&FactorKind::Fido2))
+}
+
+/// What a discoverable begin keeps in the session for its finish: the
+/// ceremony state and the tenant it was begun for.
+///
+/// One value, so the state is never without its tenant: requests that share
+/// a session merge their writes value by value, and a tenant under a key of
+/// its own could be taken by one while another wrote the state.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DiscoverableInFlight {
+    /// `None` for a ceremony begun for no tenant, written as `null`: a value
+    /// without the member does not read.
+    #[serde(deserialize_with = "Option::deserialize")]
+    tenant: Option<TenantId>,
+    state: webauthn_rs::prelude::DiscoverableAuthentication,
+}
+
+/// What `prepare_factor` keeps in the session for the FIDO2 step of a login or
+/// a step-up: the ceremony state and whose login it was issued in.
+///
+/// One value, so the challenge names its user wherever it comes to lie:
+/// requests that share a session merge their writes value by value, and a
+/// challenge is answered with the keys of the user it was issued to, so it
+/// must verify in no other user's login.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct StepInFlight {
+    pub(super) user: UserId,
+    pub(super) tenant: TenantId,
+    pub(super) state: axess_factors::fido2::Fido2Authentication,
 }
 
 impl<I, F> AuthnService<I, F>
@@ -135,7 +172,10 @@ where
     ///
     /// Returns `Ok(false)`, writing nothing, when the stored list no longer
     /// holds the credential that produced `auth_result` (the passkey was
-    /// deleted after the ceremony began) or the user has no passkeys at all.
+    /// deleted after the ceremony began), when the user has no passkeys at
+    /// all, or when the stored signature counter has reached the asserted
+    /// one: another ceremony recorded it since this one began, and the
+    /// authenticator that signed both is a copy.
     /// The caller must treat that as a failed assertion.
     async fn save_fido2_credentials(
         &self,
@@ -148,6 +188,12 @@ where
                 let used = credentials
                     .iter_mut()
                     .find(|c| c.cred_id() == auth_result.cred_id())?;
+                if !used.key.admits_counter(auth_result) {
+                    tracing::warn!(
+                        "FIDO2 assertion refused: its signature counter is not past the stored one"
+                    );
+                    return None;
+                }
                 used.record_authentication(auth_result, now);
                 Some(())
             })
@@ -178,27 +224,37 @@ where
 
     /// Clear a ceremony's state key and its timestamp from the session.
     pub(super) async fn clear_ceremony_state(&self, session: &AuthSession, state_key: &str) {
-        session.set_custom(state_key, serde_json::Value::Null).await;
+        if !session.set_custom(state_key, serde_json::Value::Null).await {
+            tracing::warn!(
+                "the session refused the cleared passkey ceremony state; its custom data is \
+                 past the cap, and the ceremony stays readable until it is within it"
+            );
+        }
         self.clear_ceremony_timestamp(session, state_key).await;
     }
 
-    /// Retire a discoverable ceremony: its state, its stamp and the tenant
-    /// it began for, so none of them binds the next ceremony. Every way
+    /// Retire a discoverable ceremony: its state, which holds the tenant it
+    /// began for, and its stamp. Every way
     /// out of [`finish_discoverable_login`](RequestAuthnService::finish_discoverable_login)
     /// that does not take them goes through here.
     pub(super) async fn clear_discoverable_ceremony(&self, session: &AuthSession) {
         self.clear_ceremony_state(session, fido2_keys::DISC_STATE)
             .await;
-        session.remove_custom(fido2_keys::DISC_TENANT).await;
     }
 
     /// Clear ONLY the ceremony timestamp; the state key has already been
     /// consumed via [`AuthSession::take_custom`]. Used by the hardened
     /// paths that take the ceremony state atomically with the read.
     pub(super) async fn clear_ceremony_timestamp(&self, session: &AuthSession, state_key: &str) {
-        session
+        if !session
             .set_custom(fido2_keys::started_key(state_key), serde_json::Value::Null)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                "the session refused the cleared passkey ceremony stamp; its custom data is \
+                 past the cap, and the stamp stays until it is within it"
+            );
+        }
     }
 
     /// Check if the FIDO2 ceremony that owns `state_key` has exceeded the
@@ -221,17 +277,9 @@ where
             tracing::warn!("FIDO2 ceremony timestamp unparseable; treating as expired");
             return true;
         };
-        let elapsed = self.inner.clock.now().since(started_at);
-        match std::time::Duration::try_from(elapsed) {
-            Ok(d) => d > self.inner.fido2_options.ceremony_timeout,
-            Err(_) => {
-                // Negative duration (clock skew); treat as expired and log.
-                tracing::warn!(
-                    "FIDO2 ceremony elapsed duration is negative (clock skew?); treating as expired"
-                );
-                true
-            }
-        }
+        // Another instance, whose clock is a little ahead, may have begun it.
+        let limit = self.inner.fido2_options.ceremony_timeout;
+        !is_within(started_at, self.inner.clock.now(), limit)
     }
 
     /// Begin a passwordless/discoverable FIDO2 authentication.
@@ -241,6 +289,68 @@ where
     /// conditional mediation, as `webauthn-rs` issues it.
     /// [`begin_discoverable_login_with`](Self::begin_discoverable_login_with)
     /// chooses the tenant and the prompt.
+    ///
+    /// The browser signs the challenge, and
+    /// [`finish_discoverable_login`](RequestAuthnService::finish_discoverable_login)
+    /// signs the user in:
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::authn::FactorOutcome;
+    ///
+    /// # use axess_core::authn::{
+    /// #     AuditContext, AuthMethod, AuthnScope, AuthnService, EntityState, FactorConfig,
+    /// #     FactorKind, FactorStore, IdentityAdmin, RequestAudit, User, UserId,
+    /// # };
+    /// # use axess_core::Clock;
+    /// # use axess_factors::fido2::{DefaultFido2Provider, Fido2Config, Fido2Credential};
+    /// # use axess_identity::testing::{tenant, user};
+    /// # use webauthn_rs::prelude::{Url, WebauthnBuilder};
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_passkey/mod.rs"));
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let clock = axess_core::MockClock::at_reference();
+    /// # let store = axess_core::InMemoryBackend::new()
+    /// #     .with_clock(clock.clone())
+    /// #     .with_default_tenant("acme", "Acme Inc.");
+    /// # let (tenant_id, user_id) = (tenant("acme"), user("alice"));
+    /// # let (id, of, active) = (user_id.to_string(), tenant_id.to_string(), EntityState::Active);
+    /// # let mut alice = User::new(id, of, "alice", "Alice", active, UserId::system(), clock.now())?;
+    /// # let passkey = ExamplePasskey::new(uuid::Uuid::from_u128(1))?;
+    /// # alice.webauthn_id = Some(passkey.handle);
+    /// # store.create_user(alice.clone()).await?;
+    /// # let scope = AuthnScope::User { tenant_id, user_id };
+    /// # let credential = Fido2Credential::new(passkey.stored()?, "laptop", clock.now());
+    /// # let config = Fido2Config { credentials: vec![credential] };
+    /// # store.save_factor(&scope, FactorConfig::Fido2(config)).await?;
+    /// # let method = AuthMethod::sequential("passkey-only", vec![FactorKind::Fido2], scope.clone());
+    /// # store.save_method(&scope, method).await?;
+    /// # let origin = Url::parse("https://example.com")?;
+    /// # let webauthn = WebauthnBuilder::new("example.com", &origin)?.build()?;
+    /// # let authn = AuthnService::builder_from_backend(store)
+    /// #     .with_clock(clock)
+    /// #     .with_fido2(DefaultFido2Provider::new(webauthn))
+    /// #     .build()
+    /// #     .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let session = axess_core::testing::test_session();
+    /// let challenge = authn.begin_discoverable_login(&session).await?;
+    /// // The page passes `challenge` to `navigator.credentials.get()` and posts
+    /// // the assertion back.
+    /// # let assertion = passkey.sign(&challenge)?;
+    ///
+    /// // The user handle in it is `User::webauthn_id`: look the user up by it.
+    /// let handle = assertion.get_user_unique_id().ok_or("no user handle")?;
+    /// # assert_eq!(handle, passkey.handle.as_bytes());
+    /// # let user = alice;
+    /// let credentials = authn.list_fido2_credentials(&user).await?;
+    /// let outcome = authn
+    ///     .finish_discoverable_login(&assertion, &user, &credentials, &session)
+    ///     .await?;
+    /// assert!(matches!(outcome, FactorOutcome::Authenticated));
+    /// assert!(session.is_authenticated().await);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(skip(self, session))]
     pub async fn begin_discoverable_login(
         &self,
@@ -306,11 +416,14 @@ where
         tenant: Option<TenantId>,
         prompt: Option<crate::authn::factor::DiscoverablePrompt>,
     ) -> Result<serde_json::Value, AuthnError<I::Error>> {
+        session.require_checked().await?;
         // An earlier ceremony ends here, whole: its state, its start time
         // and its tenant. Whatever becomes of this begin, the challenge the
         // browser already holds cannot be finished, with its tenant or
         // without it.
         self.clear_discoverable_ceremony(session).await;
+        // Data stored under a higher cap leaves no room at any try.
+        session.clear_custom_past_cap().await;
         let begun = self.store_discoverable(session, tenant, prompt).await;
         if begun.is_err() {
             // A begin that fails part way leaves no half of a ceremony.
@@ -319,7 +432,8 @@ where
         begun
     }
 
-    /// Start the ceremony and store all of it: state, start time, tenant.
+    /// Start the ceremony and store all of it: its state with its tenant,
+    /// and its start time.
     async fn store_discoverable(
         &self,
         session: &AuthSession,
@@ -341,7 +455,11 @@ where
             prompt.apply(&mut challenge);
         }
 
-        let state_json = serde_json::to_value(&auth_state).map_err(|_| AuthnError::NoFlow)?;
+        let state_json = serde_json::to_value(DiscoverableInFlight {
+            tenant,
+            state: auth_state,
+        })
+        .map_err(|_| AuthnError::NoFlow)?;
         if !session.set_custom(fido2_keys::DISC_STATE, state_json).await {
             // The ceremony state did not fit; a challenge handed out without
             // it could never be finished.
@@ -349,19 +467,6 @@ where
         }
         self.stamp_ceremony_start(session, fido2_keys::DISC_STATE)
             .await?;
-
-        if let Some(tenant_id) = tenant {
-            let bound = session
-                .set_custom(
-                    fido2_keys::DISC_TENANT,
-                    serde_json::Value::String(tenant_id.to_string()),
-                )
-                .await;
-            if !bound {
-                // The ceremony must not run without its tenant.
-                return Err(AuthnError::NoFlow);
-            }
-        }
 
         serde_json::to_value(&challenge).map_err(|_| AuthnError::NoFlow)
     }
@@ -396,6 +501,52 @@ where
     I: IdentityStore,
     F: FactorStore<Error = I::Error>,
 {
+    /// Take the challenge of the login of `user_id` out of the session: `None`
+    /// when there is none, it has expired, does not read or was issued in
+    /// another login. Its timestamp stays for the caller to clear.
+    ///
+    /// The state is taken atomically (read + remove under one
+    /// write lock) so two parallel POSTs of the same valid assertion
+    /// cannot both observe and consume the same ceremony state. If the
+    /// authenticator returns a sign-counter of 0 (common on platform
+    /// authenticators), webauthn-rs's replay check is a no-op and this
+    /// is the only thing standing between an attacker with a captured
+    /// assertion and a successful re-use.
+    async fn take_step_challenge(
+        &self,
+        user_id: &UserId,
+        tenant_id: &TenantId,
+        session: &AuthSession,
+    ) -> Option<axess_factors::fido2::Fido2Authentication> {
+        let state_json = session.take_custom(fido2_keys::AUTH_STATE).await?;
+        if self
+            .is_ceremony_expired(session, fido2_keys::AUTH_STATE)
+            .await
+        {
+            return None;
+        }
+        // The state names the ceremony that began it and whose login it was
+        // issued in; state an earlier release wrote does not read, and the
+        // user begins again.
+        let StepInFlight {
+            user,
+            tenant,
+            state,
+        } = serde_json::from_value(state_json).ok()?;
+        // Taking it read the stored row again, so the session's login is
+        // compared as it is now, not as it was when the verification began.
+        let (now_user, now_tenant, _) = session.authenticating_state().await?;
+        let issued_to = (user, tenant);
+        if issued_to != (*user_id, *tenant_id) || issued_to != (now_user, now_tenant) {
+            tracing::warn!(
+                user_id = %user_id,
+                "FIDO2 assertion refused: its challenge was issued in another login"
+            );
+            return None;
+        }
+        Some(state)
+    }
+
     /// Verify a FIDO2/WebAuthn authentication assertion.
     pub(super) async fn verify_fido2_factor(
         &self,
@@ -421,43 +572,11 @@ where
             None => return Ok(FactorOutcome::InvalidCredential),
         };
 
-        // Take the auth state atomically (read + remove under one
-        // write lock) so two parallel POSTs of the same valid assertion
-        // cannot both observe and consume the same ceremony state. If the
-        // authenticator returns a sign-counter of 0 (common on platform
-        // authenticators), webauthn-rs's replay check is a no-op and this
-        // is the only thing standing between an attacker with a captured
-        // assertion and a successful re-use.
-        let state_json = match session.take_custom(fido2_keys::AUTH_STATE).await {
-            Some(v) if !v.is_null() => v,
-            _ => {
-                // No state to consume, but a timestamp may still be there.
-                self.clear_ceremony_timestamp(session, fido2_keys::AUTH_STATE)
-                    .await;
-                return Ok(FactorOutcome::InvalidCredential);
-            }
-        };
-
-        if self
-            .is_ceremony_expired(session, fido2_keys::AUTH_STATE)
-            .await
-        {
+        let Some(auth_state) = self.take_step_challenge(user_id, tenant_id, session).await else {
             self.clear_ceremony_timestamp(session, fido2_keys::AUTH_STATE)
                 .await;
             return Ok(FactorOutcome::InvalidCredential);
-        }
-
-        // The state names the ceremony that began it; state from before the
-        // ceremonies were typed does not read, and the user begins again.
-        let auth_state: axess_factors::fido2::Fido2Authentication =
-            match serde_json::from_value(state_json) {
-                Ok(s) => s,
-                Err(_) => {
-                    self.clear_ceremony_timestamp(session, fido2_keys::AUTH_STATE)
-                        .await;
-                    return Ok(FactorOutcome::InvalidCredential);
-                }
-            };
+        };
 
         let auth_result = match webauthn.finish_authentication(&assertion, &auth_state) {
             Ok(r) => r,

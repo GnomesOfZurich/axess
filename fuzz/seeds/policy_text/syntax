@@ -1,0 +1,3 @@
+permit (principal, action, resource);
+// å
+forbid (principal, action resource);

@@ -20,7 +20,7 @@ The whole authentication lifecycle on SQLite: signup, login, TOTP with recovery 
 | Password reset | `GET/POST /forgot-password`, `GET/POST /reset-password` | Token reset; the link is logged (target `dev_mail`) where production mails it |
 | Logout | `POST /logout` | Clears the session. The registry is in memory, so a restart forgets it. Sessions are sealed with no user column, so the backend's `delete_user` erases the user's rows and leaves their sessions to the registry or their lifetime |
 | Dashboard | `GET /dashboard` | Protected route behind `AuthGate::authenticated()` |
-| Health probe | `GET /healthz` | Auth-component health (SQLite `SELECT 1`); production adds the application's own checks |
+| Health probe | `GET /healthz` | Auth-component health (SQLite `SELECT 1`, two seconds at most for each store); production adds the application's own checks |
 | Metrics | `GET /metrics` | Auth counters (attempts, successes, failures, rate limits); production merges them into its Prometheus or OpenTelemetry endpoint |
 
 ## Security features
@@ -99,6 +99,7 @@ src/
   web/app.rs           Router, the stack (guarded routes, CSRF, Sessions), rate limiters, health/metrics endpoints
   web/auth.rs          Login, signup, TOTP, password reset handlers
   web/device_keys.rs   Device keys where a person signs in (--features device-keys)
+  web/form_token.rs    The CSRF token of the forms a guest may open; none for a bound session's request without its proof
   web/protected.rs     Dashboard (AuthGate::authenticated() gate)
 migrations/            SQLx migration scripts
 ```
@@ -125,7 +126,7 @@ A key file that cannot be read, or holds no key, stops the start with `StartErro
 
 **Breached passwords.** The service is built with `with_breached_password_check(BreachedPasswordList::new(..))`, a fixed list of six common passwords that meet the default rules. Sign up with `Password1234` to see the refusal. The signup handler passes the password to `begin_signup`, which screens it (a refusal answers `SignupOutcome::PasswordRefused` and keeps nothing) and hashes it for `complete_signup`; the reset flow screens inside `complete_password_reset`.
 
-`BreachedPasswordList` is under axess's `testing` feature: a short list is no protection. A deployment implements `BreachedPasswordCheck` with a range lookup: `is_breached` calls `axess::range_prefix(password)`, fetches `GET https://<range service>/range/<prefix>`, answers `axess::count_in_range(&body, &suffix).is_some_and(|n| n > 0)`, and maps a transport or status error to `BreachCheckError::new(..)`. Pass it to `with_breached_password_check` and drop `testing` from the `axess` features. The "Breached passwords" section of `docs/factors/password-totp.md` has the adapter in full.
+A short list is a floor, not a protection. A deployment implements `BreachedPasswordCheck` with a range lookup: `is_breached` calls `axess::range_prefix(password)`, fetches `GET https://<range service>/range/<prefix>`, answers `axess::count_in_range(&body, &suffix).is_some_and(|n| n > 0)`, and maps a transport or status error to `BreachCheckError::new(..)`. Pass it to `with_breached_password_check`. The "Breached passwords" section of `docs/factors/password-totp.md` has the adapter in full.
 
 **Auth method storage.** Each user's `auth_methods` row holds their `FactorStep`s as JSON: `[{"Required":"Password"}]` after signup, and `[{"Required":"Password"},{"AnyOf":["Totp","RecoveryCode"]}]` after TOTP enrollment. `verify_factor` takes either credential for the second step and prompts for TOTP first.
 

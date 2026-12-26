@@ -21,6 +21,7 @@
 )]
 //! in-memory implementations for tests.
 
+pub(crate) mod age;
 pub mod binding;
 pub mod config;
 pub mod cookies;
@@ -43,6 +44,7 @@ pub mod layer;
 pub mod legacy_blobs;
 pub mod refresh;
 pub mod store;
+mod unchecked;
 pub mod weak_key;
 
 pub mod storage;
@@ -74,11 +76,20 @@ pub use refresh::{
     DeviceTokenRevocation, IssueRequest, PreviousPepper, RefreshError, RefreshToken,
     RefreshTokenConfig, RefreshTokenStore, RotationOutcome,
 };
+#[cfg(any(
+    feature = "sqlite",
+    feature = "sqlite-unbundled",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "valkey"
+))]
+pub use storage::row_reseal::RowResealReport;
 pub use store::{
     Admission, ConditionalUpdate, CutOff, CycleOutcome, MAX_MOVE_RECORDS_PER_USER, MissedNotice,
     MoveOutcome, RegisterOutcome, RevocationError, SessionLiveness, SessionRegistry,
-    SessionRegistryAdapter, SessionRegistryHandle, SessionRevoker, SessionStore,
+    SessionRegistryAdapter, SessionRegistryHandle, SessionRevoker, SessionStore, StandOutcome,
 };
 #[cfg(any(test, feature = "memory"))]
 pub use store::{MemoryRegistryError, MemorySessionRegistry, MemorySessionStore, MemoryStoreError};
+pub use unchecked::UncheckedSession;
 pub use weak_key::{WeakKeyError, is_constant_key};

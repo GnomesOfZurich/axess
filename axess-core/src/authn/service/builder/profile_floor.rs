@@ -131,6 +131,17 @@ pub enum AuthnBuildError {
         /// The cap.
         cap: Duration,
     },
+    /// A limit on a user's sessions was set and no session registry, which is
+    /// what counts them: every login would pass. Attach a registry with
+    /// [`with_registry`](AuthnServiceBuilder::with_registry), or set no limit.
+    #[error(
+        "a limit of {max} sessions per user (with_max_sessions_per_user) has no session registry \
+         to count them: attach one with with_registry, or set no limit"
+    )]
+    SessionLimitWithoutRegistry {
+        /// The limit.
+        max: usize,
+    },
     /// A setting is looser than the security profile the builder was put
     /// under, and the caller did not waive it. Tighten the setting, or name
     /// the exception with
@@ -149,6 +160,18 @@ pub enum AuthnBuildError {
         found: String,
         /// The profile's value, as text.
         floor: String,
+    },
+    /// A registered OAuth provider names no issuer. The callback is held to
+    /// the issuer its login began with, so every login through the provider
+    /// would begin and then be refused. Answer the issuer from the
+    /// provider's `OAuthProvider::issuer`, whose default is `None`.
+    #[error(
+        "the OAuth provider {provider:?} names no issuer: every login through it would be \
+         refused at the callback; return the issuer from OAuthProvider::issuer"
+    )]
+    ProviderWithoutIssuer {
+        /// The name the provider is registered under.
+        provider: String,
     },
 }
 
@@ -270,9 +293,11 @@ where
     }
 
     /// What [`try_build`](Self::try_build) would refuse, without building:
-    /// a default reset lifetime above the cap, then the first setting (in
-    /// the order of [`ProfileSetting::ALL`]) that is looser than the
-    /// security profile the builder is under and was not waived.
+    /// a default reset lifetime above the cap, then the first OAuth provider
+    /// (by name) without an issuer, then a session limit without a registry,
+    /// then the first setting (in the order of [`ProfileSetting::ALL`]) that
+    /// is looser than the security profile the builder is under and was not
+    /// waived.
     ///
     /// # Errors
     ///
@@ -285,6 +310,17 @@ where
                 ttl,
                 cap: self.hardening.max_password_reset_ttl,
             });
+        }
+        #[cfg(feature = "oauth")]
+        if let Some(provider) = self.oauth_providers.load().first_without_issuer() {
+            return Err(AuthnBuildError::ProviderWithoutIssuer {
+                provider: provider.to_string(),
+            });
+        }
+        if let Some(max) = self.max_sessions_per_user
+            && self.registry.is_none()
+        {
+            return Err(AuthnBuildError::SessionLimitWithoutRegistry { max });
         }
         match self
             .below_floor()

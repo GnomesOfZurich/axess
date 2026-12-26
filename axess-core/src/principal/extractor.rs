@@ -50,13 +50,47 @@ use crate::stack::{HasPrincipals, InSession, Level, StackState};
 /// Axum extractor that resolves the calling [`Principal`] (human or
 /// workload) for the current request.
 ///
-/// ```ignore
-/// async fn handler(principal: AuthPrincipal) -> impl IntoResponse {
+#[cfg_attr(feature = "testing", doc = "```")]
+#[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+/// use axess_core::principal::{AuthPrincipal, Principal};
+/// # use axess_core::principal::{Issuer, MockResolver, TrustDomain, WorkloadId, WorkloadPrincipal};
+/// # use axess_core::stack::{AuthStack, Stacked, level};
+/// # use axess_core::{principal::WorkloadSteps, testing::test_edge};
+/// # use axum::{Router, body::Body, http::Request, routing::get};
+/// # use tower::ServiceExt;
+///
+/// async fn handler(principal: AuthPrincipal) -> String {
 ///     match &*principal {
 ///         Principal::Human(h) => format!("hello {}", h.user_id),
 ///         Principal::Workload(w) => format!("workload {}", w.workload_id),
 ///     }
 /// }
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let caller = Principal::Workload(WorkloadPrincipal {
+/// #     workload_id: WorkloadId::parse("spiffe://example.org/billing/acme")?,
+/// #     trust_domain: TrustDomain::new("example.org")?,
+/// #     issuer: Issuer::Cli,
+/// #     tenant_id: axess_identity::testing::tenant("acme"),
+/// #     tenant_slug: "acme".into(),
+/// #     service_name: "billing".into(),
+/// #     attributes: Default::default(),
+/// # });
+/// # let steps = WorkloadSteps::new(move |presented| {
+/// #     presented.headers().get("x-caller").map(|_| MockResolver::new(caller.clone()))
+/// # });
+/// # let routes: Router<Stacked<level::Workload>> = Router::new().route("/", get(handler));
+/// # let stack = AuthStack::new((), test_edge());
+/// # let routes = stack.workloads(steps, routes);
+/// # let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+/// # let known = Request::get("/").header("x-caller", "billing").body(Body::empty())?;
+/// # let answer = app.clone().oneshot(known).await?.into_body();
+/// # let answer = axum::body::to_bytes(answer, 1024).await?;
+/// # assert_eq!(&answer[..], b"workload spiffe://example.org/billing/acme");
+/// # let nobody = app.oneshot(Request::get("/").body(Body::empty())?).await?;
+/// # assert_eq!(nobody.status(), 401);
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal(pub Principal);
@@ -154,6 +188,15 @@ pub enum PrincipalRejection {
     /// workload credential, or two workload credentials of different
     /// workloads. The request is not admitted as either. Surfaces as 401.
     ConflictingCredentials,
+
+    /// Whose the request is could not be found out: the session it brought
+    /// could not be checked
+    /// ([`ReadOnlySession::is_unverified`](crate::session::ReadOnlySession::is_unverified)),
+    /// or a workload step's resolver answered
+    /// [`IdentityError::Unavailable`]. The request is not admitted, and the
+    /// caller is not told that it is unauthenticated. Surfaces as 503 with a
+    /// `Retry-After`.
+    Unavailable,
 }
 
 impl IntoResponse for PrincipalRejection {
@@ -167,6 +210,7 @@ impl IntoResponse for PrincipalRejection {
             Self::WrongKind => (StatusCode::FORBIDDEN, "principal kind mismatch"),
             Self::Identity(_) => (StatusCode::UNAUTHORIZED, "identity resolution failed"),
             Self::ConflictingCredentials => (StatusCode::UNAUTHORIZED, "conflicting credentials"),
+            Self::Unavailable => return crate::unavailable::response(),
         };
         (status, msg).into_response()
     }
@@ -247,6 +291,12 @@ async fn session_principal(parts: &Parts) -> Result<Option<Principal>, Principal
         );
         return Err(PrincipalRejection::SessionLayerMissing);
     };
+    // Who the session is could not be asked. A workload credential beside it
+    // does not decide for the request: whether the two are one principal
+    // cannot be told.
+    if session.is_unverified().await {
+        return Err(PrincipalRejection::Unavailable);
+    }
     let handle = session.handle().clone();
     let from_session = match SessionResolver::new(session).resolve().await {
         Ok(principal) => Some(principal),

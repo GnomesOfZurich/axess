@@ -5,21 +5,27 @@
 //! Authenticated, registers it in the session registry, and installs
 //! the OIDC `sid` → local-session mapping for back-channel logout.
 
-use super::helpers::compute_claim_lock;
+use crate::authn::service::pending_entries::PendingEntries;
 use crate::authn::service::{AuthnService, RequestAuthnService};
 use crate::authn::{
     error::AuthnError,
-    event::{AuthEventBuilder, AuthEventType},
-    factor::FactorKind,
+    event::{AuthEventBuilder, AuthEventType, AuthFailureReason},
+    factor::{FactorKind, FederatedProvider},
     store::{FactorStore, IdentityStore},
 };
 use crate::session::extractor::AuthSession;
-use crate::session::store::SessionRegistryHandle;
-use crate::session::store::note_revocation;
-use subtle::ConstantTimeEq;
 
+pub(super) mod claim_lock;
 mod concurrent;
+mod logged_out;
 mod pending_ends;
+mod refusal;
+mod register;
+
+use claim_lock::Finished;
+use logged_out::{MAX_OIDC_SID_BYTES, recorded_sid};
+use pending_ends::Displaced;
+use refusal::{Refusal, enforce_oauth_ceremony_tenant};
 
 #[cfg(test)]
 mod audit_failure;
@@ -36,52 +42,45 @@ mod displaced_restore;
 #[cfg(test)]
 mod issuer_choice;
 #[cfg(test)]
+mod login_tenant;
+#[cfg(test)]
 mod owed_drain;
 #[cfg(test)]
 mod panicked_calls;
+#[cfg(test)]
+mod session_limit_tests;
 #[cfg(test)]
 mod sid_map_upkeep;
 #[cfg(test)]
 mod subject_registry;
 #[cfg(test)]
 mod unrecorded;
+#[cfg(test)]
+mod waiting;
 
-/// Enforce the tenant rail when the ceremony is bound to a tenant.
-///
-/// Closes the gap where a buggy claims→user resolver returns a
-/// user from a different tenant (common when the same external
-/// email exists in two tenants and the resolver searches by
-/// email alone). No check applies when the ceremony is unbound (the
-/// tenant-agnostic begin path); a binding that does not read is
-/// refused rather than taken for none.
-fn enforce_oauth_ceremony_tenant<E: std::error::Error + Send + Sync + 'static>(
-    user: &crate::authn::types::User,
+/// Keep which tenant's provider this session logged in through, for the
+/// by-session helpers; the ceremony's own tenant binding is gone. The record
+/// is set whether or not it fits: custom data over the cap is cleared at the
+/// write, and this record stays.
+async fn record_login_tenant(
+    session: &AuthSession,
     claims: &axess_factors::oauth::OAuthClaims,
-    binding: Result<Option<super::state::CeremonyTenant>, super::state::UnreadableBinding>,
-) -> Result<(), AuthnError<E>> {
-    let expected = match binding {
-        Ok(None) => return Ok(()),
-        Ok(Some(binding)) => binding.tenant,
-        Err(super::state::UnreadableBinding) => {
-            tracing::warn!(
-                user_id = %user.id,
-                provider = %super::super::logged_provider_name(&claims.provider),
-                "OAuth completion refused; the ceremony's tenant binding does not read"
-            );
-            return Err(AuthnError::CrossTenant);
-        }
-    };
-    if user.tenant_id != expected {
-        tracing::warn!(
-            user_id = %user.id,
-            user_tenant = %user.tenant_id,
-            expected_tenant = %expected,
-            provider = %super::super::logged_provider_name(&claims.provider),
-            "OAuth completion refused; resolved user is in a different tenant than the ceremony is bound to"
-        );
-        return Err(AuthnError::CrossTenant);
-    }
-    Ok(())
+    tenant: &crate::authn::ids::TenantId,
+) {
+    let record = crate::session::data::login_tenant_record(claims.provider.as_ref(), tenant);
+    session.set_login_tenant(record).await;
+}
+
+/// The issuer a login's `sid` mapping and subject record are kept under: the
+/// one a logout token for them is matched to its provider by.
+///
+/// That is the issuer of the provider that handled the callback: the provider
+/// of the name may have been replaced or removed since. Without one it is the
+/// `iss` of the ID token, and without that the provider's name.
+fn login_issuer(claims: &axess_factors::oauth::OAuthClaims, finished: &Finished) -> String {
+    let vouched = || claims.additional_claims.get("iss")?.as_str();
+    let issuer = finished.issuer.as_deref().or_else(vouched);
+    issuer.unwrap_or(&claims.provider).to_owned()
 }
 
 impl<I, F> AuthnService<I, F>
@@ -89,165 +88,6 @@ where
     I: IdentityStore,
     F: FactorStore<Error = I::Error>,
 {
-    /// Verify the single-use claim-binding lock minted by
-    /// `finish_oauth_login`.
-    ///
-    /// Atomically takes the stashed lock value from the session
-    /// (single-use semantics: a replay of `complete_oauth_login` with
-    /// the same session can't satisfy the check twice) and constant-
-    /// time compares against the value recomputed from the claims and
-    /// current session id. A caller that bypassed `finish_oauth_login`
-    /// (calling `complete` directly with attacker-supplied `User` /
-    /// `OAuthClaims`) cannot satisfy this check because the session
-    /// won't carry a matching lock.
-    async fn verify_oauth_claim_lock(
-        &self,
-        user: &crate::authn::types::User,
-        claims: &axess_factors::oauth::OAuthClaims,
-        session: &AuthSession,
-    ) -> Result<(), AuthnError<I::Error>> {
-        use axess_factors::oauth::types::keys as oauth_keys;
-        let stashed_lock = session
-            .take_custom(oauth_keys::CLAIM_LOCK)
-            .await
-            .and_then(|v| v.as_str().map(str::to_owned));
-        let expected_lock =
-            compute_claim_lock(claims.provider.as_ref(), &claims.subject, session).await;
-        match stashed_lock {
-            Some(s) if bool::from(s.as_bytes().ct_eq(expected_lock.as_bytes())) => Ok(()),
-            _ => {
-                tracing::warn!(
-                    user_id = %user.id,
-                    provider = %super::super::logged_provider_name(&claims.provider),
-                    "complete_oauth_login claim_lock missing or mismatched; \
-                     refusing (caller likely bypassed finish_oauth_login)"
-                );
-                Err(AuthnError::NoFlow)
-            }
-        }
-    }
-
-    /// Register the now-Authenticated session in
-    /// the session registry, or clear the session and refuse.
-    ///
-    /// The register call MUST come before any other store call: the
-    /// session has already been flipped to Authenticated; if we
-    /// error out before register runs, `invalidate_user` would have
-    /// no way to evict this session and it would be authenticated
-    /// but un-trackable. Mirrors the ordering used by the
-    /// core factor flow's `complete_factor_step`.
-    ///
-    /// On register failure the session is cleared so the
-    /// user does not walk away with an Authenticated cookie that
-    /// the registry never saw; the cookie would otherwise survive
-    /// a `logout` (or `invalidate_user`) because the registry has
-    /// no record of the session id.
-    async fn register_oauth_session_or_clear(
-        &self,
-        user: &crate::authn::types::User,
-        claims: &axess_factors::oauth::OAuthClaims,
-        session: &AuthSession,
-        sid: &crate::session::id::SessionKey,
-    ) -> Result<(), AuthnError<I::Error>> {
-        let Some(reg) = &self.inner.registry else {
-            // No registry: nothing was registered, so nothing to revoke, but the
-            // account-status gate still applies. Without it a suspended or
-            // disabled user completes an OAuth login whenever no registry is
-            // configured.
-            return self.refuse_unless_active(user, claims, session, None).await;
-        };
-
-        // The login's checks ran up to the moment it was authenticated; a
-        // registry that ended the user's sessions since refuses it.
-        let admission = match session.snapshot().await {
-            Some(signed_in) => self.admitted_since(signed_in.authn_time),
-            None => crate::session::store::Admission::immediate(),
-        };
-        if !reg.register(&user.id, sid, admission).await {
-            tracing::error!(
-                user_id = %user.id,
-                tenant_id = %user.tenant_id,
-                provider = %super::super::logged_provider_name(&claims.provider),
-                "complete_oauth_login register failed; clearing session and refusing"
-            );
-            session.clear().await;
-            return Err(AuthnError::NoFlow);
-        }
-        self.note_registration(reg.as_ref(), session, &user.id, *sid)
-            .await;
-
-        // Re-read account status AFTER registering so a concurrent
-        // `suspend_user` that fired `invalidate_user` between the
-        // application's claims-resolver and this point can't survive
-        // as an Authenticated OAuth session. Without this check, an
-        // invalidate that ran when no session was registered yet
-        // would be effectively undone by a subsequent register.
-        self.refuse_unless_active(user, claims, session, Some((reg.as_ref(), sid)))
-            .await
-    }
-
-    /// The account-status gate of an OAuth completion: read the status,
-    /// `effective_at(now)` so a timed suspension whose `until` has passed
-    /// ends (the reading every login-time status decision uses), and refuse
-    /// when it does not allow login. A refusal clears the session and, when
-    /// `registered` names the just-registered session, takes it out of the
-    /// registry first. A store error fails closed the same way.
-    async fn refuse_unless_active(
-        &self,
-        user: &crate::authn::types::User,
-        claims: &axess_factors::oauth::OAuthClaims,
-        session: &AuthSession,
-        registered: Option<(&dyn SessionRegistryHandle, &crate::session::id::SessionKey)>,
-    ) -> Result<(), AuthnError<I::Error>> {
-        let status = self
-            .inner
-            .identity
-            .account_status(&user.id)
-            .await
-            .map(|status| status.effective_at(self.inner.clock.now()));
-        let revoke = async {
-            if let Some((reg, sid)) = registered {
-                note_revocation(
-                    reg.invalidate_session(&user.id, sid).await,
-                    "refusing an OAuth login",
-                );
-            }
-            session.clear().await;
-        };
-        match status {
-            Ok(status) if !status.allows_login() => {
-                tracing::warn!(
-                    user_id = %user.id,
-                    tenant_id = %user.tenant_id,
-                    provider = %super::super::logged_provider_name(&claims.provider),
-                    status = ?status,
-                    "OAuth completion: account status does not allow login; refusing"
-                );
-                revoke.await;
-                self.inner.metrics.auth_flow.account_locked();
-                Err(if status.is_suspended() {
-                    AuthnError::Locked {
-                        until: crate::authn::service::factor_pipeline::shown_suspension_end(
-                            &status,
-                        ),
-                    }
-                } else {
-                    AuthnError::NotActive(status)
-                })
-            }
-            Ok(_) => Ok(()),
-            Err(e) => {
-                tracing::warn!(
-                    user_id = %user.id,
-                    error = %e,
-                    "OAuth status check failed; failing closed"
-                );
-                revoke.await;
-                Err(AuthnError::Store(e))
-            }
-        }
-    }
-
     /// Maintain the `(issuer, oidc_sid)` → local-session
     /// mapping that powers OIDC back-channel logout by `sid`.
     ///
@@ -267,12 +107,8 @@ where
     /// that is dropped first still gets the sessions ended.
     ///
     /// Strategy when an entry would be inserted:
-    /// 1. **TTL prune**: drop entries older than `SID_MAP_TTL` (24h) and
-    ///    return their sessions to be ended, at most `PRUNE_BATCH` per call so one login
-    ///    never waits on an unbounded run of registry calls; a backlog
-    ///    drains over the logins that follow. The entries come off the
-    ///    front of an insertion-ordered queue, so the cost is the number
-    ///    pruned, not the size of the map.
+    /// 1. **Prune**: [`prune_aged_mappings`](Self::prune_aged_mappings) sets
+    ///    apart the mappings whose session has ended: they count no more.
     /// 2. **Capacity evict**: if at/over `self.inner.sid_map_capacity`
     ///    (default `DEFAULT_SID_MAP_CAPACITY = 10 000`; override via
     ///    [`AuthnServiceBuilder::with_sid_map_capacity`]) after the prune,
@@ -294,6 +130,7 @@ where
         sid: &crate::session::id::SessionKey,
         now: axess_clock::Timestamp,
         tenant_provider: bool,
+        issuer: &str,
     ) -> Result<pending_ends::PendingEnds, pending_ends::Unrecorded> {
         use crate::federation::sid_map::SidKey;
 
@@ -312,13 +149,6 @@ where
             return Ok(pending);
         }
 
-        // Cap oidc_sid length. A compromised IdP can return
-        // an arbitrarily long `sid` claim; without a cap, every OAuth
-        // login under that IdP would inflate sid_map memory by the
-        // chosen length. 256 bytes matches the rate-limit
-        // `MAX_KEY_LEN` cap and is well above any realistic OIDC
-        // session id (typically <64 chars).
-        const MAX_OIDC_SID_BYTES: usize = 256;
         // Capacity cap is per-service configurable via
         // `AuthnServiceBuilder::with_sid_map_capacity` (default
         // `DEFAULT_SID_MAP_CAPACITY = 10_000`). High-throughput OAuth
@@ -326,16 +156,19 @@ where
         // do not trip the batch-eviction path and lose back-channel
         // logout precision on the evicted mappings.
         let max_sid_map_entries = self.inner.sid_map_capacity;
-        const SID_MAP_TTL: axess_clock::SignedDuration = axess_clock::SignedDuration::hours(24);
-        const PRUNE_BATCH: usize = 128;
-
-        let issuer = self.login_issuer(claims, tenant_provider);
 
         // Every login enters the subject registry, with or without a `sid`,
         // so a logout by `sub` alone can always find the session. A login
         // whose record is not written is refused: no logout could reach it.
         if let Err(e) = store
-            .register_subject_session(&issuer, &claims.subject, tenant, user.id, *sid)
+            .register_subject_session(
+                issuer,
+                &claims.subject,
+                recorded_sid(claims),
+                tenant,
+                user.id,
+                *sid,
+            )
             .await
         {
             tracing::error!(
@@ -363,30 +196,9 @@ where
             return Ok(pending);
         };
 
-        let key: SidKey = (issuer.clone(), oidc_sid.clone());
+        let key: SidKey = (issuer.to_owned(), oidc_sid.clone());
 
-        // Phase 1: TTL prune, bounded per call.
-        // A reading within the TTL of the earliest one has no mapping
-        // older than it.
-        let cutoff = now
-            .checked_sub(SID_MAP_TTL)
-            .unwrap_or(axess_clock::Timestamp::MIN);
-        let aged = store
-            .evict_inserted_before(cutoff, PRUNE_BATCH)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "sid store: the TTL prune failed");
-                Vec::new()
-            });
-        for (evict_key, (evict_user, evict_sid, _)) in aged {
-            tracing::debug!(
-                evicted_iss = %crate::authn::service::log_text::logged_request_text(&evict_key.0),
-                evicted_oidc_sid = %crate::authn::service::log_text::logged_request_text(&evict_key.1),
-                "sid_map: evicted stale entry (TTL expired)"
-            );
-            pending.age_out((evict_key.0, evict_user, evict_sid));
-        }
-
+        self.prune_aged_mappings(&store, now, &mut pending).await;
         self.evict_for_capacity(&store, max_sid_map_entries).await;
 
         // Atomic swap with displaced-mapping invalidation. A login whose
@@ -406,7 +218,7 @@ where
         };
         if let Some(displaced) = displaced {
             tracing::warn!(
-                iss = %crate::authn::service::log_text::logged_request_text(&issuer),
+                iss = %crate::authn::service::log_text::logged_request_text(issuer),
                 oidc_sid = %crate::authn::service::log_text::logged_request_text(oidc_sid),
                 old_user = %displaced.user,
                 "SidMap atomic swap displaced existing mapping; invalidating old session"
@@ -416,38 +228,63 @@ where
         Ok(pending)
     }
 
-    /// The issuer a login's `sid` mapping and subject record are kept under,
-    /// as a logout token for them names it.
+    /// Set the mappings older than `CHECKED_EVERY` whose session has ended
+    /// apart from those of live sessions, and owe their sessions an end, in
+    /// case the session registry lost one that lives. They stay on record as
+    /// long as a session may live
+    /// ([`DEFAULT_SID_TTL`](crate::federation::sid_map::DEFAULT_SID_TTL)): a
+    /// late logout token for the `sid` is not one about the subject. A mapping whose session the registry holds, under this key
+    /// or the one it rotated to, is stamped with `now` and stays: a session
+    /// lives as long as it is used, up to its age cap, and a logout for its
+    /// `sid` must find it until then. So does one the registry could not
+    /// answer for.
     ///
-    /// A global provider's is the issuer it is configured with. A tenant's
-    /// provider is not in the global registry, nor is a global one that a
-    /// reload took out or renamed after its callback: their login takes the
-    /// `iss` of the ID token, which the provider's verifier held to that
-    /// provider's issuer at the callback. Only claims with no `iss` at all
-    /// fall back to the provider's name.
-    fn login_issuer(
+    /// At most `BATCH` per call, so one login never waits on an unbounded run
+    /// of registry calls; a backlog drains over the logins that follow. The
+    /// mappings come off the front of a time-ordered set, so the cost is the
+    /// number checked, not the size of the map.
+    async fn prune_aged_mappings(
         &self,
-        claims: &axess_factors::oauth::OAuthClaims,
-        tenant_provider: bool,
-    ) -> String {
-        let configured = (!tenant_provider)
-            .then(|| {
-                self.inner
-                    .oauth_providers
-                    .load()
-                    .get(claims.provider.as_ref())
-                    .and_then(|p| p.issuer().map(|s| s.to_string()))
-            })
-            .flatten();
-        configured
-            .or_else(|| {
-                claims
-                    .additional_claims
-                    .get("iss")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| claims.provider.to_string())
+        store: &std::sync::Arc<dyn crate::federation::sid_store::SidStore>,
+        now: axess_clock::Timestamp,
+        pending: &mut pending_ends::PendingEnds,
+    ) {
+        const CHECKED_EVERY: axess_clock::SignedDuration = axess_clock::SignedDuration::hours(24);
+        const BATCH: usize = 128;
+        let Some(registry) = &self.inner.registry else {
+            return;
+        };
+        // A reading within the period of the earliest one has no mapping
+        // older than it.
+        let cutoff = now
+            .checked_sub(CHECKED_EVERY)
+            .unwrap_or(axess_clock::Timestamp::MIN);
+        let aged = match store.mappings_before(cutoff, BATCH).await {
+            Ok(aged) => aged,
+            Err(e) => {
+                tracing::warn!(error = %e, "sid store: the aged mappings were not read");
+                return;
+            }
+        };
+        let answers = concurrent::bounded(aged, |(_, (user, session, _))| {
+            let registry = std::sync::Arc::clone(registry);
+            async move { registry.current_key(&user, &session).await }
+        })
+        .await;
+        for ((key, (user, session, _)), current) in answers {
+            let kept = if matches!(current, Some(Ok(None))) {
+                pending.age_out((key.0.clone(), user, session));
+                store
+                    .forget_subject_session(&key.0, &user, &session)
+                    .await
+                    .map(|_| ())
+            } else {
+                store.renew_mapping(&key, &session, now).await.map(|_| ())
+            };
+            if let Err(e) = kept {
+                tracing::warn!(error = %e, "sid store: an aged mapping was not settled");
+            }
+        }
     }
 
     /// A holder of what one login owes, on `store`, counted by the service.
@@ -524,7 +361,7 @@ where
     /// session that rotated since lives under another key, which the
     /// registry answers, and stays. A session the registry could not answer
     /// for stays too, and so does one whose question panicked.
-    async fn forget_gone_subject_sessions(&self, candidates: Vec<SubjectSession>) {
+    async fn forget_gone_subject_sessions(&self, candidates: Vec<RegisteredSession>) {
         let Some(reg) = &self.inner.registry else {
             return;
         };
@@ -568,7 +405,7 @@ where
 }
 
 /// `(issuer, local user, session)`: one entry of the subject registry.
-type SubjectSession = (
+type RegisteredSession = (
     String,
     crate::authn::ids::UserId,
     crate::session::id::SessionKey,
@@ -589,6 +426,30 @@ where
     ///    from the claims (find or create), then calls this to establish the
     ///    session. This step is separate because user resolution is
     ///    application-specific logic that the library cannot perform.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthnError::NoFlow`] when the claims are not the ones the callback
+    /// on this session brought, when the login could not be recorded for a
+    /// logout from the provider, when such a logout has arrived since the
+    /// callback, when the registry cannot register the session or, under a
+    /// session limit, list the user's, and when the callback is more than 59 minutes ago: a logout
+    /// since is on record for an hour, less a minute for the difference of two
+    /// clocks. Send the user to the provider again.
+    ///
+    /// [`AuthnError::ExternalService`] when the session store did not answer as
+    /// the login was claimed. The session is not cleared, and what the callback
+    /// left in it is taken by then: send the user to the provider again.
+    ///
+    /// Every refusal leaves one failed row that says why. It names the person
+    /// `user` is, but for a refusal by their tenant (its status, or its policy
+    /// for addresses). A store that failed to answer about the tenant is an
+    /// error and leaves none. A row that cannot be written is the answer in
+    /// place of the refusal.
+    ///
+    /// A handler that drops this future, by a timeout of its own, signs
+    /// nobody in: until the login's audit row is written, the response leaves
+    /// a guest.
     #[tracing::instrument(skip(self, user, claims, session))]
     pub async fn complete_oauth_login(
         &self,
@@ -596,47 +457,59 @@ where
         claims: &axess_factors::oauth::OAuthClaims,
         session: &AuthSession,
     ) -> Result<(), AuthnError<I::Error>> {
-        // Pre-flip checks: claim-lock binding + tenant rail.
-        // Both refuse before mutating session state so a
-        // bypass attempt never produces a partially-completed login.
-        self.verify_oauth_claim_lock(user, claims, session).await?;
-        // The binding is single-use: gone whether the check passes or not.
-        let binding = super::state::take_ceremony_tenant(session).await;
+        session.require_checked().await?;
+        let presented = session.session_key().await;
+        // What the callback left, verified before anything of the session
+        // changes, so a caller that bypassed the callback completes nothing.
+        let (refusal, kind) = match self.take_finished_login(user, claims, session).await {
+            Ok(finished) => {
+                let kind = finished.kind.clone();
+                let mut owed = None;
+                let done = self.complete_finished(user, claims, finished, session, &mut owed);
+                let done = done.await;
+                if let Some(mut owed) = owed {
+                    owed.settle();
+                }
+                match done {
+                    Ok(()) => return Ok(()),
+                    Err(refusal) => (refusal, kind),
+                }
+            }
+            Err(refused) => (
+                Refusal::because("claims_mismatch", refused),
+                FederatedProvider::Custom(claims.provider.as_ref().into()),
+            ),
+        };
+        Err(self.record_refusal(refusal, user, kind, presented).await)
+    }
+
+    /// [`complete_oauth_login`](Self::complete_oauth_login) of the login the
+    /// callback `finished`, whose refusal the caller records; the caller
+    /// settles `owed` too, which ends what the login registered and changed
+    /// should it go away.
+    async fn complete_finished(
+        &self,
+        user: &crate::authn::types::User,
+        claims: &axess_factors::oauth::OAuthClaims,
+        finished: Finished,
+        session: &AuthSession,
+        owed: &mut Option<Box<PendingEntries>>,
+    ) -> Result<(), Refusal<I::Error>> {
+        self.refuse_outwaited(claims, &finished)
+            .map_err(|refused| Refusal::because(AuthFailureReason::CeremonyExpired, refused))?;
         // The kind of the ceremony's provider, which the session's assurance
         // and the audit row record: the one the callback read with the
-        // provider. Like the binding, it serves this completion only.
-        let kind = match &binding {
-            Ok(bound) => {
-                self.ceremony_provider_kind(session, *bound, &claims.provider)
-                    .await
-            }
-            Err(_) => crate::authn::factor::FederatedProvider::Custom(claims.provider.to_string()),
-        };
-        super::state::forget_ceremony_kind(session).await;
-        let provider_tenant = binding
-            .ok()
-            .flatten()
-            .filter(|b| b.provider_from_tenant)
-            .map(|b| b.tenant);
+        // provider.
+        let (binding, kind) = (finished.binding, finished.kind.clone());
+        let provider_tenant = binding.filter(|b| b.provider_from_tenant).map(|b| b.tenant);
         let tenant_provider = provider_tenant.is_some();
+        let issuer = login_issuer(claims, &finished);
         enforce_oauth_ceremony_tenant(user, claims, binding)?;
 
-        // The tenant's own gates, as `begin_login` runs them: its status and
-        // its IP policy. Without them a user of a suspended tenant would
-        // still log in through an IdP.
-        if let std::ops::ControlFlow::Break(_) = self
-            .admit_tenant_by_id(&user.identifier, &user.tenant_id)
-            .await?
-        {
-            tracing::warn!(
-                user_id = %user.id,
-                tenant_id = %user.tenant_id,
-                provider = %super::super::logged_provider_name(&claims.provider),
-                "OAuth completion refused; the tenant does not admit logins"
-            );
-            return Err(AuthnError::CrossTenant);
-        }
-
+        self.require_tenant_admits(user, claims).await?;
+        self.claim_login(session, &user.id)
+            .await
+            .map_err(|refused| Refusal::because("session_not_claimed", refused))?;
         let now = self.inner.clock.now();
         session
             .set_authenticated_keeping(
@@ -650,22 +523,13 @@ where
                 &self.inner.preserved_custom_keys,
             )
             .await;
-        // The ceremony's tenant binding is gone; keep which tenant's provider
-        // this session logged in through, for the by-session helpers.
         if let Some(tenant) = provider_tenant {
-            session
-                .set_custom(
-                    axess_factors::oauth::keys::LOGIN_TENANT,
-                    serde_json::json!({
-                        "provider": claims.provider.as_ref(),
-                        "tenant": tenant.to_string(),
-                    }),
-                )
-                .await;
+            record_login_tenant(session, claims, &tenant).await;
         }
         // The registry, the sid store and the audit row name the session by
         // its key.
         let key = session.session_key().await;
+        *owed = self.owe_login(session, &user.id).await;
 
         // Post-flip session-binding work: register-or-clear MUST come
         // first because the session is already Authenticated. A later
@@ -691,21 +555,49 @@ where
 
         // Maintain the (issuer, oidc_sid) → local
         // session mapping that powers OIDC back-channel logout by
-        // `sid`. Self-contained; see helper for the TTL-prune /
+        // `sid`. Self-contained; see helper for the prune /
         // capacity-evict / atomic-swap-with-displaced-invalidation
         // sequence.
+        let since = pending_ends::LogoutSince {
+            subject: claims.subject.clone(),
+            tenant: provider_tenant,
+            callback: finished.at,
+        };
         let pending = match self
-            .maintain_oidc_sid_map(user, claims, &key, now, tenant_provider)
+            .maintain_oidc_sid_map(user, claims, &key, now, tenant_provider, &issuer)
             .await
         {
-            Ok(pending) => pending,
+            Ok(pending) => pending.asking(since),
             Err(pending_ends::Unrecorded(pending)) => {
-                self.unwind_refused_login(user, session, &key, *pending)
-                    .await;
-                return Err(AuthnError::NoFlow);
+                self.unwind_refused_login(
+                    user,
+                    session,
+                    (&issuer, &key),
+                    pending.asking(since),
+                    Displaced::Restored,
+                )
+                .await;
+                return Err(Refusal::because(
+                    "sid_store_unavailable",
+                    AuthnError::NoFlow,
+                ));
             }
         };
 
+        let logged_out = self
+            .logged_out_since_callback(claims, provider_tenant.as_ref(), &finished, &issuer)
+            .await;
+        if let Some(displaced) = logged_out {
+            let reason = match displaced {
+                Displaced::Ended => "logged_out_since_callback",
+                Displaced::Restored => "sid_store_unavailable",
+            };
+            self.unwind_refused_login(user, session, (&issuer, &key), pending, displaced)
+                .await;
+            return Err(Refusal::because(reason, AuthnError::NoFlow));
+        }
+
+        session.sign_in_recording(key).await;
         let emitted = self
             .emit_audit_at(
                 AuthEventBuilder::success(AuthEventType::Authenticated)
@@ -716,36 +608,96 @@ where
             )
             .await;
         if let Err(e) = emitted {
-            self.unwind_refused_login(user, session, &key, pending)
+            self.unwind_refused_login(user, session, (&issuer, &key), pending, Displaced::Restored)
                 .await;
-            return Err(e);
+            return Err(e.into());
+        }
+        // Past its last refusal, the login is held to the session limit where
+        // no layer does so at the finish, the sessions it ends below left out
+        // of the count; one that has lost to newer logins is refused like one
+        // the registry did not take.
+        let leaving = pending.sessions_of(&user.id);
+        if !self
+            .stands_under_limit(&key, session, &leaving, owed.as_deref_mut())
+            .await
+        {
+            self.unwind_refused_login(user, session, (&issuer, &key), pending, Displaced::Restored)
+                .await;
+            return Err(Refusal::because(
+                AuthFailureReason::SessionNotRegistered,
+                AuthnError::NoFlow,
+            ));
         }
 
         // The login stands, so the sessions it displaced or aged out of the
         // map end now; a refused login would have ended nobody's.
-        pending.commit().await;
+        session.sign_in_recorded(key).await;
+        pending.commit_with(session).await;
+        self.note_last_login(&user.id).await;
 
         Ok(())
     }
 
+    /// Refuse a login the user's tenant does not admit, after the row its
+    /// admission wrote.
+    async fn require_tenant_admits(
+        &self,
+        user: &crate::authn::types::User,
+        claims: &axess_factors::oauth::OAuthClaims,
+    ) -> Result<(), Refusal<I::Error>> {
+        // The tenant's own gates, as `begin_login` runs them: its status and
+        // its IP policy. Without them a user of a suspended tenant would
+        // still log in through an IdP.
+        if let std::ops::ControlFlow::Break(_) = self
+            .admit_tenant_by_id(&user.identifier, &user.tenant_id)
+            .await?
+        {
+            tracing::warn!(
+                user_id = %user.id,
+                tenant_id = %user.tenant_id,
+                provider = %super::super::logged_provider_name(&claims.provider),
+                "OAuth completion refused; the tenant does not admit logins"
+            );
+            // The admission left its own row.
+            return Err(AuthnError::CrossTenant.into());
+        }
+        Ok(())
+    }
+
     /// Undo a login refused after its session was registered, so nothing of
-    /// it stays reachable: the sid store's records of it go (its subject
-    /// record and its `sid` mappings), the mapping it displaced goes back
-    /// (that session's user must stay reachable by a logout for that `sid`)
-    /// and only the sessions that aged out end, and the registry entry and
-    /// the session state go.
+    /// it stays reachable: the sid store's records of it go, the sessions
+    /// that aged out end, the one it displaced meets what `displaced` says
+    /// (its mapping goes back, so that its user stays reachable by a logout
+    /// for that `sid`, or it ends), and the registry entry and the session
+    /// state go.
+    ///
+    /// After a logout the login's `sid` mapping stays, as that of a session a
+    /// logout for its `sid` ended does: the token sent again names a session
+    /// that is gone, where a `sid` that maps to nothing falls back to the
+    /// subject and would end that person's other sessions.
     async fn unwind_refused_login(
         &self,
         user: &crate::authn::types::User,
         session: &AuthSession,
-        key: &crate::session::id::SessionKey,
+        (issuer, key): (&str, &crate::session::id::SessionKey),
         pending: pending_ends::PendingEnds,
+        displaced: Displaced,
     ) {
-        if let Err(e) = self.inner.sid_store().remove_session(key).await {
+        let store = self.inner.sid_store();
+        let removed = match displaced {
+            Displaced::Restored => store.remove_session(key).await.map(drop),
+            Displaced::Ended => store
+                .forget_subject_session(issuer, &user.id, key)
+                .await
+                .map(drop),
+        };
+        if let Err(e) = removed {
             tracing::warn!(error = %e, "sid store: the refused login's records were not removed");
         }
-        pending.refuse().await;
-        self.end_session_after_audit_failure(&user.id, session)
-            .await;
+        match displaced {
+            Displaced::Restored => pending.refuse().await,
+            Displaced::Ended => pending.commit().await,
+        }
+        self.refuse_login(&user.id, session).await;
     }
 }

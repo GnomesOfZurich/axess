@@ -310,7 +310,7 @@ bg_step "Prose style" false \
   "$SCRIPT_DIR/check-prose-style.sh"
 
 # Cheap, and covers what the rustdoc check cannot see: the book's prose and
-# its ```rust,ignore blocks, which no compiler reads.
+# its blocks marked `ignore`, which no compiler reads.
 bg_step "Documented identifiers exist" false \
   "$SCRIPT_DIR/check-doc-identifiers.sh"
 
@@ -318,6 +318,12 @@ bg_step "Documented identifiers exist" false \
 # forms it must let pass.
 bg_step "Documented identifiers gate cases" false \
   "$SCRIPT_DIR/check-doc-identifiers-tests.sh"
+
+# Each block marked `ignore` says why, or is one the baseline still counts.
+bg_step "Every Rust block nothing compiles gives its reason" false \
+  "$SCRIPT_DIR/check-uncompiled-examples.sh"
+bg_step "Uncompiled-example gate cases" false \
+  "$SCRIPT_DIR/check-uncompiled-examples-tests.sh"
 
 
 # ── Speed-up note ─────────────────────────────────────────────────────────────

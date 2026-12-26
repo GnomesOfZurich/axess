@@ -1,6 +1,6 @@
 [package]
 name = "axess-example-fido2"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 publish = false
@@ -16,15 +16,15 @@ workspace = true
 # `fido2` for the ceremonies; `authz` (a default feature) for the Cedar gate
 # that asks for the step-up; `memory` for the in-process session store.
 # Demo built on the in-memory backend of `testing`: a debug demo, so a release build of it is refused by the guard.
-axess = { path = "../../axess", version = "=0.21.0", features = ["fido2", "memory", "testing"] }
+axess = { path = "../../axess", version = "=0.22.0", features = ["fido2", "memory", "testing"] }
 # What the examples share (`examples/dev-env`).
-axess-example-dev-env = { path = "../dev-env", version = "=0.21.0" }
+axess-example-dev-env = { path = "../dev-env", version = "=0.22.0" }
 axum = { version = "0.8.9", features = ["json"] }
 # Credential ids travel as URL-safe base64 without padding, as WebAuthn
 # writes them.
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # `Entities` and `EntityUid`, which the entity provider of the gate names.
-cedar-policy = "4.15.0"
+cedar-policy = "4.16.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = { version = "2.0.21" }

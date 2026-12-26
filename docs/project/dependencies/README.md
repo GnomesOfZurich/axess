@@ -12,7 +12,7 @@ pages that cover one part each:
 | Stored session formats | MessagePack written and read; a JSON row is refused and its user signs in again | [stored-format.md](stored-format.md) |
 | Validators | hand-written; `regex` is a dev-dependency, the tests' and the fuzz target's oracle | [regex-validators.md](regex-validators.md) |
 | Default features | tokio, sqlx, chrono, fred and reqwest take only the features named | below |
-| chrono | no axess type or signature names it; three upstream crates still bring it | below |
+| chrono | no axess type or signature names it; two upstream crates still bring it | below |
 
 ## Test-only crates
 
@@ -65,21 +65,20 @@ dependency in two places only:
   `tests/other_time_library.rs`, whose cases show how an adopter's code
   converts at its boundary with these types.
 
-It still reaches a build through three upstream crates: `cedar-policy-core`
-(authorization, `authz`), `oauth2` and `openidconnect` (`oidc`, `oauth`).
-`cedar-policy-core` 4.16.0 drops it, and the workspace stays on 4.15.0
-until that release is past the seven-day cooldown; the newest `oauth2` and
-`openidconnect` releases still hold it.
+It still reaches a build through two upstream crates, `oauth2` and
+`openidconnect` (`oidc`, `oauth`), whose newest releases hold it. Neither is
+on by default, so the facade's default tree does not hold chrono. `authz`
+does not bring it either: `cedar-policy-core` carries the parts of chrono
+0.4.45 its datetime extension uses in its own source since 4.16.0, where no
+advisory on the chrono crate is matched.
 With no feature chosen no published crate's tree holds it, the facade's
-included: `axess` turns authorization on through its `authz` feature, on by
-default, and not on its dependency line, where it would be on whatever the
-adopter chose. `scripts/check-chrono-edges.sh`, in CI's Security Audit job
+included. `scripts/check-chrono-edges.sh`, in CI's Security Audit job
 and the release preflight, holds all of this. `deny.toml` and
 `.cargo/audit.toml` keep the ignore of RUSTSEC-2026-0543 while chrono is in
-`Cargo.lock`; it goes when the three upstream crates drop it and serde_with
+`Cargo.lock`; it goes when the two upstream crates drop it and serde_with
 leaves it too, whose weak `chrono_0_4?` features keep chrono in the lock
 although nothing turns them on. No chrono release fixes the advisory, so the
-`cedar-policy-core-chrono`, `oauth2-chrono` and `openidconnect-chrono`
+`oauth2-chrono` and `openidconnect-chrono`
 watches report each upstream crate's release that drops it.
 
 ## Held back, and what lifts each

@@ -8,6 +8,7 @@ use super::{DeviceGate, DeviceRefusal, Keyed};
 #[cfg(feature = "device-keys")]
 use super::{KeyBound, KeyGate, KeyRefusal};
 use crate::authn::ids::{TenantId, UserId};
+use crate::session::age::is_ahead;
 use crate::session::refresh::device_binding;
 #[cfg(feature = "device-keys")]
 use crate::session::refresh::rotation::end_compromised_family;
@@ -199,10 +200,14 @@ where
 
 /// Whether `record` can no longer be refreshed at `now`: past its own
 /// `expires_at`, or past the family's absolute
-/// [`RefreshTokenConfig::max_lifetime`].
+/// [`RefreshTokenConfig::max_lifetime`]. A family whose sign-in is dated
+/// further ahead of `now` than two clocks may differ has spent an unknown
+/// part of that lifetime and is taken for past it.
 fn token_expired(record: &RefreshToken, config: &RefreshTokenConfig, now: Timestamp) -> bool {
+    let signed_in_at = record.authenticated_at();
     Until::At(now) >= record.expires_at
         || config
-            .lifetime_end(record.authenticated_at())
+            .lifetime_end(signed_in_at)
             .is_some_and(|end| now >= end)
+        || (config.max_lifetime.is_some() && is_ahead(signed_in_at, now))
 }

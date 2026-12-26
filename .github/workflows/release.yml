@@ -229,7 +229,7 @@ jobs:
       - name: Package every published crate
         run: |
           set -euo pipefail
-          cargo package --workspace --exclude "axess-example-*" --exclude axess-check-validation-no-dev-deps --locked
+          cargo package --workspace --exclude "axess-example-*" --exclude "axess-check-*" --locked
           cd target/package
           sha256sum -- *.crate | tee crates.sha256
 
@@ -467,7 +467,7 @@ jobs:
       - name: The crates packaged here are the attested crates
         run: |
           set -eu
-          cargo package --workspace --exclude "axess-example-*" --exclude axess-check-validation-no-dev-deps --locked --no-verify
+          cargo package --workspace --exclude "axess-example-*" --exclude "axess-check-*" --locked --no-verify
           # The sums are written to the runner's temporary directory: this job
           # may ask for an OIDC token, and scripts/check-workflow-pins.sh lets
           # such a job write no file into its checkout.

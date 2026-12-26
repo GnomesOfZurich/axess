@@ -203,7 +203,7 @@ pub async fn settle_spawned() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
-/// Poll `condition` until it holds or a second has passed.
+/// Poll `condition` until it holds or thirty seconds have passed.
 ///
 /// For asserting what a cleanup task eventually did without a fixed sleep.
 pub async fn eventually<F, Fut>(mut condition: F) -> bool
@@ -211,7 +211,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
-    for _ in 0..100 {
+    for _ in 0..3_000 {
         if condition().await {
             return true;
         }

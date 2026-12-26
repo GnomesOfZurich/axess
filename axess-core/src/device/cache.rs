@@ -31,20 +31,15 @@
 //!     of the user's devices changes. Pass-through.
 //!   - [`save`](DeviceStore::save) /
 //!     [`set_trust_level`](DeviceStore::set_trust_level) /
+//!     [`record_sighting`](DeviceStore::record_sighting) /
 //!     [`delete`](DeviceStore::delete): write to storage, then
 //!     invalidate the key. Invalidating after the write (and not
 //!     before) means a load that read the old row while the write was
 //!     in flight cannot leave it cached. Trust transitions and
-//!     revocations MUST be immediately visible.
-//!   - [`record_sighting`](DeviceStore::record_sighting): the only
-//!     mutation we deliberately do **not** invalidate on. It moves
-//!     `last_seen_at` forward and changes nothing else; the cache
-//!     showing an older timestamp until TTL expiry is acceptable, and
-//!     invalidating here would empty the entry on every sighting the
-//!     lifecycle records (one per sighting granularity for a busy
-//!     device).
-//!     Read [`CachedDeviceStore::record_sighting`] for the full
-//!     reasoning.
+//!     revocations MUST be immediately visible. A sighting costs one
+//!     reload per sighting granularity: left in the cache, the row would
+//!     go on showing the old `last_seen_at`, and every request until it
+//!     expired would write a sighting of its own.
 //!   - [`sweep`](DeviceStore::sweep): operates on storage; every
 //!     cached row of the swept tenant is dropped afterwards, because
 //!     the sweep demotes, revokes and purges rows the cache cannot see.
@@ -253,6 +248,10 @@ where
 {
     type Error = S::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        S::is_unreadable_row(error)
+    }
+
     fn load(
         &self,
         tenant_id: &TenantId,
@@ -302,7 +301,7 @@ where
         let tenant = *tenant_id;
         let device = *id;
         async move {
-            let fresh = inner.load(&tenant, &device).await?;
+            let fresh = inner.load_fresh(&tenant, &device).await?;
             if fresh
                 .as_ref()
                 .is_none_or(|d| d.trust_level == DeviceTrustLevel::Revoked)
@@ -360,6 +359,16 @@ where
         self.inner.find_by_refresh_family(tenant_id, family_id)
     }
 
+    fn find_ids_by_refresh_family(
+        &self,
+        tenant_id: &TenantId,
+        family_id: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        // The inner store's own lookup, which names a device whose row it
+        // does not read. Not cached, for the same reason as the devices.
+        self.inner.find_ids_by_refresh_family(tenant_id, family_id)
+    }
+
     fn save(
         &self,
         device: &Device,
@@ -406,18 +415,17 @@ where
         id: &DeviceId,
         now: Timestamp,
     ) -> impl Future<Output = Result<DeviceTrustLevel, Self::Error>> + Send {
-        // Deliberately NOT invalidating on this path. `record_sighting`
-        // bumps `last_seen_at` and runs on every authenticated request
-        //; invalidating would force a re-load on the very next
-        // request, defeating the cache entirely.
-        //
-        // Trade-off: cached `last_seen_at` will lag the true storage
-        // value by up to TTL_SECS. Trust-level decisions don't depend
-        // on `last_seen_at` precisely (it's a lifecycle-sweep input,
-        // not a hot-path predicate), so the lag is tolerable.
-        // Callers that DO care about precise last_seen can call
-        // `invalidate_all` or read directly from storage.
-        self.inner.record_sighting(tenant_id, id, now)
+        let key = (*tenant_id, *id);
+        let cache = self.cache.clone();
+        let inner = self.inner.clone();
+        let tenant = *tenant_id;
+        let device = *id;
+        async move {
+            let invalidating = InvalidateOnDrop { cache, key };
+            let outcome = inner.record_sighting(&tenant, &device, now).await;
+            drop(invalidating);
+            outcome
+        }
     }
 
     fn set_trust_level(

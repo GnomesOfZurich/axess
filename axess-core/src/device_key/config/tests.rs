@@ -135,6 +135,70 @@ fn an_insecure_config_refuses_a_host_prefix_in_any_case() {
     }
 }
 
+/// No site may start a refresh until the operator names it, and each name is
+/// held in the form a browser compares it in.
+#[test]
+fn refresh_initiators_are_hosts_in_the_form_a_browser_compares() {
+    assert!(config().refresh_initiators().is_empty(), "none by default");
+    let named = config().with_refresh_initiators([
+        "mail.example.net",
+        "*.example.org",
+        "B\u{fc}cher.example",
+        "192.0.2.7",
+        "[2001:DB8::1]",
+        "*",
+    ]);
+    assert_eq!(named.validate(), Ok(()));
+    let held: Vec<&str> = named.refresh_initiators().iter().map(|h| &**h).collect();
+    assert_eq!(
+        held,
+        [
+            "mail.example.net",
+            "*.example.org",
+            "xn--bcher-kva.example",
+            "192.0.2.7",
+            "[2001:db8::1]",
+            "*",
+        ]
+    );
+}
+
+/// A browser refuses the whole registration over one entry it cannot read,
+/// or passes over one that never matches, so either is refused at the start.
+#[test]
+fn a_refresh_initiator_that_is_no_host_is_refused() {
+    for entry in [
+        "",
+        "https://mail.example.net",
+        "mail.example.net:443",
+        "mail.example.net:",
+        "mail.example.net/path",
+        "*example.net",
+        "mail.*.example.net",
+        "*.*.example.net",
+        "**",
+        "*.",
+        "%2A",
+        "%2a.example.net",
+        "*.%2A",
+        "mail.%2A.example.net",
+        "\u{ff0a}",
+        "\u{ff0a}.example.net",
+        "*.\u{ff0a}.example.net",
+        "*.192.0.2.7",
+        "*.[2001:db8::1]",
+        "mail example.net",
+        ".example.net",
+        "mail..example.net",
+    ] {
+        assert_eq!(
+            refused(config().with_refresh_initiators(["mail.example.net", entry])),
+            "refresh_initiators",
+            "{entry:?}"
+        );
+    }
+}
+
 #[test]
 fn each_bound_is_inclusive_and_one_step_past_it_is_refused_by_name() {
     let secs = Duration::from_secs;

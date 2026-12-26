@@ -5,7 +5,7 @@ use super::super::Reporting;
 use super::super::concurrency_tests::{TTL, request_holding};
 use super::finalize_session;
 use crate::session::config::SessionConfig;
-use crate::session::data::SessionData;
+use crate::session::data::{CustomLimits, SessionData};
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::layer::handle::{SessionHandle, SessionInner};
 use crate::session::store::{MemorySessionStore, SessionStore};
@@ -92,6 +92,29 @@ async fn a_required_write_of_an_unchanged_guest_stores_it() {
     assert!(store.load(&key).await.unwrap().is_some());
 }
 
+/// The handler required the write and then lost the session to another request,
+/// which finishes a login on it: nothing is stored, and the response that was
+/// only good with the session behind it does not go out.
+#[tokio::test]
+async fn a_required_write_of_a_session_let_go_since_answers_500() {
+    let store = MemorySessionStore::new();
+    let handle = SessionHandle::new(fresh_with_ceremony());
+    handle.require_persisted().await;
+    handle.0.write().await.let_go();
+    finalize_session(
+        &store,
+        &SessionConfig::builder().ttl(TTL).build(),
+        Reporting::unrecorded(),
+        &axess_clock::testing::MockClock::at_reference(),
+        &handle,
+        true,
+        &MockRng::new(9),
+    )
+    .await;
+
+    assert_eq!(refusal(&handle), Some(StatusCode::INTERNAL_SERVER_ERROR));
+}
+
 #[tokio::test]
 async fn a_required_write_to_a_session_ended_meanwhile_answers_500() {
     let store = MemorySessionStore::new();
@@ -111,6 +134,49 @@ async fn a_required_write_whose_custom_data_passes_the_cap_answers_500() {
     let handle = finish(&store, inner, false, true).await;
 
     assert_eq!(refusal(&handle), Some(StatusCode::INTERNAL_SERVER_ERROR));
+}
+
+/// The same where the library's own record of the login's provider is kept:
+/// what the request left is still not in the row.
+#[cfg(feature = "oauth")]
+#[tokio::test]
+async fn a_required_write_that_keeps_only_the_login_tenant_answers_500() {
+    let store = MemorySessionStore::new();
+    let mut inner = fresh_with_ceremony();
+    inner.data.custom = serde_json::json!({
+        "ceremony": "x".repeat(70 * 1024),
+        axess_factors::oauth::keys::LOGIN_TENANT: {"provider": "sso"},
+    });
+    let handle = finish(&store, inner, false, true).await;
+
+    assert_eq!(refusal(&handle), Some(StatusCode::INTERNAL_SERVER_ERROR));
+}
+
+/// A one-shot value taken while the custom data was past the cap cleared it
+/// in the store; the handler then starts over with data that fits. That is
+/// the session the request leaves, and it is stored.
+#[tokio::test]
+async fn a_required_write_after_an_earlier_one_was_cleared_leaves_the_response() {
+    let store = MemorySessionStore::new();
+    let id = SessionId::new(&MockRng::new(7));
+    let loaded = SessionData {
+        custom: serde_json::json!({"ceremony": "state"}),
+        ..SessionData::default()
+    };
+    store
+        .save(&SessionKey::of(&id), &loaded, TTL)
+        .await
+        .unwrap();
+    let mut inner = request_holding(&store, id, &loaded);
+    inner.custom_limits = CustomLimits::cap(1024);
+    inner.data.custom["draft"] = "x".repeat(2048).into();
+    assert!(inner.consume_custom("ceremony").await.is_some());
+    inner.data.custom = serde_json::json!({"ceremony": "another"});
+    let handle = finish(&store, inner, true, true).await;
+
+    assert_eq!(refusal(&handle), None);
+    let stored = store.load(&SessionKey::of(&id)).await.unwrap().unwrap();
+    assert_eq!(stored.custom, serde_json::json!({"ceremony": "another"}));
 }
 
 #[tokio::test]

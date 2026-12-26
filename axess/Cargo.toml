@@ -32,6 +32,7 @@ features = [
     "allow-testing-in-release",
     "accept-client-id",
     "request-id",
+    "rkyv",
     "service-secret",
     "trace-context",
     "ws",
@@ -92,7 +93,7 @@ axess-factors = { workspace = true }
 # `features = ["serde"]` restores the default the workspace entry strips.
 axess-identity = { workspace = true, features = ["serde"] }
 axum = { workspace = true, default-features = false, features = ["json"] }
-cedar-policy = { version = "4.15.0", optional = true }
+cedar-policy = { version = "4.16.0", optional = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
@@ -211,6 +212,10 @@ valkey-cache = ["axess-core/valkey-cache", "valkey"]
 # Audit archive: `FilesystemAuditArchiver`, the filesystem-backed reference
 # `AuditArchiver`, re-exported under `axess::authn`.
 audit-archive-fs = ["axess-core/audit-archive-fs"]
+
+# `rkyv::Archive`, `Serialize` and `Deserialize` on the ids, the audit events
+# and `RichAuthnEvent`, for a sink that sends them to a stream.
+rkyv = ["axess-core/rkyv"]
 
 # Umbrellas
 #

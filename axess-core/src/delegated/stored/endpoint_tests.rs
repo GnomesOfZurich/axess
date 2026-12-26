@@ -1,6 +1,7 @@
 //! The provider's token endpoint is HTTPS (or loopback HTTP), and the
 //! default client follows no redirects.
 
+use super::test_clients::{exchange_client, session};
 use super::*;
 use crate::delegated::error::DelegatedError;
 use axess_clock::Timestamp;
@@ -30,7 +31,6 @@ fn provider_at(token_endpoint: &str) -> Arc<DelegatedProvider> {
 
 #[tokio::test]
 async fn a_plain_http_remote_token_endpoint_is_refused_before_any_request() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let provider = provider_at("http://192.0.2.1:9/token");
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
     let err = complete_grant(
@@ -38,7 +38,7 @@ async fn a_plain_http_remote_token_endpoint_is_refused_before_any_request() {
         &ctx,
         "code",
         &ctx.state,
-        &grant_client(|settings| settings).expect("client"),
+        &exchange_client(),
         &MockClock::at(t0()),
     )
     .await
@@ -83,9 +83,7 @@ async fn the_default_session_client_does_not_follow_a_redirect() {
         )
         .await
         .expect("save");
-    let session = StoredDelegationSession::new(provider, store, tenant, user)
-        .expect("the default client builds")
-        .with_clock(Arc::new(MockClock::at(t0())));
+    let session = session(provider, store, tenant, user).with_clock(Arc::new(MockClock::at(t0())));
     assert!(session.get_access_token().await.is_err());
 }
 
@@ -180,7 +178,6 @@ fn a_loopback_or_https_redirect_uri_is_accepted_by_begin_grant() {
 /// too, before any request.
 #[tokio::test]
 async fn a_plain_http_remote_redirect_uri_is_refused_by_complete_grant() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let provider = provider_with_redirect_uri("http://app.example/cb");
     let context = GrantContext {
         state: "state-value".to_string(),
@@ -196,7 +193,7 @@ async fn a_plain_http_remote_redirect_uri_is_refused_by_complete_grant() {
         &context,
         "code",
         "state-value",
-        &grant_client(|settings| settings).expect("client"),
+        &exchange_client(),
         &MockClock::at(t0()),
     )
     .await

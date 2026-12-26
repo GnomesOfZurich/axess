@@ -159,6 +159,21 @@ pub struct RefreshToken {
     /// When the token was revoked. For a rotation this is the instant the
     /// child was issued, which the reuse grace window is measured from.
     pub revoked_at: Option<Timestamp>,
+    /// The name of the tenant's own identity provider the login behind the
+    /// token came through, when it was one of
+    /// [`tenant_id`](Self::tenant_id)'s and not of the global registration.
+    ///
+    /// Rotation copies it from parent to child, and a session built from a
+    /// refresh carries it as the login's session did, so `oauth_for_session`
+    /// (with the `oauth` feature) reads that provider and no other.
+    ///
+    /// `None` for every other login, for a token issued by a caller that did
+    /// not say, and for rows written before this field existed: a session
+    /// built from any of them reads the global registration. A store that
+    /// does not persist the field turns every token into such a row, so
+    /// persist it. An empty name is one that cannot be read: the session
+    /// then reads no provider at all.
+    pub tenant_provider: Option<String>,
 }
 
 impl RefreshToken {
@@ -253,8 +268,8 @@ pub struct RefreshTokenConfig {
     /// it has. Reuse detection is unchanged: the record under the old hash
     /// is revoked as rotated and is reached only when the current-pepper
     /// lookup misses, which for a re-stored token it does not. Once every
-    /// live token has been refreshed (one `ttl`, at most `max_lifetime` for
-    /// tokens that are never used), set this back to `None`.
+    /// live token has been refreshed or has expired (one `ttl`), set this back
+    /// to `None`.
     ///
     /// [`PreviousPepper::Unkeyed`] names the unkeyed hash as the one being
     /// replaced, so a deployment that ran without a pepper moves to
@@ -266,7 +281,8 @@ pub struct RefreshTokenConfig {
     pub previous_hash_pepper: Option<PreviousPepper>,
     /// Absolute lifetime of a token family, counted from the authentication
     /// the family descends from. Default 90 days. A refresh at or after
-    /// `authenticated_at + max_lifetime` returns [`RefreshError::Expired`]
+    /// `authenticated_at + max_lifetime`, or more than a minute before
+    /// `authenticated_at`, returns [`RefreshError::Expired`]
     /// and every token's `expires_at` is clamped to that instant, so a stolen
     /// family cannot be rotated for ever. Must be at least `ttl`. `None`
     /// (see [`with_max_lifetime`](Self::with_max_lifetime)) leaves expiry
@@ -582,7 +598,8 @@ pub enum RefreshError<E: std::error::Error + Send + Sync + 'static> {
     },
 
     /// The token's device has a key and the token was presented without a
-    /// proof by it: the token is held by someone who does not hold the key.
+    /// proof by it, or with one made for another method or URL: the token is
+    /// taken to be held by someone who does not hold the key.
     /// The token's family was revoked and the compromise hook ran, as for a
     /// rotated-out token that comes back. Returned only by a refresh given
     /// the device-key service.

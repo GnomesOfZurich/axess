@@ -86,7 +86,9 @@ impl RequestHost {
             url::Host::Domain(domain) if !domain.is_empty() => domain.into_boxed_str(),
             url::Host::Domain(_) => return None,
             url::Host::Ipv4(ip) => ip.to_string().into_boxed_str(),
-            url::Host::Ipv6(ip) => format!("[{ip}]").into_boxed_str(),
+            // Written by `url`, whose text differs from the standard
+            // library's for an address that holds an IPv4 one.
+            host @ url::Host::Ipv6(_) => host.to_string().into_boxed_str(),
         };
         Some(Self { name, port })
     }

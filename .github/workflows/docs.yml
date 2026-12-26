@@ -97,13 +97,12 @@ jobs:
       - name: Build book
         run: mdbook build docs
 
-      # Compiles every fenced block the book does not mark `ignore`. Without
-      # this the marking means nothing: the getting-started example sat at
+      # Compiles every Rust block the book does not mark `ignore`, and runs
+      # those not marked `no_run`, as the CI "Book" job does. Without this
+      # the marking means nothing: the getting-started example sat at
       # `rust,no_run` for releases while calling an async method without
       # `.await` and importing `AuthnService` from the wrong module, because
-      # nothing ever tried to build it. The script builds the crates the
-      # examples import and puts the directories cargo names for them on
-      # mdbook's search path, as the CI "Book" job does.
+      # nothing ever tried to build it.
       - name: Test book code
         run: ./scripts/book-test.sh
 

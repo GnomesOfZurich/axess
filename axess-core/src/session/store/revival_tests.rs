@@ -196,9 +196,39 @@ pub(crate) async fn cycle_if_revision_checks_the_revision<S: SessionStore>(store
     );
 }
 
+/// A rotation that would write more than the store takes in one row is
+/// refused and leaves the old row as it was; a store without such a bound
+/// rotates.
+async fn a_rotation_too_large_to_store_keeps_the_old_row<S: SessionStore>(store: &S) {
+    let (old, new) = ids();
+    let seen = SessionData {
+        revision: 3,
+        ..data("kept")
+    };
+    store.save(&old, &seen, TTL).await.unwrap();
+    let bound = store.max_row_bytes();
+    let large = SessionData {
+        custom: serde_json::json!({ "tag": "x".repeat(bound.unwrap_or(128 * 1024)) }),
+        ..seen.clone()
+    };
+    let rotated = store
+        .cycle_if_revision(&old, &new, &large, TTL, true, 3)
+        .await;
+    if bound.is_none() {
+        assert_eq!(rotated.unwrap(), CycleOutcome::Rotated);
+        store.delete(&new).await.unwrap();
+        return;
+    }
+    assert!(rotated.is_err(), "a row past the bound was taken");
+    let kept = store.load(&old).await.unwrap().expect("the old row");
+    assert_eq!(kept.custom, seen.custom);
+    assert!(store.load(&new).await.unwrap().is_none());
+}
+
 /// Run every check against one store.
 pub(crate) async fn run_all<S: SessionStore>(store: &S) {
     cycle_if_revision_checks_the_revision(store).await;
+    a_rotation_too_large_to_store_keeps_the_old_row(store).await;
     update_never_revives(store).await;
     cycle_with_required_old_never_revives(store).await;
     cycle_without_required_old_creates(store).await;

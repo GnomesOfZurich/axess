@@ -3,7 +3,7 @@
 //! for one pair, and the operator's override for a pair a tenant took first.
 
 use super::directory_tests::{
-    SHARED_ISSUER, directory, idp, record, refused_text, secret, unloadable_key,
+    CountingPuts, SHARED_ISSUER, directory, idp, record, refused_text, secret, unloadable_key,
 };
 use super::*;
 use crate::authn::ids::testing::tenant;
@@ -118,26 +118,70 @@ async fn a_tenant_cannot_register_the_pair_of_the_global_provider() {
         .expect("another client id at the same issuer");
 }
 
-/// Registrations in one process are serialised: of two tenants racing for one
-/// pair, one wins and one is refused.
+/// A proof that holds once every registration of the test has asked for it:
+/// all of them have then passed the check of the pair that comes before the
+/// proof, and none has written its record.
+struct ProvenTogether(tokio::sync::Barrier);
+
+impl ClientOwnershipProof for ProvenTogether {
+    fn prove<'a>(&'a self, _: &'a OwnershipClaim<'a>) -> OwnershipFuture<'a> {
+        Box::pin(async move {
+            self.0.wait().await;
+            Ok(OwnershipProven::Other {
+                proof: "assumed by a test".to_string(),
+            })
+        })
+    }
+}
+
+/// Registrations in one process are serialised: of the tenants racing for one
+/// pair, one wins and the others are refused by the directory itself. The
+/// store is asked for one write only, so its own refusal of a held pair, which
+/// reads the same, decides nothing here.
 #[tokio::test]
 async fn two_tenants_racing_for_one_pair_do_not_both_win() {
-    let directory = Arc::new(directory());
+    let tenants = ["acme", "beta", "gamma", "delta"];
+    let directory = Arc::new(
+        StoredTenantOAuthProviders::new_unencrypted(
+            CountingPuts {
+                inner: MemoryTenantOAuthProviderStore::new(),
+                puts: std::sync::atomic::AtomicUsize::new(0),
+            },
+            OwnershipProofs::accept(ProvenTogether(tokio::sync::Barrier::new(tenants.len()))),
+        )
+        .with_clock(Arc::new(axess_clock::testing::MockClock::at_reference())),
+    );
     let mut set = tokio::task::JoinSet::new();
-    for label in ["acme", "beta", "gamma", "delta"] {
+    for label in tenants {
         let directory = directory.clone();
         set.spawn(async move {
             directory
                 .upsert(record(label, SHARED_ISSUER, "client-x", secret()))
                 .await
-                .is_ok()
         });
     }
-    let mut won = 0;
+    let mut outcomes = Vec::new();
     while let Some(done) = set.join_next().await {
-        won += usize::from(done.unwrap());
+        outcomes.push(done.unwrap());
     }
-    assert_eq!(won, 1);
+
+    let (won, refused): (Vec<_>, Vec<_>) = outcomes.into_iter().partition(Result::is_ok);
+    assert_eq!(won.len(), 1);
+    for outcome in refused {
+        let text = refused_text(outcome);
+        assert!(
+            text.contains("already registered by another record"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        directory
+            .raw_store()
+            .puts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the winner's record reached the store"
+    );
 }
 
 /// The operator's way out of a squatted pair: the record that registered
@@ -474,4 +518,115 @@ async fn a_reseal_does_not_write_over_a_record_registered_again_at_its_revision(
         .unwrap();
     assert_eq!(stored.client_id, "client-y", "the stale record came back");
     assert_eq!(stored.revision, again.revision);
+}
+
+/// A store whose listing is overtaken: by the time the caller has it, the
+/// one record was removed and `again` registered in its place.
+struct Overtaken {
+    inner: MemoryTenantOAuthProviderStore,
+    again: TenantOAuthProviderRecord,
+}
+
+impl TenantOAuthProviderStore for Overtaken {
+    async fn get(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<Option<TenantOAuthProviderRecord>, TenantOAuthProviderStoreError> {
+        self.inner.get(tenant, name).await
+    }
+    async fn put(
+        &self,
+        record: TenantOAuthProviderRecord,
+    ) -> Result<TenantOAuthProviderRecord, TenantOAuthProviderStoreError> {
+        self.inner.put(record).await
+    }
+    async fn put_if_revision(
+        &self,
+        record: TenantOAuthProviderRecord,
+        revision: u64,
+    ) -> Result<Option<TenantOAuthProviderRecord>, TenantOAuthProviderStoreError> {
+        self.inner.put_if_revision(record, revision).await
+    }
+    async fn reassign_pair(
+        &self,
+        record: TenantOAuthProviderRecord,
+    ) -> Result<ReassignedPair, TenantOAuthProviderStoreError> {
+        self.inner.reassign_pair(record).await
+    }
+    async fn delete(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Result<bool, TenantOAuthProviderStoreError> {
+        self.inner.delete(tenant, name).await
+    }
+    async fn list_by_issuer(
+        &self,
+        issuer: &str,
+    ) -> Result<Vec<TenantOAuthProviderRecord>, TenantOAuthProviderStoreError> {
+        self.inner.list_by_issuer(issuer).await
+    }
+    async fn list(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Vec<TenantOAuthProviderRecord>, TenantOAuthProviderStoreError> {
+        self.inner.list(tenant).await
+    }
+    async fn list_all(
+        &self,
+    ) -> Result<Vec<TenantOAuthProviderRecord>, TenantOAuthProviderStoreError> {
+        let listed = self.inner.list_all().await?;
+        for record in &listed {
+            self.inner.delete(&record.tenant_id, &record.name).await?;
+        }
+        self.inner.put(self.again.clone()).await?;
+        Ok(listed)
+    }
+}
+
+/// The start-up pass holds a record to its content, not its revision alone:
+/// one removed and registered again since the pass listed it is at the
+/// revision of the one it replaced, and is not written over with it.
+#[tokio::test]
+async fn the_pass_does_not_bring_back_a_record_replaced_since_it_was_listed() {
+    use crate::authn::factor::{FactorKind, FederatedProvider};
+    use crate::authn::factor_secret::{FactorSecretBinding, FactorSecretCipher};
+    use crate::authn::types::AuthnScope;
+    let cipher = Arc::new(FactorSecretCipher::new(
+        *b"0123456789abcdef0123456789abcdeF",
+    ));
+    let mut earlier = record("squatter", SHARED_ISSUER, "client-x", secret());
+    let scope = AuthnScope::Tenant(earlier.tenant_id);
+    let kind = FactorKind::Federated(FederatedProvider::Custom(earlier.name.clone()));
+    let sealed = cipher
+        .seal(
+            "s3cret",
+            FactorSecretBinding::new(&scope, &kind).with_context(&[SHARED_ISSUER, "client-x"]),
+        )
+        .expect("seal");
+    earlier.credential =
+        TenantClientCredential::Secret(axess_factors::FactorSecret::Sealed(sealed));
+    let inner = MemoryTenantOAuthProviderStore::new();
+    inner.put(earlier).await.unwrap();
+    let mut again = record("squatter", SHARED_ISSUER, "client-y", secret());
+    again.seal(&cipher).expect("seal");
+    let directory = StoredTenantOAuthProviders::new(
+        Overtaken { inner, again },
+        cipher,
+        crate::testing::oauth_tenant::ownership_assumed(),
+    );
+
+    directory.reseal_earlier_bindings().await.expect("the pass");
+
+    let stored = directory
+        .raw_store()
+        .get(&tenant("squatter"), "sso")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.client_id, "client-y",
+        "the replaced record came back"
+    );
 }

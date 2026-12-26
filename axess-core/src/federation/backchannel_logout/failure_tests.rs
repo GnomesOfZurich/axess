@@ -61,7 +61,8 @@ impl SessionRevoker for Flaky {
         &'a self,
         user_id: &'a UserId,
         session: &'a SessionKey,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RevocationError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SessionKey>, RevocationError>> + Send + 'a>>
+    {
         if self.refuses(session) {
             return Box::pin(async { Err(RevocationError("connection lost".into())) });
         }
@@ -174,7 +175,7 @@ async fn a_failed_sid_invalidation_is_retryable_and_the_resend_ends_the_session(
         .unwrap();
     let key: SidKey = (ISS.to_string(), "sid-1".to_string());
     r.sid_map
-        .register_subject_session(ISS, "subject-1", None, user, session);
+        .register_subject_session(ISS, "subject-1", None, None, user, session);
     r.sid_map.insert(
         key.clone(),
         "subject-1",
@@ -219,7 +220,7 @@ async fn a_failed_sid_invalidation_is_retryable_and_the_resend_ends_the_session(
         "the resend is not a replay"
     );
     assert!(!r.registry.is_valid(&user, &session).await.unwrap());
-    assert!(!r.sid_map.contains_key(&key));
+    assert!(r.sid_map.contains_key(&key), "the sid still names it");
     assert_eq!(r.sid_map.subject_len(), 0);
     assert_eq!(r.audit.0.load(Ordering::SeqCst), 1);
 
@@ -248,7 +249,7 @@ async fn a_partly_failed_sub_logout_keeps_the_failed_session_for_the_retry() {
             .await
             .unwrap();
         r.sid_map
-            .register_subject_session(ISS, "subject-2", None, user, *s);
+            .register_subject_session(ISS, "subject-2", None, None, user, *s);
     }
     let key_y: SidKey = (ISS.to_string(), "sid-y".to_string());
     r.sid_map.insert(
@@ -279,7 +280,8 @@ async fn a_partly_failed_sub_logout_keeps_the_failed_session_for_the_retry() {
     r.flaky.set(Refuse::None);
     assert_eq!(post(&r.handler, &t).await, Ok(StatusCode::OK));
     assert!(!r.registry.is_valid(&user, &y).await.unwrap());
-    assert!(!r.sid_map.contains_key(&key_y));
+    assert!(r.sid_map.contains_key(&key_y), "it names a session gone");
+    assert!(r.sid_map.subject_sessions(ISS, "subject-2").is_empty());
     assert_eq!(r.sid_map.subject_len(), 0);
     assert_eq!(r.audit.0.load(Ordering::SeqCst), 2);
 }

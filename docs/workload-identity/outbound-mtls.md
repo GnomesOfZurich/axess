@@ -24,14 +24,22 @@ handshake, so there is no per-request authentication state.
 them to the outbound TLS handshake. The
 configuration:
 
-```rust,ignore
-use axess_core::workload::outbound::mtls_client::OutboundMtlsClient;
+```rust
+use axess::workload::outbound::mtls_client::OutboundMtlsClient;
 
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let authority = axess_check_book::setup::workload::tls::Authority::new()?;
+# let svid = authority.svid("spiffe://prod.example.com/billing/acme")?;
+# let (cert_chain_pem, private_key_pem) = (svid.certificate_pem.into_bytes(), svid.key_pem.into_bytes());
+# let ca_bundle_pem = authority.pem().into_bytes();
 // The client takes the material, not paths to it: reading and reloading
 // the files is yours, which is what lets an SVID come from a SPIFFE
 // Workload API socket rather than from disk.
 let client = OutboundMtlsClient::new_from_pem(&cert_chain_pem, &private_key_pem)?
     .with_server_roots_pem(&ca_bundle_pem)?;
+# assert!(client.rustls_client_config(axess::tls::default_provider()).is_ok());
+# Ok(())
+# }
 ```
 
 `new_from_pem` takes the certificate chain, leaf first, and the
@@ -57,12 +65,20 @@ The client integrates with your HTTP client (typically
 `reqwest`, but the pattern generalises) through the rustls
 `ClientConfig` it builds:
 
-```rust,ignore
+```rust
 use std::sync::Arc;
 
 use axess::workload::outbound::mtls_client::OutboundMtlsClient;
 use reqwest::Client;
 
+# use axess_check_book::setup::workload::tls::{Authority, serve};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let authority = Authority::new()?;
+# let svid = authority.svid("spiffe://prod.example.com/billing/acme")?;
+# let (cert_chain_pem, private_key_pem) = (svid.certificate_pem.into_bytes(), svid.key_pem.into_bytes());
+# let ca_bundle_pem = authority.pem().into_bytes();
+# let downstream = serve(authority.server_config()?).await?;
 let mtls = OutboundMtlsClient::new_from_pem(&cert_chain_pem, &private_key_pem)?
     .with_server_roots_pem(&ca_bundle_pem)?;
 // Arc<rustls::ClientConfig>, built with the provider passed
@@ -73,10 +89,22 @@ let http_client = Client::builder()
     .build()?;
 
 let response = http_client
-    .get("https://downstream.example/data")
+    .get(format!("{downstream}/data"))
     .send()
     .await?;
+assert_eq!(response.text().await?, "spiffe://prod.example.com/billing/acme");
+
+// A client that presents no certificate does not get through the handshake.
+# let root = reqwest::Certificate::from_pem(&ca_bundle_pem)?;
+# axess::tls::install_default_provider()?;
+let no_certificate = Client::builder().tls_certs_only([root]).build()?;
+assert!(no_certificate.get(format!("{downstream}/data")).send().await.is_err());
+# Ok(())
+# }
 ```
+
+`downstream` is the base URL of a service that answers each caller with the
+identity in its certificate.
 
 `rustls_client_config` returns an `Arc<ClientConfig>` with the
 certificate, key, and trust anchor configured, built with the rustls
@@ -137,7 +165,8 @@ name.
 
 The calling side presents its X.509-SVID through `outbound-mtls`; the
 receiving side validates it with the `mtls` resolver of *Inbound:
-mTLS-SVID*, and its principal is the calling service's identity. No
+mTLS-SVID*, and its principal is the calling service's identity; the
+downstream of the example above is one. No
 further integration and no sidecar proxy is needed, and the audit
 trail records the same identity at every hop.
 

@@ -154,7 +154,7 @@ fn an_attestations_debug_leaves_the_credential_out() {
 }
 
 #[tokio::test]
-async fn the_operator_proof_holds_for_fifteen_minutes_either_way() {
+async fn the_operator_proof_holds_for_fifteen_minutes_and_a_minute_ahead() {
     let held = record();
     let now = MockClock::reference_time();
     let minutes = |m: i32| axess_clock::SignedDuration::minutes(m);
@@ -163,9 +163,15 @@ async fn the_operator_proof_holds_for_fifteen_minutes_either_way() {
     for (made_at, holds) in [
         (now, true),
         (now.checked_sub(minutes(15)).unwrap(), true),
-        (now.checked_add(minutes(15)).unwrap(), true),
+        (now.checked_add(minutes(1)).unwrap(), true),
         (now.checked_sub(fifteen_and_a_second).unwrap(), false),
-        (now.checked_add(fifteen_and_a_second).unwrap(), false),
+        (
+            now.checked_add(minutes(1))
+                .unwrap()
+                .checked_add(second)
+                .unwrap(),
+            false,
+        ),
     ] {
         let attested = attestation_at(OwnershipPurpose::Register, made_at);
         let verdict = OperatorAttestation

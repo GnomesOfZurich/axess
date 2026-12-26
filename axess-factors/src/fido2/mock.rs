@@ -3,10 +3,21 @@
 use super::{Fido2Authentication, Fido2Ceremony, Fido2Key, Fido2Provider, Fido2Registration};
 use webauthn_rs::prelude::*;
 
-/// Test double for [`Fido2Provider`]. Fails every ceremony call so the
-/// caller can exercise error paths without real WebAuthn crypto; for
-/// end-to-end FIDO2 tests, use [`DefaultFido2Provider`](super::DefaultFido2Provider)
-/// against a `WebauthnBuilder` configured for a test origin.
+/// A [`Fido2Provider`] that refuses every ceremony, for tests of what an
+/// application does then.
+///
+/// No registration and no login can complete with it, unlike with
+/// `MockOAuthProvider`: `webauthn-rs` gives out the result of a ceremony only
+/// for an authenticator's answer that it has checked itself. A test of a
+/// passkey that works needs two things:
+///
+/// - the real provider, [`DefaultFido2Provider`](super::DefaultFido2Provider),
+///   over a `WebauthnBuilder` for the test's origin;
+/// - an authenticator that signs: one in software for a test in process, as
+///   [`checks/book/src/setup/factors/passkey.rs`](https://github.com/GnomesOfZurich/axess/blob/main/checks/book/src/setup/factors/passkey.rs)
+///   of the repository holds as a model, or the browser's virtual authenticator
+///   (WebDriver, or `WebAuthn.addVirtualAuthenticator` of the Chrome DevTools
+///   protocol) for a test through the page.
 pub struct MockFido2Provider {
     rp_id: String,
 }

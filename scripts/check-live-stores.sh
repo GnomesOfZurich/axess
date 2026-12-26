@@ -53,6 +53,15 @@
 # every test but the last, then the last by itself, because the last one
 # has the agent stop issuing the process any identity.
 #
+# The count of instructions (axess-core/tests/request_cost/instructions.rs)
+# is left out by name too: it needs valgrind and a release build, and no
+# store. That file says how to run it.
+#
+# The wide walks over the session layer (the module `wide_walks` of
+# axess-core/tests/session_orders) are ignored for their length and need no
+# server. scripts/walk-session-orders.sh runs them, optimised; without that
+# they take hours. The run of the stores leaves them out by name and says so.
+#
 # Usage: ./scripts/check-live-stores.sh          the stores
 #        ./scripts/check-live-stores.sh spire    the SPIRE Workload API suite
 set -euo pipefail
@@ -143,7 +152,7 @@ trap 'rm -f "$log"' EXIT
 AXESS_TEST_RUN="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 export AXESS_TEST_RUN
 set +e
-cargo test --manifest-path "$AXESS_DIR/Cargo.toml" --workspace --all-features -- --ignored --skip spire_live:: 2>&1 | tee "$log"
+cargo test --manifest-path "$AXESS_DIR/Cargo.toml" --workspace --all-features -- --ignored --skip spire_live:: --skip instructions:: --skip wide_walks:: 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 "$AXESS_DIR/scripts/live-keys-left.sh" "$AXESS_TEST_RUN"
 keys=$?
@@ -152,3 +161,5 @@ set -e
 [ "$keys" -eq 0 ] || exit "$keys"
 echo "NOTE: the SPIRE Workload API suite is not part of this run (it needs an agent on this host):"
 echo "      scripts/spire-live.sh runs it, in CI's SPIRE Workload API job."
+echo "NOTE: the wide walks over the session layer are not part of this run (they need no server):"
+echo "      scripts/walk-session-orders.sh runs them, weekly and in the release preflight."

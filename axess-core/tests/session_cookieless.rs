@@ -36,6 +36,10 @@ struct CountingStore {
 
 impl SessionStore for CountingStore {
     type Error = <MemorySessionStore as SessionStore>::Error;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        MemorySessionStore::is_unreadable_row(error)
+    }
     async fn find_sessions_for_user(
         &self,
         _: &axess_core::authn::ids::UserId,
@@ -119,7 +123,7 @@ fn router_with(store: CountingStore, csrf: CsrfConfig) -> Router {
             .route(
                 "/set",
                 get(|s: AuthSession| async move {
-                    s.set_custom("k", serde_json::json!(1)).await;
+                    assert!(s.set_custom("k", serde_json::json!(1)).await);
                     "set"
                 }),
             )

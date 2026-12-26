@@ -7,8 +7,9 @@ enterprise IdP's tokens for cross-organisation calls. None of these is a
 SPIFFE issuer. `WorkloadResolver` turns any JWT-bearer issuer's token into
 a workload principal. It is gated on the `jwt` feature,
 which `jwt-svid` and the rest of the workload-identity bundle pull in.
-It needs neither the `federation` nor the `oauth` feature, so
-`features = ["jwt-svid"]` reaches the resolver with no OAuth in the build.
+It does not need the `oauth` feature, so
+`features = ["jwt-svid", "jwt-aws-lc"]` (the second names the signature
+backend, which `jwt` needs) reaches the resolver with no OAuth in the build.
 
 ## What federation means here
 
@@ -58,36 +59,62 @@ service-account identity. The token's `iss` is the cluster's OIDC
 issuer URL; the `kubernetes.io.{namespace,serviceaccount.name}`
 custom claim block carries the pod's identity.
 
-```rust,ignore
+```rust
 use axess_example_workload_identity::kubernetes::{
     k8s_sa_mapper_pinned, K8sCustomClaims, SaUidPins,
 };
-use axess_factors::federation::workload::WorkloadResolver;
-use axess_factors::jwt::verifier::JwtVerifier;
-use axess_identity::{Issuer, TrustDomain};
+use axess::jwt::verifier::JwtVerifier;
+use axess::workload::{Issuer, PrincipalResolver, TrustDomain, WorkloadResolver};
 use std::sync::Arc;
 
+# use axess::local_idp::LocalIdpFixture;
+# use axess::workload::IdentityError;
+# use axess_check_book::setup::workload::{minted, tenants};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let cluster = LocalIdpFixture::new("https://kubernetes.default.svc.cluster.local");
+# let token_of = |uid: &str| {
+#     let account = serde_json::json!({ "name": "worker", "uid": uid });
+#     let claims = serde_json::json!({
+#         "kubernetes.io": { "namespace": "payments", "serviceaccount": account },
+#     });
+#     minted(&cluster, "axess-platform", "system:serviceaccount:payments:worker", claims)
+# };
+# let bearer_token = token_of("5f6e1c0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a");
+# let of_a_recreated_account = token_of("0a1b2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d");
+# let (cluster_jwks_handle, tenants) = (cluster.jwks_handle(), Arc::new(tenants("payments")));
 // Startup wiring (cache the verifier; reuse across requests):
 let verifier = Arc::new(
     JwtVerifier::new(cluster_jwks_handle)
         .with_issuer("https://kubernetes.default.svc.cluster.local")
         .with_audience("axess-platform"),
 );
-let trust_domain = TrustDomain::new("cluster.local").unwrap();
+let trust_domain = TrustDomain::new("cluster.local")?;
 // The service accounts you trust, each with the UID the cluster gave it.
-let pins = SaUidPins::new().pin("payments", "worker", "5f6e1c0a-...");
+let pins = SaUidPins::new().pin("payments", "worker", "5f6e1c0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a");
+let issuer = Issuer::custom("kubernetes")?;
 
 // Per request: the resolver looks the tenant up from the namespace in the
 // verified token, with the registry you give it (None refuses the token).
-let resolver = WorkloadResolver::<K8sCustomClaims, _, _>::new(
-    verifier.clone(),
-    trust_domain.clone(),
-    move |namespace: &str| tenants.get(namespace).copied(),
-    Issuer::custom("kubernetes").unwrap(),
-    bearer_token,
-    k8s_sa_mapper_pinned(pins),
-);
-let principal = resolver.resolve().await?;
+let resolver = |bearer_token: String| {
+    let tenants = tenants.clone();
+    WorkloadResolver::<K8sCustomClaims, _, _>::new(
+        verifier.clone(),
+        trust_domain.clone(),
+        move |namespace: &str| tenants.get(namespace).copied(),
+        issuer.clone(),
+        bearer_token,
+        k8s_sa_mapper_pinned(pins.clone()),
+    )
+};
+let principal = resolver(bearer_token).resolve().await?;
+assert_eq!(principal.tenant_id(), &tenants["payments"]);
+
+// The account was deleted and created again: the name is the same, the UID is not.
+let refused = resolver(of_a_recreated_account).resolve().await;
+assert!(matches!(refused, Err(IdentityError::InvalidComponent(_))));
+# Ok(())
+# }
 ```
 
 The recipe synthesises a SPIFFE-shape workload id of the form
@@ -114,8 +141,8 @@ which is the same string on every default cluster, so the issuer does not
 tell clusters apart: the JWKS you trust and the audience do. An EKS cluster
 signs with its own `https://oidc.eks.<region>.amazonaws.com/id/<cluster id>`
 (`eks::issuer` builds it). On both, a pod's default token is for the
-API server (OpenShift) or for AWS STS (`sts.amazonaws.com`, the IRSA token on
-EKS): never accept those audiences. Project a second token with your own
+API server, and on EKS a pod whose account has an IAM role holds a second one
+for AWS STS (`sts.amazonaws.com`): never accept those audiences. Project a second token with your own
 audience in the pod spec and pin that on the verifier. Both are tested with
 `k8s_sa_mapper_pinned` against a recorded token, and a wrong namespace, wrong
 UID or wrong audience is refused, the first two with an error that names the
@@ -141,36 +168,60 @@ deploy:
       https://axess.example.com/deploy-hook
 ```
 
-```rust,ignore
+```rust
 use axess_example_workload_identity::gitlab::{
     gitlab_mapper, GitLabAllowlist, GitLabClaims,
 };
-use axess_factors::federation::workload::WorkloadResolver;
-use axess_factors::jwt::verifier::JwtVerifier;
-use axess_identity::{Issuer, TrustDomain};
+use axess::jwt::verifier::JwtVerifier;
+use axess::workload::{Issuer, PrincipalResolver, TrustDomain, WorkloadResolver};
 use std::sync::Arc;
 
+# use axess::local_idp::LocalIdpFixture;
+# use axess::workload::IdentityError;
+# use axess_check_book::setup::workload::{minted, tenants};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let gitlab = LocalIdpFixture::new("https://gitlab.example.com");
+# let token_of = |ref_protected: &str| {
+#     let claims = serde_json::json!({
+#         "project_id": "4711", "namespace_id": "1204",
+#         "environment": "production", "ref_protected": ref_protected,
+#     });
+#     minted(&gitlab, "https://axess.example.com", "project_path:example/ledger", claims)
+# };
+# let (bearer_token, of_an_unprotected_branch) = (token_of("true"), token_of("false"));
+# let (gitlab_jwks_handle, tenants) = (gitlab.jwks_handle(), Arc::new(tenants("1204")));
 let verifier = Arc::new(
     JwtVerifier::new(gitlab_jwks_handle)
         .with_issuer("https://gitlab.example.com")
         .with_audience("https://axess.example.com"),
 );
-let trust_domain = TrustDomain::new("gitlab.ci").unwrap();
+let trust_domain = TrustDomain::new("gitlab.ci")?;
+let issuer = Issuer::custom("gitlab_ci")?;
+let allowlist = GitLabAllowlist::new()
+    .namespace_id("1204")
+    .project_id("4711")
+    .environment("production");
 
-let resolver = WorkloadResolver::<GitLabClaims, _, _>::new(
-    verifier.clone(),
-    trust_domain.clone(),
-    move |namespace_id: &str| tenants.get(namespace_id).copied(), // None refuses
-    Issuer::custom("gitlab_ci").unwrap(),
-    bearer_token,
-    gitlab_mapper(
-        GitLabAllowlist::new()
-            .namespace_id("1204")
-            .project_id("4711")
-            .environment("production"),
-    ),
-);
-let principal = resolver.resolve().await?;
+let resolver = |bearer_token: String| {
+    let tenants = tenants.clone();
+    WorkloadResolver::<GitLabClaims, _, _>::new(
+        verifier.clone(),
+        trust_domain.clone(),
+        move |namespace_id: &str| tenants.get(namespace_id).copied(), // None refuses
+        issuer.clone(),
+        bearer_token,
+        gitlab_mapper(allowlist.clone()),
+    )
+};
+let principal = resolver(bearer_token).resolve().await?;
+assert_eq!(principal.tenant_id(), &tenants["1204"]);
+
+// The same job on a branch that any developer may push to.
+let refused = resolver(of_an_unprotected_branch).resolve().await;
+assert!(matches!(refused, Err(IdentityError::InvalidComponent(_))));
+# Ok(())
+# }
 ```
 
 The recipe synthesises `spiffe://gitlab.ci/<project_id>/<namespace_id>` from
@@ -192,38 +243,63 @@ the repository, the workflow, the branch, the run id and the actor. With a
 trust-domain mapping, the token authenticates one workflow run from your
 organisation to your application.
 
-```rust,ignore
+```rust
 use axess_example_workload_identity::github_actions::{
     github_actions_mapper, GitHubActionsClaims, GitHubAllowlist,
 };
-use axess_factors::federation::workload::WorkloadResolver;
-use axess_factors::jwt::verifier::JwtVerifier;
-use axess_identity::{Issuer, TrustDomain};
+use axess::jwt::verifier::JwtVerifier;
+use axess::workload::{Issuer, PrincipalResolver, TrustDomain, WorkloadResolver};
 use std::sync::Arc;
 
+# use axess::local_idp::LocalIdpFixture;
+# use axess::workload::IdentityError;
+# use axess_check_book::setup::workload::{minted, tenants};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let github = LocalIdpFixture::new("https://token.actions.githubusercontent.com");
+# let token_of = |git_ref: &str| {
+#     let claims = serde_json::json!({
+#         "repository": "example/ledger", "repository_id": "987654321",
+#         "repository_owner": "example", "repository_owner_id": "123456",
+#         "ref": git_ref, "event_name": "push",
+#     });
+#     minted(&github, "axess-platform", "repo:example/ledger", claims)
+# };
+# let (bearer_token, of_another_branch) = (token_of("refs/heads/main"), token_of("refs/heads/topic"));
+# let (github_jwks_handle, tenants) = (github.jwks_handle(), Arc::new(tenants("123456")));
 let verifier = Arc::new(
     JwtVerifier::new(github_jwks_handle)
         .with_issuer("https://token.actions.githubusercontent.com")
         .with_audience("axess-platform"),
 );
-let trust_domain = TrustDomain::new("github.actions").unwrap();
+let trust_domain = TrustDomain::new("github.actions")?;
+let issuer = Issuer::custom("github_actions")?;
+// Trust owners and repositories by immutable numeric id, not by name.
+let allowlist = GitHubAllowlist::new()
+    .owner_id("123456")
+    .repository_id("987654321")
+    .git_ref("refs/heads/main")
+    .event("push");
 
-let resolver = WorkloadResolver::<GitHubActionsClaims, _, _>::new(
-    verifier.clone(),
-    trust_domain.clone(),
-    move |owner_id: &str| tenants.get(owner_id).copied(), // None refuses
-    Issuer::custom("github_actions").unwrap(),
-    bearer_token,
-    // Trust owners and repositories by immutable numeric id, not by name.
-    github_actions_mapper(
-        GitHubAllowlist::new()
-            .owner_id("123456")
-            .repository_id("987654321")
-            .git_ref("refs/heads/main")
-            .event("push"),
-    ),
-);
-let principal = resolver.resolve().await?;
+let resolver = |bearer_token: String| {
+    let tenants = tenants.clone();
+    WorkloadResolver::<GitHubActionsClaims, _, _>::new(
+        verifier.clone(),
+        trust_domain.clone(),
+        move |owner_id: &str| tenants.get(owner_id).copied(), // None refuses
+        issuer.clone(),
+        bearer_token,
+        github_actions_mapper(allowlist.clone()),
+    )
+};
+let principal = resolver(bearer_token).resolve().await?;
+assert_eq!(principal.tenant_id(), &tenants["123456"]);
+
+// A run of the same workflow on another branch.
+let refused = resolver(of_another_branch).resolve().await;
+assert!(matches!(refused, Err(IdentityError::NotAuthenticated)));
+# Ok(())
+# }
 ```
 
 The recipe synthesises `spiffe://github.actions/<repository_id>/<owner_id>`
@@ -233,7 +309,7 @@ Names are not an identity: a renamed, deleted or transferred organisation or
 repository frees its old name, and whoever registers it next signs tokens
 that carry the name you trusted. The names (`repository`,
 `repository_owner`) are kept as attributes for audit. The recipe also
-keeps `actor`, `workflow`, `ref`, `sha` and `event_name` as
+keeps `actor`, `workflow`, `ref`, `sha`, `event_name` and `environment` as
 Cedar attributes for policies such as allowing deploys only from the
 default branch or requiring a specific workflow file.
 
@@ -270,7 +346,7 @@ Write your own recipe. For any new IdP:
    `Fn(&VerifiedClaims<YourClaims>) -> Result<WorkloadMapping, IdentityError>`
    that produces the `(service_name, tenant_slug, attributes)` shape;
    the resolver builds the workload id from them.
-4. Wire it as above, with `Issuer::custom("your_idp_label").unwrap()`
+4. Wire it as above, with `Issuer::custom("your_idp_label")?`
    for audit-log attribution (the constructor validates the label
    format: `[a-z0-9_]{1,32}`).
 

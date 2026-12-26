@@ -48,7 +48,7 @@ See [`.github/copilot-instructions.md`](.github/copilot-instructions.md) for the
 | `axess-rng` | `SecureRng` / `MockRng` traits |
 | `axess-strings` | Short hot-path string primitive |
 | `axess-testing` | Test fixtures for a dev-dependency (tracing capture, OIDC provider over wiremock); on no production edge |
-| `checks/*` | Unpublished check crates, each run alone by a CI job of its own |
+| `checks/*` | Unpublished check crates, each run by a CI job of its own; `checks/book` compiles the Rust blocks of the book |
 | `examples/*` | Reference example applications |
 
 ## Repository conventions

@@ -1,4 +1,5 @@
 use super::*;
+use cedar_policy::Entity;
 
 /// An id is data: an escape sequence in it names a different entity from
 /// the decoded spelling, and a quote or backslash is not an error.
@@ -229,6 +230,38 @@ fn a_forbid_over_an_action_group_denies_without_schema_built_entities() {
         .unwrap();
     assert_eq!(delete_doc(&store, &with_schema, false), AuthzDecision::Deny);
     assert_eq!(delete_doc(&store, &with_schema, true), AuthzDecision::Allow);
+}
+
+/// The provider's entities and the schema's actions come out as the same
+/// union whichever of the two is the larger, and whether or not the provider
+/// supplied some of the actions. A set that holds every action is decided on
+/// as it is, with no copy.
+#[test]
+fn the_merge_of_the_action_entities_does_not_depend_on_which_set_is_larger() {
+    let store = PolicyStore::from_text(GROUP_POLICIES, GROUP_SCHEMA_JSON).unwrap();
+    let actions: Vec<Entity> = store.action_entities.iter().cloned().collect();
+    for (users, supplied) in [(0, 0), (1, 0), (2, 0), (9, 0), (0, 1), (9, 1), (1, 2)] {
+        let of_provider = (0..users)
+            .map(|n| {
+                let uid = format!(r#"TestApp::User::"u{n}""#).parse().unwrap();
+                Entity::new_no_attrs(uid, Default::default())
+            })
+            .chain(actions.iter().take(supplied).cloned());
+        let of_provider = Entities::empty().add_entities(of_provider, None).unwrap();
+        let Ok(merged) = store.with_action_entities(&of_provider) else {
+            panic!("{users} users and {supplied} actions merge");
+        };
+        assert_eq!(merged.len(), users + actions.len());
+        assert_eq!(
+            matches!(merged, Cow::Borrowed(_)),
+            supplied == actions.len(),
+            "{users} users and {supplied} actions"
+        );
+        for entity in of_provider.iter().chain(&actions) {
+            let held = merged.get(&entity.uid()).expect("both sets are held");
+            assert!(held.deep_eq(entity), "{} is held as it was", entity.uid());
+        }
+    }
 }
 
 /// The schema is authoritative for action entities. A provider that supplies

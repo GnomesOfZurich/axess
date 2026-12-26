@@ -395,6 +395,13 @@ fn a_legacy_row_moved_to_another_key_is_refused_and_not_resealed() {
             .decode_row_checked(&tenant, "dev-2", &legacy)
             .is_err()
     );
+    // The tenant alone is enough to refuse it: the device id matches here.
+    let other_tenant = axess_identity::testing::tenant("tenant-2").to_string();
+    let moved = accepting.decode_row_checked(&other_tenant, &id, &legacy);
+    assert!(
+        matches!(moved, Err(ValkeyDeviceStoreError::Crypto(_))),
+        "{moved:?}"
+    );
     let (read, stale) = accepting.decode_row_checked(&tenant, &id, &legacy).unwrap();
     assert_eq!(read, a);
     assert!(stale, "the row under its own key is still re-sealed");
@@ -491,7 +498,7 @@ fn ids_cannot_alias_an_index_segment_in_a_key() {
     );
     let row = device_key("axess", &tenant, &id);
     assert_ne!(row, tenant_index_key("axess", &id));
-    assert_ne!(row, user_index_key("axess", &tenant, &id));
+    assert_ne!(row, row::user_index_key("axess", &tenant, &id));
     assert!(!tenant.contains(':') && !id.contains(':'));
 }
 
@@ -927,6 +934,20 @@ async fn valkey_device_racing_claims_have_one_winner() {
         assert_eq!(row.user_id, Some(winner));
         let listed = s.find_for_user(&d.tenant_id, &winner, 10).await.unwrap();
         assert!(listed.iter().any(|x| x.id == d.id), "owner index updated");
+        let loser = if winner == a { b } else { a };
+        assert_eq!(
+            s.claim_owner(&d.tenant_id, &d.id, &winner, now)
+                .await
+                .unwrap(),
+            OwnerClaim::Claimed,
+            "claiming again as the owner is idempotent"
+        );
+        assert_eq!(
+            s.claim_owner(&d.tenant_id, &d.id, &loser, now)
+                .await
+                .unwrap(),
+            OwnerClaim::OwnedByOther
+        );
         s.delete(&d.tenant_id, &d.id).await.unwrap();
     }
 }
@@ -1029,7 +1050,9 @@ fn pruning_rechecks_absence_inside_the_script() {
 
 mod consistency;
 mod owner_index;
+mod renew;
 mod reseal;
+mod rights;
 mod twins;
 mod valkey_cluster;
 

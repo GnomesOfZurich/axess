@@ -158,25 +158,29 @@ impl DiscoveryDocument {
         let pick = |key: &str| -> Option<String> {
             raw.get(key).and_then(|v| v.as_str()).map(String::from)
         };
-        if policy.is_screened() {
-            let aliases = raw
-                .get("mtls_endpoint_aliases")
-                .and_then(|v| v.as_object())
-                .into_iter()
-                .flatten()
-                .filter_map(|(k, v)| v.as_str().map(|u| (k.as_str(), u.to_owned())));
-            let named = [("jwks_uri", jwks_uri.clone())].into_iter().chain(
-                ENDPOINT_FIELDS
-                    .iter()
-                    .filter_map(|k| pick(k).map(|u| (*k, u))),
-            );
-            for (what, url) in named.chain(aliases) {
+        let aliases = raw
+            .get("mtls_endpoint_aliases")
+            .and_then(|v| v.as_object())
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| v.as_str().map(|u| (k.as_str(), u.to_owned())));
+        let named = [("jwks_uri", jwks_uri.clone())].into_iter().chain(
+            ENDPOINT_FIELDS
+                .iter()
+                .filter_map(|k| pick(k).map(|u| (*k, u))),
+        );
+        for (what, url) in named.chain(aliases) {
+            if policy.is_screened() {
                 policy
                     .check_url(&url, what)
                     .map_err(|e| OidcError::EgressRefused {
                         setting: e.setting,
                         range: e.range,
                     })?;
+            } else {
+                // No address is screened, and the scheme still is: a token
+                // endpoint over plain HTTP takes the client's secret.
+                require_https_or_loopback(&url)?;
             }
         }
 

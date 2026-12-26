@@ -19,7 +19,7 @@ use axess::client_address::Source;
 use axess::prelude::*;
 use axess::testing::AuthSessionTestExt;
 use axess::{MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked, require_authz};
-use axess_core::authz::AuthzError;
+use axess_core::authz::ProviderError;
 use axess_testing::mock_tracing::{CapturedEvent, TracingCapture};
 use axum::Router;
 use axum::body::Body;
@@ -72,7 +72,7 @@ impl RequestContextProvider for Recording {
     fn context_for<'a>(
         &'a self,
         request: &'a ContextRequest<'_>,
-    ) -> Pin<Box<dyn Future<Output = Result<Context, AuthzError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Context, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
             let seen = Seen {
                 user: request
@@ -109,12 +109,12 @@ impl RequestEntityProvider for PrincipalAndResource {
         principal: &'a EntityUid,
         resource: &'a EntityUid,
         _: &'a EntityUid,
-    ) -> Pin<Box<dyn Future<Output = Result<Entities, AuthzError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
         let entities = [principal.clone(), resource.clone()]
             .map(|uid| Entity::new_no_attrs(uid, HashSet::new()));
         Box::pin(async move {
             Entities::from_entities(entities, None)
-                .map_err(|e| AuthzError::EntityBuild(e.to_string()))
+                .map_err(|e| ProviderError::undecided(e.to_string()))
         })
     }
 }
@@ -378,4 +378,51 @@ async fn a_context_provider_without_the_edge_s_address_reads_none_with_an_error_
         "{}",
         errors[0]
     );
+}
+
+/// A provider reads the method the request was sent with, so a context that
+/// tells a write from a read is built from the request itself. The gate on
+/// the method router wraps its 405, so it is asked for these methods too.
+#[tokio::test]
+async fn a_context_provider_reads_the_method_the_request_was_sent_with() {
+    let provider = Recording::default();
+    let app = app(&provider);
+    let login = app
+        .clone()
+        .oneshot(Request::post("/login").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT, "login fixture");
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    for method in [Method::POST, Method::DELETE] {
+        let answered = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri("/catalogue")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            answered.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method}"
+        );
+    }
+    let methods: Vec<Method> = provider
+        .seen()
+        .into_iter()
+        .map(|seen| seen.method)
+        .collect();
+    assert_eq!(methods, [Method::POST, Method::DELETE]);
 }

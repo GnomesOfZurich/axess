@@ -31,9 +31,10 @@ type TenantLookup = Arc<dyn Fn(&str) -> Option<TenantId> + Send + Sync>;
 /// out of the SPIFFE ID, and takes the tenant from `tenant_lookup`. A token
 /// that carries a `tid` claim must name the tenant the lookup answered.
 ///
-/// Every refusal by the agent, and an agent that cannot be reached, is
-/// [`IdentityError::NotAuthenticated`]: the caller learns that it was
-/// refused, and the cause is logged at `debug` on `axess::workload::spire`.
+/// Every refusal by the agent is [`IdentityError::NotAuthenticated`]: the
+/// caller learns that it was refused. An agent that cannot be reached is
+/// [`IdentityError::Unavailable`]. The cause is logged at `debug` on
+/// `axess::workload::spire`.
 ///
 /// ```no_run
 /// use axess_core::workload::spire::{AgentJwtSvidResolver, Endpoint, SpireClient};
@@ -99,7 +100,11 @@ impl PrincipalResolver for AgentJwtSvidResolver {
                     error = %error,
                     "AgentJwtSvidResolver: the agent did not validate the token",
                 );
-                IdentityError::NotAuthenticated
+                if error.is_unanswered() {
+                    IdentityError::Unavailable(error.to_string())
+                } else {
+                    IdentityError::NotAuthenticated
+                }
             })?;
 
         if *validated.trust_domain() != self.expected_trust_domain {

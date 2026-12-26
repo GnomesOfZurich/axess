@@ -19,8 +19,9 @@
 //! reallocation, which this allocator serves as a new block, a copy and a
 //! free of the old one, so a buffer that grows in place is seen too.
 //!
-//! The allocator interface is `unsafe` to implement; this file is the one
-//! place in the workspace that implements it, and the library crates hold no
+//! The allocator interface is `unsafe` to implement; this file and the
+//! counting allocator of `axess-core/tests/request_cost` are the two places
+//! in the workspace that implement it, and the library crates hold no
 //! `unsafe`.
 
 #![cfg(feature = "http-body")]

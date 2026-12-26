@@ -12,30 +12,41 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use axess::local_idp::{LocalIdp, LocalIdpSigningKey, MemoryLocalIdpKeyStore, MintClaims};
-//! use axess::{Clock, SystemClock};
-//! use axess_clock::SignedDuration;
+//! ```
+//! use axess_clock::{Clock, SignedDuration};
+//! use axess_core::local_idp::{LocalIdp, LocalIdpSigningKey, MemoryLocalIdpKeyStore, MintClaims};
+//! use axess_factors::jwt::verifier::JwtVerifier;
+//! use std::sync::Arc;
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let clock = axess_clock::testing::MockClock::at_reference();
 //!
+//! // `clock` is the deployment's, given to everything that reads the time.
+//! let clock: Arc<dyn Clock> = Arc::new(clock);
 //! let key = LocalIdpSigningKey::generate_es256().with_key_id("v1");
 //! let store = MemoryLocalIdpKeyStore::with_current(key);
 //! let idp = LocalIdp::from_key_store("https://idp.local", store)
-//!     .await
-//!     .expect("load keys");
+//!     .await?
+//!     .with_clock(clock.clone());
 //!
-//! // The clock the deployment gives the IdP (`with_clock`) dates the claims.
-//! let now = SystemClock.now();
-//! let token = idp
-//!     .mint(
-//!         &MintClaims::new(
-//!             "worker-1",
-//!             now.checked_add(SignedDuration::minutes(5)).expect("inside the range"),
-//!         )
-//!             .with_audience("https://api")
-//!             .with_issued_at(now),
-//!     )
-//!     .await
-//!     .expect("mint");
+//! let now = clock.now();
+//! let expires = now
+//!     .checked_add(SignedDuration::minutes(5))
+//!     .ok_or("past the end of time")?;
+//! let claims = MintClaims::new("worker-1", expires)
+//!     .with_audience("https://api.example.com")
+//!     .with_issued_at(now);
+//! let token = idp.mint(&claims).await?;
+//!
+//! // The service the token is for checks it against the JWKS.
+//! let verifier = JwtVerifier::new(idp.jwks_handle().await)
+//!     .with_issuer("https://idp.local")
+//!     .with_audience("https://api.example.com")
+//!     .with_clock(clock);
+//! let verified = verifier.verify::<serde_json::Value>(&token).await?;
+//! assert_eq!(verified.sub.as_deref(), Some("worker-1"));
+//! # Ok(())
+//! # }
 //! ```
 
 use std::sync::{Arc, RwLock};
@@ -307,8 +318,8 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
     }
 
     /// Remove the [`DEFAULT_MAX_TTL`] cap; only for intended long-lived tokens.
-    /// A token that is already expired, or whose `nbf` is after its `exp`, is
-    /// still refused ([`IssuanceError::InvalidLifetime`]): only the upper
+    /// A token whose `exp` is not after now, or whose `nbf` is not before its
+    /// `exp`, is still refused ([`IssuanceError::InvalidLifetime`]): only the upper
     /// bound goes.
     pub fn without_max_ttl(mut self) -> Self {
         self.max_ttl = None;
@@ -346,8 +357,9 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
     /// # Errors
     ///
     /// [`IssuanceError::LifetimeExceedsCap`] past the max-TTL cap;
-    /// [`IssuanceError::InvalidLifetime`] for a cap of no time, a token
-    /// already expired, or `nbf` after `exp`;
+    /// [`IssuanceError::InvalidLifetime`] for a cap of no time, a token whose
+    /// `exp` is not after now, or an `nbf` at or after `exp`, each in the
+    /// whole seconds the token states;
     /// [`IssuanceError::MissingAudience`] for a claim set with no `aud`, or
     /// with an empty `aud` entry, unless
     /// [`allow_no_audience`](Self::allow_no_audience) was called; and
@@ -366,8 +378,8 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
     ) -> Result<String, IssuanceError<K::Error>> {
         let state = self.state.read().await;
 
-        // The lifetime checks (not already expired, `nbf` not after `exp`)
-        // hold with or without a cap: without one the cap is unbounded.
+        // The lifetime checks (`exp` after now, `nbf` before `exp`) hold with
+        // or without a cap: without one the cap is unbounded.
         let max_ttl = self.max_ttl.unwrap_or(Duration::MAX);
         enforce_max_ttl_fallible(claims, max_ttl, self.clock.now()).map_err(
             |refusal| match refusal {
@@ -481,12 +493,13 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
     /// removed; an unknown `key_id` returns `Ok(false)`. The current signing
     /// key is refused with [`IssuanceError::RetireCurrentKey`].
     ///
-    /// The store's `retire` is the durable step. The key set is then re-read
-    /// from the store, as [`rotate_signing_key`](Self::rotate_signing_key)
-    /// does; when that re-read fails the key is dropped from memory anyway
-    /// and the failure is logged, so a key the store no longer holds is never
-    /// served from the JWKS. `Ok(removed)` reports the store's answer either
-    /// way; [`reload`](Self::reload) picks up what else the store holds.
+    /// The key leaves the JWKS first, whatever comes of the store: an error,
+    /// or an answer the caller did not wait for, does not say that the store
+    /// still holds the key. The store's `retire` is the durable step; repeat
+    /// the call after an error. The key set is then re-read from the store,
+    /// as [`rotate_signing_key`](Self::rotate_signing_key) does, and a
+    /// re-read that fails is logged. [`reload`](Self::reload) brings the
+    /// JWKS level with the store, a key it still holds included.
     pub async fn retire_historical_key(
         &self,
         key_id: &str,
@@ -495,6 +508,11 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
         if state.signing_key.key_id() == key_id {
             return Err(IssuanceError::RetireCurrentKey);
         }
+        // Before anything is awaited, so that neither a store that fails nor
+        // a caller that gives up leaves a key served that the store may have
+        // dropped.
+        state.historical_keys.retain(|k| k.key_id() != key_id);
+        state.rebuild();
         let removed = self
             .key_store
             .retire(key_id)
@@ -502,13 +520,9 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
             .map_err(IssuanceError::KeyStore)?;
         match self.load_checked().await {
             Ok(loaded) => state.replace_keys(loaded),
+            // `reload` picks up anything another replica did.
             Err(e) => {
-                // The retirement is durable; only the re-read failed. Apply
-                // it locally rather than keep serving a key the store has
-                // dropped; `reload` picks up anything another replica did.
                 tracing::warn!(error = %e, "LocalIdp: key store re-read after retirement failed");
-                state.historical_keys.retain(|k| k.key_id() != key_id);
-                state.rebuild();
             }
         }
         Ok(removed)
@@ -557,8 +571,7 @@ impl<K: LocalIdpKeyStore> LocalIdp<K> {
     }
 
     /// Algorithms this IdP's JWKS can verify: those of the current signing
-    /// key, every historical signing key, and any extra public JWK that
-    /// declares an `alg`. Mirrors
+    /// key and of every historical signing key. Mirrors
     #[cfg_attr(
         feature = "testing",
         doc = "[`crate::testing::local_idp::LocalIdpFixture::verifier_algorithms`]."

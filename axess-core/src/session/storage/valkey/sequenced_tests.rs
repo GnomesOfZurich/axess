@@ -89,6 +89,35 @@ async fn rotations_hold(store: &ValkeySessionStore) {
     );
 }
 
+/// A session whose lifetime has run out is removed, one that has grown past
+/// the store's limit as well: it is not kept because it cannot be written.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn a_session_too_large_to_store_ends_with_its_lifetime() {
+    let sweep = sweep();
+    let whole = store_on(connect().await, sweep.prefix());
+    let small = store_on(connect().await, sweep.prefix()).with_max_payload(1);
+    let key = || SessionKey::of(&SessionId::new(&SystemRng));
+    let (saved, updated, rotated) = (key(), key(), key());
+    for key in [&saved, &updated, &rotated] {
+        whole.save(key, &revision(1), TTL).await.expect("a save");
+    }
+
+    let over = Duration::ZERO;
+    let save = small.save(&saved, &revision(2), over).await;
+    let update = small.update(&updated, &revision(2), over).await;
+    let cycle = small
+        .cycle(&rotated, &key(), &revision(2), over, true)
+        .await;
+
+    assert!(save.is_ok(), "{save:?}");
+    assert!(!update.expect("an answer"));
+    assert_eq!(cycle.expect("an answer"), CycleOutcome::SessionGone);
+    for key in [&saved, &updated, &rotated] {
+        assert_eq!(revision_at(&whole, key).await, None);
+    }
+}
+
 /// A server that refuses scripts rotates as one that runs them: the session
 /// moves to the new id, a required session that is gone is reported and
 /// nothing is written, and a rotation in place keeps the id. Each of the

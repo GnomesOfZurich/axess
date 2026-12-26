@@ -10,6 +10,7 @@ use super::*;
 use crate::session::id::SessionId;
 use crate::testing::mock_random::MockRng;
 use crate::testing::valkey_sweep::KeySweep;
+use axess_clock::testing::Shift;
 use fred::types::{ClusterHash, CustomCommand};
 use fred::util::redis_keyslot;
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,8 +66,8 @@ async fn names_matching(client: &Client, pattern: &str) -> Vec<String> {
 }
 
 /// Every name a store builds for one login: the mapping, the subject hash,
-/// the session record and its set, the stem the scripts extend, and the two
-/// names of the sessions owed an end.
+/// the session record and its set, the stem the scripts extend, the two
+/// names of the sessions owed an end, and that of a noted logout.
 fn names(store: &ValkeySidStore, key: &SidKey, subject: &str, session: &SessionKey) -> Vec<String> {
     let [owed, owed_who] = store.owed_keys();
     vec![
@@ -77,6 +78,7 @@ fn names(store: &ValkeySidStore, key: &SidKey, subject: &str, session: &SessionK
         format!("{}{session}", store.sessions_stem()),
         owed,
         owed_who,
+        store.note_key(&[7; 32]),
     ]
 }
 
@@ -97,7 +99,7 @@ async fn valkey_logout_a_login_writes_the_four_names_and_names_its_session_by_th
     let user = axess_identity::testing::user("alice");
     let tenant = axess_identity::testing::tenant("acme");
     let key: SidKey = (ISS.to_string(), "sid-shapes".to_string());
-    s.register_subject_session(ISS, "sub-shapes", Some(tenant), user, session)
+    s.register_subject_session(ISS, "sub-shapes", None, Some(tenant), user, session)
         .await
         .unwrap();
     s.insert_displacing(
@@ -318,7 +320,7 @@ mod valkey_cluster {
         let user = axess_identity::testing::user("alice");
         let key: SidKey = (issuer.clone(), format!("sid-{run}"));
         let at = axess_clock::testing::MockClock::reference_time();
-        s.register_subject_session(&issuer, "sub-cluster", None, user, session)
+        s.register_subject_session(&issuer, "sub-cluster", None, None, user, session)
             .await
             .expect("register_subject_session");
         s.insert_displacing(key.clone(), "sub-cluster", None, user, session, at)
@@ -332,7 +334,11 @@ mod valkey_cluster {
             s.subject_sessions(&issuer, "sub-cluster", None)
                 .await
                 .expect("subject_sessions"),
-            vec![(user, session)]
+            vec![SubjectSession {
+                user,
+                session,
+                sid: None
+            }]
         );
         assert_eq!(
             s.remove_if_session(&key, &session)
@@ -341,7 +347,7 @@ mod valkey_cluster {
                 .map(|e| e.1),
             Some(session)
         );
-        s.register_subject_session(&issuer, "sub-cluster", None, user, session)
+        s.register_subject_session(&issuer, "sub-cluster", None, None, user, session)
             .await
             .expect("register_subject_session again");
         s.insert_displacing(key.clone(), "sub-cluster", None, user, session, at)
@@ -369,7 +375,7 @@ mod valkey_cluster {
         let user = axess_identity::testing::user("alice");
         let key: SidKey = (ISS.to_string(), "sid-owed".to_string());
         let at = axess_clock::testing::MockClock::reference_time();
-        s.register_subject_session(ISS, "sub", None, user, first)
+        s.register_subject_session(ISS, "sub", None, None, user, first)
             .await
             .expect("register_subject_session");
         s.insert_displacing(key.clone(), "sub", None, user, first, at)
@@ -401,6 +407,29 @@ mod valkey_cluster {
             .expect("insert_displacing a third time");
         assert!(s.settle_owed_end(&first).await.expect("settle_owed_end"));
         assert!(owed().await.is_empty(), "a settled end is owed no more");
+        drop(sweep);
+    }
+
+    /// The two scripts of the noted logouts run on a cluster: the notes of
+    /// one token, and those a login asks for, lie in one slot.
+    #[tokio::test]
+    #[ignore = "requires a running Valkey cluster (VALKEY_CLUSTER_URL)"]
+    async fn valkey_logout_cluster_the_note_scripts_run() {
+        let sweep = crate::testing::valkey_sweep::on_cluster("names_note");
+        let s = ValkeySidStore::new(crate::testing::valkey_cluster::cluster_client().await)
+            .with_prefix(sweep.prefix())
+            .expect("a prefix with a tag");
+        let tenant = axess_identity::testing::tenant("acme");
+        let callback = axess_clock::testing::MockClock::reference_time();
+        let logout = callback.plus(axess_clock::SignedDuration::seconds(1));
+        s.note_logout(ISS, Some("sid"), Some("sub"), None, logout)
+            .await
+            .expect("note_logout");
+        assert!(
+            s.logout_noted_after(ISS, Some("sid"), "sub", Some(&tenant), callback)
+                .await
+                .expect("logout_noted_after")
+        );
         drop(sweep);
     }
 }

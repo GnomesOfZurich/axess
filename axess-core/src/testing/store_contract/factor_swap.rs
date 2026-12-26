@@ -250,7 +250,7 @@ pub async fn assert_compare_and_save_factor_contract<S: FactorStore>(
 /// Refuse a runtime on which the racing tasks would take turns on one
 /// thread: such a run passes a store whose swap is two steps with no
 /// suspension point between them.
-fn assert_runtime_can_race() {
+pub(super) fn assert_runtime_can_race() {
     let handle = tokio::runtime::Handle::current();
     let one_thread = matches!(
         handle.runtime_flavor(),
@@ -258,7 +258,7 @@ fn assert_runtime_can_race() {
     );
     assert!(
         !one_thread && handle.metrics().num_workers() >= 2,
-        "the compare-and-save check races its swaps on separate threads and needs a \
+        "a check that races calls on separate threads needs a \
          multi-thread runtime with at least two workers: \
          #[tokio::test(flavor = \"multi_thread\", worker_threads = 4)]"
     );

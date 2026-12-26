@@ -542,7 +542,7 @@ async fn login_with_subject(
         .await
         .unwrap();
     let tenant = Some(tenant(tenant_label));
-    sid_map.register_subject_session(ISS_A, "idp-sub", tenant, user, session);
+    sid_map.register_subject_session(ISS_A, "idp-sub", Some(sid), tenant, user, session);
     sid_map.insert_displacing(
         (ISS_A.to_string(), sid.to_string()),
         "idp-sub",
@@ -617,6 +617,132 @@ async fn a_sid_logout_does_not_reach_another_tenants_session() {
         registry.is_valid(&ub, &sb).await.unwrap(),
         "a token verified for tenant A does not end tenant B's session"
     );
+}
+
+/// The same token with a `sub` as well: it names one session, which is not
+/// tenant A's, so tenant A's sessions of that subject stay. Without a
+/// mapping for the `sid` the `sub` decides, and they end.
+#[tokio::test]
+async fn a_sid_of_another_tenant_does_not_widen_to_the_subject() {
+    for (sid, stays) in [("sid-b", true), ("sid-of-nobody", false)] {
+        let registry = MemorySessionRegistry::new();
+        let sid_map = SidMap::new();
+        let h = tenants_only(
+            vec![
+                offered("acme", ISS_A, "client-a"),
+                offered("beta", ISS_A, "client-b"),
+            ],
+            &registry,
+            sid_map.clone(),
+        );
+        let rng = MockRng::new(25);
+        let (ua, sa) =
+            login_with_subject(&registry, &sid_map, &rng, "alice", "acme", "sid-a").await;
+        let (ub, sb) = login_with_subject(&registry, &sid_map, &rng, "bob", "beta", "sid-b").await;
+
+        let t = token(
+            ISS_A,
+            "client-a",
+            serde_json::json!({ "sid": sid, "sub": "idp-sub", "jti": "j1" }),
+        );
+        assert_eq!(post(&h, t).await, Ok(StatusCode::OK));
+
+        assert_eq!(registry.is_valid(&ua, &sa).await.unwrap(), stays, "{sid}");
+        assert!(registry.is_valid(&ub, &sb).await.unwrap(), "{sid}");
+    }
+}
+
+/// Tenants share an issuer whose session `sid-b` is on record for tenant B.
+/// Tenant A's login of it lost its mapping when that expired or was evicted,
+/// or never had one: a logout tenant A's provider signs ends that session,
+/// and leaves tenant A's sessions known by another `sid` and tenant B's.
+#[tokio::test]
+async fn a_sid_of_another_tenant_ends_the_verifying_tenants_logins_of_it() {
+    let registry = MemorySessionRegistry::new();
+    let sid_map = SidMap::new();
+    let h = tenants_only(
+        vec![
+            offered("acme", ISS_A, "client-a"),
+            offered("beta", ISS_A, "client-b"),
+        ],
+        &registry,
+        sid_map.clone(),
+    );
+    let rng = MockRng::new(26);
+    let alice = axess_identity::testing::user("alice");
+    let mut sessions = Vec::new();
+    for (login, sid, ends) in [
+        ("whose mapping expired or was evicted", Some("sid-b"), true),
+        ("that carried no sid, or one too long", None, true),
+        ("known by another sid", Some("sid-a"), false),
+    ] {
+        let session = SessionKey::of(&SessionId::new(&rng));
+        let admission = crate::Admission::immediate();
+        registry
+            .register(&alice, &session, admission)
+            .await
+            .unwrap();
+        let acme = Some(tenant("acme"));
+        sid_map.register_subject_session(ISS_A, "idp-sub", sid, acme, alice, session);
+        sessions.push((login, session, ends));
+    }
+    let (ub, sb) = login_with_subject(&registry, &sid_map, &rng, "bob", "beta", "sid-b").await;
+
+    let t = token(
+        ISS_A,
+        "client-a",
+        serde_json::json!({ "sid": "sid-b", "sub": "idp-sub", "jti": "j1" }),
+    );
+    assert_eq!(post(&h, t).await, Ok(StatusCode::OK));
+
+    for (login, session, ends) in sessions {
+        let live = registry.is_valid(&alice, &session).await.unwrap();
+        assert_eq!(live, !ends, "a login {login}");
+    }
+    assert!(registry.is_valid(&ub, &sb).await.unwrap(), "tenant B's");
+}
+
+/// Two logins of one provider session, the first of which lost its mapping
+/// before the second took the `sid`: a logout for the `sid` ends both, and no
+/// session of the subject that is known by another `sid` or by none.
+#[tokio::test]
+async fn a_sid_logout_ends_an_older_login_of_the_sid_too() {
+    let registry = MemorySessionRegistry::new();
+    let sid_map = SidMap::new();
+    let offered = vec![offered("acme", ISS_A, "client-a")];
+    let h = tenants_only(offered, &registry, sid_map.clone());
+    let rng = MockRng::new(27);
+    let login =
+        async |sid: &str| login_with_subject(&registry, &sid_map, &rng, "alice", "acme", sid).await;
+    let (alice, older) = login("shared").await;
+    sid_map.evict_oldest(1);
+    let (_, newer) = login("shared").await;
+    let (_, other) = login("another").await;
+    let unnamed = SessionKey::of(&SessionId::new(&rng));
+    let admission = crate::Admission::immediate();
+    registry
+        .register(&alice, &unnamed, admission)
+        .await
+        .unwrap();
+    let acme = Some(tenant("acme"));
+    sid_map.register_subject_session(ISS_A, "idp-sub", None, acme, alice, unnamed);
+
+    let t = token(
+        ISS_A,
+        "client-a",
+        serde_json::json!({ "sid": "shared", "sub": "idp-sub", "jti": "j1" }),
+    );
+    assert_eq!(post(&h, t).await, Ok(StatusCode::OK));
+
+    for (which, session, ends) in [
+        ("newer", newer, true),
+        ("older", older, true),
+        ("other", other, false),
+        ("unnamed", unnamed, false),
+    ] {
+        let live = registry.is_valid(&alice, &session).await.unwrap();
+        assert_eq!(live, !ends, "the {which} login");
+    }
 }
 
 /// Counts how often the tenant source is asked about an issuer.
@@ -771,6 +897,33 @@ async fn an_extreme_unknown_issuer_memory_never_panics_the_request() {
             Err(StatusCode::BAD_REQUEST),
             "memory of {}",
             extreme.name
+        );
+    }
+}
+
+/// An issuer a tenant's provider answers for is never remembered as unknown:
+/// the second token of one tenant's issuer ends its session as the first did.
+#[tokio::test]
+async fn a_second_token_of_a_tenants_issuer_ends_its_session_too() {
+    let registry = MemorySessionRegistry::new();
+    let sid_map = SidMap::new();
+    let h = tenants_only(
+        vec![offered("acme", ISS_A, "client-a")],
+        &registry,
+        sid_map.clone(),
+    );
+    let rng = MockRng::new(26);
+    for (label, sid, jti) in [("alice", "s1", "j1"), ("bob", "s2", "j2")] {
+        let (user, session) = login(&registry, &sid_map, &rng, label, "acme", ISS_A, sid).await;
+        let t = token(
+            ISS_A,
+            "client-a",
+            serde_json::json!({ "sid": sid, "jti": jti }),
+        );
+        assert_eq!(post(&h, t).await, Ok(StatusCode::OK), "{sid}");
+        assert!(
+            !registry.is_valid(&user, &session).await.unwrap(),
+            "{sid}: the session stayed live"
         );
     }
 }

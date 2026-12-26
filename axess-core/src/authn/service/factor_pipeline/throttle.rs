@@ -5,9 +5,10 @@
 //! of the account and the client address (see
 //! [`Throttle`](crate::authn::types::Throttle)). It runs before the guess is
 //! reserved, so a throttled request costs no counter write and no hash; a
-//! wrong guess records under the key after the reservation; a right one
-//! clears it. A session on a device the account has used is not throttled,
-//! as it is not locked: the delay keeps strangers out, not the owner.
+//! wrong guess records under the key after the reservation; a login that
+//! completes clears it. A session on a device the account has used is not
+//! throttled, as it is not locked: the delay keeps strangers out, not the
+//! owner.
 
 use super::super::RequestAuthnService;
 use crate::authn::{

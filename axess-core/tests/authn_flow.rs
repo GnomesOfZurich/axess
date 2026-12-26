@@ -518,14 +518,14 @@ async fn forced_logout_via_registry() {
         )
         .await
         .unwrap();
-    assert!(service.check_session(&session).await);
+    assert!(service.check_session(&session).await.unwrap());
 
     // Invalidate all sessions for the user.
     use axess_core::session::store::SessionRegistry;
     let u1 = uid("u1");
     registry.invalidate_user(&u1).await.unwrap();
     assert!(
-        !service.check_session(&session).await,
+        !service.check_session(&session).await.unwrap(),
         "should be invalid after registry invalidation"
     );
 }

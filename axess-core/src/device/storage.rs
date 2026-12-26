@@ -32,6 +32,15 @@
     feature = "sqlite",
     feature = "sqlite-unbundled",
     feature = "postgres",
+    feature = "mysql",
+    feature = "valkey"
+))]
+pub(crate) mod key_curve;
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "sqlite-unbundled",
+    feature = "postgres",
     feature = "mysql"
 ))]
 pub(crate) mod sql_common;

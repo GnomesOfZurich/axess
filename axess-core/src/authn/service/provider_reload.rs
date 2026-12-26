@@ -15,7 +15,7 @@
 //! A provider is changed through the `_as` methods on
 //! [`RequestAuthnService`](crate::authn::service::RequestAuthnService), which
 //! take the administrator and write an audit row, without which the change
-//! is not made.
+//! is undone.
 
 mod audited;
 #[cfg(feature = "oauth")]
@@ -24,6 +24,7 @@ mod client_ownership;
 mod fido2_options;
 mod install;
 mod source;
+mod unrecorded;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +33,7 @@ use crate::authn::store::{FactorStore, IdentityStore};
 use crate::metrics::ProviderCategory;
 use crate::reload::ReloadCoordinator;
 
-pub use audited::{PROVIDER_SOURCE_REASON, ProviderChangeError};
+pub use audited::{PROVIDER_CHANGE_UNDONE_REASON, PROVIDER_SOURCE_REASON, ProviderChangeError};
 #[cfg(feature = "oauth")]
 pub use client_ownership::{
     CLIENT_OWNERSHIP_ATTESTED_REASON, CLIENT_PAIR_HAND_OVER_REQUESTED_REASON,
@@ -50,7 +51,8 @@ use super::AuthnServiceBuilder;
 /// is refused as [`ProviderReloadError::TimedOut`]: 30 seconds, the same bound
 /// as one HTTP operation of the built-in OAuth provider. Change it with
 /// [`AuthnServiceBuilder::with_provider_validation_timeout`]; a very long
-/// value is the opt-out.
+/// value is the opt-out. The write of a change's audit row has the same bound,
+/// and every later change waits for it.
 pub const DEFAULT_PROVIDER_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Which provider a reload, a removal or a notice is about.
@@ -232,6 +234,11 @@ pub enum ProviderReloadError {
 pub(crate) struct ProviderReloadState {
     pub(crate) validation_timeout: Duration,
     pub(crate) coordinator: Option<Arc<dyn ReloadCoordinator>>,
+    /// Held by a change from its swap until it is recorded or undone, so that
+    /// no other change is made in between and lost to the undo. One for every
+    /// slot: a global and a tenant provider can hold the same issuer and
+    /// client id, so their slots are not independent.
+    pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "oauth")]
     pub(crate) live_tenants: Option<Arc<crate::federation::oauth_tenant::LiveTenantOAuthProviders>>,
 }
@@ -241,6 +248,7 @@ impl Default for ProviderReloadState {
         Self {
             validation_timeout: DEFAULT_PROVIDER_VALIDATION_TIMEOUT,
             coordinator: None,
+            turn: Arc::default(),
             #[cfg(feature = "oauth")]
             live_tenants: None,
         }
@@ -284,12 +292,59 @@ where
     /// per-subsidiary directories must wrap dispatch in the application
     /// layer; axess-core does not maintain a per-tenant LDAP registry.
     ///
-    /// ```rust,ignore
-    /// let ldap = LdapProviderConfig::new(
-    ///     "ldaps://ad.corp.example.com",
-    ///     "{user}@corp.example.com",
-    /// );
-    /// let authn = AuthnService::builder(identity, factors).with_ldap(ldap).build();
+    /// In production `ldap` is an [`LdapProviderConfig`](axess_factors::ldap::LdapProviderConfig);
+    /// here it is a directory in memory. The user's method names the factor,
+    /// and the password they type is the credential:
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::MockLdapProvider;
+    /// use axess_core::authn::{
+    ///     AuthMethod, AuthnService, FactorConfig, FactorCredential, FactorKind, FactorOutcome,
+    ///     FactorStore, LdapBindFactorConfig, LoginOutcome,
+    /// };
+    ///
+    /// # use axess_core::authn::{
+    /// #     AuditContext, AuthnScope, EntityState, IdentityAdmin, RequestAudit, User, UserId,
+    /// # };
+    /// # use axess_core::Clock;
+    /// # use axess_identity::testing::{tenant, user};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let clock = axess_core::MockClock::at_reference();
+    /// # let store = axess_core::InMemoryBackend::new()
+    /// #     .with_clock(clock.clone())
+    /// #     .with_default_tenant("acme", "Acme Inc.");
+    /// # let (tenant_id, user_id) = (tenant("acme"), user("alice"));
+    /// # let (id, of, active) = (user_id.to_string(), tenant_id.to_string(), EntityState::Active);
+    /// # let alice = User::new(id, of, "alice", "Alice", active, UserId::system(), clock.now())?;
+    /// # store.create_user(alice).await?;
+    /// # let scope = AuthnScope::User { tenant_id, user_id };
+    /// let bind = LdapBindFactorConfig { bind_dn: None }; // the provider's template builds it
+    /// store.save_factor(&scope, FactorConfig::LdapBind(bind)).await?;
+    /// let method = AuthMethod::sequential("ldap", vec![FactorKind::LdapBind], scope.clone());
+    /// store.save_method(&scope, method).await?;
+    ///
+    /// let ldap = MockLdapProvider::new("uid={user},ou=people,dc=example,dc=com")
+    ///     .with_user("alice", "Sample2+", vec!["admins"]);
+    /// let authn = AuthnService::builder_from_backend(store).with_ldap(ldap)
+    /// #     .with_clock(clock.clone())
+    ///     .build();
+    ///
+    /// # let authn = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let session = axess_core::testing::test_session();
+    /// let begun = authn.begin_login("alice", "acme", &session).await?;
+    /// assert!(matches!(begun, LoginOutcome::FactorRequired(FactorKind::LdapBind)));
+    /// let wrong = FactorCredential::Password("not-hers".into());
+    /// let refused = authn.verify_factor(&wrong, &session).await?;
+    /// assert!(matches!(refused, FactorOutcome::InvalidCredential));
+    /// # clock.advance_secs(1); // past the delay after a wrong password
+    /// let password = FactorCredential::Password("Sample2+".into());
+    /// let outcome = authn.verify_factor(&password, &session).await?;
+    /// assert!(matches!(outcome, FactorOutcome::Authenticated));
+    /// assert_eq!(session.ldap_groups().await, Some(vec!["admins".to_owned()]));
+    /// # Ok(())
+    /// # }
     /// ```
     #[cfg(feature = "ldap")]
     pub fn with_ldap(mut self, provider: impl axess_factors::ldap::LdapProvider) -> Self {
@@ -300,7 +355,8 @@ where
     }
 
     /// Bound the time a candidate provider has to build and check itself
-    /// before a reload is refused (default
+    /// before a reload is refused, and the time the audit store has to take
+    /// the row of a change before the change is undone (default
     /// [`DEFAULT_PROVIDER_VALIDATION_TIMEOUT`]).
     #[must_use]
     pub fn with_provider_validation_timeout(mut self, timeout: Duration) -> Self {

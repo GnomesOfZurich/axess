@@ -7,13 +7,18 @@ use super::audit_support::{
     Faulty, Sink, admin, authenticated, impersonated_since, memory_store, stored, user,
 };
 use super::concurrency_tests::{TTL, finalize_telling, request_holding};
+use super::ending::entries_left;
 use super::*;
 use crate::authn::ids::testing as ids;
 use crate::session::data::{EndingClaim, SessionData};
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::layer::UnknownLiveness;
 use crate::session::layer::audit::LayerSessionEnded;
-use crate::session::store::{MAX_MOVE_RECORDS_PER_USER, MemorySessionStore, SessionRegistry};
+use crate::session::layer::entries::{EntryLedger, RowFate};
+use crate::session::store::{
+    MAX_MOVE_RECORDS_PER_USER, MemorySessionStore, MoveOutcome, SessionRegistry,
+    SessionRegistryAdapter,
+};
 use crate::testing::mock_random::MockRng;
 use crate::testing::registry_double::{RegistryCall, RegistryDouble, RegistryOp, Step};
 use axess_clock::testing::MockClock;
@@ -59,7 +64,9 @@ impl Scripted {
         let move_fails = self.move_fails;
         let registry = RegistryDouble::new().before(move |call, _| {
             let fails = match &call {
-                RegistryCall::IsValid { session, .. } => unanswered.contains(session),
+                RegistryCall::IsValid { session, .. } | RegistryCall::Stand { session, .. } => {
+                    unanswered.contains(session)
+                }
                 RegistryCall::MoveSession { .. } => move_fails,
                 _ => false,
             };
@@ -265,19 +272,25 @@ impl Rotated {
                 arrived: SessionKey::of(&self.old),
                 new: SessionKey::of(&self.new),
                 held,
+                pending: match known {
+                    Known::New => vec![(user(), SessionKey::of(&self.new))],
+                    Known::Arrived | Known::Nothing => Vec::new(),
+                },
+                limit: None,
                 anchor: None,
             }),
-            released: Vec::new(),
+            row: RowFate::Stands(SessionKey::of(&self.new)),
         };
         let handle = registry.clone().handle();
         settle_registry(
             store,
-            Some(&*handle),
+            Some(&handle),
             (unknown, &self.sink),
             (MockClock::reference_time(), TTL),
             &outcome,
         )
         .await
+        .keeps_cookie()
     }
 
     async fn settle(
@@ -472,7 +485,7 @@ async fn present(
         Fingerprints::default(),
         &MockRng::new(1),
         &LoadPolicy {
-            registry: Some(&*registry.clone().handle()),
+            registry: Some(&registry.clone().handle()),
             unknown: UnknownLiveness::Reject,
             // Past the lease of any claim the settlement left.
             clock: &MockClock::at(
@@ -614,7 +627,7 @@ async fn a_rotation_carries_the_tenant_the_administrator_and_the_key_the_registr
     let mut inner = request_holding(&store, new, &row);
     inner.regenerate = true;
     inner.pre_cycle = Some(SessionKey::of(&old));
-    inner.registered = Some((user(), SessionKey::of(&old)));
+    inner.entries = EntryLedger::of(entries_left(&row, SessionKey::of(&old)), None);
 
     let outcome = finalize_telling(&store, inner, Some(old), &Sink::on(&store)).await;
 
@@ -654,20 +667,26 @@ async fn an_impersonation_the_settlement_ends_loses_its_administrators_entry() {
             arrived: SessionKey::of(&rotated.old),
             new: SessionKey::of(&rotated.new),
             held: Some(SessionKey::of(&rotated.old)),
-            anchor: Some((admin(), anchor)),
+            pending: Vec::new(),
+            limit: None,
+            anchor: Some(Box::new(Anchor {
+                entry: (admin(), anchor),
+                began_on: None,
+            })),
         }),
-        released: Vec::new(),
+        row: RowFate::Stands(SessionKey::of(&rotated.new)),
     };
     let handle = registry.clone().handle();
 
     let cookie = settle_registry(
         &rotated.store,
-        Some(&*handle),
+        Some(&handle),
         (UnknownLiveness::Reject, &rotated.sink),
         (MockClock::reference_time(), TTL),
         &outcome,
     )
-    .await;
+    .await
+    .keeps_cookie();
 
     assert!(!cookie);
     assert!(!registry.inner().is_valid(&admin(), &anchor).await.unwrap());
@@ -684,7 +703,7 @@ async fn an_entry_of_another_user_is_not_what_the_registry_holds_for_the_session
     let mut inner = request_holding(&store, new, &row);
     inner.regenerate = true;
     inner.pre_cycle = Some(SessionKey::of(&old));
-    inner.registered = Some((admin(), SessionKey::of(&old)));
+    inner.entries = EntryLedger::of((admin(), SessionKey::of(&old)).into(), None);
 
     let outcome = finalize_telling(&store, inner, Some(old), &Sink::on(&store)).await;
 
@@ -712,7 +731,7 @@ impl Failing {
             .await
             .unwrap();
         let mut inner = request_holding(&memory, new, loaded);
-        inner.data = left.clone();
+        inner.data = left.clone().into();
         inner.regenerate = true;
         inner.pre_cycle = Some(SessionKey::of(&old));
         let store = Faulty::over(&memory);
@@ -810,9 +829,9 @@ async fn a_session_the_store_cannot_rotate_is_recorded_before_its_row_goes() {
         );
         assert!(outcome.session_changed, "the cookie is replaced");
         assert_eq!(
-            outcome.released,
-            vec![(user(), SessionKey::of(&old))],
-            "the ended session's entry is handed to the finish to remove"
+            outcome.row,
+            RowFate::Retired,
+            "the finish removes the ended session's entry"
         );
         assert_eq!(*outcome.session.key(), SessionKey::of(&new));
         assert!(outcome.rotation.is_none());
@@ -894,6 +913,24 @@ async fn a_failed_rotation_that_cannot_be_recorded_keeps_the_stored_session() {
     assert!(!outcome.session_changed, "the client keeps its cookie");
 }
 
+/// A write of another request that lands as the ending claims the row does not
+/// save the session: the row is read again, claimed as that request left it,
+/// and ended.
+#[tokio::test]
+async fn an_ending_another_request_wrote_before_is_claimed_again() {
+    let failing = Failing::rotating(&authenticated(), &authenticated()).await;
+    let faults = &failing.store.faults;
+    faults.overtaken_swaps.store(1, Ordering::SeqCst);
+    let old = failing.old;
+
+    let (outcome, sink, store) = failing.finalize().await;
+
+    assert_eq!(outcome.row, RowFate::Retired);
+    assert_eq!(sink.the_call().ended, rotation_failed(user(), old, None));
+    let row = store.inner.load(&SessionKey::of(&old)).await;
+    assert!(row.unwrap().is_none(), "the session is ended");
+}
+
 /// A login whose rotation the store cannot make leaves a session the login
 /// already recorded and no row ever held: it is recorded under the id it
 /// was to get. No stored session ends, so nothing else is told.
@@ -919,7 +956,7 @@ async fn a_login_the_store_cannot_keep_is_recorded_under_its_new_id() {
 /// A request that changes who the session is (the start of an
 /// impersonation) and cannot rotate ends two sessions: the administrator's
 /// own, which was stored, and the impersonation, which never was. Each is
-/// recorded, the stored one first.
+/// recorded, the stored one first, and the finish removes the entries of both.
 #[tokio::test]
 async fn a_failed_change_of_user_records_the_stored_session_and_the_one_never_stored() {
     let mut as_admin = SessionData::default();
@@ -928,7 +965,6 @@ async fn a_failed_change_of_user_records_the_stored_session_and_the_one_never_st
         .set_authenticated(admin(), ids::tenant("t"), MockClock::reference_time());
     let failing = Failing::rotating(&as_admin, &impersonated_since(0)).await;
     let (old, new) = (failing.old, failing.new);
-
     let (outcome, sink, store) = failing.finalize().await;
 
     let told: Vec<_> = sink.told().into_iter().map(|told| told.ended).collect();
@@ -939,6 +975,7 @@ async fn a_failed_change_of_user_records_the_stored_session_and_the_one_never_st
             never_stored(user(), new, Some(admin())),
         ]
     );
+    assert_eq!(outcome.row, RowFate::Retired);
     assert!(
         store
             .inner
@@ -970,6 +1007,58 @@ async fn a_failed_rotation_of_a_logout_is_not_the_layers_ending() {
             .is_none()
     );
     assert!(outcome.session_changed);
+}
+
+/// While the row may still be stored under the old id, the client's cookie is
+/// replaced, so that the retired id is not presented again.
+#[tokio::test]
+async fn a_failed_rotation_of_a_logout_replaces_the_cookie_of_a_row_it_could_not_remove() {
+    let failing = Failing::rotating(&authenticated(), &SessionData::default()).await;
+    failing.store.faults.deletes.store(2, Ordering::SeqCst);
+    let swaps = &failing.store.faults.swaps_before_failure;
+    swaps.store(0, Ordering::SeqCst);
+
+    let (outcome, _, _) = failing.finalize().await;
+
+    assert_eq!(outcome.row, RowFate::Retired);
+    assert!(outcome.session_changed, "the cookie is replaced");
+}
+
+/// The row a failed rotation retires is claimed as a guest's before it is
+/// removed: a store that then refuses the removal keeps a row that signs nobody
+/// in, and on which no request finishes a login.
+#[tokio::test]
+async fn a_failed_rotation_of_a_logout_claims_the_row_it_removes() {
+    let failing = Failing::rotating(&authenticated(), &SessionData::default()).await;
+    failing.store.faults.deletes.store(2, Ordering::SeqCst);
+    let old = failing.old;
+
+    let (outcome, _, store) = failing.finalize().await;
+
+    assert_eq!(outcome.row, RowFate::Retired);
+    let row = store.inner.load(&SessionKey::of(&old)).await;
+    let row = row.unwrap().expect("the store refused the removal");
+    assert!(row.auth_state.is_guest());
+    assert!(row.ending.is_some(), "the row is claimed");
+}
+
+/// A login another request finished has retired the row, and its answer may
+/// have reached the browser first: a logout that then fails to rotate sets no
+/// cookie over the one of that login.
+#[tokio::test]
+async fn a_failed_rotation_of_a_logout_sets_no_cookie_over_a_row_that_is_gone() {
+    let failing = Failing::rotating(&SessionData::default(), &SessionData::default()).await;
+    failing.store.faults.loads.store(1, Ordering::SeqCst);
+    let Ok(()) = failing
+        .store
+        .inner
+        .delete(&SessionKey::of(&failing.old))
+        .await;
+
+    let (outcome, sink, _) = failing.finalize().await;
+
+    assert!(sink.told().is_empty());
+    assert!(!outcome.session_changed, "no cookie for a row that is gone");
 }
 
 // ── a rotation of a session in a step-up ───────────────────────────────────
@@ -1036,4 +1125,63 @@ async fn a_step_up_the_store_cannot_rotate_is_recorded_as_the_session_it_began_f
         "the stored session is still there when the sink is told"
     );
     assert!(outcome.session_changed, "the cookie is replaced");
+}
+
+/// The row another request rotated away before this request's own rotation
+/// is not this request's to end: a store that cannot rotate just then ends
+/// nothing, records nothing and releases nothing.
+#[tokio::test]
+async fn a_failed_rotation_of_a_row_that_moved_ends_nothing() {
+    let failing = Failing::rotating(&authenticated(), &authenticated()).await;
+    let (old, other) = (
+        SessionKey::of(&failing.old),
+        SessionKey::from_bytes([7; 32]),
+    );
+    let memory = failing.store.inner.clone();
+    let Ok(moved) = memory
+        .cycle(&old, &other, &authenticated(), TTL, true)
+        .await;
+    assert_eq!(moved, crate::session::store::CycleOutcome::Rotated);
+
+    let (outcome, sink, store) = failing.finalize().await;
+
+    let Ok(row) = store.inner.load(&other).await;
+    assert!(row.is_some(), "the session lives under its new key");
+    let told: Vec<_> = sink.told().iter().map(|t| t.ended.reason).collect();
+    assert_eq!((told, outcome.row), (vec![], RowFate::Elsewhere));
+    assert!(!outcome.session_changed, "no cookie for a row that moved");
+}
+
+/// A login that was refused leaves a guest, and its request did not ask for the
+/// end of the session it was tried on: when that session has moved under
+/// another request's key, a rotation that fails leaves its entry alone too.
+#[tokio::test]
+async fn a_failed_rotation_of_a_refused_login_leaves_the_session_that_moved() {
+    let mut failing = Failing::rotating(&authenticated(), &SessionData::default()).await;
+    let (old, other) = (
+        SessionKey::of(&failing.old),
+        SessionKey::from_bytes([7; 32]),
+    );
+    let registry = Scripted::holding(&[failing.old]).registry().await;
+    failing.inner.entries = EntryLedger::of(
+        (user(), old).into(),
+        Some(std::sync::Arc::new(SessionRegistryAdapter(
+            registry.clone(),
+        ))),
+    );
+    let Ok(moved) = failing
+        .store
+        .inner
+        .cycle(&old, &other, &authenticated(), TTL, true)
+        .await;
+    assert_eq!(moved, crate::session::store::CycleOutcome::Rotated);
+    let entry = registry.move_session(&user(), &old, &other).await;
+    assert_eq!(entry, Ok(MoveOutcome::Moved));
+    failing.store.faults.loads.store(1, Ordering::SeqCst);
+
+    let (outcome, sink, _) = failing.finalize().await;
+
+    assert!(sink.told().is_empty());
+    assert_eq!(outcome.row, RowFate::Elsewhere);
+    assert!(!outcome.session_changed, "no cookie for a row that moved");
 }

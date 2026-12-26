@@ -17,6 +17,12 @@
 #![cfg_attr(not(feature = "oauth"), doc = "`OAuthProviderConfig::discover`")]
 //! (`oauth` feature), which verifies a signed ID token.
 //!
+//! **[`SocialClaims`] alone sign no one in.** They are what the provider said
+//! about a user, and no call of `AuthnService` takes them. For a login that
+//! ends in a session, implement `OAuthProvider` over the [`SocialProvider`],
+//! as `examples/oauth/src/social_login.rs` does, and go through
+//! `begin_oauth_login`, `finish_oauth_login` and `complete_oauth_login`.
+//!
 //! There are no per-provider features: you supply a claim parser for each
 //! provider, and this module runs the OAuth 2.0 flow with PKCE and the
 //! state check, and fetches userinfo.
@@ -97,8 +103,8 @@ pub enum SocialError {
 
     /// The HTTP client could not be built: the process installed no rustls
     /// crypto provider, or the TLS configuration was refused (a certificate
-    /// that does not parse, or an operating system trust store that holds no
-    /// certificate). The cause is the source.
+    /// that does not parse, or an operating system trust store that cannot
+    /// be read or holds no certificate). The cause is the source.
     #[error("social provider HTTP client could not be built: {0}")]
     ClientBuild(#[source] crate::egress::ClientBuildError),
 

@@ -46,13 +46,21 @@ const GRANT_TYPE_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-
 
 /// Inputs to a single token exchange. Builder-style usage:
 ///
-/// ```ignore
-/// let req = TokenExchangeRequest::new(user_session_jwt, token_types::JWT)
+/// ```
+/// use axess_core::delegated::exchange::{TokenExchangeRequest, token_types};
+///
+/// # let (user_session_jwt, workload_jwt) = ("user-jwt", "workload-jwt");
+/// let request = TokenExchangeRequest::new(user_session_jwt, token_types::JWT)
 ///     .with_audience("https://compute-worker.example.org")
 ///     .with_scopes(["compute.read", "compute.write"])
-///     .with_actor_token(axess_workload_jwt, token_types::JWT);
-/// let resp = exchanger.exchange(&req).await?;
+///     .with_actor_token(workload_jwt, token_types::JWT);
+/// assert_eq!(request.scopes, ["compute.read", "compute.write"]);
+/// // Neither token is printed.
+/// let printed = format!("{request:?}");
+/// assert!(!printed.contains("user-jwt") && !printed.contains("workload-jwt"));
 /// ```
+///
+/// [`TokenExchangeClient::exchange`] sends it.
 #[derive(Clone)]
 pub struct TokenExchangeRequest {
     /// The user's current token; proves who the exchange is "on
@@ -63,8 +71,8 @@ pub struct TokenExchangeRequest {
     /// `subject_token`. See [`token_types`] for the standard values.
     pub subject_token_type: String,
     /// Optional `actor_token`; proves who is *acting on the user's
-    /// behalf*. Used by Azure AD's OBO flow and by RFC 8693 to
-    /// preserve the actor chain across hops. Typically axess's own
+    /// behalf*: the delegation of RFC 8693 section 1.1, which preserves the
+    /// actor chain across hops. Typically the application's own
     /// workload-identity JWT. Held as a [`ZeroizedString`], as
     /// `subject_token` is.
     pub actor_token: Option<ZeroizedString>,
@@ -128,9 +136,9 @@ impl TokenExchangeRequest {
         }
     }
 
-    /// Attach an actor token + type; used for RFC 8693 actor-chain
-    /// preservation and Azure AD's OBO grant. The token is taken as a
-    /// [`ZeroizedString`], as in [`new`](Self::new).
+    /// Attach an actor token + type, for RFC 8693 actor-chain
+    /// preservation. The token is taken as a [`ZeroizedString`], as in
+    /// [`new`](Self::new).
     pub fn with_actor_token(
         mut self,
         actor_token: impl Into<ZeroizedString>,
@@ -190,9 +198,8 @@ pub struct TokenExchangeResponse {
     pub scopes: Vec<String>,
     /// `refresh_token`: RFC 8693 explicitly *recommends against*
     /// returning a refresh token from a token-exchange call, but some
-    /// AS do anyway (Azure AD's OBO flow). Captured if present so
-    /// adopter code can route into the `stored` module if persistence
-    /// is wanted.
+    /// AS do anyway. Captured if present so adopter code can route into
+    /// the `stored` module if persistence is wanted.
     pub refresh_token: Option<ZeroizedString>,
 }
 
@@ -228,7 +235,7 @@ impl TokenExchangeClient {
     ///
     /// [`DelegatedError::ClientBuild`] when the default HTTP client cannot be
     /// built: the process installed no rustls crypto provider, or the
-    /// operating system's trust store holds no certificate (a Linux host or
+    /// operating system's trust store cannot be read or holds no certificate (a Linux host or
     /// container with no CA bundle;
     /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names other
     /// anchors). No client with the protections missing is built in its
@@ -257,7 +264,7 @@ impl TokenExchangeClient {
     ///
     /// [`DelegatedError::ClientBuild`] when the HTTP client cannot be built:
     /// the process installed no rustls crypto provider, or `trust_anchors`
-    /// are the operating system's and its store holds no certificate.
+    /// are the operating system's and its store cannot be read or holds no certificate.
     pub fn new_with_trust_anchors(
         token_endpoint: Url,
         client_id: impl Into<String>,
@@ -309,6 +316,50 @@ impl TokenExchangeClient {
     /// copied into it. reqwest then encodes the form into the request body,
     /// and that body, with the buffers that send it, is not zeroed by this
     /// library.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use axess_core::delegated::exchange::{
+    ///     TokenExchangeClient, TokenExchangeRequest, token_types,
+    /// };
+    ///
+    /// # use wiremock::{Mock, ResponseTemplate, matchers::{body_string_contains, method, path}};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # axess_core::tls::install_default_provider()?;
+    /// # let server = wiremock::MockServer::start().await;
+    /// # Mock::given(method("POST"))
+    /// #     .and(path("/token"))
+    /// #     .and(body_string_contains("subject_token=user-jwt"))
+    /// #     .and(body_string_contains("audience=https%3A%2F%2Fapi.example.org"))
+    /// #     .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    /// #         "access_token": "downstream-token",
+    /// #         "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+    /// #         "token_type": "Bearer",
+    /// #         "expires_in": 300,
+    /// #         "scope": "read:data",
+    /// #     })))
+    /// #     .mount(&server)
+    /// #     .await;
+    /// # let token_endpoint = format!("{}/token", server.uri()).parse()?;
+    /// # let (client_secret, user_jwt) = ("example-secret", "user-jwt");
+    /// let secret = Some(client_secret.into());
+    /// let client = TokenExchangeClient::new(token_endpoint, "example-api", secret)?;
+    ///
+    /// let request = TokenExchangeRequest::new(user_jwt, token_types::JWT)
+    ///     .with_audience("https://api.example.org")
+    ///     .with_scopes(["read:data", "write:data"]);
+    /// let response = client.exchange(&request).await?;
+    ///
+    /// // What the downstream call carries as its bearer token.
+    /// assert_eq!(&*response.access_token, "downstream-token");
+    /// assert_eq!(response.expires_in, Some(300));
+    /// // The service may grant less than was asked for.
+    /// assert_eq!(response.scopes, ["read:data"]);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn exchange(
         &self,
         request: &TokenExchangeRequest,

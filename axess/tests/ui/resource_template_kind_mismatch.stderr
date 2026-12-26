@@ -12,6 +12,10 @@ note: inside `ResourceTemplate::<false>::checked`
   |
  ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
   |
+  |   impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+  |       pub const fn checked(template: &'static str) -> Self {
+...
   | /             panic!(
   | |                 "ResourceTemplate<false> takes a template whose id is a literal, \
   | |                  `Type:literal`; this template's id is a path placeholder: write \
@@ -33,6 +37,10 @@ note: inside `ResourceTemplate::<true>::checked`
   |
  ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
   |
+  |   impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+  |       pub const fn checked(template: &'static str) -> Self {
+...
   | /                 panic!(
   | |                     "ResourceTemplate<true> takes a template whose id is a path placeholder, \
   | |                      `Type:{{name}}`; this template's id is a literal: write ResourceTemplate<false>"
@@ -53,6 +61,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -70,5 +82,9 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation

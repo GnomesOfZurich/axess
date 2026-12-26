@@ -198,6 +198,14 @@ mod tests {
         SessionKey::of(&crate::id::SessionId::from_uuid(mint_v4_default()))
     }
 
+    /// A recorded session id hands out the bytes the event recorded: they
+    /// are in the associated data an old sealed event is opened with.
+    #[test]
+    fn a_recorded_session_id_gives_the_bytes_it_recorded() {
+        let id = crate::id::SessionId::from_uuid(mint_v4_default());
+        assert_eq!(RecordedSessionId::recorded(id).as_bytes(), id.as_bytes());
+    }
+
     #[test]
     fn as_ref_projects_typed_variants_by_reference() {
         let u = some_user();

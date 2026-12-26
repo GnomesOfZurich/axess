@@ -2,8 +2,9 @@
 
 /// Counters for the audit pipeline.
 pub trait AuditMetrics: Send + Sync + 'static {
-    /// The audit store rejected an event, so the flow was failed rather
-    /// than allowed to proceed unrecorded. Every login is failing while
+    /// The audit store rejected an event, or a provider change had no answer
+    /// from it in time, so the flow was failed rather than allowed to proceed
+    /// unrecorded. Every login is failing while
     /// this fires: it is a page, not a dashboard line.
     fn audit_store_outage(&self) {}
 

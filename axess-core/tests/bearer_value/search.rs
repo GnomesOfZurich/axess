@@ -91,6 +91,7 @@ impl Bearers {
     }
 
     /// No form of any bearer value is in anything `door` recorded.
+    #[cfg(feature = "valkey")]
     pub fn assert_absent(&self, door: &str, recorded: &[Vec<u8>]) {
         let found = self.found(door, recorded);
         assert!(found.is_empty(), "{found:#?}");

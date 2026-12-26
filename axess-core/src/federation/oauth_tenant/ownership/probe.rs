@@ -123,10 +123,15 @@ impl TokenEndpointProbe {
                 client_secret: claim.credential,
             },
         };
-        let client = claim
-            .egress
-            .build_credential_client(|settings| settings.timeout(self.timeout))
-            .map_err(|_| unproven("the HTTP client could not be built"))?;
+        // On the blocking pool: the client's build reads the platform's trust
+        // store, and this runs while requests are served.
+        let (egress, timeout) = (claim.egress.clone(), self.timeout);
+        let client = tokio::task::spawn_blocking(move || {
+            egress.build_credential_client(|settings| settings.timeout(timeout))
+        })
+        .await
+        .map_err(|_| unproven("the HTTP client's build did not finish"))?
+        .map_err(|_| unproven("the HTTP client could not be built"))?;
         let discovery = DiscoveryDocument::fetch(&record.issuer, &client)
             .await
             .map_err(|e| unproven(discovery_failure(&e)))?;

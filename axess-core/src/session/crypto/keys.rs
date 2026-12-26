@@ -18,15 +18,16 @@
 //! subkeys are derived under. No key is then used both as an AES key and as
 //! an HMAC key.
 //!
-//! The subkey HMAC is kept keyed, once under the derivation key and once
-//! under the configured key for the earlier layout, so a derivation clones a
-//! keyed state instead of keying a new one. A kept state holds what stands
+//! The subkey HMAC is kept keyed with the derivation key, so a derivation
+//! clones a keyed state instead of keying a new one. A kept state holds what stands
 //! in for its key; hmac's `zeroize` feature, which the workspace turns on,
 //! wipes it when the ring key is dropped, as it wipes every clone.
 //!
-//! The configured key itself is kept only to read what an earlier release
-//! sealed under it: the earlier per-record-subkey layout, the direct layout
-//! and blobs without a binding, and the output of the public seal.
+//! The configured key itself is kept only for what an earlier release sealed
+//! under it: legacy device blobs (the direct layout and blobs without a
+//! binding), which a load reads where [`LegacyBlobs`] says so, and the
+//! earlier per-record-subkey layout and the output of the public seal, which
+//! only the re-seals read.
 
 use super::{LegacyBlobs, SessionCrypto, WeakKeyError, is_constant_key};
 use crate::session::hmac::expand_key;
@@ -92,17 +93,6 @@ pub(super) struct RingKey {
         feature = "valkey"
     ))]
     pub(super) derivation: HmacSha256,
-    /// The subkey HMAC keyed with the configured key itself, which an
-    /// earlier release derived its subkeys under: read only.
-    #[cfg(any(
-        test,
-        feature = "sqlite",
-        feature = "sqlite-unbundled",
-        feature = "postgres",
-        feature = "mysql",
-        feature = "valkey"
-    ))]
-    pub(super) earlier_derivation: HmacSha256,
 }
 
 impl RingKey {
@@ -120,15 +110,6 @@ impl RingKey {
                 feature = "valkey"
             ))]
             derivation: new_signer(&*expand_key(key, DERIVATION_LABEL)),
-            #[cfg(any(
-                test,
-                feature = "sqlite",
-                feature = "sqlite-unbundled",
-                feature = "postgres",
-                feature = "mysql",
-                feature = "valkey"
-            ))]
-            earlier_derivation: new_signer(key),
         }
     }
 }

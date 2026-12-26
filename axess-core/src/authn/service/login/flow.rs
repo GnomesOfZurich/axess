@@ -9,7 +9,12 @@
 //!
 //! The stamp lives in the session's custom data, under [`FLOW_KEY`], which
 //! only server code writes; a session without one (a flow begun by an
-//! earlier release, or one the size cap refused) is treated as stale.
+//! earlier release) is treated as stale, and a flow whose stamp does not fit
+//! in the session is not begun.
+//!
+//! The request that verified the last factor claims the session before it
+//! registers it ([`RequestAuthnService::claim_flow`](crate::authn::service::RequestAuthnService)),
+//! so that of a form posted twice one post signs in.
 //!
 //! The password enters the epoch by its identity (see [`password_identity`]),
 //! which a rehash of the same password keeps, so a rehash is no change of
@@ -17,17 +22,24 @@
 
 use crate::authn::{
     error::AuthnError,
+    event::{AuthEventBuilder, AuthFailureReason},
     factor::{FactorConfig, FactorKind, FactorStep, PasswordConfig},
     ids::{TenantId, UserId},
     store::{FactorStore, IdentityStore},
     types::AuthnScope,
 };
+use crate::session::age::is_within;
 use crate::session::extractor::AuthSession;
+use crate::session::layer::handle::Claimed;
 use axess_clock::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Session custom key holding the [`FlowStamp`].
 pub(crate) const FLOW_KEY: &str = crate::session::data::LOGIN_FLOW_KEY;
+
+/// What the log says of a flow that is not begun for want of room.
+pub(super) const STAMP_DOES_NOT_FIT: &str = "the record of a login or a step-up does not fit in \
+     the session beside its custom data; the flow is not begun";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct FlowStamp {
@@ -192,18 +204,89 @@ where
         Ok(epoch_digest(&password, &stamp.method, &steps) == stamp.epoch)
     }
 
-    /// Stamp the flow just begun. Called with the epoch computed before the
+    /// Refuse a login when `session` has no room for the longest stamp one may
+    /// take, as [`refuse_full_session`](Self::refuse_full_session) does.
+    /// Asked before anybody is looked up: refused only for the identifiers
+    /// that exist, a visitor who fills their own session would learn which
+    /// those are. A session with no custom data has filled nothing and is not
+    /// measured. Data stored under a higher cap is cleared first, as every
+    /// write clears it.
+    pub(crate) async fn require_room_for_flow(
+        &self,
+        session: &AuthSession,
+        refused: AuthEventBuilder,
+    ) -> Result<(), AuthnError<I::Error>> {
+        session.clear_custom_past_cap().await;
+        if !session.has_custom().await {
+            return Ok(());
+        }
+        let longest = "m".repeat(crate::validation::MAX_IDENTIFIER_BYTES);
+        let value = self.stamp_value(&longest, epoch_digest("", "", ""))?;
+        if session.has_room_for(FLOW_KEY, &value).await {
+            return Ok(());
+        }
+        Err(self.refuse_full_session(session, refused).await)
+    }
+
+    /// The stamp of the flow about to begin, for the caller to put in the
+    /// session as the flow begins. Called with the epoch computed before the
     /// session moved, so a store error leaves the session untouched.
-    pub(crate) async fn stamp_flow(&self, session: &AuthSession, method: &str, epoch: String) {
+    ///
+    /// A session without room for it is refused, `refused` being the row that
+    /// says so: the caller begins nothing then, as no later step of a flow
+    /// without a stamp is let through.
+    pub(crate) async fn flow_stamp(
+        &self,
+        session: &AuthSession,
+        method: &str,
+        epoch: String,
+        refused: AuthEventBuilder,
+    ) -> Result<NewStamp, AuthnError<I::Error>> {
+        let value = self.stamp_value(method, epoch)?;
+        if session.has_room_for(FLOW_KEY, &value).await {
+            // A login begun on a session somebody is signed in on takes its
+            // place.
+            self.name_registry(session).await;
+            return Ok(NewStamp(value));
+        }
+        Err(self.refuse_full_session(session, refused).await)
+    }
+
+    /// The stamp of a flow of `method` that begins now, as the session value.
+    fn stamp_value(
+        &self,
+        method: &str,
+        epoch: String,
+    ) -> Result<serde_json::Value, AuthnError<I::Error>> {
         let stamp = FlowStamp {
             started_at: self.inner.clock.now(),
             method: method.to_owned(),
             epoch,
             steps: None,
         };
-        if let Ok(value) = serde_json::to_value(&stamp) {
-            session.set_custom(FLOW_KEY, value).await;
+        serde_json::to_value(&stamp)
+            .map_err(|e| AuthnError::Internal(format!("flow stamp cannot be serialised: {e}")))
+    }
+
+    /// The refusal of a login whose stamp does not fit in `session`:
+    /// [`AuthnError::NoFlow`], or the audit error when the row `refused`
+    /// cannot be written. A session nobody is signed in on is cleared, since
+    /// it would refuse every later attempt too.
+    async fn refuse_full_session(
+        &self,
+        session: &AuthSession,
+        refused: AuthEventBuilder,
+    ) -> AuthnError<I::Error> {
+        tracing::warn!("{STAMP_DOES_NOT_FIT}");
+        self.inner.metrics.auth_flow.auth_failure();
+        let row = refused.with_error(AuthFailureReason::from("session_full"));
+        if let Err(unwritten) = self.emit_audit(row).await {
+            return unwritten;
         }
+        if !session.is_authenticated().await {
+            self.leave_guest(session).await;
+        }
+        AuthnError::NoFlow
     }
 
     async fn read_flow_stamp(&self, session: &AuthSession) -> Option<FlowStamp> {
@@ -215,25 +298,32 @@ where
     ///
     /// Returns `Ok(())` when the flow began within the flow TTL against the
     /// credentials as they are now. Otherwise the session is cleared (back
-    /// to anonymous) and the answer is [`AuthnError::NoFlow`].
+    /// to anonymous) and the answer is [`AuthnError::NoFlow`]; so it is when the
+    /// session has no stamp. A session whose login another request is finishing
+    /// is left to that request.
     pub(crate) async fn require_current_flow(
         &self,
         session: &AuthSession,
         user_id: &UserId,
         tenant_id: &TenantId,
     ) -> Result<(), AuthnError<I::Error>> {
+        let now = self.inner.clock.now();
+        if session.login_claimed_by_another(now).await {
+            session.let_go().await;
+            return Err(AuthnError::NoFlow);
+        }
+        // Before anything the caller can give up: the finish ends the entry of
+        // a session whose step-up comes to nothing.
+        self.name_registry(session).await;
         let Some(stamp) = self.read_flow_stamp(session).await else {
-            session.clear().await;
+            tracing::info!(user_id = %user_id, "a login without its stamp; dropping it");
+            self.leave_guest(session).await;
             return Err(AuthnError::NoFlow);
         };
-        let age = self.inner.clock.now().since(stamp.started_at);
-        let expired = std::time::Duration::try_from(age)
-            .map(|a| a > self.inner.flow_ttl)
-            // A start time in the future is a clock step or tampering.
-            .unwrap_or(true);
-        if expired {
+        // Another instance, whose clock is a little ahead, may have begun it.
+        if !is_within(stamp.started_at, now, self.inner.flow_ttl) {
             tracing::info!(user_id = %user_id, "login flow expired; dropping it");
-            session.clear().await;
+            self.leave_guest(session).await;
             return Err(AuthnError::NoFlow);
         }
         if !self.stamp_is_current(user_id, tenant_id, &stamp).await? {
@@ -241,30 +331,91 @@ where
                 user_id = %user_id,
                 "credentials changed since the login began; dropping the flow"
             );
-            session.clear().await;
+            self.leave_guest(session).await;
             return Err(AuthnError::NoFlow);
         }
         Ok(())
     }
 
-    /// Consume the flow stamp at the moment a session is registered, and
-    /// report whether the credentials still match. `true` when there is no
-    /// stamp (a login that did not go through `begin_login`).
-    pub(crate) async fn flow_still_current(
+    /// Claim the login and take its stamp, so that of any number of requests
+    /// that verified the last factor of one login exactly one goes on to
+    /// register the session. The others are refused before they touched
+    /// anything the login holds, and leave the session to it.
+    ///
+    /// The stamp stays on the stored row, and is not in the session this
+    /// request leaves: when the request comes to nothing, the login can be
+    /// finished again within the flow TTL once the claim has lapsed.
+    pub(crate) async fn claim_flow(
         &self,
         session: &AuthSession,
         user_id: &UserId,
+    ) -> Result<TakenStamp, AuthnError<I::Error>> {
+        self.claim_login(session, user_id).await?;
+        let stamp = self.read_flow_stamp(session).await;
+        session.remove_custom(FLOW_KEY).await;
+        Ok(TakenStamp(stamp))
+    }
+
+    /// Claim the session for the login this request finishes on it, before
+    /// anything is registered. A session that another request holds, or that
+    /// is gone, is left alone.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthnError::NoFlow`] when the session is not this request's to sign in
+    /// on, and [`AuthnError::ExternalService`] when the session store does not
+    /// answer: the session is left alone then too, and the login can be
+    /// finished again.
+    pub(crate) async fn claim_login(
+        &self,
+        session: &AuthSession,
+        user_id: &UserId,
+    ) -> Result<(), AuthnError<I::Error>> {
+        let refused = match session.claim_login(self.inner.clock.now()).await {
+            Claimed::Held => return Ok(()),
+            Claimed::Refused => AuthnError::NoFlow,
+            Claimed::Unanswered => {
+                AuthnError::ExternalService("session store: the login was not claimed".into())
+            }
+        };
+        tracing::warn!(
+            user_id = %user_id,
+            "another request of the session finishes a login on it, or the store did not answer; \
+             refusing this one"
+        );
+        session.let_go().await;
+        Err(refused)
+    }
+
+    /// Whether the credentials are still those the flow of `stamp` began
+    /// against. Asked once the session is registered.
+    pub(crate) async fn flow_still_current(
+        &self,
+        stamp: &TakenStamp,
+        user_id: &UserId,
         tenant_id: &TenantId,
     ) -> Result<bool, AuthnError<I::Error>> {
-        let Some(value) = session.take_custom(FLOW_KEY).await else {
-            return Ok(true);
-        };
-        let Ok(stamp) = serde_json::from_value::<FlowStamp>(value) else {
-            return Ok(false);
-        };
-        self.stamp_is_current(user_id, tenant_id, &stamp).await
+        match &stamp.0 {
+            Some(stamp) => self.stamp_is_current(user_id, tenant_id, stamp).await,
+            None => Ok(false),
+        }
     }
 }
+
+/// The stamp of a login that begins, which its session has room for.
+pub(crate) struct NewStamp(serde_json::Value);
+
+impl NewStamp {
+    /// Write the stamp; `false` when the session has filled up meanwhile, and
+    /// the flow is not to begin.
+    pub(crate) async fn put_in(self, session: &AuthSession) -> bool {
+        session.set_custom(FLOW_KEY, self.0).await
+    }
+}
+
+/// The stamp of a login this request finishes; `None` when there is none, or it
+/// does not read: neither is current.
+pub(crate) struct TakenStamp(Option<FlowStamp>);
 
 #[cfg(test)]
 mod stamp_tests {

@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use axess_clock::testing::MockClock;
+use axess_clock::{Clock, testing::MockClock};
 use axess_core::authn::event::AuthEventType;
 use axess_core::authn::factor::{FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::ids::UserId;
@@ -32,7 +32,9 @@ use axess_core::stack::{SessionOnly, Stacked};
 use axess_core::testing::RecordingMetrics;
 use axess_core::testing::fixtures as common;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
+use axess_core::testing::oauth_provider::{BegunFor, FinishedLogin, leave_finished_login};
 use axess_factors::oauth::{MockOAuthProvider, OAuthClaims, OAuthProvider};
+use axess_testing::stall::Gate;
 use axum::extract::{Form, State};
 use axum::response::IntoResponse;
 use axum::{
@@ -94,6 +96,7 @@ impl LogoutAudit for RecordingLogouts {
 }
 
 pub struct World {
+    pub clock: MockClock,
     pub app: Router,
     pub authn: Arc<Authn>,
     pub identity: MockIdentityStore,
@@ -104,6 +107,9 @@ pub struct World {
     pub metrics: Arc<RecordingMetrics>,
     pub sid: Arc<dyn SidStore>,
     registry: Arc<dyn SessionRegistryHandle>,
+    /// Where a login through `/held-oauth/{sid}` waits before it answers, and
+    /// one through `/late-oauth/{sid}` before it completes.
+    pub gate: Gate,
 }
 
 /// A world on `clock`, `registry` and `sid`, which the caller built on the
@@ -116,7 +122,8 @@ where
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
         .with_tenant(test_tenant())
-        .with_user(test_user("u1", "alice"));
+        .with_user(test_user("u1", "alice"))
+        .with_user(test_user("u2", "bob"));
     let factors = MockFactorStore::new()
         .with_factor(user_scope(), password_config(PASSWORD))
         .with_method(&alice(), password_method());
@@ -173,10 +180,12 @@ where
     .with_clock(clock.clone())
     .with_metrics(MetricSinks::all(metrics.clone()))
     .with_secure(false);
-    let app =
-        routes(&service).merge(Router::new().route("/frontchannel", frontchannel.method_router()));
+    let gate = Gate::new();
+    let app = routes(&service, &clock, &gate)
+        .merge(Router::new().route("/frontchannel", frontchannel.method_router()));
     let app = axess_core::testing::fixtures::serve_session_only(app, layer);
     World {
+        clock,
         app,
         authn,
         identity,
@@ -187,6 +196,7 @@ where
         metrics,
         sid,
         registry: handle,
+        gate,
     }
 }
 
@@ -211,44 +221,37 @@ pub fn claims(sid: Option<&str>) -> OAuthClaims {
     }
 }
 
-/// The claim lock the ceremony's finish stores, as it computes it.
-async fn stash_claim_lock(session: &AuthSession, claims: &OAuthClaims) {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-    let key = session.session_key().await;
-    let mut hasher = Sha256::new();
-    for field in [
-        claims.provider.as_bytes(),
-        claims.subject.as_bytes(),
-        key.as_bytes(),
-    ] {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field);
-    }
-    session
-        .set_custom(
-            "axess.oauth.claim_lock",
-            serde_json::Value::String(URL_SAFE_NO_PAD.encode(hasher.finalize())),
-        )
-        .await;
-}
-
-fn routes(service: &Arc<Service>) -> Router<Stacked<SessionOnly>> {
-    let oauth = {
-        let service = service.clone();
+fn routes(service: &Arc<Service>, clock: &MockClock, gate: &Gate) -> Router<Stacked<SessionOnly>> {
+    // `before` holds the login up before it completes, `after` before it answers.
+    let oauth = |before: Option<Gate>, after: Option<Gate>| {
+        let (service, clock) = (service.clone(), clock.clone());
         move |audit: RequestAudit,
               session: AuthSession,
               axum::extract::Path(sid): axum::extract::Path<String>| {
-            let authn = service.with_audit_context(audit);
+            let (authn, clock) = (service.with_audit_context(audit), clock.clone());
+            let (before, after) = (before.clone(), after.clone());
             async move {
                 // `-` stands for an ID token without a `sid`: the login is
                 // recorded in the subject records only.
                 let claims = claims(Some(sid.as_str()).filter(|sid| *sid != "-"));
-                stash_claim_lock(&session, &claims).await;
-                match authn
+                let login = FinishedLogin {
+                    claims: &claims,
+                    at: clock.now(),
+                    issuer: Some(ISSUER),
+                    kind: axess_core::authn::FederatedProvider::Custom(claims.provider.to_string()),
+                    begun_for: BegunFor::NoTenant,
+                };
+                leave_finished_login(&session, login).await;
+                if let Some(gate) = before {
+                    gate.wait().await;
+                }
+                let outcome = authn
                     .complete_oauth_login(&test_user("u1", "alice"), &claims, &session)
-                    .await
-                {
+                    .await;
+                if let Some(gate) = after {
+                    gate.wait().await;
+                }
+                match outcome {
                     Ok(_) => "in".to_owned(),
                     Err(e) => format!("refused: {e}"),
                 }
@@ -286,8 +289,24 @@ fn routes(service: &Arc<Service>) -> Router<Stacked<SessionOnly>> {
             }
         }
     };
+    let impersonate = {
+        let service = service.clone();
+        move |audit: RequestAudit, session: AuthSession| {
+            let authn = service.with_audit_context(audit);
+            async move {
+                let (alice, bob) = (test_user("u1", "alice"), test_user("u2", "bob"));
+                match authn.begin_impersonation(&alice, &bob, &session).await {
+                    Ok(()) => "impersonating".to_owned(),
+                    Err(e) => format!("refused: {e}"),
+                }
+            }
+        }
+    };
     Router::new()
-        .route("/oauth/{sid}", get(oauth))
+        .route("/impersonate", get(impersonate))
+        .route("/oauth/{sid}", get(oauth(None, None)))
+        .route("/held-oauth/{sid}", get(oauth(None, Some(gate.clone()))))
+        .route("/late-oauth/{sid}", get(oauth(Some(gate.clone()), None)))
         .route("/step-up", get(step_up))
         .route("/rotate", get(rotate))
         .route(

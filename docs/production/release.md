@@ -142,6 +142,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo test --workspace --all-features
 ./scripts/check-live-stores.sh          # the ignored tests against Valkey, a Valkey cluster, PostgreSQL, MySQL and Keycloak
+./scripts/walk-session-orders.sh        # every order in which two or three requests of a browser can cross, optimised
 ./scripts/check-doc-links.sh            # rustdoc for every member, warnings denied
 ./scripts/check-docsrs-build.sh         # each published crate as docs.rs builds it, on the pinned nightly
 ./scripts/check-msrv.sh                 # the rust-version build and library tests
@@ -180,9 +181,9 @@ Hardening runs on the release pull request into `main` and on a push to
 or on a dispatch with `full_sweep`. A push to `release/next` starts none,
 so its shards do not hold the runners the release pull request needs. A
 push runs 16 shards at a time (`MUTANTS_WIDTH_RELEASE` in `mutants.yml`),
-a dispatch 10 (`MUTANTS_WIDTH_SWEEP`), with 48 mutants per shard
-(`MUTANTS_PER_SHARD` in `scripts/mutants-sweep.sh`). A shard takes two to
-five hours, so a full sweep takes days. The release workflow does not wait
+a dispatch 10 (`MUTANTS_WIDTH_SWEEP`), with 36 mutants per shard
+(`MUTANTS_PER_SHARD` in `scripts/mutants-sweep.sh`). A shard takes up to
+about four hours, so a full sweep takes days. The release workflow does not wait
 for it (`scripts/check-scheduled-runs.sh --mutants-report-only`): no full
 sweep has yet passed at this shard size.
 

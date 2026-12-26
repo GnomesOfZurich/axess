@@ -179,7 +179,7 @@ async fn an_evicted_session_is_named_by_a_prefix_only() {
     let events = capture.events();
     let evictions: Vec<_> = events
         .iter()
-        .filter(|event| event.message.contains("evicting oldest session"))
+        .filter(|event| event.message.contains("evicting a session"))
         .collect();
     assert_eq!(evictions.len(), 1, "{events:?}");
     names_only_the_prefix(evictions[0], &evicted, &evicted_id);

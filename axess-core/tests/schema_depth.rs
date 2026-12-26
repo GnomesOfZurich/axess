@@ -9,7 +9,7 @@
 
 use axess_core::authz::{
     AuthzDecision, AuthzEntityProvider, AuthzError, AuthzStore, PolicyEvaluator, PolicyStore,
-    make_entity_uid,
+    ProviderError, make_entity_uid,
 };
 use cedar_policy::{Context, Entities, EntityUid, Schema};
 use std::sync::Arc;
@@ -187,14 +187,13 @@ struct NoEntities;
 
 impl AuthzEntityProvider for NoEntities {
     type ResourceId = String;
-    type Error = std::convert::Infallible;
 
     async fn entities_for(
         &self,
         _: &EntityUid,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -204,7 +203,7 @@ impl AuthzEntityProvider for NoEntities {
         _: Option<&str>,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -241,11 +240,122 @@ fn a_reload_with_a_schema_nested_too_deep_is_refused_and_the_set_in_force_holds(
                 }
 
                 let viewer = store.for_user_id("alice").expect("session");
-                assert!(
+                assert_eq!(
                     viewer.is_permitted("View", &"doc1".to_string()).await,
+                    Ok(true),
                     "the set in force still decides"
                 );
                 assert_eq!(store.policy_digest(), before);
             });
     });
+}
+
+/// Each set of a chain of common types counts a level of its own beside the
+/// reference to it: `S{i}` is `2 * i + 1` levels deep, and the shape that
+/// names it two more.
+#[test]
+fn each_set_in_a_chain_of_common_types_counts_a_level() {
+    let sets = |links: usize| -> Vec<String> {
+        (0..links)
+            .map(|i| {
+                let element = match i.checked_sub(1) {
+                    Some(before) => format!(r#"{{"type": "S{before:03}"}}"#),
+                    None => r#"{"type": "Boolean"}"#.to_string(),
+                };
+                format!(r#""S{i:03}": {{"type": "Set", "element": {element}}}"#)
+            })
+            .collect()
+    };
+    let naming = |last: usize| {
+        schema(
+            &sets(last + 1),
+            &format!(r#"{{"type": "S{last:03}"}}"#),
+            &[],
+        )
+    };
+    let last_that_fits = LIMIT / 2 - 2;
+    assert_eq!(
+        load_and_decide(naming(last_that_fits)).expect("loads"),
+        AuthzDecision::Allow
+    );
+    let message = refusal(load_and_decide(naming(last_that_fits + 1)));
+    assert!(message.contains("the shape of `App::User`"), "{message}");
+}
+
+/// A name with a namespace stands for itself: `Other::Step` written in `App`
+/// is the type of `Other`, and its depth is the one counted, although
+/// `App::Other` holds a shallow type of that name.
+#[test]
+fn a_reference_with_a_namespace_counts_the_type_it_names() {
+    let (mut common, head) = chain("S", LIMIT - 2);
+    common.push(format!(
+        r#""Step": {{"type": "Record", "attributes": {{"a": {head}}}}}"#
+    ));
+    let schema_json = format!(
+        r#"{{
+            "Other": {{ "commonTypes": {{ {} }}, "entityTypes": {{}}, "actions": {{}} }},
+            "App::Other": {{
+                "commonTypes": {{ "Step": {{ "type": "Record", "attributes": {{}} }} }},
+                "entityTypes": {{}}, "actions": {{}}
+            }},
+            "App": {{
+                "entityTypes": {{
+                    "User": {{ "memberOfTypes": [], "shape": {{ "type": "Record",
+                        "attributes": {{ "p": {{ "type": "Other::Step" }} }} }} }},
+                    "Resource": {{ "memberOfTypes": [] }}
+                }},
+                "actions": {{ "View": {{ "appliesTo": {{
+                    "principalTypes": ["User"], "resourceTypes": ["Resource"] }} }} }}
+            }}
+        }}"#,
+        common.join(", "),
+    );
+    let message = refusal(load_and_decide(schema_json));
+    assert!(message.contains("the shape of `App::User`"), "{message}");
+}
+
+/// A reference that may name an entity type or a common one is followed to
+/// the common type it resolves to, in the empty namespace too.
+#[test]
+fn a_reference_that_may_name_an_entity_counts_the_common_type_it_resolves_to() {
+    let step = |depth: usize| {
+        let (mut common, head) = chain("S", depth - 1);
+        common.push(format!(
+            r#""Step": {{"type": "Record", "attributes": {{"a": {head}}}}}"#
+        ));
+        common
+    };
+    let reference = r#"{"type": "EntityOrCommon", "name": "Step"}"#;
+    let past = schema(&[], reference, &step(LIMIT - 1));
+    let message = refusal(load_and_decide(past));
+    assert!(message.contains("the shape of `App::User`"), "{message}");
+    let at = schema(&[], reference, &step(LIMIT - 2));
+    assert_eq!(load_and_decide(at).expect("loads"), AuthzDecision::Allow);
+}
+
+/// The limit is the same for a chain read from its outermost type inwards,
+/// before any type it names has been measured.
+#[test]
+fn a_chain_read_from_its_outermost_type_is_held_to_the_same_limit() {
+    let outermost_first = |innermost: &str| -> Vec<String> {
+        let last = LIMIT / 2;
+        (0..=last)
+            .map(|i| {
+                if i == last {
+                    return format!(r#""T{i:03}": {innermost}"#);
+                }
+                let next = i + 1;
+                format!(
+                    r#""T{i:03}": {{"type": "Record", "attributes": {{"a": {{"type": "T{next:03}"}}}}}}"#
+                )
+            })
+            .collect()
+    };
+    let boolean = r#"{"type": "Boolean"}"#;
+    let set = r#"{"type": "Set", "element": {"type": "Boolean"}}"#;
+    let at = schema(&outermost_first(boolean), boolean, &[]);
+    assert_eq!(load_and_decide(at).expect("loads"), AuthzDecision::Allow);
+    let past = schema(&outermost_first(set), boolean, &[]);
+    let message = refusal(load_and_decide(past));
+    assert!(message.contains("the common type `App::T000`"), "{message}");
 }

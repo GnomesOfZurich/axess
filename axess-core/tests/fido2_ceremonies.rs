@@ -32,6 +32,7 @@ use axess_factors::fido2::{
 };
 use common::{session_for, test_tenant, test_user, uid};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use url::Url;
 use webauthn_rs::prelude::*;
 
@@ -114,12 +115,13 @@ fn roots() -> AttestationCaList {
 }
 
 /// Real ceremony starts, recorded; every finish accepts. An assertion
-/// verifies as `asserts` with the configured flags, and a registration
-/// yields a key of the type its ceremony registers.
+/// verifies as `asserts` with the configured flags and, as an authenticator
+/// does, a counter one higher each time, and a registration yields a key of the type its ceremony registers.
 struct RecordingProvider {
     inner: DefaultFido2Provider,
     asked: Mutex<Vec<Fido2Ceremony>>,
     asserts: AuthenticationResult,
+    assertions: AtomicU32,
     vouches: bool,
 }
 
@@ -140,7 +142,10 @@ impl Fido2Provider for RecordingProvider {
         _: &PublicKeyCredential,
         _: &Fido2Authentication,
     ) -> WebauthnResult<AuthenticationResult> {
-        Ok(self.asserts.clone())
+        let before = self.assertions.fetch_add(1, Ordering::Relaxed);
+        let mut asserts = serde_json::to_value(&self.asserts).unwrap();
+        asserts["counter"] = (self.asserts.counter() + before).into();
+        Ok(serde_json::from_value(asserts).unwrap())
     }
     fn start_registration(
         &self,
@@ -233,6 +238,7 @@ fn fixture(
         inner: DefaultFido2Provider::new(webauthn).with_trust_anchor("roots", roots()),
         asked: Mutex::new(Vec::new()),
         asserts,
+        assertions: AtomicU32::new(0),
         vouches,
     });
     let identity = MockIdentityStore::new()
@@ -367,12 +373,15 @@ async fn the_login_step_runs_the_login_ceremony_and_offers_only_what_it_accepts(
     );
 }
 
+/// The service refuses by itself: a provider is promised credentials that
+/// fit the ceremony, so with none it is not asked to start one.
 #[tokio::test]
 async fn a_login_ceremony_no_credential_fits_is_refused() {
+    let ceremony = Fido2Ceremony::AttestedPasskey {
+        trust_anchor: "roots".into(),
+    };
     let options = Fido2Options {
-        login_ceremony: Fido2Ceremony::AttestedPasskey {
-            trust_anchor: "roots".into(),
-        },
+        login_ceremony: ceremony.clone(),
         ..Fido2Options::default()
     };
     let f = fixture(
@@ -388,6 +397,22 @@ async fn a_login_ceremony_no_credential_fits_is_refused() {
         .unwrap();
     let err = f.service.prepare_factor(&session).await.unwrap_err();
     assert!(matches!(err, AuthnError::NoFlow), "got {err:?}");
+    let asked = f.provider.asked.lock().unwrap().clone();
+    assert!(asked.is_empty(), "the provider was asked for {asked:?}");
+
+    // With a credential that fits, the same step starts the ceremony.
+    let fitting = Fido2Credential::new(attested(AAAA), "key", f.clock.now());
+    f.factors
+        .save_factor(
+            &f.scope,
+            FactorConfig::Fido2(Fido2Config {
+                credentials: vec![fitting],
+            }),
+        )
+        .await
+        .unwrap();
+    challenge_options(f.service.prepare_factor(&session).await.unwrap());
+    assert_eq!(last_asked(&f), ceremony);
 }
 
 #[tokio::test]
@@ -624,5 +649,56 @@ async fn a_passkey_registration_leaves_storage_to_the_authenticator_by_default()
     assert_eq!(
         challenge["publicKey"]["authenticatorSelection"]["residentKey"],
         "discouraged"
+    );
+}
+
+/// A step-up answers only a challenge issued for it. One that an earlier
+/// step-up issued and did not use, because the person confirmed another
+/// factor, is not carried into the next: that step-up may name a stricter
+/// ceremony, and the assertion was not signed for it.
+#[tokio::test]
+async fn an_unused_challenge_of_a_finished_step_up_answers_no_later_one() {
+    let mut f = fixture(
+        vec![attested(AAAA)],
+        Fido2Options::default(),
+        result(AAAA, true, false),
+        true,
+    );
+    f.factors = f
+        .factors
+        .clone()
+        .with_factor(f.scope.clone(), common::password_config("Sample2+"));
+    let session = test_session();
+    let entered = log_in(&f, &session).await;
+    assert!(matches!(entered, FactorOutcome::Authenticated));
+
+    f.service
+        .begin_step_up(&session, vec![FactorKind::Password, FactorKind::Fido2])
+        .await
+        .unwrap();
+    f.service
+        .prepare_factor_choice(&session, FactorKind::Fido2)
+        .await
+        .unwrap();
+    let password =
+        FactorCredential::Password(axess_core::authn::factor::ZeroizedString::new("Sample2+"));
+    let done = f.service.verify_factor(&password, &session).await.unwrap();
+    assert!(matches!(done, FactorOutcome::Authenticated), "{done:?}");
+
+    f.clock.advance_secs(30);
+    let step_up: StepUp = "attested_passkey:roots".parse().unwrap();
+    f.service
+        .begin_step_up_for(&session, &step_up)
+        .await
+        .unwrap();
+    let credential = FactorCredential::fido2_assertion(&assertion()).unwrap();
+    let answer = f
+        .service
+        .verify_factor(&credential, &session)
+        .await
+        .unwrap();
+    assert!(
+        matches!(answer, FactorOutcome::InvalidCredential),
+        "no challenge was issued for this step-up: {answer:?}"
     );
 }

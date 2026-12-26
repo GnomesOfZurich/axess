@@ -10,7 +10,10 @@ its phase needs.
 The enum is in
 [`axess-core/src/session/data.rs`](https://github.com/GnomesOfZurich/axess/blob/main/axess-core/src/session/data.rs):
 
-```rust,ignore
+```rust
+# use axess::authn::{FactorAssurance, FactorKind, FactorStep, TenantId, UserId};
+# use axess::{AuthFlow, Impersonation, Timestamp, session::WorkflowState};
+# use std::sync::Arc;
 pub enum AuthState {
     Guest,
 
@@ -50,6 +53,19 @@ pub enum AuthState {
         workflow: WorkflowState,
     },
 }
+# axess_check_book::same_enum!(axess::AuthState => AuthState {
+#     Guest,
+#     Identifying { user_id, tenant_id },
+#     Authenticating {
+#         user_id, tenant_id, method_name, remaining, completed, attempt_count, last_attempt,
+#         ldap_groups, impersonator, assurance, flow,
+#     },
+#     Authenticated {
+#         user_id, tenant_id, authn_time, signed_in_at, factors_completed, impersonator,
+#         ldap_groups, assurance,
+#     },
+#     PendingWorkflow { user_id, tenant_id, workflow },
+# });
 ```
 
 ### `Guest`
@@ -98,8 +114,9 @@ was verified, and two times:
   recency an impersonation asks of the administrator).
 
 A route can check `factor_completed_at(&FactorKind::Fido2)` or
-`has_completed_factor` without another store. Audit events record the
-factor list.
+`has_completed_factor` without another store. The
+`Authenticated` row of a login through `verify_factor` records the factor
+list; that of a federated login names its provider.
 
 Both `Authenticating` and `Authenticated` also carry:
 
@@ -115,7 +132,8 @@ A user identified but in the middle of a ceremony, not yet signed in.
 `verification_digest` and `verification_expires_at` hold a signup's
 verification secret, as a digest, and its expiry:
 
-```rust,ignore
+```rust
+# use axess::{Timestamp, Until, session::WorkflowKind};
 pub struct WorkflowState {
     pub kind: WorkflowKind,
     pub current_step: u32,
@@ -125,13 +143,25 @@ pub struct WorkflowState {
     pub verification_expires_at: Option<Until>,
     // and the pending signup, private to the crate
 }
+# axess_check_book::same_struct!(axess::session::WorkflowState => .. WorkflowState {
+#     kind, current_step, total_steps, initiated_at, verification_digest,
+#     verification_expires_at,
+# });
+```
 
+`kind` names the ceremony:
+
+```rust
+# use std::sync::Arc;
 pub enum WorkflowKind {
     Signup,
     PasswordReset,
     EmailVerification,
     Custom(Arc<str>),
 }
+# axess_check_book::same_enum!(axess::session::WorkflowKind => WorkflowKind {
+#     Signup, PasswordReset, EmailVerification, Custom(name),
+# });
 ```
 
 - `begin_signup` puts the session in `PendingWorkflow { kind: Signup, .. }`
@@ -147,30 +177,20 @@ pub enum WorkflowKind {
 
 ## Transitions
 
-Every transition is `pub(crate)`. A factor goes through
+Every transition method of `AuthState` is `pub(crate)`; an `AuthSession`
+offers `set_identifying`, `set_pending_workflow` and `clear`. A factor goes through
 `AuthState::advance_factor`, which takes a `FactorAssurance` (the
-`FactorKind` and the `Timestamp` it was verified at):
-
-```rust,ignore
-impl AuthState {
-    pub(crate) fn advance_factor(&mut self, proof: FactorAssurance) -> AdvanceOutcome { ... }
-}
-
-pub(crate) enum AdvanceOutcome {
-    NotApplicable,
-    StillAuthenticating,
-    Completed,
-}
-```
+`FactorKind`, the `Timestamp` it was verified at, and what it proved) and
+answers an `AdvanceOutcome`, private to the crate as well:
 
 - `NotApplicable`: the state accepts no factor (a `Guest` session).
 - `StillAuthenticating`: the factor passed and more are required.
 - `Completed`: the last factor passed; the state is now `Authenticated`
   with `authn_time`, `signed_in_at` and `factors_completed` set.
 
-Application code calls `RequestAuthnService::verify_factor`, which locks
-the session, verifies through `axess-factors`, calls `advance_factor` and
-acts on the outcome.
+Application code calls `RequestAuthnService::verify_factor`, which reads the
+session, verifies through `axess-factors`, advances the state under the
+session's write lock and acts on the outcome.
 
 The pure state machine is tested without async, locks or a store. Side
 effects (id rotation, fingerprint binding, write-back) live in the
@@ -179,14 +199,15 @@ effects (id rotation, fingerprint binding, write-back) live in the
 
 ## Id rotation and logout
 
-The session id rotates, and the fingerprint is bound, whenever a login,
-step-up or workflow begins and when a login completes. An id an attacker
+The session id rotates, and the fingerprint is bound, whenever a login or
+workflow begins and when a login or step-up completes. Beginning a step-up
+keeps the id. An id an attacker
 planted or saw while the visitor was a guest is never the one that carries
 the signed-in session.
 
 `AuthSession::clear` resets the session to `Guest` and rotates its id.
-`RequestAuthnService::logout` drops the session's registry entry, calls
-`clear`, then writes the audit event. The user is logged out even if the
+`RequestAuthnService::logout` clears the session, drops its registry entry,
+then writes the audit event. The user is logged out even if the
 audit write fails; the call then returns the store error. Only this
 session ends; `invalidate_user_sessions` ends all of a user's sessions.
 
@@ -197,7 +218,9 @@ not model (a preference, a form draft). Write it through the handle's
 accessors (`set_custom`, `take_custom`, `remove_custom`, `mutate_custom`).
 Its serialised size is capped at 64 KiB by default;
 `SessionConfigBuilder::max_custom_bytes` sets the cap, and zero removes
-it. Data larger than that belongs in your database, keyed by user.
+it. An edit that could not be stored is refused where it is made and leaves
+the data as it was: `set_custom` answers `false`, `mutate_custom` answers
+`None`. Larger data belongs in your database, keyed by user.
 [Schema migration](../sessions/migration.md) covers upgrades that keep
 sessions working.
 

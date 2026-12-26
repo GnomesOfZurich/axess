@@ -214,6 +214,24 @@ fn stats_count_capacity_evictions() {
     assert_eq!(c.stats().capacity_evictions, 1);
 }
 
+/// Replacing the value of a key a full cache holds pushes nothing out, so it
+/// is an insert and no eviction.
+#[test]
+fn stats_count_no_eviction_for_an_overwrite_at_capacity() {
+    let clock: Arc<dyn Clock> = Arc::new(MockClock::at_reference());
+    let c: ClockTtlCache<u32, u32> = ClockTtlCache::new(
+        NonZeroUsize::new(2).unwrap(),
+        Duration::from_secs(60),
+        clock,
+    );
+    c.insert(1, 10);
+    c.insert(2, 20);
+    c.insert(1, 11);
+    assert_eq!((c.get(&1), c.get(&2)), (Some(11), Some(20)));
+    assert_eq!(c.stats().inserts, 3);
+    assert_eq!(c.stats().capacity_evictions, 0);
+}
+
 #[test]
 fn stats_count_invalidations() {
     let c = cache(8, 60, fixed_clock());
@@ -251,6 +269,46 @@ fn reset_stats_zeroes_all_counters() {
     assert_ne!(c.stats(), CacheStats::default());
     c.reset_stats();
     assert_eq!(c.stats(), CacheStats::default());
+}
+
+#[test]
+fn take_stats_answers_the_counters_and_starts_them_again() {
+    let c = cache(1, 60, fixed_clock());
+    c.insert("a".into(), 1);
+    c.insert("b".into(), 2);
+    let _ = c.get(&"b".into());
+    let _ = c.get(&"a".into());
+    let before = c.stats();
+    assert_eq!(c.take_stats(), before);
+    assert_eq!((before.hits, before.misses, before.inserts), (1, 1, 2));
+    assert_eq!(before.capacity_evictions, 1);
+    assert_eq!(c.stats(), CacheStats::default());
+}
+
+/// Every event is in exactly one answer, however the counting and the taking
+/// interleave.
+#[test]
+fn take_stats_loses_no_event_counted_meanwhile() {
+    const EACH: u64 = 20_000;
+    let c = cache(8, 60, fixed_clock());
+    c.insert("k".into(), 1);
+    let taken = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..EACH {
+                        let _ = c.get(&"k".into());
+                    }
+                })
+            })
+            .collect();
+        let mut taken = 0;
+        while readers.iter().any(|reader| !reader.is_finished()) {
+            taken += c.take_stats().hits;
+        }
+        taken
+    });
+    assert_eq!(taken + c.take_stats().hits, 2 * EACH);
 }
 
 // ── Single-flight (get_or_try_insert_with) ──────────────────────────

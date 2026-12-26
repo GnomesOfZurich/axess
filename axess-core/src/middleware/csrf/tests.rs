@@ -9,7 +9,22 @@ mod seeded;
 
 /// A token minted with the system RNG, for the tests that only need a valid one.
 fn mint(session_id: &[u8], key: &[u8; 32]) -> String {
-    mint_token(session_id, key, &axess_rng::SystemRng)
+    mint_token(session_id, &TokenKey::new(key), &axess_rng::SystemRng)
+}
+
+/// The library's check, under a key given as its bytes.
+fn validate_token(token: &str, session_id: &[u8], key: &[u8; 32]) -> bool {
+    super::validate_token(token, session_id, &TokenKey::new(key))
+}
+
+/// The library's double-submit check, under a key given as its bytes.
+fn validate_pair(
+    cookie: Option<&str>,
+    presented: Option<&str>,
+    session_id: &[u8],
+    key: &[u8; 32],
+) -> bool {
+    super::validate_pair(cookie, presented, session_id, &TokenKey::new(key))
 }
 
 /// A stand-in session id for the crypto-level tests. Real ids are
@@ -299,51 +314,74 @@ async fn extract_presented_token_reads_form_field_and_restores_body() {
 }
 
 /// Multipart bodies deliberately do NOT trigger form-field
-/// extraction: no body is buffered and no field is returned.
+/// extraction: a body that would give the token as a form gives none.
 #[tokio::test]
 async fn extract_presented_token_skips_multipart_body() {
     use axum::http::Request;
 
     let config = CsrfConfig::new([9u8; 32]);
-    let req = Request::builder()
-        .method(axum::http::Method::POST)
-        .header(
-            axum::http::header::CONTENT_TYPE,
-            "multipart/form-data; boundary=xxx",
-        )
-        .body(Body::from(b"unused".as_slice()))
-        .unwrap();
-    let (extracted, _) = extract_presented_token(req, &config).await.unwrap();
-    assert!(
-        extracted.is_none(),
-        "multipart Content-Type must skip form-field extraction"
-    );
+    for (content_type, expected) in [
+        ("multipart/form-data; boundary=xxx", None),
+        (
+            "application/x-www-form-urlencoded",
+            Some("form-token-value"),
+        ),
+    ] {
+        let req = Request::builder()
+            .method(axum::http::Method::POST)
+            .header(axum::http::header::CONTENT_TYPE, content_type)
+            .body(Body::from("_csrf=form-token-value"))
+            .unwrap();
+        let (extracted, _) = extract_presented_token(req, &config).await.unwrap();
+        assert_eq!(extracted.as_deref(), expected, "{content_type}");
+    }
 }
 
-/// Bodies larger than `form_body_limit` fail closed. Ensures a
-/// hostile client can't force axess to buffer a gigabyte of form
-/// data hunting for `_csrf`.
-#[tokio::test]
-async fn extract_presented_token_rejects_oversized_body() {
-    use axum::http::Request;
-
-    let config = CsrfConfig::new([9u8; 32]).form_body_limit(64);
-    // Declared Content-Length above the cap.
-    let big_body = "a=".to_string() + &"x".repeat(500);
-    let req = Request::builder()
+/// A form post of `body` that declares `content_length` when it is given.
+fn form_post(body: String, content_length: Option<usize>) -> axum::http::Request<Body> {
+    let mut req = axum::http::Request::builder()
         .method(axum::http::Method::POST)
         .header(
             axum::http::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded",
-        )
-        .header(axum::http::header::CONTENT_LENGTH, big_body.len())
-        .body(Body::from(big_body))
-        .unwrap();
-    let err = extract_presented_token(req, &config).await.unwrap_err();
-    assert!(
-        err.contains("cap"),
-        "oversized body must return a cap-related error, got {err:?}"
-    );
+        );
+    if let Some(declared) = content_length {
+        req = req.header(axum::http::header::CONTENT_LENGTH, declared);
+    }
+    req.body(Body::from(body)).unwrap()
+}
+
+/// A declared length above `form_body_limit` is refused on the
+/// declaration alone, whatever the body holds.
+#[tokio::test]
+async fn extract_presented_token_rejects_a_declared_length_above_the_cap() {
+    let config = CsrfConfig::new([9u8; 32]).form_body_limit(64);
+    let body = "_csrf=form-token-value".to_string();
+
+    let over = form_post(body.clone(), Some(65));
+    let err = extract_presented_token(over, &config).await.unwrap_err();
+    assert_eq!(err, "form body exceeds csrf buffer cap");
+
+    let at_the_cap = form_post(body, Some(64));
+    let (extracted, _) = extract_presented_token(at_the_cap, &config).await.unwrap();
+    assert_eq!(extracted.as_deref(), Some("form-token-value"));
+}
+
+/// Bodies larger than `form_body_limit` fail closed when no length is
+/// declared. Ensures a hostile client can't force axess to buffer a
+/// gigabyte of form data hunting for `_csrf`.
+#[tokio::test]
+async fn extract_presented_token_rejects_oversized_body() {
+    let config = CsrfConfig::new([9u8; 32]).form_body_limit(64);
+    let body_of = |len: usize| format!("{:x<len$}", "_csrf=form-token-value&a=");
+
+    let over = form_post(body_of(65), None);
+    let err = extract_presented_token(over, &config).await.unwrap_err();
+    assert_eq!(err, "form body exceeds csrf buffer cap");
+
+    let at_the_cap = form_post(body_of(64), None);
+    let (extracted, _) = extract_presented_token(at_the_cap, &config).await.unwrap();
+    assert_eq!(extracted.as_deref(), Some("form-token-value"));
 }
 
 /// Origin allow-list matches the request's `Origin` header exactly.
@@ -1223,7 +1261,11 @@ fn a_constant_signing_key_is_logged_at_error() {
     let placeholder = [7u8; 32];
     assert!(crate::session::is_constant_key(&placeholder));
     let config = CsrfConfig::new(placeholder);
-    assert_eq!(config.signing_key.as_ref().as_ref(), &placeholder);
+    assert!(super::validate_token(
+        &mint(SID, &placeholder),
+        SID,
+        &config.signing_key
+    ));
     let error = capture
         .events()
         .into_iter()
@@ -1414,4 +1456,30 @@ fn the_csrf_service_passes_readiness_through() {
         Poll::Ready(Err(NotReady::Failed)),
     );
     assert_eq!(inner.polls(), 1, "the inner service was asked");
+}
+
+/// Turning `Secure` off is warned about; a configuration that keeps it on
+/// is not.
+#[test]
+fn only_secure_off_is_warned_about() {
+    for (secure, warned) in [(false, true), (true, false)] {
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
+        let config = CsrfConfig::new(crate::testing::test_key(42)).secure(secure);
+        assert_eq!(config.secure, secure);
+        assert_eq!(
+            capture.contains_at_level(
+                tracing::Level::WARN,
+                "CsrfConfig: Secure cookie flag disabled"
+            ),
+            warned,
+            "secure({secure})"
+        );
+    }
+}
+
+/// The default cap on the form body a token is read from is 64 KiB: that is
+/// what a client without a session can have buffered for each request.
+#[test]
+fn the_default_form_body_limit_is_64_kib() {
+    assert_eq!(DEFAULT_CSRF_FORM_BODY_LIMIT, 65_536);
 }

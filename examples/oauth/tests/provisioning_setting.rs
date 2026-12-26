@@ -1,7 +1,8 @@
 //! `OAUTH_PROVISIONING` accepts the two policies and nothing else: a typo
-//! must not silently turn on creating users.
+//! must not silently turn on creating users. `OAUTH_EMAIL_VERIFICATION` is
+//! held to the same.
 
-use axess_example_oauth::provisioning::Provisioning;
+use axess_example_oauth::provisioning::{EmailVerification, Provisioning};
 
 #[test]
 fn the_two_policies_parse_and_unset_is_linked_only() {
@@ -45,6 +46,35 @@ fn an_unreadable_value_is_refused_and_an_unset_one_is_not() {
     );
     assert!(
         Provisioning::from_env(Err(VarError::NotUnicode(std::ffi::OsString::from("x")))).is_err()
+    );
+}
+
+/// Only the exact `not-required` lets an address nobody verified create a
+/// user: unset is `required`, and a typo or a value that is not text stops
+/// the start.
+#[test]
+fn the_email_setting_is_required_unless_it_is_turned_off_by_name() {
+    use std::env::VarError;
+    for (value, wanted) in [
+        (None, EmailVerification::Required),
+        (Some("required"), EmailVerification::Required),
+        (Some("not-required"), EmailVerification::NotRequired),
+    ] {
+        assert_eq!(EmailVerification::from_setting(value), Ok(wanted));
+    }
+    for typo in ["not_required", "Not-Required", "notrequired", "", "off"] {
+        assert!(
+            EmailVerification::from_setting(Some(typo)).is_err(),
+            "{typo:?} was accepted"
+        );
+    }
+    assert_eq!(
+        EmailVerification::from_env(Err(VarError::NotPresent)),
+        Ok(EmailVerification::Required)
+    );
+    assert!(
+        EmailVerification::from_env(Err(VarError::NotUnicode(std::ffi::OsString::from("x"))))
+            .is_err()
     );
 }
 

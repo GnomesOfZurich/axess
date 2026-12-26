@@ -124,6 +124,26 @@ exclude_re = [
     # fails the MAC or a decode whichever way the comparison reads. `<` is
     # not matched: it refuses every genuine value and is caught.
     "device_key/cookie\\.rs.*replace > with (==|>=) in (ProofValue<'a>::parse|offer_holds)$",
+    # What the visitor of an error body's member expected is text for a parse
+    # error, and that error is dropped: the parse fails by design once the
+    # member is found, and the caller reads only what was found.
+    "http_body\\.rs.*replace string_member::.*::expecting -> fmt::Result",
+    # The trait's default reads none of its arguments and answers `None`.
+    "types/provider\\.rs.*replace OAuthProvider::build_end_session_url -> Option<url::Url> with None$",
+    # The sink discards every batch and answers `Ok(())`: the mutant leaves
+    # out only the trace line that says so.
+    "sink\\.rs.*replace <impl EventSink<P> for NoopEventSink<P>>::emit -> ",
+    # Each builder starts as its own default.
+    "resolver\\.rs.*replace CliResolver::builder -> CliResolverBuilder with Default::default",
+    "step_up\\.rs.*replace StepUpPolicy::builder -> StepUpPolicyBuilder with Default::default",
+    # The two halves of a byte share no bit, so xor joins them as or does.
+    "session_key\\.rs.*replace \\| with \\^ in SessionKey::try_from_hex$",
+    # Nothing recorded reads as `None`, which is the option's default.
+    "session_key\\.rs.*replace <impl serde::de::Visitor<'de> for RecordedOption>::visit_(none|unit) -> ",
+    # A copy starts unset, which is what the default is.
+    "profile_floor\\.rs.*replace <impl Clone for ReportedOnce>::clone -> Self with Default::default",
+    # The global scope is the default one; the mutant writes the same call.
+    "oauth_service/scoped\\.rs.*replace Scope::global -> Self with Default::default",
 ]
 
 # Extra arguments passed to `cargo` (BOTH `cargo test --no-run` and

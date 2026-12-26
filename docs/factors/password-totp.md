@@ -12,7 +12,8 @@ cost, set on the service builder, is the main operational lever.
 
 The configuration struct is `PasswordConfig`:
 
-```rust,ignore
+```rust
+# use axess::authn::{PasswordRules, ZeroizedString};
 pub struct PasswordConfig {
     /// Argon2id PHC hash string, zeroized on drop.
     pub hash: ZeroizedString,
@@ -21,6 +22,9 @@ pub struct PasswordConfig {
     /// Which password this is, kept across a rehash; `None` for a new one.
     pub password_id: Option<String>,
 }
+# axess_check_book::same_struct!(axess::authn::PasswordConfig => PasswordConfig {
+#     hash, rules, password_id,
+# });
 ```
 
 ### Hashing and cost
@@ -127,7 +131,7 @@ its own message first.
 
 What `PasswordConfig` does carry is the strength rules:
 
-```rust,ignore
+```rust
 pub struct PasswordRules {
     pub min_length: usize,        // default 12
     pub require_uppercase: bool,  // default true
@@ -137,11 +141,38 @@ pub struct PasswordRules {
     pub history_count: usize,     // default 5; 0 turns the reuse check off
     pub breached_check: bool,     // default true; false exempts the tenant
 }
+# axess_check_book::same_struct!(axess::authn::PasswordRules => PasswordRules {
+#     min_length, require_uppercase, require_lowercase, require_digit, require_special,
+#     history_count, breached_check,
+# });
 ```
 
 The defaults ask for twelve characters with upper case, lower case and a
-digit. `require_special` is off: demanding punctuation is what most reliably
-produces `Password1!`.
+digit, so a long passphrase in lower case alone is refused; a deployment that
+wants passphrases raises `min_length` and turns the classes off.
+`require_special` is off: demanding punctuation is what most reliably produces
+`Password1!`.
+
+A refusal is `NewPasswordError::RulesNotMet`, which does not say what the rules
+are. The rules do: `PasswordRules` implements `Display`, and the defaults read
+"at least 12 characters, with an upper-case letter, a lower-case letter and a
+digit". Build the form's hint and its refusal from the tenant's rules, so
+neither goes stale when the rules change:
+
+```rust
+use axess::authn::IdentityLookup;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let store = axess_check_book::setup::factors::Acme::new().await?.store;
+# let tenant = store.default_tenant().await?;
+let rules = store.password_rules_for_tenant(&tenant.id).await?;
+let hint = format!("The password needs {rules}.");
+# assert_eq!(hint, "The password needs at least 12 characters, with an upper-case letter, \
+#                   a lower-case letter and a digit.");
+# Ok(())
+# }
+```
 
 `history_count` is the reuse check, on by default at five. A non-zero value
 makes the flow call `IdentityPasswordHistory::password_history` and
@@ -150,8 +181,8 @@ not implement it does not compile against the flow. Set it to `12` for a
 "cannot reuse the last twelve" rule, or `0` to turn the check off.
 
 Rules resolve per tenant through `IdentityLookup::password_rules_for_tenant`,
-which defaults to `PasswordRules::default()`; override it for a tenant with a
-stricter tier.
+which every store implements: answer `PasswordRules::default()`, or a tenant's
+own.
 
 The rules have no maximum length. The library caps passwords at
 `MAX_PASSWORD_BYTES` (1024 bytes): `PasswordRules::accepts` and
@@ -159,16 +190,103 @@ The rules have no maximum length. The library caps passwords at
 without checking the stored hash. Bound the field where the request is
 parsed too, so an oversized body never reaches the service.
 
+## Resetting a forgotten password
+
+A reset is two calls on the request's service. The store implements
+`IdentityPasswordReset` and `IdentityPasswordHistory` (see
+[Password reset](../identity/store.md#password-reset), which also covers the
+cooldown and refresh tokens).
+
+```rust
+use std::time::Duration;
+
+use axess::authn::{IdentityLookup, NewPasswordError};
+# use axess::authn::{TenantId, UserId};
+# use axess_check_book::setup::factors::{Acme, Answer, PASSWORD, RequestAuthn, request};
+# struct Forgot { identifier: &'static str }
+# struct Reset { token: String, password: &'static str }
+# fn try_again(message: String) -> Answer<String> { Ok(message) }
+
+// POST /forgot-password
+# async fn forgot(authn: &RequestAuthn, form: Forgot) -> Answer<Option<String>> {
+let ttl = Duration::from_secs(15 * 60);
+if let Some(token) = authn.begin_password_reset(form.identifier, "acme", ttl).await? {
+    // Mail a link with the user's id, the tenant's id and the token,
+    // off the request path.
+#     return Ok(Some(token));
+}
+// Answer the same page either way.
+# Ok(None)
+# }
+
+// POST /reset-password
+# async fn reset(
+#     authn: &RequestAuthn, store: &impl IdentityLookup, tenant_id: TenantId, user_id: UserId,
+#     form: Reset,
+# ) -> Answer<String> {
+let rules = store.password_rules_for_tenant(&tenant_id).await?;
+if let Err(refused) = authn.check_chosen_password(form.password, &rules).await {
+    return try_again(match refused {
+        NewPasswordError::RulesNotMet => format!("The password needs {rules}."),
+        other => other.to_string(),
+    });
+}
+let changed = authn
+    .complete_password_reset_in_tenant(&user_id, &tenant_id, &form.token, form.password)
+    .await?;
+# Ok(if changed { "changed" } else { "refused" }.to_owned())
+# }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let Acme { store, alice, clock } = Acme::new().await?;
+# let authn = request(&axess::authn::AuthnService::builder_from_backend(store.clone())
+#     .with_clock(clock).build());
+# assert_eq!(forgot(&authn, Forgot { identifier: "nobody" }).await?, None);
+# let mailed = forgot(&authn, Forgot { identifier: "alice" }).await?.ok_or("no token")?;
+# let choose = async |token: &str, password| {
+#     let form = Reset { token: token.to_owned(), password };
+#     reset(&authn, &store, alice.tenant_id, alice.id, form).await
+# };
+# assert!(choose(&mailed, "short").await?.starts_with("The password needs at least 12"));
+# assert_eq!(choose("another-token", "Another5+Sample").await?, "refused");
+# assert_eq!(choose(&mailed, PASSWORD).await?, "refused"); // used before
+# assert_eq!(choose(&mailed, "Another5+Sample").await?, "changed");
+# Ok(())
+# }
+```
+
+- `begin_password_reset` answers `Ok(None)` for an unknown identifier, an
+  account that may not log in, and a request inside the cooldown. It does not
+  return the user, so look the user up for the link only after `Some`.
+- `complete_password_reset_in_tenant` answers `Ok(false)` for every refusal: a
+  bad or expired token, an unknown user, and a password that breaks the rules,
+  is breached or was used before. The reason is in the audit row and not in
+  the answer, which is why the handler calls `check_chosen_password` first.
+  A refused password does not spend the token, so the link still works.
+- A completed reset ends every session of the user, clears the failure counter
+  and does not sign the person in: send them to the login page. The method is
+  unchanged, so an account with TOTP is still asked for its code.
+- A store that fails the write of the new password, or does not answer it
+  within ten seconds, may have it in force all the same: every session of the
+  user ends and the call answers an error. The token is spent, so the person
+  asks for a new link if the new password does not sign them in.
+  A write that was not answered goes on for five minutes; when the store answers
+  in that time, every session of the user ends once more, and the audit row is
+  written if the password was.
+
 ## Breached passwords
 
 A password that meets every rule can still be `Password1234`, which is in
 every breach corpus. The check is a trait, because axess ships no corpus:
 
-```rust,ignore
+```rust
+# use std::pin::Pin;
+# use axess::BreachCheckError;
 pub trait BreachedPasswordCheck: Send + Sync + 'static {
     fn is_breached<'a>(&'a self, password: &'a str)
         -> Pin<Box<dyn Future<Output = Result<bool, BreachCheckError>> + Send + 'a>>;
 }
+# axess_check_book::same_breached_password_check!(BreachedPasswordCheck);
 ```
 
 Answer `Ok(true)` for a password the corpus holds, `Ok(false)` for one it
@@ -188,7 +306,8 @@ accepts a chosen password then consults it:
   `AuthnService::check_chosen_password(password, &rules)` before touching the
   account and `AuthnService::hash_chosen_password` when storing the factor.
   Both answer `NewPasswordError::Breached`, whose `Display` is a sentence fit
-  for the form.
+  for the form. The reset form above calls the first one too, before the
+  token is checked, so anyone can have it ask: limit the rate of that route.
 
 The password goes to the check only after the rules pass, so one that fails
 them never leaves the host. Without a check nothing is screened, and `build`
@@ -218,7 +337,11 @@ two pure halves, `range_prefix(password) -> (prefix, suffix)` and
 `count_in_range(&body, &suffix) -> Option<u64>`, and no HTTP client, so an
 adapter is the HTTP call alone:
 
-```rust,ignore
+```rust
+use std::pin::Pin;
+
+use axess::{BreachCheckError, BreachedPasswordCheck, count_in_range, range_prefix};
+
 struct RangeLookup { http: reqwest::Client, base: String }
 
 impl BreachedPasswordCheck for RangeLookup {
@@ -235,6 +358,24 @@ impl BreachedPasswordCheck for RangeLookup {
         })
     }
 }
+# use axess::NewPasswordError;
+# use axess_check_book::setup::factors::{Acme, breach_corpus};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let base = breach_corpus("Password1234", "Another5+Sample").await?;
+# let rules = axess::authn::PasswordRules::default();
+# let check = RangeLookup { http: reqwest::Client::new(), base };
+# let authn = Acme::new().await?.service().with_breached_password_check(check).build();
+# let known = authn.check_chosen_password("Password1234", &rules).await;
+# assert_eq!(known, Err(NewPasswordError::Breached));
+# assert_eq!(authn.check_chosen_password("Another5+Sample", &rules).await, Ok(()));
+# let check = RangeLookup { http: reqwest::Client::new(), base: "http://127.0.0.1:1".into() };
+# let authn = Acme::new().await?.service().with_breached_password_check(check).build();
+# let unasked = authn.check_chosen_password("Another5+Sample", &rules).await;
+# assert_eq!(unasked, Err(NewPasswordError::BreachCheckUnavailable));
+# Ok(())
+# }
 ```
 
 `count_in_range` answers `None` when the suffix is absent, and `Some(0)` for
@@ -255,7 +396,9 @@ and stored with the user's other factor configurations.
 
 The configuration struct is `TotpConfig`:
 
-```rust,ignore
+```rust
+# use std::time::Duration;
+# use axess::authn::{FactorSecret, OtpAlgorithm};
 pub struct TotpConfig {
     pub secret: FactorSecret,        // Plain (base32 text) or Sealed
     pub digits: u8,                  // default 6
@@ -265,6 +408,9 @@ pub struct TotpConfig {
     pub future_window: u32,          // default 1
     pub last_step: Option<u64>,      // last validated counter; blocks replay
 }
+# axess_check_book::same_struct!(axess::authn::TotpConfig => TotpConfig {
+#     secret, digits, period, algorithm, past_window, future_window, last_step,
+# });
 ```
 
 - `secret` is a `FactorSecret`. Plain, it holds the base32 text of twenty
@@ -318,17 +464,36 @@ error.
 
 A method that combines password and TOTP is two `FactorStep`s:
 
-```rust,ignore
-use axess::authn::{AuthMethod, FactorKind, FactorStep};
+```rust
+use axess::authn::{AuthMethod, FactorKind, FactorOutcome, FactorStep, FactorStore, LoginOutcome};
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = axess_check_book::setup::factors::Acme::new().await?;
+# let (store, scope) = (&acme.store, acme.scope());
+# let password = axess::authn::FactorCredential::Password("Sample2+Sample".into());
+# let code = acme.enrol_totp().await?;
+# let authn = axess_check_book::setup::factors::request(&acme.service().build());
+# let session = axess::testing::test_session();
 let password_plus_totp = AuthMethod {
     name: "password-then-totp".into(),
     steps: vec![
         FactorStep::Required(FactorKind::Password),
         FactorStep::Required(FactorKind::Totp),
     ],
-    scope,
+    scope: scope.clone(),
 };
+store.save_method(&scope, password_plus_totp).await?;
+
+let begun = authn.begin_login("alice", "acme", &session).await?;
+assert!(matches!(begun, LoginOutcome::FactorRequired(FactorKind::Password)));
+let next = authn.verify_factor(&password, &session).await?;
+assert!(matches!(next, FactorOutcome::FactorRequired(FactorKind::Totp)));
+let done = authn.verify_factor(&code, &session).await?;
+assert!(matches!(done, FactorOutcome::Authenticated));
+# assert!(session.is_authenticated().await);
+# Ok(())
+# }
 ```
 
 The method is stored at tenant or user scope (see *Scope hierarchy*). At
@@ -341,7 +506,13 @@ after a right TOTP code, `FactorOutcome::Authenticated`, and the session is
 
 To offer a choice of second factor:
 
-```rust,ignore
+```rust
+use axess::authn::{AuthMethod, FactorKind, FactorStep};
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = axess_check_book::setup::factors::Acme::new().await?;
+# let scope = acme.scope();
 let password_plus_2fa_choice = AuthMethod {
     name: "password-then-2fa-choice".into(),
     steps: vec![
@@ -354,10 +525,24 @@ let password_plus_2fa_choice = AuthMethod {
     ],
     scope,
 };
+# let (code, session) = (acme.enrol_totp().await?, axess::testing::test_session());
+# acme.sign_in(password_plus_2fa_choice, &code, &session).await?;
+# assert!(session.is_authenticated().await);
+# Ok(())
+# }
 ```
 
 After the password the page shows the three options, and the application
 calls `verify_factor` with the credential the user chose.
+
+A form that posts the identifier and the password together calls
+`login_with_password(identifier, tenant, password, &session)`, which makes both
+calls and answers an unknown account, a locked one and a wrong password alike.
+It answers a throttled guess as `FactorOutcome::InvalidCredential` too, because
+only an account that exists can be throttled. The throttle is on by default
+(see [Throttled](../authentication/factors.md#throttled)), so the right
+password within a second of a wrong one is refused as wrong. A test on a
+`MockClock` moves it past the delay (`advance_secs(1)`) between the two.
 
 ## TOTP enrolment
 
@@ -367,13 +552,197 @@ right after signup):
 1. Generate a secret through `SecureRng` and serialise it as base32 and as an
    `otpauth://totp/<issuer>:<account>?secret=<base32>&issuer=<issuer>` URI.
 2. Show the URI as a QR code, with the base32 text for manual entry.
-3. Hold the secret in a short-lived enrolment record (the session's `custom`
-   field, for example) until the user enters a code.
+3. Hold the secret outside the `FactorStore` until the user enters a code, in
+   the session's `custom` field for example, where it is as private as the
+   session store. Login and step-up take a factor of the user that the
+   `FactorStore` returns as set up, so an authenticator nobody has confirmed
+   would be accepted.
 4. Verify the code with the same algorithm login uses. Store the secret under
-   the user's scope only on success; discard it on failure, so a mistyped code
-   or a scan into the wrong app leaves no secret the user cannot reproduce.
+   the user's scope only on success, so a mistyped code or a scan into the
+   wrong app leaves no factor the user cannot use.
 5. Mint recovery codes (next section) and offer them beside TOTP in the
    method's second step, so a lost device does not lock the user out.
+
+The two handlers call:
+
+```rust
+use std::time::Duration;
+
+use axess::authn::{
+    AuthMethod, AuthnScope, FactorConfig, FactorKind, FactorStep, FactorStore, TotpConfig,
+    ZeroizedString,
+};
+# use axess::{AuthSession, Clock, InMemoryBackend};
+# use axess::authn::{FactorCredential, FactorOutcome, FactorSecretCipher, IdentityLookup};
+# use axess::testing::AuthSessionTestExt;
+# use axess_check_book::setup::factors::{Acme, Answer, PASSWORD, app_code, random_key, request};
+# struct Form { code: String }
+# fn start_again<T>() -> Answer<T> { Err("start again".into()) }
+# fn wrong_code<T>() -> Answer<T> { Err("wrong code".into()) }
+# fn already_enrolled<T>() -> Answer<T> { Err("already enrolled".into()) }
+# fn not_as_an_administrator<T>() -> Answer<T> { Err("impersonated".into()) }
+
+// Steps 1 to 3: the page.
+# async fn show_secret(session: &AuthSession, account: &str) -> Answer<String> {
+if session.impersonator().await.is_some() {
+    return not_as_an_administrator();
+}
+let secret = axess::generate_totp_secret(&axess::SystemRng);
+if !session.set_custom("pending_totp", secret.clone().into()).await {
+    return start_again(); // more than the session can hold: not kept
+}
+let uri = axess::build_totp_uri(account, "Acme", &secret, 6, Duration::from_secs(30))
+    .ok_or("not a configuration an app takes")?;
+# Ok(uri)
+# }
+
+// Steps 4 and 5: the form.
+# async fn enrol(
+#     session: &AuthSession, form: Form, clock: &impl Clock, store: &InMemoryBackend,
+#     cipher: &FactorSecretCipher,
+# ) -> Answer<Vec<ZeroizedString>> {
+# let (Some(user_id), Some(tenant_id)) = (session.user_id().await, session.tenant_id().await)
+# else { return Err("not signed in".into()) };
+if session.impersonator().await.is_some() {
+    return not_as_an_administrator();
+}
+let pending = session.get_custom("pending_totp").await;
+let Some(secret) = pending.as_ref().and_then(|value| value.as_str()) else {
+    return start_again();
+};
+let Some(step) = axess::verify_totp(
+    secret,
+    &form.code,
+    clock.now(),
+    axess::TotpVerifyParams::default(),
+) else {
+    return wrong_code();
+};
+let scope = AuthnScope::User { tenant_id, user_id };
+let totp = FactorConfig::Totp(TotpConfig {
+    secret: ZeroizedString::new(secret).into(),
+    last_step: Some(step), // the enrolment code cannot sign in as well
+    ..TotpConfig::default()
+});
+let totp = cipher.seal_config(totp, &scope)?; // with a `FactorSecretCipher`
+if !store.insert_factor_if_absent(&scope, totp).await? {
+    return already_enrolled();
+}
+let codes = axess::generate_recovery_codes(&axess::SystemRng, axess::RECOVERY_CODE_COUNT);
+store.save_factor(&scope, FactorConfig::RecoveryCodes(codes.config)).await?;
+store
+    .save_method(
+        &scope,
+        AuthMethod {
+            name: "password+totp".into(),
+            steps: vec![
+                FactorStep::Required(FactorKind::Password),
+                FactorStep::AnyOf(vec![FactorKind::Totp, FactorKind::RecoveryCode]),
+            ],
+            scope: scope.clone(),
+        },
+    )
+    .await?;
+store.remove_method(&scope, "password").await?; // the user's method until now
+session.remove_custom("pending_totp").await;
+session.regenerate().await;
+// Show `codes.display` once.
+# Ok(codes.display)
+# }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = Acme::new().await?;
+# let method = AuthMethod::sequential("password", vec![FactorKind::Password], acme.scope());
+# acme.store.save_method(&acme.scope(), method).await?;
+# let cipher = std::sync::Arc::new(FactorSecretCipher::try_new(random_key())?);
+# let authn = request(&acme.service().with_factor_secret_cipher(cipher.clone()).build());
+# let session = axess::testing::test_session();
+# authn.login_with_password("alice", "acme", PASSWORD, &session).await?;
+# assert!(session.is_authenticated().await);
+# let uri = show_secret(&session, "alice").await?;
+# let secret = uri.split("secret=").nth(1).and_then(|rest| rest.split('&').next());
+# let code = app_code(secret.ok_or("no secret in the URI")?, &acme.clock)?;
+# let submit = async |code: &str| {
+#     enrol(&session, Form { code: code.into() }, &acme.clock, &acme.store, &cipher).await
+# };
+# assert!(submit("no code").await.is_err());
+# assert_eq!(submit(&code).await?.len(), 10);
+# // The next login asks for a code, and not for the one of the enrolment.
+# let next = axess::testing::test_session();
+# let after = authn.login_with_password("alice", "acme", PASSWORD, &next).await?;
+# assert!(matches!(after, FactorOutcome::FactorRequired(FactorKind::Totp)));
+# let used = authn.verify_factor(&FactorCredential::OtpCode(code.clone().into()), &next).await?;
+# assert!(matches!(used, FactorOutcome::InvalidCredential));
+# // An administrator who acts as alice is refused by both handlers.
+# let alice = acme.store.get_user(&session.user_id().await.ok_or("alice")?).await?.ok_or("alice")?;
+# let staff = acme.store.clone().with_user_password("admin", "acme", PASSWORD);
+# let admin = staff.find_user("admin", &alice.tenant_id).await?.ok_or("the administrator")?;
+# let acting = axess::testing::test_session();
+# acting.set_authenticated(admin.id, admin.tenant_id, acme.clock.now()).await;
+# authn.begin_impersonation(&admin, &alice, &acting).await?;
+# assert_eq!(show_secret(&acting, "alice").await.err().ok_or("shown")?.to_string(), "impersonated");
+# let form = Form { code };
+# let refused = enrol(&acting, form, &acme.clock, &acme.store, &cipher).await;
+# assert_eq!(refused.err().ok_or("enrolled")?.to_string(), "impersonated");
+# Ok(())
+# }
+```
+
+- **The method is what asks for the code.** A stored secret alone changes no
+  login, though a step-up accepts it: until the user's method names
+  `FactorKind::Totp`, the password is enough. A login takes the user's first method, so remove the password-only
+  one they had at their own scope, here `password`: beside the new one it
+  would still sign them in without a code. A method of the tenant comes after
+  the user's own and can stay.
+- **An administrator who acts as the user is refused.** The authenticator
+  they enrol is one the user never saw, and it outlives the impersonation. The
+  library refuses such a session a passkey enrolment and a refresh token by
+  itself (`AuthnError::Impersonated`). It has no call for a TOTP enrolment, so
+  both handlers ask `session.impersonator()`. Ask it before every other change
+  of a factor that you write yourself: a new set of recovery codes, a new
+  password, the removal of an authenticator.
+  `with_impersonated_credential_changes_allowed` does not reach your handlers.
+- Ask for the current password with the form, or for a step-up before step 1:
+  a session left open must not add a factor.
+- `build_totp_uri` answers `None` for a configuration it cannot write: digits
+  outside 6 to 8, or a period under five seconds or not of whole seconds.
+- The writes are separate store calls. In a store of your own make them
+  one transaction, as `enrol_totp` in the `sqlite` example does. A failure
+  between them leaves an authenticator that no login asks for, and the next
+  try is told that one is enrolled.
+
+Between the page and the form the user has no authenticator, and a step-up
+that asks for its code is refused. It is accepted once the form has confirmed
+and stored it:
+
+```rust
+use axess::authn::{AuthnError, FactorKind};
+# use axess::authn::FactorOutcome;
+# use axess_check_book::setup::factors::{Acme, PASSWORD, request};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = Acme::new().await?;
+# let (authn, session) = (request(&acme.service().build()), axess::testing::test_session());
+# authn.login_with_password("alice", "acme", PASSWORD, &session).await?;
+
+// Begun: the page has shown the secret, and no code was typed.
+let secret = axess::generate_totp_secret(&axess::SystemRng);
+assert!(session.set_custom("pending_totp", secret.into()).await);
+let unfinished = authn.begin_step_up(&session, vec![FactorKind::Totp]).await;
+assert!(matches!(unfinished, Err(AuthnError::NoFlow)));
+
+// Confirmed: the form has checked a code and stored the factor.
+# let code = acme.enrol_totp().await?;
+let asked = authn.begin_step_up(&session, vec![FactorKind::Totp]).await?;
+assert_eq!(asked, FactorKind::Totp);
+# assert!(matches!(authn.verify_factor(&code, &session).await?, FactorOutcome::Authenticated));
+# Ok(())
+# }
+```
+
+Do not keep the unfinished setup in the factor table, not even in a row the
+reads leave out: `insert_factor_if_absent` would meet that row and answer that
+an authenticator is enrolled.
 
 ## Recovery codes
 
@@ -413,15 +782,33 @@ then fail closed.
 
 Offer the codes beside the factor they back up, in one step:
 
-```rust,ignore
-AuthMethod {
+```rust
+use axess::authn::{AuthMethod, FactorKind, FactorStep};
+# use axess::authn::{FactorConfig, FactorCredential, FactorOutcome, FactorStore};
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = axess_check_book::setup::factors::Acme::new().await?;
+# let scope = acme.scope();
+let method = AuthMethod {
     name: "password+totp".into(),
     steps: vec![
         FactorStep::Required(FactorKind::Password),
         FactorStep::AnyOf(vec![FactorKind::Totp, FactorKind::RecoveryCode]),
     ],
     scope,
-}
+};
+# acme.enrol_totp().await?;
+# let codes = axess::generate_recovery_codes(&axess::SystemRng, axess::RECOVERY_CODE_COUNT);
+# acme.store.save_factor(&acme.scope(), FactorConfig::RecoveryCodes(codes.config)).await?;
+# let code = FactorCredential::RecoveryCode(codes.display[0].to_lowercase().replace('-', "").into());
+# let (first, second) = (axess::testing::test_session(), axess::testing::test_session());
+# acme.sign_in(method.clone(), &code, &first).await?;
+# assert!(first.is_authenticated().await);
+# let spent = acme.sign_in(method, &code, &second).await?;
+# assert!(matches!(spent, FactorOutcome::InvalidCredential));
+# Ok(())
+# }
 ```
 
 After the password, `verify_factor` reports `FactorRequired(Totp)`, the
@@ -516,19 +903,43 @@ the HOTP row, does not open.
 
 Build a cipher from a 32-byte random key and give it to the service:
 
-```rust,ignore
-use axess::authn::FactorSecretCipher;
+```rust
+use axess::authn::{AuthnService, FactorSecretCipher};
 use axess::session::LegacyBlobs;
 use std::sync::Arc;
 
+# use axess::Clock;
+# use axess::authn::{AuthMethod, FactorConfig, FactorKind, FactorStore};
+# use axess_check_book::setup::factors::{Acme, PASSWORD, random_key, request};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = Acme::new().await?;
+# let code = acme.enrol_totp().await?;
+# let (key, old_key) = (random_key(), random_key());
+# let cutoff = acme.clock.now().checked_add(axess::SignedDuration::days(30)).ok_or("range")?;
+# let (identity, factors) = (acme.store.clone(), acme.store.clone());
 let cipher = Arc::new(
     FactorSecretCipher::try_new(key)?          // `new` panics on, `try_new` returns an error for, an all-zero or repeated-byte key
         .with_previous_key(old_key)            // only while rotating
-        .with_plain_secrets(LegacyBlobs::AcceptUntil(cutoff)),
+        .with_plain_secrets(LegacyBlobs::AcceptUntil(cutoff))
+#         .with_clock(Arc::new(acme.clock.clone())),
 );
 let authn = AuthnService::builder(identity, factors)
     .with_factor_secret_cipher(cipher.clone())
+#     .with_clock(acme.clock.clone())
     .build();
+# // A login that verifies the plain row's code seals it.
+# let method = vec![FactorKind::Password, FactorKind::Totp];
+# let method = AuthMethod::sequential("password+totp", method, acme.scope());
+# acme.store.save_method(&acme.scope(), method).await?;
+# let (authn, session) = (request(&authn), axess::testing::test_session());
+# authn.login_with_password("alice", "acme", PASSWORD, &session).await?;
+# authn.verify_factor(&code, &session).await?;
+# assert!(session.is_authenticated().await);
+# let stored = acme.store.load_factor(&acme.scope(), FactorKind::Totp).await?;
+# assert!(matches!(stored, Some(FactorConfig::Totp(totp)) if totp.secret.is_sealed()));
+# Ok(())
+# }
 ```
 
 The service then opens a sealed secret to check a code and writes the row back
@@ -536,9 +947,23 @@ sealed. The `FactorStore` needs no change: a sealed secret is part of the
 serialised `FactorConfig`. Seal new enrolments with the same cipher before
 saving:
 
-```rust,ignore
+```rust
+use axess::authn::{FactorConfig, FactorStore};
+
+# use axess::authn::{FactorKind, FactorSecretCipher, TotpConfig, ZeroizedString};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = axess_check_book::setup::factors::Acme::new().await?;
+# let (factors, scope) = (&acme.store, acme.scope());
+# let cipher = FactorSecretCipher::try_new(axess_check_book::setup::factors::random_key())?;
+# let secret = ZeroizedString::new(axess::generate_totp_secret(&axess::SystemRng)).into();
+# let totp = TotpConfig { secret, ..TotpConfig::default() };
 let config = cipher.seal_config(FactorConfig::Totp(totp), &scope)?;
 factors.save_factor(&scope, config).await?;
+# let stored = factors.load_factor(&scope, FactorKind::Totp).await?;
+# assert!(matches!(stored, Some(FactorConfig::Totp(totp)) if totp.secret.is_sealed()));
+# Ok(())
+# }
 ```
 
 `scope` is the scope the row is saved at. A secret that sits in a tenant-scope

@@ -5,6 +5,7 @@ use axess::Timestamp;
 use axess::authn::{
     AuditOutcome, AuthEvent, EntityState, IpPolicy, LockoutPolicy, PasswordRules, StatusDetail,
     Tenant, TenantId, Throttle, ThrottleState, ThrottleSubject, User, UserId,
+    ensure_user_id_not_reserved,
 };
 use sqlx::Row;
 use tracing::debug;
@@ -39,7 +40,7 @@ impl axess::authn::IdentityLookup for OurBackend {
     ) -> Result<Option<User>, Self::Error> {
         let row = sqlx::query(
             "SELECT id, tenant_id, identifier, display_name, status, status_cause, failed_attempts,
-                    locked_until, created_by, created_at, updated_by, updated_at
+                    locked_until, webauthn_id, created_by, created_at, updated_by, updated_at
              FROM users
              WHERE tenant_id = ?1 AND identifier = ?2",
         )
@@ -54,7 +55,7 @@ impl axess::authn::IdentityLookup for OurBackend {
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>, Self::Error> {
         let row = sqlx::query(
             "SELECT id, tenant_id, identifier, display_name, status, status_cause, failed_attempts,
-                    locked_until, created_by, created_at, updated_by, updated_at
+                    locked_until, webauthn_id, created_by, created_at, updated_by, updated_at
              FROM users
              WHERE id = ?1",
         )
@@ -112,8 +113,10 @@ impl axess::authn::IdentityLookup for OurBackend {
         let row = sqlx::query(
             "SELECT id, identifier, name, status,
                     created_by, created_at, updated_by, updated_at
-             FROM tenants ORDER BY rowid LIMIT 1",
+             FROM tenants WHERE id <> ?1 ORDER BY rowid LIMIT 1",
         )
+        // The schema inserts the reserved system tenant first.
+        .bind(TenantId::SYSTEM_STR)
         .fetch_one(self.pool())
         .await?;
 
@@ -491,17 +494,21 @@ impl axess::authn::IdentityAuthnLog for OurBackend {
 
 impl axess::authn::IdentityAdmin for OurBackend {
     async fn create_user(&self, user: User) -> Result<(), Self::Error> {
+        // Every form that makes a user ends here, so no sign-up can take an
+        // id the platform reserves.
+        ensure_user_id_not_reserved(&user.id, &user.tenant_id)?;
         sqlx::query(
             "INSERT INTO users
-                 (id, tenant_id, identifier, display_name, status,
+                 (id, tenant_id, identifier, display_name, status, webauthn_id,
                   created_by, created_at, updated_by, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(user.id.to_string())
         .bind(user.tenant_id.to_string())
         .bind(user.identifier.as_ref())
         .bind(user.display_name.as_ref())
         .bind(status_to_db(&user.status))
+        .bind(user.webauthn_id.map(|handle| handle.to_string()))
         .bind(user.created_by.to_string())
         .bind(user.created_at.to_rfc3339_numeric_offset())
         .bind(user.updated_by.to_string())
@@ -631,7 +638,7 @@ impl axess::authn::IdentityAdmin for OurBackend {
     ) -> Result<Vec<User>, Self::Error> {
         let rows = sqlx::query(
             "SELECT id, tenant_id, identifier, display_name, status, status_cause, failed_attempts,
-                    locked_until, created_by, created_at, updated_by, updated_at
+                    locked_until, webauthn_id, created_by, created_at, updated_by, updated_at
              FROM users
              WHERE status = 'candidate'",
         )
@@ -652,16 +659,21 @@ impl axess::authn::IdentityAdmin for OurBackend {
         Ok(expired)
     }
 
-    // The example schema keeps no WebAuthn handle, so no passkey
-    // registration can begin against it. A store that runs FIDO2 stores
-    // `minted` in one conditional update (`... SET webauthn_id = ?2 WHERE id
-    // = ?1 AND webauthn_id IS NULL`) and reads the handle back.
+    // Every passkey of a user carries one handle, so a stored handle is never
+    // replaced: the update writes only where there is none, and the read
+    // answers what the user holds after it, whichever registration stored it.
     async fn assign_webauthn_id(
         &self,
-        _: &UserId,
-        _: uuid::Uuid,
+        user_id: &UserId,
+        minted: uuid::Uuid,
     ) -> Result<Option<uuid::Uuid>, Self::Error> {
-        Ok(None)
+        sqlx::query("UPDATE users SET webauthn_id = ?2 WHERE id = ?1 AND webauthn_id IS NULL")
+            .bind(user_id.to_string())
+            .bind(minted.to_string())
+            .execute(self.pool())
+            .await?;
+        let user = axess::authn::IdentityLookup::get_user(self, user_id).await?;
+        Ok(user.and_then(|user| user.webauthn_id))
     }
 }
 
@@ -688,8 +700,10 @@ impl axess::authn::IdentityPasswordReset for OurBackend {
     ) -> Result<bool, Self::Error> {
         // One transaction: drop the user's expired tokens, count the live
         // ones, insert unless they are full. A new request never replaces a
-        // live token.
-        let mut tx = self.pool().begin().await?;
+        // live token. `IMMEDIATE` takes the write lock before the count, so a
+        // second request waits for the first; a transaction that reads first
+        // answers "database is locked" to one of the two.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let rows = sqlx::query(
             "SELECT token_hash, expires_at FROM password_reset_tokens WHERE user_id = ?1",
         )
@@ -743,8 +757,10 @@ impl axess::authn::IdentityPasswordReset for OurBackend {
         now: Timestamp,
     ) -> Result<bool, Self::Error> {
         // One transaction: compare against each live token in constant time,
-        // and on a match delete every token of the user.
-        let mut tx = self.pool().begin().await?;
+        // and on a match delete every token of the user. `IMMEDIATE` as in
+        // `store_reset_token`: of two requests with one token the second
+        // looks after the first has deleted it.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let matched = Self::any_live_match(&mut tx, user_id, token_hash, now).await?;
         if matched {
             sqlx::query("DELETE FROM password_reset_tokens WHERE user_id = ?1")

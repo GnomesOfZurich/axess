@@ -357,6 +357,7 @@ async fn a_session_issued_from_a_refresh_token_is_unproven_until_the_device_toke
             tenant_id: &tenant(),
             device_info: None,
             device_id: Some(browser.device_id.parse().unwrap()),
+            tenant_provider: None,
         },
         &config,
         &tokens,

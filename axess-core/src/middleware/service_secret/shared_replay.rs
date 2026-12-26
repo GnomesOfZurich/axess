@@ -88,6 +88,7 @@ impl SharedReplay {
         match self.0.record(&sender, &jti, ttl).await {
             Ok(()) => Ok(()),
             Err(JtiReplayError::AlreadyUsed(_)) => Err(Rejection::Replay(caller.clone())),
+            Err(JtiReplayError::SenderFull) => Err(Rejection::CacheFull),
             Err(JtiReplayError::Backend(_)) => Err(Rejection::StoreUnavailable),
         }
     }

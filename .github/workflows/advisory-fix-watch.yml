@@ -4,8 +4,8 @@ name: Advisory fix watch
 # depends on still requires the affected release line of another:
 # openidconnect on rsa 0.9 (RUSTSEC-2023-0071, fixed in rsa 0.10.0). The
 # other, RUSTSEC-2026-0543, says chrono is unmaintained, and no chrono
-# release fixes it; what lets it go is cedar-policy-core, oauth2 and
-# openidconnect each dropping chrono, so a watch for each waits for that.
+# release fixes it; what lets it go is oauth2 and openidconnect each
+# dropping chrono, so a watch for each waits for that.
 # Weekly, scripts/watch-advisory-fixes.sh reads crates.io for the newest
 # release of each dependent and its requirement on the pinned crate. For
 # each requirement that admits the fixed release (or a dependency that is

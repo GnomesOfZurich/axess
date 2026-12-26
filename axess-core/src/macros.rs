@@ -9,17 +9,14 @@
 /// resource; answers 401 to any other caller, and 403 to a caller the
 /// policies deny.
 ///
-/// ```ignore
-/// require_authz!(gates, "ViewLedger", "Ledger:{id}")
-/// ```
-///
-/// It returns an [`AuthGate`](crate::stack::AuthGate) of the kind
-/// `Authenticating`, which is not a tower layer. A gate whose resource id is
-/// a literal attaches with `.gate(..)` or `.gate_routes(..)` on a stacked
-/// router or method router, with `.gate(..)` on one method's handler, or in
-/// a session assembly's slot. A gate whose resource id is a path
-/// placeholder attaches through [`route_gate!`](crate::route_gate), which
-/// checks the placeholder against the route's path.
+/// `require_authz!(gates, "ViewLedger", "Ledger:{id}")` returns an
+/// [`AuthGate`](crate::stack::AuthGate) of the kind `Authenticating`, which
+/// is not a tower layer. A gate whose resource id is a literal attaches with
+/// `.gate(..)` or `.gate_routes(..)` on a stacked router or method router,
+/// with `.gate(..)` on one method's handler, or in a session assembly's
+/// slot. A gate whose resource id is a path placeholder attaches through
+/// [`route_gate!`](crate::route_gate), which checks the placeholder against
+/// the route's path.
 ///
 /// # Arguments
 ///
@@ -78,7 +75,8 @@
 ///
 /// The handle's context provider builds the Cedar context
 /// (`context.mfa_verified` and similar attributes) from the session and the
-/// request head. When the provider returns an error the gate answers 403. A
+/// request head. No error of a provider lets a request through; see the
+/// failure responses. A
 /// handle built without one belongs to a policy store that never reads
 /// `context`, and its gates evaluate with an empty context; the store
 /// refuses a reload to a set that reads `context` for as long as the handle
@@ -94,6 +92,13 @@
 ///   `{"error": "step_up_required", "step_up": "<name>"}`
 ///   (`axess_core::authz::AuthzRefusal::StepUpRequired`), naming the
 ///   step-up and nothing of the policy.
+/// - **403 Forbidden**, recorded with `reason=entity_provider_denied` or
+///   `context_denied`: a provider refused the request with
+///   `axess_core::authz::ProviderError::Deny`.
+/// - **503 Service Unavailable** with a `Retry-After`, recorded with
+///   `decision=undecided`: the check could not be made, because a provider
+///   could not answer (`ProviderError::Undecided`) or a store the session
+///   check asks did not. The session is kept, and nothing was denied.
 /// - **403 Forbidden**, recorded with `reason=invalid_resource`, when the
 ///   request cannot form the resource. An anonymous caller gets 401 first.
 ///   The cases:
@@ -109,18 +114,64 @@
 ///
 /// # Examples
 ///
-/// ```ignore
-/// use std::sync::Arc;
-/// use axess::authz::{AuthzGates, PolicyStore};
-/// use axess::prelude::*;
+#[cfg_attr(all(feature = "testing", feature = "memory"), doc = "```")]
+#[cfg_attr(not(all(feature = "testing", feature = "memory")), doc = "```ignore")]
+/// use axess_core::authz::PolicyStore;
+/// use axess_core::authz::gate::AuthzGates;
+/// use axess_core::stack::prelude::*;
+/// use axess_core::stack::{Guarded, Stacked};
+/// use axess_core::{require_authz, route_gate};
 /// use axum::{Router, routing::get};
+/// use std::sync::Arc;
+/// # use axess_core::authn::{AuthnService, FactorOutcome, RequestAudit};
+/// # use axess_core::authz::{ProviderError, RequestEntityProvider};
+/// # use axess_core::testing::{test_csrf, test_edge, test_signing_key};
+/// # use axess_core::{AuthSession, AuthStack, ReadOnlySession, principal::SessionPrincipals};
+/// # use axess_core::{InMemoryBackend, MemorySessionRegistry, MemorySessionStore};
+/// # use axum::{body::Body, http::Request};
+/// # use cedar_policy::{Entities, EntityUid};
+/// # use std::pin::Pin;
+/// # use tower::ServiceExt;
 ///
-/// let store: Arc<PolicyStore> = Arc::new(load_policies()?);
+/// # struct MyEntityProvider;
+/// # impl RequestEntityProvider for MyEntityProvider {
+/// #     fn entities_for<'a>(
+/// #         &'a self,
+/// #         _: &'a ReadOnlySession,
+/// #         _: &'a EntityUid,
+/// #         _: &'a EntityUid,
+/// #         _: &'a EntityUid,
+/// #     ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
+/// #         Box::pin(async { Ok(Entities::empty()) })
+/// #     }
+/// # }
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let schema = r#"{ "MyApp": {
+/// #     "entityTypes": { "User": {}, "Platform": {}, "Ledger": {} },
+/// #     "actions": {
+/// #         "ManageUsers": { "appliesTo": { "principalTypes": ["User"], "resourceTypes": ["Platform"] } },
+/// #         "ViewLedger": { "appliesTo": { "principalTypes": ["User"], "resourceTypes": ["Ledger"] } }
+/// #     }
+/// # } }"#;
+/// # let policies = r#"
+/// #     permit (principal, action == MyApp::Action::"ViewLedger", resource == MyApp::Ledger::"main");
+/// # "#;
+/// # let store = InMemoryBackend::new()
+/// #     .with_default_tenant("acme", "Acme Inc.")
+/// #     .with_user_password("alice", "acme", "Sample2+Sample");
+/// # let authn = AuthnService::builder_from_backend(store)
+/// #     .with_registry(MemorySessionRegistry::new())
+/// #     .build();
+/// # let list_users = || async { "every user" };
+/// # let get_ledger = || async { "a ledger" };
+///
+/// let store = Arc::new(PolicyStore::from_text(policies, schema)?);
 /// // `None`: these policies never read `context`. A store that does is
 /// // refused here unless a context provider is passed.
 /// let gates = AuthzGates::new(
 ///     store,
-///     Arc::new(MyEntityProvider::new(db)),
+///     Arc::new(MyEntityProvider),
 ///     None,
 ///     authn.session_validator(),
 ///     "MyApp",
@@ -128,12 +179,40 @@
 ///
 /// let routes: Router<Stacked<Guarded>> = Router::new()
 ///     // A literal resource id: no path parameter is read.
-///     .route("/users", get(list_users).gate(axess::require_authz!(
+///     .route("/users", get(list_users).gate(require_authz!(
 ///         gates, "ManageUsers", "Platform:global")));
 /// // The resource id is the `{id}` path parameter, checked against the route.
-/// let routes = axess::route_gate!(routes, "/ledgers/{id}",
-///     get(get_ledger) => axess::require_authz!(gates, "ViewLedger", "Ledger:{id}"),
+/// let routes = route_gate!(routes, "/ledgers/{id}",
+///     get(get_ledger) => require_authz!(gates, "ViewLedger", "Ledger:{id}"),
 /// );
+/// # let logins = authn.clone();
+/// # let login = move |session: AuthSession, audit: RequestAudit| async move {
+/// #     let service = logins.with_audit_context(audit);
+/// #     let login = service.login_with_password("alice", "acme", "Sample2+Sample", &session).await;
+/// #     matches!(login, Ok(FactorOutcome::Authenticated)).to_string()
+/// # };
+/// # let routes = routes.route("/login", get(login));
+/// # let sessions = authn.sessions(MemorySessionStore::new(), test_signing_key(42))?;
+/// # let stack = AuthStack::new((), test_edge());
+/// # let routes = stack
+/// #     .guarded(routes)
+/// #     .csrf(test_csrf())
+/// #     .sessions(sessions, SessionPrincipals::session())?;
+/// # let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+/// # let answer = app.clone().oneshot(Request::get("/login").body(Body::empty())?).await?;
+/// # let set = answer.headers().get_all("set-cookie").iter();
+/// # let cookies: Vec<_> = set.filter_map(|c| c.to_str().ok()?.split(';').next()).collect();
+/// # let cookie = cookies.join("; ");
+/// # let status = async |path: &str, cookie: &str| {
+/// #     let asked = Request::get(path).header("cookie", cookie).body(Body::empty());
+/// #     Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(asked?).await?.status())
+/// # };
+/// # assert_eq!(status("/ledgers/main", "").await?, 401);
+/// # assert_eq!(status("/ledgers/main", &cookie).await?, 200);
+/// # assert_eq!(status("/ledgers/other", &cookie).await?, 403);
+/// # assert_eq!(status("/users", &cookie).await?, 403);
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// # The resource id
@@ -164,13 +243,110 @@ macro_rules! require_authz {
 /// whose resource id is a path placeholder, checked against `path` at
 /// compile time.
 ///
-/// ```ignore
-/// let routes = axess::route_gate!(routes, "/doc/{id}/reviewers",
-///     get(list_reviewers).gate(review_window)
-///         => axess::require_authz!(gates, "ReadDocument", "Document:{id}")
-///         => axess::gate_fn_with_state(db.clone(), refuse_unreadable_document),
-///     post(assign_reviewer) => axess::require_authz!(gates, "WriteDocument", "Document:{id}"),
+#[cfg_attr(all(feature = "testing", feature = "memory"), doc = "```")]
+#[cfg_attr(not(all(feature = "testing", feature = "memory")), doc = "```ignore")]
+/// use axess_core::stack::GateState;
+/// use axess_core::{gate_fn_with_state, require_authz, route_gate};
+/// use axum::{extract::Request, middleware::Next, response::Response};
+/// use axum::{http::StatusCode, routing::{get, post}};
+/// # use axess_core::authz::{PolicyStore, gate::AuthzGates};
+/// # use axess_core::stack::{Guarded, Stacked};
+/// # use axum::Router;
+/// # use std::sync::Arc;
+/// # use axess_core::authn::{AuthnService, FactorOutcome, RequestAudit};
+/// # use axess_core::authz::{ProviderError, RequestEntityProvider};
+/// # use axess_core::testing::{test_csrf, test_edge, test_signing_key};
+/// # use axess_core::{AuthSession, AuthStack, ReadOnlySession, principal::SessionPrincipals};
+/// # use axess_core::{InMemoryBackend, MemorySessionRegistry, MemorySessionStore};
+/// # use axum::body::Body;
+/// # use cedar_policy::{Entities, EntityUid};
+/// # use std::pin::Pin;
+/// # use tower::ServiceExt;
+///
+/// /// Refuses every request while the review is closed.
+/// async fn refuse_closed_review(
+///     GateState(open): GateState<bool>,
+///     request: Request,
+///     next: Next,
+/// ) -> Result<Response, StatusCode> {
+///     if open { Ok(next.run(request).await) } else { Err(StatusCode::CONFLICT) }
+/// }
+/// # struct MyEntityProvider;
+/// # impl RequestEntityProvider for MyEntityProvider {
+/// #     fn entities_for<'a>(
+/// #         &'a self,
+/// #         _: &'a ReadOnlySession,
+/// #         _: &'a EntityUid,
+/// #         _: &'a EntityUid,
+/// #         _: &'a EntityUid,
+/// #     ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
+/// #         Box::pin(async { Ok(Entities::empty()) })
+/// #     }
+/// # }
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let schema = r#"{ "MyApp": {
+/// #     "entityTypes": { "User": {}, "Document": {} },
+/// #     "actions": {
+/// #         "ReadDocument": { "appliesTo": { "principalTypes": ["User"], "resourceTypes": ["Document"] } },
+/// #         "WriteDocument": { "appliesTo": { "principalTypes": ["User"], "resourceTypes": ["Document"] } }
+/// #     }
+/// # } }"#;
+/// # let policies = r#"permit (principal, action == MyApp::Action::"ReadDocument", resource);"#;
+/// # let store = InMemoryBackend::new()
+/// #     .with_default_tenant("acme", "Acme Inc.")
+/// #     .with_user_password("alice", "acme", "Sample2+Sample");
+/// # let authn = AuthnService::builder_from_backend(store)
+/// #     .with_registry(MemorySessionRegistry::new())
+/// #     .build();
+/// # let list_reviewers = || async { "every reviewer" };
+/// # let assign_reviewer = || async { "assigned" };
+/// # let gates = AuthzGates::new(
+/// #     Arc::new(PolicyStore::from_text(policies, schema)?),
+/// #     Arc::new(MyEntityProvider),
+/// #     None,
+/// #     authn.session_validator(),
+/// #     "MyApp",
+/// # )?;
+/// # let mut answers = Vec::new();
+/// # for open in [true, false] {
+/// # let routes: Router<Stacked<Guarded>> = Router::new();
+///
+/// let routes = route_gate!(routes, "/doc/{id}/reviewers",
+///     get(list_reviewers)
+///         => require_authz!(gates, "ReadDocument", "Document:{id}")
+///         => gate_fn_with_state(open, refuse_closed_review),
+///     post(assign_reviewer) => require_authz!(gates, "WriteDocument", "Document:{id}"),
 /// );
+/// # let logins = authn.clone();
+/// # let login = move |session: AuthSession, audit: RequestAudit| async move {
+/// #     let service = logins.with_audit_context(audit);
+/// #     let login = service.login_with_password("alice", "acme", "Sample2+Sample", &session).await;
+/// #     matches!(login, Ok(FactorOutcome::Authenticated)).to_string()
+/// # };
+/// # let routes = routes.route("/login", get(login));
+/// # let sessions = authn.sessions(MemorySessionStore::new(), test_signing_key(42))?;
+/// # let stack = AuthStack::new((), test_edge());
+/// # let routes = stack
+/// #     .guarded(routes)
+/// #     .csrf(test_csrf())
+/// #     .sessions(sessions, SessionPrincipals::session())?;
+/// # let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+/// # let answer = app.clone().oneshot(Request::get("/login").body(Body::empty())?).await?;
+/// # let set = answer.headers().get_all("set-cookie").iter();
+/// # let cookies: Vec<_> = set.filter_map(|c| c.to_str().ok()?.split(';').next()).collect();
+/// # let cookie = cookies.join("; ");
+/// # let status = async |path: &str, cookie: &str| {
+/// #     let asked = Request::get(path).header("cookie", cookie).body(Body::empty());
+/// #     Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(asked?).await?.status())
+/// # };
+/// # answers.push(status("/doc/7/reviewers", "").await?.as_u16());
+/// # answers.push(status("/doc/7/reviewers", &cookie).await?.as_u16());
+/// # }
+/// # // The outer gate decides first, for an anonymous caller too.
+/// # assert_eq!(answers, [401, 200, 409, 409]);
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// Each arm is a method router, then optionally `=>` and the authorization

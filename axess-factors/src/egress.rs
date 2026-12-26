@@ -40,7 +40,7 @@
 //! whole, so neither the provider nor the anchors are the HTTP client's
 //! choice.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +48,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 #[cfg(feature = "oidc")]
 mod oauth2_client;
+mod platform;
+mod ranges;
 mod trust;
 
 #[cfg(feature = "oidc")]
@@ -75,7 +77,9 @@ pub enum ReservedRange {
     /// `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`: the private network;
     /// also the IPv4 special-purpose ranges that are not globally reachable
     /// (`192.0.0.0/24`, the documentation ranges, `198.18.0.0/15`,
-    /// `240.0.0.0/4`) and the locally used NAT64 prefix.
+    /// `240.0.0.0/4`), the locally used NAT64 prefix, the IPv6
+    /// special-purpose prefixes [`of`](Self::of) names, and every IPv6
+    /// address outside `2000::/3` that no other range names.
     Private,
     /// `169.254.0.0/16`, `fe80::/10`: the local link.
     LinkLocal,
@@ -113,106 +117,29 @@ impl ReservedRange {
     /// address it carries, in every form that does: IPv4-mapped
     /// (`::ffff:a.b.c.d`), IPv4-translated (`::ffff:0:a.b.c.d`),
     /// IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`) and 6to4
-    /// (`2002:a.b.c.d::/48`). Two prefixes are never a public server: the
-    /// locally used NAT64 prefix `64:ff9b:1::/48`, and Teredo (`2001::/32`),
-    /// a tunnel to a client behind a NAT whose address is carried inverted
-    /// in the last 32 bits. Each is judged as the IPv4 address it carries
-    /// when that one is reserved, and as private otherwise.
+    /// (`2002:a.b.c.d::/48`). Four of them are never a public server's: the
+    /// IPv4-translated and the IPv4-compatible form, the locally used NAT64
+    /// prefix `64:ff9b:1::/48`, and Teredo (`2001::/32`), a tunnel to a
+    /// client behind a NAT whose address is carried inverted in the last 32
+    /// bits. Each is judged as the IPv4 address it carries when that one is
+    /// reserved, and as private otherwise. An address with an ISATAP
+    /// interface identifier (`::5efe:a.b.c.d` or `::200:5efe:a.b.c.d` under
+    /// any prefix) is judged as the IPv4 address in it when that one is
+    /// reserved.
+    ///
+    /// Any other IPv6 address is public only inside `2000::/3`, the space
+    /// IANA hands out for global unicast addresses, and there not in a
+    /// special-purpose prefix that is not globally reachable: the protocol
+    /// assignments `2001::/23` but for the blocks the IANA registry lists as
+    /// globally reachable, and documentation `2001:db8::/32` and
+    /// `3fff::/20`. The rest is private, the site-local prefix `fec0::/10`
+    /// and space nobody holds included.
     #[must_use]
     pub fn of(ip: IpAddr) -> Option<Self> {
         match ip {
-            IpAddr::V4(v4) => of_v4(v4),
-            IpAddr::V6(v6) => of_v6_embedding(v6),
+            IpAddr::V4(v4) => ranges::of_v4(v4),
+            IpAddr::V6(v6) => ranges::of_v6_embedding(v6),
         }
-    }
-}
-
-/// The range of an IPv6 address, looking through the forms that carry IPv4.
-fn of_v6_embedding(ip: Ipv6Addr) -> Option<ReservedRange> {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return of_v4(v4);
-    }
-    let seg = ip.segments();
-    let o = ip.octets();
-    let last = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
-    if seg[..6] == [0; 6] && !ip.is_loopback() && !ip.is_unspecified() {
-        // `::a.b.c.d` is judged by the address in it; `::` and `::1` below.
-        return of_v4(last).or_else(|| of_v6(ip));
-    }
-    if seg[0] == 0x0064 && seg[1] == 0xff9b {
-        if seg[2..6] == [0; 4] {
-            return of_v4(last);
-        }
-        if seg[2] == 1 {
-            return of_v4(last).or(Some(ReservedRange::Private));
-        }
-    }
-    if seg[0] == 0x2002 {
-        return of_v4(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
-    }
-    if seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0 {
-        // `::ffff:0:a.b.c.d`, the IPv4-translated form of a stateless
-        // translator: the address in its last 32 bits.
-        return of_v4(last);
-    }
-    if seg[0] == 0x2001 && seg[1] == 0 {
-        // Teredo: the client's address, inverted, in the last 32 bits. The
-        // tunnel ends at a host behind a NAT, never at a public server.
-        let client = Ipv4Addr::new(!o[12], !o[13], !o[14], !o[15]);
-        return of_v4(client).or(Some(ReservedRange::Private));
-    }
-    of_v6(ip)
-}
-
-fn of_v4(ip: Ipv4Addr) -> Option<ReservedRange> {
-    let o = ip.octets();
-    if ip.is_loopback() {
-        Some(ReservedRange::Loopback)
-    } else if ip == Ipv4Addr::new(169, 254, 169, 254) {
-        Some(ReservedRange::Metadata)
-    } else if ip.is_link_local() {
-        Some(ReservedRange::LinkLocal)
-    } else if ip.is_private() {
-        Some(ReservedRange::Private)
-    } else if o[0] == 100 && (o[1] & 0xc0) == 64 {
-        Some(ReservedRange::Shared)
-    } else if o[0] == 0 {
-        Some(ReservedRange::Unspecified)
-    } else if ip.is_multicast() || ip.is_broadcast() {
-        Some(ReservedRange::Multicast)
-    } else if is_special_purpose_v4(o) {
-        Some(ReservedRange::Private)
-    } else {
-        None
-    }
-}
-
-/// The IANA special-purpose IPv4 ranges that are not globally reachable and
-/// that no other range names: `192.0.0.0/24` (protocol assignments),
-/// `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113.0/24` (documentation),
-/// `198.18.0.0/15` (benchmarking) and `240.0.0.0/4` (reserved).
-fn is_special_purpose_v4(o: [u8; 4]) -> bool {
-    matches!(o, [192, 0, 0 | 2, _] | [198, 51, 100, _] | [203, 0, 113, _])
-        || (o[0] == 198 && (o[1] & 0xfe) == 18)
-        || o[0] >= 240
-}
-
-fn of_v6(ip: Ipv6Addr) -> Option<ReservedRange> {
-    let seg = ip.segments();
-    if ip.is_loopback() {
-        Some(ReservedRange::Loopback)
-    } else if ip.is_unspecified() {
-        Some(ReservedRange::Unspecified)
-    } else if seg[0] == 0xfd00 && seg[1] == 0x0ec2 {
-        Some(ReservedRange::Metadata)
-    } else if (seg[0] & 0xffc0) == 0xfe80 {
-        Some(ReservedRange::LinkLocal)
-    } else if (seg[0] & 0xfe00) == 0xfc00 {
-        Some(ReservedRange::UniqueLocal)
-    } else if ip.is_multicast() {
-        Some(ReservedRange::Multicast)
-    } else {
-        None
     }
 }
 
@@ -403,6 +330,14 @@ impl EgressPolicy {
     /// ([`trust_anchors`](Self::trust_anchors)), with the settings' root
     /// certificates beside them.
     ///
+    /// Building a client is work for the start of a process. Under
+    /// [`TrustAnchors::platform`] it reads the operating system's trust
+    /// store, and a store that cannot be read is tried again after a pause,
+    /// all on the calling thread. On macOS one read takes a tenth of a second
+    /// or more, and seconds while many are made at once. Build clients once and share them; code
+    /// that must build one while it serves requests does so on the blocking
+    /// pool (`tokio::task::spawn_blocking`).
+    ///
     /// # Errors
     ///
     /// [`ClientBuildError::NoCryptoProvider`] when the process installed no
@@ -426,7 +361,8 @@ impl EgressPolicy {
     /// [`MAX_CREDENTIAL_CONNECT_TIMEOUT`] (thirty seconds): a longer one in
     /// `configure`'s settings is held to the maximum, and one the settings
     /// leave unset is the maximum. A token endpoint that stalls holds a
-    /// request, and the credentials in it, for no longer.
+    /// request, and the credentials in it, for no longer. It holds the
+    /// calling thread as [`build_client`](Self::build_client) does.
     ///
     /// # Errors
     ///
@@ -447,6 +383,23 @@ impl EgressPolicy {
                 t.min(MAX_CREDENTIAL_CONNECT_TIMEOUT)
             });
         self.build(settings.timeout(request).connect_timeout(connect))
+    }
+
+    /// [`build_credential_client`](Self::build_credential_client) on the
+    /// blocking pool, for an async function that runs while requests are
+    /// served: the read of the platform's trust store holds no worker.
+    #[cfg(feature = "oauth")]
+    pub(crate) async fn build_credential_client_on_pool(
+        &self,
+        configure: impl FnOnce(ClientSettings) -> ClientSettings + Send + 'static,
+    ) -> Result<EgressClient, ClientBuildError> {
+        let policy = self.clone();
+        tokio::task::spawn_blocking(move || policy.build_credential_client(configure))
+            .await
+            .unwrap_or_else(|ended| match ended.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(ClientBuildError::RuntimeEnded),
+            })
     }
 
     /// Build `settings` under the policy, on the process's crypto provider
@@ -649,10 +602,6 @@ pub struct EgressClient {
     connect_timeout: Option<Duration>,
 }
 
-/// [`EgressClient`] under the name it had before.
-#[deprecated(note = "renamed to `EgressClient`")]
-pub type ScreenedClient = EgressClient;
-
 impl EgressClient {
     /// The policy the client was built under.
     #[must_use]
@@ -725,6 +674,10 @@ pub enum ClientBuildError {
     /// rustls's error is the source.
     #[error("HTTP client could not be built: TLS configuration refused: {0}")]
     Tls(#[source] rustls::Error),
+    /// The runtime shut down before the client was built: nothing is wrong
+    /// with the configuration or the trust store.
+    #[error("HTTP client could not be built: the runtime is shutting down")]
+    RuntimeEnded,
     /// The builder refused: a setting does not build (a `User-Agent` that
     /// is not a header value). The builder's error is the source.
     #[error("HTTP client could not be built: {0}")]
@@ -792,3 +745,6 @@ impl reqwest::dns::Resolve for ScreenedResolver {
         })
     }
 }
+
+#[cfg(all(test, feature = "oauth"))]
+mod tests;

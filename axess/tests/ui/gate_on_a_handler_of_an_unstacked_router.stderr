@@ -11,5 +11,7 @@ error[E0308]: mismatched types
 note: method defined here
   --> $CARGO/axum-$VERSION/src/routing/mod.rs
    |
+   | impl<S> Router<S>
+...
    |     pub fn route(self, path: &str, method_router: MethodRouter<S>) -> Self {
    |            ^^^^^

@@ -1,5 +1,5 @@
 //! Provider changes made by a named administrator, each recorded as an audit
-//! row before it stands.
+//! row, and undone when the row cannot be written.
 //!
 //! Changing an identity provider is the most powerful administrative act in a
 //! multi-tenant deployment: a tenant's logins go wherever the new provider
@@ -9,27 +9,70 @@
 //! change writes a failure row with the refusal. When the row of a change
 //! that was made cannot be written, the change is undone and refused as
 //! [`ProviderChangeError::Audit`]: a provider change nobody can account for
-//! does not stand.
+//! does not stand. A row the store sheds under load is not written either. A
+//! caller that gives up while the row is written undoes the change too. The
+//! undo writes a failure row of its own, with the reason
+//! [`PROVIDER_CHANGE_UNDONE_REASON`], since the store may have written the
+//! first row without confirming it. The changes of one service are made one at
+//! a time, each from its swap to its row.
 //!
 //! A change a follower applies from its
 //! [`ProviderSource`](super::ProviderSource) has no administrator: its row
 //! names none and carries the reason [`PROVIDER_SOURCE_REASON`], and the
 //! same rule holds, so a change whose row cannot be written is undone and
-//! tried again at the follower's next read.
+//! tried again at the follower's next read. A shed row does not hold such a
+//! change back: the source accounts for it, and over a store that sheds
+//! every row no follower could change anything.
 
-use super::install::Swapped;
+use super::unrecorded::Unrecorded;
 use super::{ProviderChange, ProviderKey, ProviderReloadError};
 use crate::authn::event::{AuthEventBuilder, AuthEventType, AuthFailureReason};
 use crate::authn::factor::FactorKind;
 use crate::authn::ids::UserId;
 use crate::authn::service::RequestAuthnService;
-use crate::authn::store::{FactorStore, IdentityStore};
+use crate::authn::store::{AuditOutcome, FactorStore, IdentityStore};
 
 const TARGET: &str = "axess::authn::provider_reload";
 
 /// The reason a provider change a follower applied from its source carries
 /// on its audit row, in place of an administrator.
 pub const PROVIDER_SOURCE_REASON: &str = "provider_source";
+
+/// The reason on the audit row of a provider change that was undone, because
+/// the row that says it was made was not written or not confirmed in time.
+/// The row is a failure and names what the change's own row names. The two
+/// can stand side by side, and then this one is right.
+pub const PROVIDER_CHANGE_UNDONE_REASON: &str = "provider_change_undone";
+
+/// Why a change or an act that needs its row does not stand after the store
+/// dropped it.
+pub(super) const SHED: &str = "the audit store shed the row";
+
+/// What the audit rows of one provider change name, whatever became of it.
+#[derive(Clone)]
+pub(super) struct ChangeRow {
+    /// The administrator; `None` for a change a follower applied.
+    pub(super) actor: Option<UserId>,
+    pub(super) key: ProviderKey,
+    pub(super) removal: bool,
+    /// The provider, as a factor: an OAuth provider's configured kind.
+    pub(super) factor: FactorKind,
+}
+
+impl ChangeRow {
+    /// Whether the change stands only with its row in the store. A
+    /// follower's does not need it: its source accounts for the change.
+    pub(super) fn needs_a_row(&self) -> bool {
+        self.actor.is_some()
+    }
+}
+
+/// What became of a provider change, for its audit row.
+pub(super) enum RowOutcome<'a> {
+    Made,
+    Refused(&'a ProviderReloadError),
+    Undone,
+}
 
 /// Why an audited provider change did not happen. The previous provider
 /// stays in force in every case.
@@ -40,9 +83,12 @@ pub enum ProviderChangeError {
     Refused(#[from] ProviderReloadError),
     /// The audit row of the change could not be written, so the change was
     /// undone: a provider change that cannot be accounted for does not stand.
+    /// An attestation is not given and a hand-over not begun then. A row the
+    /// store shed ([`AuditOutcome::Shed`]) was not written, and neither was one
+    /// it did not answer for within the validation deadline.
     #[error("the provider change was undone because its audit row could not be written: {reason}")]
     Audit {
-        /// The audit store's error.
+        /// The audit store's error, or that it shed the row.
         reason: String,
     },
     /// The operator who would attest a tenant's client, or hand a pair to
@@ -107,7 +153,7 @@ impl ProviderKey {
     /// The factor the audit row of a change of this key names when the
     /// change names no kind and removed nothing: for an OAuth key the
     /// name's `Custom(name)`.
-    fn factor_kind(&self) -> FactorKind {
+    pub(super) fn factor_kind(&self) -> FactorKind {
         match self {
             #[cfg(feature = "oauth")]
             Self::OAuth { name, .. } => FactorKind::Federated(
@@ -124,11 +170,19 @@ impl ProviderKey {
     /// of the provider it took out, or [`factor_kind`](Self::factor_kind)
     /// when it took nothing out.
     #[cfg(feature = "oauth")]
-    fn removal_factor(&self, removed: &Result<Swapped, ProviderReloadError>) -> FactorKind {
-        match removed {
-            Ok(swapped) => swapped.previous.removed_factor(),
-            Err(_) => self.factor_kind(),
-        }
+    fn removal_factor<I, F>(
+        &self,
+        removed: &Result<Unrecorded<I, F>, ProviderReloadError>,
+    ) -> FactorKind
+    where
+        I: IdentityStore,
+        F: FactorStore<Error = I::Error>,
+    {
+        removed
+            .as_ref()
+            .ok()
+            .and_then(Unrecorded::removed_factor)
+            .unwrap_or_else(|| self.factor_kind())
     }
 
     /// The tenant an audit row for this key belongs to: a tenant's provider's
@@ -177,6 +231,58 @@ where
     /// [`ProviderChangeError::Audit`] when the row could not be written, in
     /// which case the swap is undone. The previous provider keeps serving in
     /// every case.
+    ///
+    /// # Example
+    ///
+    /// An administrator points `sso` at the identity provider's new address:
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "testing"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "testing")]
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use axess_core::authn::factor::FederatedProvider;
+    /// use axess_core::authn::service::provider_reload::ProviderChangeKind;
+    /// # use axess_core::authn::{AuditContext, AuthEventType, AuthnService, IdentityLookup, RequestAudit};
+    /// # use axess_core::{InMemoryBackend, testing::{fixtures::provider_admin, test_session}};
+    /// # use axess_factors::oauth::{MockOAuthProvider, OAuthError, OAuthLoginOptions};
+    /// # let backend = InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme Inc.")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// # let at = |issuer| MockOAuthProvider::new("sso").with_issuer(issuer)
+    /// #     .with_user("idp-alice", "alice@example.com", vec![], vec![]);
+    /// # let authn = AuthnService::builder_from_backend(backend.clone())
+    /// #     .with_oauth_provider(at("https://old.example.com"))
+    /// #     .build();
+    /// # // In a handler: `authn.with_audit_context(audit)`, `audit` its extractor.
+    /// # let service = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let admin = provider_admin();
+    /// # let candidate = async { Ok::<_, OAuthError>(at("https://new.example.com")) };
+    /// # let session = test_session();
+    ///
+    /// // `candidate` discovers and builds the provider under the name `sso`.
+    /// let kind = FederatedProvider::Custom("sso".into());
+    /// let change = service.reload_oauth_provider_as(&admin, "sso", kind, candidate).await?;
+    /// assert_eq!(change.kind, ProviderChangeKind::Replaced);
+    ///
+    /// // The next login goes to the new address.
+    /// let options = OAuthLoginOptions::default();
+    /// let (idp_url, state) = service.begin_oauth_login("sso", &options, &session).await?;
+    /// assert_eq!(idp_url.host_str(), Some("new.example.com"));
+    /// # use axess_core::authn::service::OAuthCallbackRoute;
+    /// # let route = OAuthCallbackRoute::global("sso");
+    /// # let claims = service.finish_oauth_login(route, "code", &state, None, &session).await?;
+    /// # let tenant = backend.default_tenant().await?.id;
+    /// # let user = backend.find_user("alice", &tenant).await?.ok_or("a user")?;
+    /// # service.complete_oauth_login(&user, &claims, &session).await?;
+    /// # assert!(session.is_authenticated().await);
+    /// # let rows = backend.identity_store().events();
+    /// # let row = rows.iter().find(|row| row.event_type == AuthEventType::MethodEnabled);
+    /// # assert_eq!(row.and_then(|row| row.actor_id), Some(admin));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(feature = "oauth")]
     pub async fn reload_oauth_provider_as<P, E>(
         &self,
@@ -214,7 +320,7 @@ where
         name: &str,
     ) -> Result<ProviderChange, ProviderChangeError> {
         let key = super::oauth_key(None, name);
-        let removed = self.remove_key(&key);
+        let removed = self.remove_key(&key).await;
         let factor = key.removal_factor(&removed);
         self.settle_as(actor, &key, true, factor, removed).await
     }
@@ -272,7 +378,7 @@ where
         name: &str,
     ) -> Result<ProviderChange, ProviderChangeError> {
         let key = super::oauth_key(Some(*tenant), name);
-        let removed = self.remove_key(&key);
+        let removed = self.remove_key(&key).await;
         let factor = key.removal_factor(&removed);
         self.settle_as(actor, &key, true, factor, removed).await
     }
@@ -295,7 +401,11 @@ where
     /// [`TimedOut`](ProviderReloadError::TimedOut) or
     /// [`RpIdChanged`](ProviderReloadError::RpIdChanged), or
     /// [`ProviderChangeError::Audit`] as for
-    /// [`reload_oauth_provider_as`](Self::reload_oauth_provider_as).
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "[`reload_oauth_provider_as`](Self::reload_oauth_provider_as)."
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "`reload_oauth_provider_as`.")]
     #[cfg(feature = "fido2")]
     pub async fn reload_fido2_as<P, E>(
         &self,
@@ -347,14 +457,18 @@ where
     /// [`ProviderChangeError::Refused`] with
     /// [`ProviderReloadError::NotFound`] when no FIDO2 provider is attached,
     /// or [`ProviderChangeError::Audit`] as for
-    /// [`reload_oauth_provider_as`](Self::reload_oauth_provider_as).
+    #[cfg_attr(
+        feature = "oauth",
+        doc = "[`reload_oauth_provider_as`](Self::reload_oauth_provider_as)."
+    )]
+    #[cfg_attr(not(feature = "oauth"), doc = "`reload_oauth_provider_as`.")]
     #[cfg(feature = "fido2")]
     pub async fn remove_fido2_as(
         &self,
         actor: &UserId,
     ) -> Result<ProviderChange, ProviderChangeError> {
         let key = ProviderKey::Fido2;
-        let removed = self.remove_key(&key);
+        let removed = self.remove_key(&key).await;
         self.settle_as(actor, &key, true, key.factor_kind(), removed)
             .await
     }
@@ -413,7 +527,7 @@ where
         actor: &UserId,
     ) -> Result<ProviderChange, ProviderChangeError> {
         let key = ProviderKey::Ldap;
-        let removed = self.remove_key(&key);
+        let removed = self.remove_key(&key).await;
         self.settle_as(actor, &key, true, key.factor_kind(), removed)
             .await
     }
@@ -427,17 +541,23 @@ where
         key: &ProviderKey,
         removal: bool,
         factor: FactorKind,
-        swapped: Result<Swapped, ProviderReloadError>,
+        swapped: Result<Unrecorded<I, F>, ProviderReloadError>,
     ) -> Result<ProviderChange, ProviderChangeError> {
+        let row = ChangeRow {
+            actor: Some(*actor),
+            key: key.clone(),
+            removal,
+            factor,
+        };
         let swapped = match swapped {
             Ok(swapped) => swapped,
             Err(refusal) => {
                 // The change did not happen; its refusal is recorded as well
-                // as the store allows, and reported whether or not it was.
-                if let Err(reason) = self
-                    .record_provider_change(Some(actor), key, removal, factor, Err(&refusal))
-                    .await
-                {
+                // as the store allows in the time a change's row has, and
+                // reported whether or not it was.
+                let now = self.inner.clock.now();
+                let refused = RowOutcome::Refused(&refusal);
+                if let Err(reason) = self.record_provider_change(&row, refused, now).await {
                     tracing::error!(
                         target: TARGET,
                         provider = %crate::authn::service::log_text::logged_request_text(&key.label()),
@@ -449,61 +569,78 @@ where
                 return settled.map_err(ProviderChangeError::Refused);
             }
         };
-        if let Err(reason) = self
-            .record_provider_change(Some(actor), key, removal, factor, Ok(()))
-            .await
-        {
-            self.undo(swapped.previous);
-            tracing::error!(
-                target: TARGET,
-                provider = %crate::authn::service::log_text::logged_request_text(&key.label()),
-                error = %reason,
-                "the provider change was undone: its audit row could not be written"
-            );
-            return Err(ProviderChangeError::Audit { reason });
+        match swapped.recorded(self.clone(), row).await {
+            Ok(kind) => self
+                .settle(key, Ok(kind), true)
+                .await
+                .map_err(ProviderChangeError::Refused),
+            Err(reason) => {
+                tracing::error!(
+                    target: TARGET,
+                    provider = %crate::authn::service::log_text::logged_request_text(&key.label()),
+                    error = %reason,
+                    "the provider change was undone: its audit row could not be written"
+                );
+                Err(ProviderChangeError::Audit { reason })
+            }
         }
-        self.settle(key, Ok(swapped.kind), true)
-            .await
-            .map_err(ProviderChangeError::Refused)
     }
 
-    /// One audit row for a provider change: `MethodEnabled` for a reload,
-    /// `MethodDisabled` for a removal, naming the actor, the provider as
-    /// `factor` (an OAuth provider's configured kind) and the tenant, with
-    /// the refusal as the failure reason when it was refused. With no actor
-    /// the change is a follower's, from its source, and the row says so with
-    /// [`PROVIDER_SOURCE_REASON`].
+    /// One audit row for a provider change, at `event_time`: `MethodEnabled`
+    /// for a reload, `MethodDisabled` for a removal, naming what `row` names
+    /// and the tenant. A refused change is a failure with the refusal as its
+    /// reason, an undone one a failure with [`PROVIDER_CHANGE_UNDONE_REASON`].
+    /// A change made with no actor is a follower's, from its source, and the
+    /// row says so with [`PROVIDER_SOURCE_REASON`].
     pub(super) async fn record_provider_change(
         &self,
-        actor: Option<&UserId>,
-        key: &ProviderKey,
-        removal: bool,
-        factor: FactorKind,
-        outcome: Result<(), &ProviderReloadError>,
-    ) -> Result<(), String> {
-        let event_type = if removal {
+        row: &ChangeRow,
+        outcome: RowOutcome<'_>,
+        event_time: axess_clock::Timestamp,
+    ) -> Result<AuditOutcome, String> {
+        let event_type = if row.removal {
             AuthEventType::MethodDisabled
         } else {
             AuthEventType::MethodEnabled
         };
-        let builder = match (outcome, actor) {
-            (Ok(()), Some(_)) => AuthEventBuilder::success(event_type),
-            (Ok(()), None) => AuthEventBuilder::success(event_type)
+        let builder = match (outcome, row.actor) {
+            (RowOutcome::Made, Some(_)) => AuthEventBuilder::success(event_type),
+            (RowOutcome::Made, None) => AuthEventBuilder::success(event_type)
                 .with_error(AuthFailureReason::from(PROVIDER_SOURCE_REASON)),
-            (Err(refusal), _) => AuthEventBuilder::failure(event_type)
+            (RowOutcome::Refused(refusal), _) => AuthEventBuilder::failure(event_type)
                 .with_error(AuthFailureReason::Other(refusal.to_string())),
+            (RowOutcome::Undone, _) => AuthEventBuilder::failure(event_type)
+                .with_error(AuthFailureReason::from(PROVIDER_CHANGE_UNDONE_REASON)),
         };
-        let builder = match actor {
-            Some(actor) => builder.with_actor(*actor),
+        let builder = match row.actor {
+            Some(actor) => builder.with_actor(actor),
             None => builder,
         };
-        let tenant = key.audit_tenant();
-        self.emit_audit(
-            builder
-                .maybe_attributed_to(None, tenant.as_ref())
-                .with_factor(factor),
-        )
-        .await
-        .map_err(|e| e.to_string())
+        let tenant = row.key.audit_tenant();
+        let builder = builder
+            .maybe_attributed_to(None, tenant.as_ref())
+            .with_factor(row.factor.clone());
+        self.row_in_time(builder, event_time).await
+    }
+
+    /// Write the row that a provider change or an operator's act waits for,
+    /// and tell whether the store kept it.
+    ///
+    /// A store without an answer within the validation deadline has not
+    /// written the row: a change holds the turn while it waits, and every
+    /// later change of the service, a follower's too, waits for the turn.
+    pub(super) async fn row_in_time(
+        &self,
+        row: AuthEventBuilder,
+        event_time: axess_clock::Timestamp,
+    ) -> Result<AuditOutcome, String> {
+        let after = self.inner.provider_reload.validation_timeout;
+        match tokio::time::timeout(after, self.audit_outcome_at(row, event_time)).await {
+            Ok(answered) => answered.map_err(|e| e.to_string()),
+            Err(_) => {
+                self.inner.metrics.audit.audit_store_outage();
+                Err(format!("no answer from the audit store within {after:?}"))
+            }
+        }
     }
 }

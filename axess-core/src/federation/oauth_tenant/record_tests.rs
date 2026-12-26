@@ -437,3 +437,18 @@ fn a_stored_id_token_policy_no_constructor_builds_is_refused() {
         );
     }
 }
+
+/// The client-secret choice of a record that sets only a policy is not
+/// written: the field appears when it is on and not otherwise.
+#[test]
+fn the_client_secret_choice_is_written_only_when_it_is_on() {
+    use axess_factors::jwt::policy::JwsPolicy;
+    for client_secret in [false, true] {
+        let settings = TenantIdTokens {
+            policy: Some(JwsPolicy::default()),
+            client_secret,
+        };
+        let json = serde_json::to_value(settings).unwrap();
+        assert_eq!(json.get("client_secret").is_some(), client_secret, "{json}");
+    }
+}

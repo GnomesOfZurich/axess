@@ -38,11 +38,16 @@ impl SessionData {
             .filter(|binding| binding.in_force_for(&self.auth_state))
     }
 
+    /// Whether the session holds a binding that is not in force.
+    pub(crate) fn binding_is_stale(&self) -> bool {
+        self.key_binding.is_some() && self.key_binding_in_force().is_none()
+    }
+
     /// Remove a binding that is not in force. Says whether it removed one.
     /// Only `key_binding` changes: the request's proven key (`device_key`)
     /// and flag (`key_proven`) are the request's own answers, never stored.
     pub(crate) fn drop_binding_not_in_force(&mut self) -> bool {
-        let stale = self.key_binding.is_some() && self.key_binding_in_force().is_none();
+        let stale = self.binding_is_stale();
         if stale {
             self.key_binding = None;
         }
@@ -76,12 +81,17 @@ impl SessionData {
         self.device_id.filter(|_| named.as_ref() == Some(person))
     }
 
+    /// Whether the session names a device that does not hold.
+    pub(crate) fn device_is_stale(&self, resolved_for: Option<&UserId>) -> bool {
+        self.device_id.is_some() && self.device_in_force(resolved_for).is_none()
+    }
+
     /// Remove a device id that does not hold. Says whether it removed one.
     /// Only `device_id` changes: the request's own answers about the device
     /// (`device_proven`, `device_key`, `key_proven`) are read beside it and
     /// are never stored.
     pub(crate) fn drop_device_not_in_force(&mut self, resolved_for: Option<&UserId>) -> bool {
-        let stale = self.device_id.is_some() && self.device_in_force(resolved_for).is_none();
+        let stale = self.device_is_stale(resolved_for);
         if stale {
             self.device_id = None;
         }

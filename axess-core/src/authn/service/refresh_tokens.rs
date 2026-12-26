@@ -4,7 +4,7 @@ use super::RequestAuthnService;
 use crate::authn::{
     error::AuthnError,
     event::{AuthEventBuilder, AuthEventType, AuthFailureReason},
-    ids::DeviceId,
+    ids::{DeviceId, UserId},
     store::{FactorStore, IdentityStore},
 };
 use crate::session::Impersonation;
@@ -36,6 +36,12 @@ where
     /// in longer ago than that lifetime is refused with
     /// [`AuthnError::NoFlow`]: it must log in again first.
     ///
+    /// With a session registry attached, the registry must still hold the
+    /// session once the token is written: a session ended while its request
+    /// runs (a password reset, a suspension) is refused with
+    /// [`AuthnError::NoFlow`], and the token just written is revoked, so a
+    /// request in flight cannot carry the session past its end.
+    ///
     /// A session that is not authenticated is refused with
     /// [`AuthnError::NoFlow`]. One an administrator is impersonating
     /// ([`ReadOnlySession::impersonator`](crate::session::ReadOnlySession::impersonator)) is refused with
@@ -53,7 +59,8 @@ where
     ///
     /// `NoFlow` and `Impersonated` as above; [`AuthnError::Internal`] for a configuration that
     /// fails [`RefreshTokenConfig::validate`]; [`AuthnError::ExternalService`]
-    /// when the store could not write the token; `Store` when the refusal's
+    /// when the store could not write the token or the registry could not be
+    /// asked; `Store` when the refusal's
     /// audit row could not be written.
     pub async fn issue_refresh_token<S: RefreshTokenStore>(
         &self,
@@ -63,6 +70,7 @@ where
         device_info: Option<String>,
         device_id: Option<DeviceId>,
     ) -> Result<(String, RefreshToken), AuthnError<I::Error>> {
+        session.require_checked().await?;
         // One read of the session: the user and the impersonation are
         // judged on the same state.
         let Some(snapshot) = session.snapshot().await else {
@@ -89,12 +97,18 @@ where
         // The browser of an impersonated session is the administrator's: a
         // token of the user's names no device.
         let device_id = device_id.filter(|_| snapshot.impersonation.is_none());
-        issue_refresh_token_from_login(
+        #[cfg(feature = "oauth")]
+        let tenant_provider = self.tenant_provider_of(session, &snapshot).await;
+        // Without the `oauth` feature no login records a tenant provider.
+        #[cfg(not(feature = "oauth"))]
+        let tenant_provider = None;
+        let (plaintext, record) = issue_refresh_token_from_login(
             IssueRequest {
                 user_id: &snapshot.user_id,
                 tenant_id: &snapshot.tenant_id,
                 device_info,
                 device_id,
+                tenant_provider,
             },
             config,
             store,
@@ -122,6 +136,75 @@ where
             // Issuance checks the configuration and writes the token; no
             // other refusal can come back from it.
             other => AuthnError::Internal(format!("refresh token issuance failed: {other}")),
-        })
+        })?;
+        if let Err(refused) = self
+            .require_registered(session, &snapshot.user_id, "refresh token issuance")
+            .await
+        {
+            // Whoever ended the session revoked the user's tokens before or
+            // after this one was written; this one goes either way.
+            if let Err(e) = store.revoke_token(&record.id).await {
+                tracing::error!(
+                    error = &e as &dyn std::error::Error,
+                    "a refresh token issued to a session that had ended could not be revoked; \
+                     it was not handed out"
+                );
+            }
+            return Err(refused);
+        }
+        Ok((plaintext, record))
+    }
+
+    /// The tenant provider the token is to carry
+    /// ([`IssueRequest::tenant_provider`]): the one the session's login
+    /// record names, when it is `snapshot`'s own tenant's; `None` without a
+    /// record. A record that does not read, or that names another tenant
+    /// than the session's, gives an empty name, so a session made of the
+    /// token refuses every provider as this session does, rather than read
+    /// a global provider of the login's name.
+    #[cfg(feature = "oauth")]
+    async fn tenant_provider_of(
+        &self,
+        session: &AuthSession,
+        snapshot: &crate::session::extractor::AuthSnapshot,
+    ) -> Option<String> {
+        let record = session
+            .get_custom(axess_factors::oauth::keys::LOGIN_TENANT)
+            .await?;
+        match crate::session::data::read_login_tenant(&record) {
+            Some((tenant, provider)) if tenant == snapshot.tenant_id => Some(provider),
+            _ => Some(String::new()),
+        }
+    }
+
+    /// Refuse a session the registry no longer holds for `user_id`, with
+    /// [`AuthnError::NoFlow`]; a service without a registry has nothing to
+    /// ask. A session another request rotated meanwhile is still held.
+    /// `asked` names what is refused, in the log.
+    pub(super) async fn require_registered(
+        &self,
+        session: &AuthSession,
+        user_id: &UserId,
+        asked: &'static str,
+    ) -> Result<(), AuthnError<I::Error>> {
+        let Some(registry) = &self.inner.registry else {
+            return Ok(());
+        };
+        let key = session.registered_key().await;
+        match registry.current_key(user_id, &key).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => {
+                tracing::warn!(
+                    user_id = %user_id,
+                    session_id = %key.prefix(),
+                    asked,
+                    "refused: the registry does not hold the session"
+                );
+                Err(AuthnError::NoFlow)
+            }
+            Err(e) => Err(AuthnError::ExternalService(format!(
+                "session registry: {e}"
+            ))),
+        }
     }
 }

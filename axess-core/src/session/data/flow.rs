@@ -1,6 +1,7 @@
 //! [`AuthFlow`]: what the factor step a session is waiting for belongs to.
 
 use super::{AuthState, Impersonation};
+use crate::authn::factor::FactorKind;
 use crate::authn::ids::{TenantId, UserId};
 use axess_clock::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -136,3 +137,30 @@ impl AuthState {
 /// and logs. It is a label: no decision reads it, and a stored login method
 /// may carry the same name.
 pub(crate) const STEP_UP_LABEL: &str = "step-up";
+
+/// `completed` with the latest completion of each factor kind, in order: what
+/// a step-up carries on, so that a session that steps up again and again
+/// keeps one entry a factor and does not outgrow its row. Every reader asks
+/// for the latest completion of a kind or for any.
+pub(super) fn latest_of_each(
+    completed: Vec<(FactorKind, Timestamp)>,
+) -> Vec<(FactorKind, Timestamp)> {
+    let mut latest: Vec<(FactorKind, Timestamp)> = Vec::with_capacity(completed.len());
+    for (kind, at) in completed {
+        latest.retain(|(earlier, _)| *earlier != kind);
+        latest.push((kind, at));
+    }
+    latest
+}
+
+impl AuthState {
+    /// The LDAP groups the state holds, a login's in flight included: what
+    /// they take in the stored row.
+    pub(super) fn held_ldap_groups(&self) -> Option<&[String]> {
+        match self {
+            AuthState::Authenticating { ldap_groups, .. }
+            | AuthState::Authenticated { ldap_groups, .. } => ldap_groups.as_deref(),
+            _ => None,
+        }
+    }
+}

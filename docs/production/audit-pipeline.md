@@ -73,7 +73,11 @@ store does**. Write locally, ship onward in the background, and page on
 identifiers that do not exist, so an unauthenticated caller can drive
 writes without bound; a full store would otherwise fail every login. A
 shed event lets the flow continue and fires
-`AuditMetrics::audit_event_shed`.
+`AuditMetrics::audit_event_shed`. The exceptions are a provider change
+made through an `_as` method, which is undone, and an operator's attestation
+of a client or hand-over of a pair, which is refused. A row about how such an
+act went, written after the row that lets it go on, may be shed like any other:
+the act stands, and only the metric counts it.
 
 **Shed on a criterion independent of the identifier:** a global rate, a
 queue depth, a disk watermark. Shedding by anything derived from the
@@ -140,7 +144,8 @@ narrow by user and time range. The lockout reads the failure counter
 
 The optional stream for SIEM and analytics consumers:
 
-```rust,ignore
+```rust
+# use axess::authn::RichAuthnEvent;
 pub trait AuthnAnalyticsSink: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -152,6 +157,7 @@ pub trait AuthnAnalyticsSink: Send + Sync + 'static {
     /// A stable name for this sink, used in log lines and metrics.
     fn name(&self) -> &'static str;
 }
+# axess_check_book::same_analytics_sink!(AuthnAnalyticsSink);
 ```
 
 The sink never runs on the authentication path. Once the regulatory
@@ -159,44 +165,113 @@ write has succeeded, `AuditLogWithAnalytics` puts the event on a bounded
 queue (10,000 events by default; `with_capacity` changes it). A worker
 drains the queue into the sink one event at a time, in order.
 
-- A full queue sheds the analytics copy and counts it
-  (`dropped_events()`), logging at the first drop and each time the total
-  doubles. The regulatory record is never shed.
+- A full queue sheds the analytics copy and counts it, logging the total at
+  the first drop and each time it doubles. `dropped_events()` reads the
+  count. The regulatory record is never shed.
 - A failed dispatch is logged and dropped; a sink that needs retries
   implements them.
 - Start the worker with `AnalyticsWorker::spawn` and keep the handle.
-  `flush()` waits for the queue to empty; `shutdown()` flushes and
-  releases the handle, and the worker finishes.
+  `flush()` waits for the queue to empty. `shutdown()` ends the worker once
+  it has sent what is still queued; the analytics copy of a later event is
+  dropped and counted. A worker also ends when the log is dropped, which the
+  service that owns it does with its last clone.
+- The service owns the log. Reach the three calls through
+  `authn.identity_store()`, for a metrics endpoint or at shutdown.
 
 The only analytics sink axess ships is `NoopAuthnAnalyticsSink`, which
 discards every event.
 
-A typical Apache Iggy implementation:
+A sink that hands the events to the log collector on the same host, and the
+service that feeds it:
 
-```rust,ignore
-struct IggyAnalyticsSink {
-    client: IggyClient,   // from the `iggy` crate
-    topic: String,
-}
+```rust
+use axess::authn::{
+    AuditLogWithAnalytics, AuthEvent, AuthnAnalyticsSink, AuthnService, RichAuthnEvent,
+};
+use tokio::{io::AsyncWriteExt, net::TcpStream, sync::Mutex};
+# use axess::{authn::{AuditContext, RequestAudit}, testing::test_session};
+# use axess_check_book::setup::factors::{Acme, PASSWORD};
+# use tokio::{io::AsyncReadExt, net::TcpListener};
 
-impl AuthnAnalyticsSink for IggyAnalyticsSink {
-    type Error = MySinkError;
+/// Writes each event as a line of JSON to the collector (Vector, Fluent
+/// Bit), which ships it to the analytics store. In yours, connect again
+/// after an error.
+struct CollectorSink(Mutex<TcpStream>);
+
+impl AuthnAnalyticsSink for CollectorSink {
+    type Error = std::io::Error;
 
     async fn record_rich(&self, event: RichAuthnEvent) -> Result<(), Self::Error> {
-        let bytes = rkyv::to_bytes::<_, 256>(&event)?;
-        self.client.send(self.topic.clone(), bytes.to_vec()).await?;
-        Ok(())
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        self.0.lock().await.write_all(&line).await
     }
 
     fn name(&self) -> &'static str {
-        "iggy"
+        "collector"
     }
 }
+
+/// Adds what the deployment knows about an event.
+async fn enrich(event: AuthEvent) -> RichAuthnEvent {
+    RichAuthnEvent::from_event(event).with_tag("region", "north")
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let listener = TcpListener::bind("127.0.0.1:0").await?;
+# let collector_address = listener.local_addr()?;
+# let store = Acme::new().await?.store;
+let sink = CollectorSink(Mutex::new(TcpStream::connect(collector_address).await?));
+let (identity, worker) = AuditLogWithAnalytics::new(store.clone(), sink, enrich);
+let drain = worker.spawn();
+let authn = AuthnService::builder(identity, store).build();
+
+// Serve with `authn`.
+# let session = test_session();
+# let request = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+# request.login_with_password("alice", "acme", PASSWORD, &session).await?;
+# drop(request);
+
+// For `/metrics`: events that never reached the worker.
+let dropped = authn.identity_store().dropped_events();
+# assert_eq!(dropped, 0);
+
+// At the end the worker sends what is still queued and finishes.
+authn.identity_store().shutdown().await;
+drain.await?;
+# drop(authn); // the sink's connection closes with the log that holds it
+# let mut collected = String::new();
+# listener.accept().await?.0.read_to_string(&mut collected).await?;
+# assert!(collected.lines().count() > 0);
+# assert!(collected.lines().all(|line| line.contains(r#"["region","north"]"#)), "{collected}");
+# Ok(())
+# }
 ```
 
-`RichAuthnEvent` derives `rkyv::Archive`, `rkyv::Serialize` and
-`rkyv::Deserialize`. rkyv is more compact and faster than JSON, and
-zero-copy to read.
+`RichAuthnEvent` serialises with serde. For a streaming platform such as
+Apache Iggy or Kafka, the `rkyv` feature of `axess` derives `rkyv::Archive`,
+`rkyv::Serialize` and `rkyv::Deserialize` for it. rkyv is more compact and
+faster than JSON, and zero-copy to read. Beside `rkyv` 0.8 as a dependency of
+your own, the sink sends:
+
+```rust
+use axess::authn::RichAuthnEvent;
+use rkyv::{rancor::Error, util::AlignedVec};
+
+fn archived(event: &RichAuthnEvent) -> Result<AlignedVec, Error> {
+    rkyv::to_bytes(event)
+}
+# use axess::authn::{AuthEventBuilder, AuthEventType};
+# fn main() -> Result<(), Error> {
+# let event = AuthEventBuilder::success(AuthEventType::LoginAttempt);
+# let event = event.build_at(axess::testing::MockClock::reference_time());
+# let sent = RichAuthnEvent::from_event(event).with_tag("region", "north");
+# let read: RichAuthnEvent = rkyv::from_bytes(&archived(&sent)?)?;
+# assert_eq!(read.tags, sent.tags);
+# Ok(())
+# }
+```
 
 A ClickHouse sink batches instead: it collects events in memory up to a
 size or time threshold, then issues one bulk insert.
@@ -224,7 +299,8 @@ retention. Retention has three tiers:
 The transition from hot to archived runs through the
 `AuditArchiver` trait:
 
-```rust,ignore
+```rust
+# use axess::authn::{ArchiveBatchId, AuthEvent};
 pub trait AuditArchiver: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -237,6 +313,7 @@ pub trait AuditArchiver: Send + Sync + 'static {
     /// A stable name for this archiver, used in log lines and metrics.
     fn name(&self) -> &'static str;
 }
+# axess_check_book::same_archiver!(AuditArchiver);
 ```
 
 `archive_batch` takes the events by slice and returns the
@@ -256,22 +333,41 @@ bucket retention setting, or a job inside the archiver.
 
 `AuditRetentionLoop<S, A>` drives the transitions on a schedule. `S` is
 the `AuditRetentionSource` that reads and purges the hot table, `A` the
-archiver:
+archiver, here the [filesystem archive](#filesystem-archive):
 
-```rust,ignore
+```rust
+use axess::authn::{AuditRetentionLoop, AuditRetentionPolicy, FilesystemAuditArchiver};
+use std::time::Duration;
+# use axess::SignedDuration;
+# use axess_check_book::setup::production::HotTable;
+# use std::sync::Arc;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let table = HotTable::with_ages(&[31, 29]);
+# let (retention_source, clock) = (table.clone(), table.clock.clone());
+# let directory = tempfile::tempdir()?;
+# let my_archiver = FilesystemAuditArchiver::new(directory.path());
 let retention_policy = AuditRetentionPolicy {
     archive_after: Duration::from_secs(30 * 86400),   // 30 days; default is 90
     purge_hot_after_archive: Duration::from_secs(7 * 86400),
 };
 
-let loop_handle = AuditRetentionLoop::new(
-    retention_source,
-    my_archiver,
-    retention_policy,
-)
-.with_tick_interval(Duration::from_secs(3600))  // the default
-.with_batch_size(10_000)                        // the default
-.spawn();                                       // JoinHandle<()>
+let retention = AuditRetentionLoop::new(retention_source, my_archiver, retention_policy)
+    .with_tick_interval(Duration::from_secs(3600))  // the default
+    .with_batch_size(10_000)                        // the default
+    .with_archive_timeout(Duration::from_secs(300)); // the default
+# let retention = retention.with_clock(Arc::new(clock.clone()));
+# let first = retention.tick().await?;
+# assert_eq!((first.archived, first.purged), (1, 0), "the row of 31 days is archived");
+# assert_eq!(table.ids(), [0, 1], "and stays in the hot table for now");
+# clock.advance(SignedDuration::days(8));
+let loop_handle = retention.spawn();                // JoinHandle<()>
+# assert!(table.comes_to_hold(&[1]).await, "eight days on it is purged, its archive is not");
+# loop_handle.abort();
+# assert!(directory.path().read_dir()?.count() > 0);
+# Ok(())
+# }
 ```
 
 **Schedule.** The loop wakes at start and then once per `tick_interval`
@@ -289,11 +385,20 @@ hot table. When the archiver refuses a batch, the tick offers its rows
 one at a time, marks those taken as archived and returns the first
 refusal as its error.
 
+**A call on the archiver** may take five minutes
+(`with_archive_timeout`). One that has not answered by then is dropped
+and counts as a refusal, and so does one that panics, so neither stops
+the purge or the loop. The archiver may still store what it was given:
+the rows come again under the same batch id.
+
 **A row the archiver keeps refusing** is set aside, so it cannot hold up
 the rows behind it: at once when the archiver took another row in the
 same tick, otherwise after three refusals in as many ticks. It is left
-out of the selection for an hour, then offered again. The record is in
-memory, so a restart offers every row afresh.
+out of the selection for an hour, then offered again, and twice as long
+each time it is refused again, up to a week. After an outage of the
+archiver the oldest rows can therefore wait about as long again as the
+outage lasted. The record is in memory, so a restart offers every row
+afresh.
 
 **Control.** `spawn` returns a `JoinHandle`; dropping it leaves the loop
 running, so call `abort` on it to stop retention. `tick` and `drain` are
@@ -325,6 +430,9 @@ directory:
   `jq` and `awk`, and easy to move into object storage.
 - Each batch is fsynced together with the directories it created, so a
   crash after a batch is acknowledged cannot lose a day file.
+- Files and directories are created with the permissions the process's umask
+  leaves, so set the umask, or the mode of the root, to keep other accounts
+  of the host out of the archive.
 - A file a crash left ending in a partial line is cut back to its last
   newline before the next batch is appended.
 - Writers on one root hold an exclusive lock on `.archive.lock` for the

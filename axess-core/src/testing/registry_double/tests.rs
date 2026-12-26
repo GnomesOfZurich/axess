@@ -53,11 +53,13 @@ async fn every_method_records_its_call_with_its_arguments() {
             user,
             session: first,
             admission: crate::Admission::immediate(),
+            pending: false,
         },
         RegistryCall::Register {
             user,
             session: second,
             admission: crate::Admission::immediate(),
+            pending: false,
         },
         RegistryCall::IsValid {
             user,
@@ -176,6 +178,7 @@ async fn a_failed_call_answers_the_error_is_recorded_and_does_not_reach_the_regi
                 user,
                 session: refused,
                 admission: crate::Admission::immediate(),
+                pending: false,
             },
             RegistryCall::InvalidateUser { user },
         ],
@@ -202,6 +205,7 @@ async fn a_held_call_is_still_pending_after_the_wait() {
             user,
             session: first,
             admission: crate::Admission::immediate(),
+            pending: false,
         }],
         "a held call is recorded"
     );

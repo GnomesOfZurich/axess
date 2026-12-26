@@ -77,8 +77,9 @@ pub enum SessionEndReason {
     /// session of its user was ended.
     #[serde(rename = "session_not_registered")]
     NotRegistered,
-    /// The registry no longer holds the entry an impersonation registered
-    /// under its administrator, whose sessions were ended.
+    /// The registry no longer holds the entry an impersonation stands on under
+    /// its administrator: the session it was begun on was ended, or every
+    /// session of the administrator was.
     #[serde(rename = "impersonation_not_registered")]
     ImpersonationNotRegistered,
     /// The session was revoked while a request was rotating its id, so the
@@ -104,8 +105,8 @@ pub enum SessionEndReason {
     #[serde(rename = "key_binding_required")]
     KeyBindingRequired,
     /// The identity store did not confirm the tenant the session names for
-    /// its user: it names another tenant, no longer knows the user, or could
-    /// not answer. The session validator's tenant check ends such a session.
+    /// its user: it names another tenant, or no longer knows the user. The
+    /// session validator's tenant check ends such a session.
     #[serde(rename = "session_tenant_not_confirmed")]
     TenantNotConfirmed,
 }

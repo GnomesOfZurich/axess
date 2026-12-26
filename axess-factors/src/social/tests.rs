@@ -511,13 +511,18 @@ async fn a_state_that_differs_is_refused_before_any_request() {
 }
 
 /// With PKCE on, a verifier shorter than RFC 7636's 43 characters (an empty
-/// one from a missing cookie, say) is refused rather than sent.
+/// one from a missing cookie, say) is refused rather than sent; one of 43 is
+/// sent.
 #[tokio::test]
 async fn a_short_pkce_verifier_is_refused_before_any_request() {
+    let shortest = &VERIFIER[..43];
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
+        .and(body_string_contains(format!("code_verifier={shortest}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "tok",
+            "token_type": "bearer",
+        })))
         .mount(&mock)
         .await;
     let provider = make_provider(&mock);
@@ -530,6 +535,9 @@ async fn a_short_pkce_verifier_is_refused_before_any_request() {
             "{short:?}: {result:?}"
         );
     }
+    assert_eq!(mock.received_requests().await.expect("requests").len(), 0);
+    let token = provider.exchange_code(STATE, STATE, "the-code", shortest);
+    assert_eq!(&*token.await.expect("a token"), "tok");
 }
 
 /// Whatever settings the adopter adds, the client does not follow

@@ -212,6 +212,20 @@ impl SpireError {
     pub(crate) fn refused(reason: &str, remote: &str) -> Self {
         Self::Refused(format!("{reason}: {}", remote_text(remote)))
     }
+
+    /// Whether the agent did not answer the call: it was not reached, went
+    /// away or ran out of time, or said that it cannot answer now. What was
+    /// asked is then not known, where every other error is an answer.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        match self {
+            Self::Connect(_) | Self::Transport(_) | Self::Timeout(_) => true,
+            Self::Status { code, .. } => matches!(
+                code,
+                GrpcCode::Unavailable | GrpcCode::DeadlineExceeded | GrpcCode::ResourceExhausted
+            ),
+            _ => false,
+        }
+    }
 }
 
 impl From<WireError> for SpireError {

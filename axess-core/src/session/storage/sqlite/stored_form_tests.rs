@@ -206,3 +206,31 @@ async fn a_sealed_row_starts_with_the_second_format_marker() {
     let unsealed = rows(&plain).await.remove(0).2.expect("the binary column");
     assert_eq!(unsealed, rmp_serde::to_vec_named(&session()).unwrap());
 }
+
+/// A row that does not open or decode is told from a database that does not
+/// answer: the user of the first signs in again, and the session of the
+/// second is not called ended.
+#[tokio::test]
+async fn an_unreadable_row_is_no_outage() {
+    let key = SessionKey::of(&SessionId::new(&SystemRng));
+    for store in stores().await {
+        store.save(&key, &session(), TTL).await.unwrap();
+        sqlx::query("UPDATE sessions SET data_bin = ?1")
+            .bind(&b"no session"[..])
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let unreadable = store.load(&key).await.expect_err("a damaged row");
+        assert!(
+            SqliteSessionStore::is_unreadable_row(&unreadable),
+            "{unreadable:?}"
+        );
+
+        store.pool.close().await;
+        let silent = store.load(&key).await.expect_err("a closed pool");
+        assert!(
+            !SqliteSessionStore::is_unreadable_row(&silent),
+            "{silent:?}"
+        );
+    }
+}

@@ -3,12 +3,14 @@
 //! registry entry, no record in the sid store, no `Authenticated` row, and
 //! the mapping it would have displaced still in place.
 
-use super::super::helpers::compute_claim_lock;
+use super::claim_lock::leave_finished;
 use crate::authn::error::AuthnError;
 use crate::authn::event::AuthEventType;
 use crate::authn::ids::{TenantId, UserId};
 use crate::authn::service::AuthnService;
-use crate::federation::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidMap};
+use crate::federation::sid_map::{
+    DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidLookup, SidMap, SubjectSession,
+};
 use crate::federation::sid_store::{SidFuture, SidStore, SidStoreError};
 use crate::session::id::SessionKey;
 use crate::session::{MemorySessionRegistry, store::SessionRegistry};
@@ -17,7 +19,7 @@ use crate::testing::{
     tenant_record_at, test_session, user_record_at,
 };
 use axess_clock::Timestamp;
-use axess_factors::oauth::{OAuthClaims, types::keys as oauth_keys};
+use axess_factors::oauth::OAuthClaims;
 use std::sync::{Arc, Mutex};
 
 /// The one write of the store that fails.
@@ -108,6 +110,7 @@ impl SidStore for FailingSid {
         &'a self,
         issuer: &'a str,
         subject: &'a str,
+        sid: Option<&'a str>,
         tenant: Option<TenantId>,
         user: UserId,
         session: SessionKey,
@@ -115,7 +118,7 @@ impl SidStore for FailingSid {
         if self.fails(Write::Subject) {
             return down();
         }
-        SidStore::register_subject_session(&self.inner, issuer, subject, tenant, user, session)
+        SidStore::register_subject_session(&self.inner, issuer, subject, sid, tenant, user, session)
     }
 
     fn forget_subject_session<'a>(
@@ -132,7 +135,7 @@ impl SidStore for FailingSid {
         issuer: &'a str,
         subject: &'a str,
         scope: Option<&'a TenantId>,
-    ) -> SidFuture<'a, Vec<(UserId, SessionKey)>> {
+    ) -> SidFuture<'a, Vec<SubjectSession>> {
         SidStore::subject_sessions(&self.inner, issuer, subject, scope)
     }
 
@@ -147,12 +150,21 @@ impl SidStore for FailingSid {
         SidStore::remove_session(&self.inner, session)
     }
 
-    fn evict_inserted_before(
+    fn mappings_before(
         &self,
         cutoff: Timestamp,
         max: usize,
     ) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
-        SidStore::evict_inserted_before(&self.inner, cutoff, max)
+        SidStore::mappings_before(&self.inner, cutoff, max)
+    }
+
+    fn renew_mapping<'a>(
+        &'a self,
+        key: &'a SidKey,
+        session: &'a SessionKey,
+        at: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        SidStore::renew_mapping(&self.inner, key, session, at)
     }
 
     fn evict_oldest(&self, max: usize) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
@@ -161,6 +173,36 @@ impl SidStore for FailingSid {
 
     fn mapping_count(&self) -> SidFuture<'_, usize> {
         SidStore::mapping_count(&self.inner)
+    }
+
+    fn look_up<'a>(
+        &'a self,
+        key: &'a SidKey,
+        scope: Option<&'a TenantId>,
+    ) -> SidFuture<'a, SidLookup> {
+        SidStore::look_up(&self.inner, key, scope)
+    }
+
+    fn note_logout<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: Option<&'a str>,
+        scope: Option<&'a TenantId>,
+        at: Timestamp,
+    ) -> SidFuture<'a, ()> {
+        SidStore::note_logout(&self.inner, issuer, sid, subject, scope, at)
+    }
+
+    fn logout_noted_after<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: &'a str,
+        tenant: Option<&'a TenantId>,
+        after: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        SidStore::logout_noted_after(&self.inner, issuer, sid, subject, tenant, after)
     }
 }
 
@@ -211,10 +253,7 @@ async fn a_second_login_against_a_failing(write: Write) {
     let c = claims();
 
     let first_session = test_session();
-    let lock = compute_claim_lock("test", &c.subject, &first_session).await;
-    first_session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(&svc, &first_session, "test", &c.subject, None, None).await;
     req.complete_oauth_login(&first, &c, &first_session)
         .await
         .expect("the first login, with the store working");
@@ -224,10 +263,7 @@ async fn a_second_login_against_a_failing(write: Write) {
 
     *store.armed.lock().unwrap() = Some(write);
     let second_session = test_session();
-    let lock = compute_claim_lock("test", &c.subject, &second_session).await;
-    second_session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(&svc, &second_session, "test", &c.subject, None, None).await;
     let second_key = second_session.session_key().await;
     let res = req.complete_oauth_login(&second, &c, &second_session).await;
 

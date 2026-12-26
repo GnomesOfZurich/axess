@@ -151,10 +151,9 @@ async fn an_unbound_row_is_refused_under_a_policy_that_reads_legacy_blobs() {
     let unbound = plant_unbound(&store, &id, expires).await;
     assert!(!BoundFormat::SESSION.marks(&unbound));
 
-    assert!(matches!(
-        store.load(&id).await,
-        Err(SqlStoreError::Crypto(_))
-    ));
+    let refused = store.load(&id).await.expect_err("an unbound row");
+    assert!(matches!(refused, SqlStoreError::Crypto(_)), "{refused:?}");
+    assert!(MysqlSessionStore::is_unreadable_row(&refused));
     assert_eq!(
         raw(&store, &id).await,
         unbound,
@@ -178,10 +177,9 @@ async fn a_text_column_row_is_not_read() {
     plant_text(&store, &id).await;
     let before = columns(&store, &id).await;
 
-    assert!(matches!(
-        store.load(&id).await,
-        Err(SqlStoreError::Decode(_))
-    ));
+    let refused = store.load(&id).await.expect_err("no binary column");
+    assert!(matches!(refused, SqlStoreError::Decode(_)), "{refused:?}");
+    assert!(MysqlSessionStore::is_unreadable_row(&refused));
     assert_eq!(columns(&store, &id).await, before, "left as it lies");
 }
 
@@ -202,6 +200,50 @@ async fn a_reseal_never_overwrites_a_save_that_landed_meanwhile() {
     store.save(&id, &newer, TTL).await.unwrap();
     store.reseal(&id, &admin(), &stale, now).await;
     assert_eq!(store.load(&id).await.unwrap().unwrap().custom, newer.custom);
+}
+
+/// After a change of key, the first load of a session sealed under the
+/// previous key seals it again under the current one, with the expiry it
+/// had, so the previous key can be dropped without ending the session.
+#[tokio::test]
+#[ignore = "requires a running MySQL (MYSQL_URL)"]
+async fn a_load_seals_a_session_of_the_previous_key_again() {
+    let previous = store().await;
+    let current = crate::testing::test_key(4);
+    let under = |crypto: SessionCrypto| MysqlSessionStore::new(previous.pool.clone(), crypto);
+    let id = new_id();
+    previous.save(&id, &admin(), TTL).await.unwrap();
+    let ends = expiry(&previous, &id).await;
+    let only_current = under(SessionCrypto::new(current));
+    assert!(only_current.load(&id).await.is_err());
+
+    let rotating = under(SessionCrypto::new(current).with_previous_key(KEY));
+    assert!(rotating.load(&id).await.unwrap().is_some());
+    let read = only_current.load(&id).await.unwrap().unwrap();
+    assert_eq!(read.custom, admin().custom);
+    assert_eq!(expiry(&previous, &id).await, ends, "the expiry it had");
+}
+
+/// A conditional removal that finds the row changed since it was read says
+/// so and leaves the row. Taken for done, two rotations of one session would
+/// each store a new one.
+#[tokio::test]
+#[ignore = "requires a running MySQL (MYSQL_URL)"]
+async fn a_conditional_removal_of_a_changed_row_is_missed() {
+    let store = store().await;
+    let id = new_id();
+    store.save(&id, &revised(1), TTL).await.unwrap();
+    let (_, seen) = CasRow::read(&store, &id).await.unwrap().unwrap();
+    store.save(&id, &revised(2), TTL).await.unwrap();
+
+    let removed = store.delete_if(&id, &seen).await.unwrap();
+    assert!(matches!(removed, CasWrite::Missed));
+    assert_eq!(store.load(&id).await.unwrap().unwrap().revision, 2);
+
+    let (_, seen) = CasRow::read(&store, &id).await.unwrap().unwrap();
+    let removed = store.delete_if(&id, &seen).await.unwrap();
+    assert!(matches!(removed, CasWrite::Done));
+    assert!(store.load(&id).await.unwrap().is_none());
 }
 
 /// With legacy blobs rejected, an unbound row is refused and left as it is;
@@ -330,6 +372,15 @@ async fn a_failed_insert_leaves_the_old_session_in_place() {
     assert!(store.cycle(&old, &new, &admin(), TTL, true).await.is_err());
     assert!(store.load(&old).await.unwrap().is_some());
     assert!(store.load(&new).await.unwrap().is_none());
+
+    // The rotation the session layer makes, on the revision it read.
+    let revision = store.load(&old).await.unwrap().unwrap().revision;
+    let refused = store
+        .cycle_if_revision(&old, &new, &admin(), TTL, true, revision)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(store.load(&old).await.unwrap().is_some());
+    assert!(store.load(&new).await.unwrap().is_none());
 }
 
 /// Two rotations of one session: one wins and the other finds it gone, so
@@ -447,7 +498,7 @@ async fn an_oversized_payload_is_refused_and_the_old_row_kept() {
     let id = new_id();
     store.save(&id, &admin(), TTL).await.unwrap();
     let big = SessionData {
-        custom: serde_json::json!({"blob": "x".repeat(100 * 1024)}),
+        custom: serde_json::json!({"blob": "x".repeat(300 * 1024)}),
         ..SessionData::default()
     };
     assert!(matches!(
@@ -692,4 +743,15 @@ async fn two_keys_that_differ_in_one_digit_are_two_rows() {
 #[ignore = "requires a running MySQL (MYSQL_URL)"]
 async fn a_live_server_is_healthy() {
     assert_eq!(store().await.check().await, HealthStatus::Healthy);
+}
+
+/// What a session accepts as custom data, this store holds.
+#[tokio::test]
+#[ignore = "requires a running MySQL (MYSQL_URL)"]
+async fn it_holds_what_a_session_accepts() {
+    crate::session::storage::storable_tests::assert_accepted_is_stored(
+        store().await,
+        Some(crate::session::storage::session_codec::DEFAULT_MAX_PAYLOAD_BYTES),
+    )
+    .await;
 }

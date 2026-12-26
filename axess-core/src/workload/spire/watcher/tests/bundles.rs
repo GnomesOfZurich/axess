@@ -137,6 +137,40 @@ async fn federated_bundles_come_and_go_with_their_trust_domains() {
     assert!(jwt.is_watching());
 }
 
+/// A new set is announced with the number of trust domains it holds, and
+/// each bundle that was left out of it with its key: a partner whose bundle
+/// does not read is seen in the log and the metrics, not only missed.
+#[tokio::test(start_paused = true)]
+async fn a_new_bundle_set_tells_how_many_domains_it_holds_and_what_was_left_out() {
+    let world = World::new();
+    let agent = world.agent();
+    let own = TestCa::new("example.org authority");
+    let partner = TestCa::new("partner authority");
+    agent.set_x509_bundles(&[
+        ("example.org", own.bundle_der().as_slice()),
+        ("spiffe://partner.test", partner.bundle_der().as_slice()),
+    ]);
+    let keys = br#"{"keys":[{"kty":"EC","kid":"one"}]}"#.as_slice();
+    agent.set_jwt_bundles(&[
+        ("example.org", keys),
+        ("spiffe://partner.test", keys),
+        ("spiffe://third.test", b"not a key set"),
+    ]);
+    let client = world.client("example.org");
+    let x509 = client.watch_x509_bundles().expect("inside a runtime");
+    let jwt = client.watch_jwt_bundles().expect("inside a runtime");
+    within(x509.ready()).await;
+    within(jwt.ready()).await;
+
+    let recorder = &world.recorder;
+    recorder.at_least(1, "skipped:jwt_bundles").await;
+    assert_eq!(recorder.count("rotated:x509_bundles:domains=2"), 1);
+    assert_eq!(recorder.count("rotated:jwt_bundles:domains=2"), 1);
+    assert_eq!(recorder.count("skipped"), 1);
+    assert_eq!(recorder.count("skipped:jwt_bundles:spiffe://third.test"), 1);
+    assert_eq!(world.metrics.count("workload_bundle_skipped"), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_bundle_set_the_agent_has_stopped_confirming_goes_stale() {
     let world = World::new();
@@ -350,4 +384,26 @@ async fn an_answer_without_the_workloads_own_trust_domain_never_replaces_a_good_
     );
     assert_eq!(jwt.generation(), 1);
     assert_eq!(world.metrics.count("workload_credential_rotated"), 2);
+}
+
+/// A maximum bundle age past every date is an age that never ends: the set
+/// is served, whatever time passes, until the agent sends another.
+#[tokio::test(start_paused = true)]
+async fn a_bundle_age_without_end_never_makes_a_set_stale() {
+    let world = World::new();
+    let agent = world.agent();
+    let own = TestCa::new("example.org authority");
+    agent.set_x509_bundles(&[("example.org", own.bundle_der().as_slice())]);
+    let source = world
+        .builder("example.org")
+        .with_max_bundle_age(std::time::Duration::MAX)
+        .build()
+        .watch_x509_bundles()
+        .expect("inside a runtime");
+    within(source.ready()).await;
+    assert_eq!(source.bundles().err(), None);
+    world.clock.advance_secs(24 * 60 * MINUTE);
+    idle(5).await;
+    assert_eq!(source.bundles().err(), None);
+    assert_eq!(world.recorder.count("expired"), 0);
 }

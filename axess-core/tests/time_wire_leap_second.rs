@@ -1,11 +1,12 @@
 //! A stored time with a second of 60, read through the row form.
 //!
-//! RFC 3339 writes a leap second as `:60`, and an earlier release kept such
-//! a text: its Unix second was that of second 59 of the minute. A row that
-//! holds one still reads, as the last nanosecond of that second 59: the Unix
-//! second is the one the earlier release gave it, it orders after every
-//! other reading of that second and before the next second, and it is
-//! written back as `:59.999999999`. A second of 61 is refused, as it was.
+//! RFC 3339 writes a leap second as `:60`, and it can stand only at 23:59:60
+//! UTC on the last day of a month. A row that holds one there reads, as the
+//! last nanosecond of second 59: it orders after every other reading of that
+//! second and before the next second, and it is written back as
+//! `:59.999999999`. A row that holds a second of 60 anywhere else is
+//! refused with an error that says the value is out of range, never read as
+//! a row without a time. A second of 61 is refused, as it was.
 //!
 //! Each case reads a row the way a store's row is read, through the serde
 //! of a type that holds a stored time.
@@ -42,47 +43,41 @@ fn a_second_of_60_reads_as_the_last_nanosecond_of_second_59() {
             "2016-12-31T23:59:59.999999999Z",
         ),
         (
-            "2026-01-01T00:00:60Z",
-            1_767_225_659,
-            "2026-01-01T00:00:59.999999999Z",
-        ),
-        // A second of 60 in any minute, not only the last of a day.
-        (
-            "2026-01-01T12:34:60Z",
-            1_767_270_899,
-            "2026-01-01T12:34:59.999999999Z",
+            "2026-01-31T23:59:60Z",
+            1_769_903_999,
+            "2026-01-31T23:59:59.999999999Z",
         ),
         // Whatever fraction it carries.
         (
-            "2026-01-01T00:00:60.5Z",
-            1_767_225_659,
-            "2026-01-01T00:00:59.999999999Z",
+            "2016-12-31T23:59:60.5Z",
+            1_483_228_799,
+            "2016-12-31T23:59:59.999999999Z",
         ),
         (
-            "2026-01-01T00:00:60.000000001Z",
-            1_767_225_659,
-            "2026-01-01T00:00:59.999999999Z",
+            "2016-12-31T23:59:60.000000001Z",
+            1_483_228_799,
+            "2016-12-31T23:59:59.999999999Z",
         ),
         (
-            "2026-01-01T00:00:60.999999999Z",
-            1_767_225_659,
-            "2026-01-01T00:00:59.999999999Z",
+            "2016-12-31T23:59:60.999999999Z",
+            1_483_228_799,
+            "2016-12-31T23:59:59.999999999Z",
         ),
         // In the other forms a stored time may have.
         (
-            "2026-01-01T01:00:60+01:00",
-            1_767_225_659,
-            "2026-01-01T00:00:59.999999999Z",
+            "2017-01-01T01:59:60+02:00",
+            1_483_228_799,
+            "2016-12-31T23:59:59.999999999Z",
         ),
         (
-            "2026-01-01T00:00:60+00:00",
-            1_767_225_659,
-            "2026-01-01T00:00:59.999999999Z",
+            "2016-12-31T23:59:60+00:00",
+            1_483_228_799,
+            "2016-12-31T23:59:59.999999999Z",
         ),
         (
-            "2026-01-01 00:00:60z",
-            1_767_225_659,
-            "2026-01-01T00:00:59.999999999Z",
+            "2016-12-31 23:59:60z",
+            1_483_228_799,
+            "2016-12-31T23:59:59.999999999Z",
         ),
     ];
     for (stored, unix_second, back) in cases {
@@ -129,6 +124,31 @@ fn a_second_of_60_at_the_end_of_the_range_is_the_latest_reading() {
     assert_eq!(written(&again), row("+262142-12-31T23:59:59.999999999Z"));
 }
 
+/// A row with a second of 60 where no leap second can stand is refused by
+/// name, whichever field holds it: an earlier release read it as second 59.
+#[test]
+fn a_second_of_60_where_no_leap_second_can_stand_is_refused_by_name() {
+    for stored in [
+        "2026-01-01T00:00:60Z",
+        "2026-01-01T12:34:60Z",
+        "2026-01-01T23:59:60Z",
+        "2016-12-31T22:59:60Z",
+        "2016-12-31T23:59:60+01:00",
+    ] {
+        let refused = read(stored).expect_err("no leap second can stand there");
+        assert!(
+            refused.to_string().contains("outside the range"),
+            "{stored}: {refused}"
+        );
+    }
+    let status = r#"{"cause":"Lockout","reason":"r","since":"2016-12-31T23:59:59Z","until":"2017-01-01T00:14:60Z"}"#;
+    let refused = serde_json::from_str::<StatusDetail>(status).expect_err("a lockout row");
+    assert!(
+        refused.to_string().contains("outside the range"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_second_past_60_is_refused() {
     for stored in [
@@ -145,12 +165,12 @@ fn a_second_past_60_is_refused() {
 /// an account's status.
 #[test]
 fn a_status_row_reads_a_second_of_60_in_its_since_and_its_until() {
-    let stored = r#"{"cause":"Lockout","reason":"r","since":"2016-12-31T23:59:60Z","until":"2017-01-01T00:14:60Z"}"#;
+    let stored = r#"{"cause":"Lockout","reason":"r","since":"2016-12-31T23:59:60Z","until":"2017-01-31T23:59:60Z"}"#;
     let detail: StatusDetail = serde_json::from_str(stored).expect("the row reads");
     assert_eq!(detail.cause, StatusCause::Lockout);
     assert_eq!(detail.since.unix_seconds(), 1_483_228_799);
     assert_eq!(
         serde_json::to_string(&detail).expect("serialises"),
-        r#"{"cause":"Lockout","reason":"r","since":"2016-12-31T23:59:59.999999999Z","until":"2017-01-01T00:14:59.999999999Z"}"#
+        r#"{"cause":"Lockout","reason":"r","since":"2016-12-31T23:59:59.999999999Z","until":"2017-01-31T23:59:59.999999999Z"}"#
     );
 }

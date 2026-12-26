@@ -298,3 +298,80 @@ async fn an_upgrade_that_names_two_hosts_is_refused() {
     let res = open.oneshot(two_hosts).await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN, "two Host values");
 }
+
+/// Over HTTP/2 a socket is opened with `CONNECT` (RFC 8441), which carries no
+/// `Upgrade` and which no page can put a token on: the Origin gate decides,
+/// and the token is not asked for.
+#[tokio::test]
+async fn a_connect_that_opens_a_socket_is_judged_by_its_origin() {
+    let connect = |origin: &str| {
+        Request::connect("https://app.example.com/ws")
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for service in [layer(&[]), layer(&["https://app.example.com"])] {
+        let foreign = service
+            .clone()
+            .oneshot(connect("https://evil.example.net"))
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+        let own = service
+            .oneshot(connect("https://app.example.com"))
+            .await
+            .unwrap();
+        assert_eq!(own.status(), StatusCode::OK);
+    }
+}
+
+/// A WebSocket request as HTTP/2 and HTTP/3 write it: a `CONNECT` whose
+/// `:protocol` is `websocket`, with neither `Upgrade` nor `Connection` (RFC
+/// 8441 section 5, RFC 9220).
+fn extended_connect(version: axum::http::Version, origin: Option<&str>) -> Request<Body> {
+    let mut req = Request::connect("https://app.example.com/ws")
+        .version(version)
+        .extension(hyper::ext::Protocol::from_static("websocket"));
+    if let Some(origin) = origin {
+        req = req.header(header::ORIGIN, origin);
+    }
+    req.body(Body::empty()).unwrap()
+}
+
+/// The CSRF layer by itself decides a socket over HTTP/2 and HTTP/3 as it
+/// decides one over HTTP/1.1: by its `Origin`, not by a token, since a page
+/// cannot set a header on the request that opens it.
+#[tokio::test]
+async fn a_socket_is_decided_by_its_origin_over_every_http_version() {
+    use axum::http::Version;
+    let own = "https://app.example.com";
+    let mut wrong = Vec::new();
+    for origins in [&[][..], &[own][..]] {
+        let listed = !origins.is_empty();
+        let service = layer(origins);
+        for (origin, opens) in [
+            (Some(own), true),
+            (Some("https://evil.example.net"), false),
+            (Some("http://app.example.com"), false),
+            (Some("null"), false),
+            // Not a browser: refused only by an allow-list.
+            (None, !listed),
+        ] {
+            for (version, req) in [
+                (Version::HTTP_11, upgrade(origin)),
+                (Version::HTTP_2, extended_connect(Version::HTTP_2, origin)),
+                (Version::HTTP_3, extended_connect(Version::HTTP_3, origin)),
+            ] {
+                let got = service.clone().oneshot(req).await.unwrap().status();
+                let refused = got == StatusCode::FORBIDDEN;
+                assert!(refused || got == StatusCode::OK, "{version:?}: {got}");
+                if refused == opens {
+                    wrong.push(format!(
+                        "{version:?}, allow-list {listed}, origin {origin:?}: {got}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "decided otherwise: {wrong:#?}");
+}

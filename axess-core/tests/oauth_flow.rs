@@ -146,12 +146,14 @@ async fn oauth_ceremony_started_in_the_future_is_expired() {
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .unwrap();
     let later = clock.now().plus(axess_clock::SignedDuration::hours(1));
-    session
-        .set_custom(
-            "axess.oauth.started",
-            serde_json::Value::String(later.to_rfc3339_numeric_offset()),
-        )
-        .await;
+    assert!(
+        session
+            .set_custom(
+                "axess.oauth.started",
+                serde_json::Value::String(later.to_rfc3339_numeric_offset()),
+            )
+            .await
+    );
 
     let result = authn
         .finish_oauth_login(

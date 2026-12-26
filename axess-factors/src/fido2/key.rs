@@ -51,6 +51,44 @@ impl Fido2Key {
         }
     }
 
+    /// The signature counter the credential is stored with, `None` when it
+    /// cannot be read.
+    ///
+    /// `webauthn-rs` has no accessor for it outside a feature that opens
+    /// every internal of a credential, so it is read from the serialized
+    /// form, which is the one credentials are stored in.
+    fn counter(&self) -> Option<u32> {
+        fn stored(key: &impl Serialize) -> Option<u32> {
+            let counter = serde_json::to_value(key)
+                .ok()?
+                .get("cred")?
+                .get("counter")?
+                .as_u64()?;
+            u32::try_from(counter).ok()
+        }
+        match self {
+            Self::Passkey(key) => stored(key),
+            Self::SecurityKey(key) => stored(key),
+            Self::AttestedPasskey { key, .. } => stored(key),
+        }
+    }
+
+    /// Whether the counter of `result` may follow the one stored: both are
+    /// zero (an authenticator that keeps none), or it is the greater one
+    /// (WebAuthn section 7.2, step 22). One that is not is the sign of a
+    /// copied authenticator. A stored counter that cannot be read admits
+    /// nothing.
+    ///
+    /// The provider checks this against the credential the ceremony was
+    /// begun with; asked of the credential as it is stored when the result
+    /// is recorded, it covers an authentication another ceremony recorded
+    /// meanwhile.
+    pub fn admits_counter(&self, result: &AuthenticationResult) -> bool {
+        self.counter().is_some_and(|stored| {
+            (stored == 0 && result.counter() == 0) || result.counter() > stored
+        })
+    }
+
     /// The credential as a passkey, for the passkey and discoverable
     /// ceremonies: a passkey itself, or an attested passkey converted;
     /// `None` for a security key, which `webauthn-rs` does not convert.

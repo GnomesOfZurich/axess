@@ -4,7 +4,7 @@
 //! deployment opts out, and refreshes with the key the login returned, after
 //! a restart too.
 //!
-//! Run with: `cargo test -p axess-core --features testing,oauth --test oauth_dpop_wiremock`
+//! Run with: `cargo test -p axess-core --features testing,oauth,jwt-aws-lc --test oauth_dpop_wiremock`
 
 #![cfg(all(feature = "testing", feature = "oauth"))]
 
@@ -422,6 +422,23 @@ async fn an_access_token_bound_to_another_key_is_refused() {
     assert!(
         idp.requests_to("/token")[0].dpop.is_some(),
         "a proof was sent"
+    );
+    drop(authn);
+}
+
+/// The size of the access token does not decide whether its binding is
+/// read: one with hundreds of groups in it is held to its key too.
+#[tokio::test]
+async fn a_large_access_token_bound_to_another_key_is_refused() {
+    let clock = common::test_clock();
+    let idp = Idp::advertising_dpop().await;
+    let provider = idp.provider(&clock).await;
+    let other_key: &'static str = format!("another-key-{}", "x".repeat(16 * 1024)).leak();
+    let (authn, result) = login(&clock, &idp, provider, Some(other_key)).await;
+    assert!(
+        matches!(result, Err(OAuthError::TokenExchange(_))),
+        "cnf.jkt names another key: {:?}",
+        result.map(|_| ())
     );
     drop(authn);
 }
@@ -963,6 +980,22 @@ async fn a_refresh_without_the_key_is_audited_as_a_missing_key() {
 /// improvised and no token request is sent.
 #[tokio::test]
 async fn a_ceremony_without_its_dpop_key_is_refused_and_restarts() {
+    refused_with_the_stash(None).await;
+}
+
+/// A ceremony 0.20 began stashed its key as a bare 32-byte seed, which 0.21
+/// restored; it is refused, audited and cleared, never read as a ceremony
+/// that stashed no key, and no token request is sent.
+#[tokio::test]
+async fn a_ceremony_with_an_untagged_dpop_key_is_refused_and_restarts() {
+    use base64::Engine as _;
+    let seed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+    refused_with_the_stash(Some(seed.into())).await;
+}
+
+/// Begin a login that stashes a DPoP key, put `stash` in the key's place,
+/// and see the callback refused.
+async fn refused_with_the_stash(stash: Option<serde_json::Value>) {
     use axess_core::authn::event::AuthFailureReason;
     let clock = common::test_clock();
     let idp = Idp::advertising_dpop().await;
@@ -981,6 +1014,9 @@ async fn a_ceremony_without_its_dpop_key_is_refused_and_restarts() {
         session.remove_custom("axess.oauth.dpop_key").await,
         "the case: the binding provider's ceremony stashed a key, now gone"
     );
+    if let Some(stash) = stash {
+        assert!(session.set_custom("axess.oauth.dpop_key", stash).await);
+    }
     let csrf = session
         .get_custom("axess.oauth.csrf_state")
         .await
@@ -1032,7 +1068,11 @@ async fn a_tenant_bound_ceremony_keeps_one_binding() {
     .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let options = OAuthLoginOptions::default();
     let binding = |session: axess_core::session::extractor::AuthSession| async move {
-        session.get_custom("axess.oauth.expected_tenant").await
+        let state = session.get_custom("axess.oauth.csrf_state").await;
+        (
+            session.get_custom("axess.oauth.expected_tenant").await,
+            state,
+        )
     };
 
     let session = test_session();
@@ -1040,9 +1080,12 @@ async fn a_tenant_bound_ceremony_keeps_one_binding() {
         .begin_oauth_login_with_tenant_provider("test", &options, &tenant(), &session)
         .await
         .expect("begin");
+    let (bound, state) = binding(session.clone()).await;
     assert_eq!(
-        binding(session.clone()).await,
-        Some(json!({ "tenant": tenant().to_string(), "provider_from_tenant": true }))
+        bound,
+        Some(json!({
+            "tenant": tenant().to_string(), "provider_from_tenant": true, "state": state
+        }))
     );
     assert!(
         session
@@ -1057,14 +1100,21 @@ async fn a_tenant_bound_ceremony_keeps_one_binding() {
         .begin_oauth_login_in_tenant("test", &options, &tenant(), &session)
         .await
         .expect("begin");
+    let (bound, state) = binding(session.clone()).await;
     assert_eq!(
-        binding(session.clone()).await,
-        Some(json!({ "tenant": tenant().to_string(), "provider_from_tenant": false }))
+        bound,
+        Some(json!({
+            "tenant": tenant().to_string(), "provider_from_tenant": false, "state": state
+        }))
     );
-    // A new begin clears the whole ceremony, the binding with it.
+    // A new begin replaces the whole ceremony, the binding with it.
     authn
         .begin_oauth_login("test", &options, &session)
         .await
         .expect("begin");
-    assert_eq!(binding(session.clone()).await, None);
+    let (bound, state) = binding(session.clone()).await;
+    assert_eq!(
+        bound,
+        Some(json!({ "tenant": null, "provider_from_tenant": false, "state": state }))
+    );
 }

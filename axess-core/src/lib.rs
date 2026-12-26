@@ -226,7 +226,7 @@ pub use session::{
     SessionBinding, SessionConfig, SessionConfigBuilder, SessionData, SessionId, SessionKey,
     SessionKeyError, SessionKeyPrefix, SessionRegistry, SessionRegistryAdapter,
     SessionRegistryHandle, SessionRevoker, SessionStore, Sessions, SigningKey, SigningKeyError,
-    UserAgentBinding,
+    StandOutcome, UserAgentBinding,
 };
 #[cfg(any(test, feature = "memory"))]
 pub use session::{MemorySessionRegistry, MemorySessionStore};
@@ -257,10 +257,10 @@ pub use authn::{
     IdentityStore, IpPolicy, LdapBindFactorConfig, LockoutPolicy, LockoutPolicyError, LoginOutcome,
     NewPasswordError, NoSessionRegistryError, NoopAuthnLog, OtpAlgorithm, PasswordConfig,
     PasswordRules, PrepareOutcome, ProvisioningError, RequestAudit, RequestAuthnService,
-    ResolvedFactor, SealedFactorSecret, SessionValidator, SignupOutcome, SignupVerification,
-    StatusCause, StatusDetail, Tenant, TenantBootstrap, TenantId, Throttle, ThrottleKey,
-    ThrottleState, ThrottleSubject, TotpConfig, UnreadableReason, UnreadableRows, User, UserId,
-    ZeroizedString, create_tenant, default_catalog,
+    ResolvedFactor, SealedFactorSecret, SessionUnverified, SessionValidator, SignupOutcome,
+    SignupVerification, StatusCause, StatusDetail, Tenant, TenantBootstrap, TenantId, Throttle,
+    ThrottleKey, ThrottleState, ThrottleSubject, TotpConfig, UnreadableReason, UnreadableRows,
+    User, UserId, ZeroizedString, create_tenant, default_catalog,
 };
 
 // ── Federation; external-IdP adapters ───────────────────────────────────────
@@ -284,9 +284,9 @@ pub mod stack;
 #[cfg(feature = "authz")]
 #[cfg_attr(docsrs, doc(cfg(feature = "authz")))]
 pub use authz::{
-    AuthzDecision, AuthzDenied, AuthzEntityProvider, AuthzError, AuthzSession, AuthzStore,
-    BuildRequestContext, NoContext, PolicyEvaluator, PolicyStore, StandardRequestContext,
-    make_action_uid, make_entity_uid,
+    AuthzDecision, AuthzDenied, AuthzEntityProvider, AuthzError, AuthzRefusal, AuthzSession,
+    AuthzStore, AuthzUndecided, BuildRequestContext, NoContext, PolicyEvaluator, PolicyStore,
+    ProviderError, StandardRequestContext, make_action_uid, make_entity_uid,
 };
 
 // Ungated, unlike the Cedar context above: a rate limiter needs the client
@@ -359,7 +359,7 @@ pub use axess_factors::BreachedPasswordList;
 pub use axess_factors::oauth::{
     AuthUrlResult, DpopAlgorithm, DpopKey, DpopProof, DpopSigner, JarmResponse, OAuthClaims,
     OAuthError, OAuthLoginOptions, OAuthProvider, OAuthProviderBuilder, OAuthProviderConfig,
-    ResponseMode, UserInfoClaims, spawn_jwks_refresh,
+    ResponseMode, StoredDpopKeyError, UserInfoClaims, spawn_jwks_refresh,
 };
 
 /// The `private_key_jwt` signer for
@@ -528,6 +528,12 @@ pub(crate) mod logged_route;
 
 pub(crate) mod locked;
 
+pub(crate) mod unavailable;
+#[cfg(feature = "valkey")]
+pub(crate) mod valkey_once;
+#[cfg(feature = "valkey")]
+pub(crate) mod valkey_scan;
+
 #[cfg(any(
     feature = "delegated-exchange",
     feature = "delegated-stored",
@@ -545,7 +551,9 @@ pub(crate) mod outbound_http;
 ))]
 pub use outbound_http::ClientBuildError;
 
-pub use axess_clock::{Clock, SignedDuration, SystemClock, TimeError, Timestamp, Until, UtcDate};
+pub use axess_clock::{
+    Clock, FixedClock, SignedDuration, SystemClock, TimeError, Timestamp, Until, UtcDate,
+};
 pub use axess_rng::{SecureRng, SystemRng};
 pub use health::{CompositeHealthCheck, CompositeStatus, HealthCheck, HealthStatus};
 pub use metrics::{

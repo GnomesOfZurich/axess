@@ -7,6 +7,7 @@ use crate::session::extractor::AuthSession;
 use crate::session::store::MemorySessionStore;
 use axess_testing::readiness::{NotReady, Unready, poll_ready_once};
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// The session layer of the test sessions over `store`.
 fn layer<St: SessionStore>(store: St) -> SessionsLayer<St> {
@@ -31,7 +32,7 @@ async fn a_failing_handler_has_its_session_stored_before_the_error_returns() {
                 let (parts, _) = req.into_parts();
                 let session =
                     AuthSession::from_carrier(&parts).expect("the session layer is outside");
-                session.set_custom("flag", serde_json::json!(true)).await;
+                assert!(session.set_custom("flag", serde_json::json!(true)).await);
                 *seen.lock().unwrap() = Some(session.peek_session_key().await);
                 Err::<Response<Body>, std::io::Error>(std::io::Error::other("handler failed"))
             }
@@ -98,7 +99,7 @@ fn a_request_dropped_off_every_runtime_context_is_finished_on_the_sessions_runti
                 let (parts, _) = req.into_parts();
                 let session =
                     AuthSession::from_carrier(&parts).expect("the session layer is outside");
-                session.set_custom("flag", serde_json::json!(true)).await;
+                assert!(session.set_custom("flag", serde_json::json!(true)).await);
                 *seen.lock().unwrap() = Some(session.peek_session_key().await);
                 reached.notify_one();
                 std::future::pending::<Result<Response<Body>, std::convert::Infallible>>().await
@@ -119,14 +120,18 @@ fn a_request_dropped_off_every_runtime_context_is_finished_on_the_sessions_runti
     std::thread::spawn(move || drop(request)).join().unwrap();
 
     let key = seen.lock().unwrap().expect("the handler ran");
+    // Another thread finishes it, so the wait is bounded by time: a number
+    // of tries can run out before a busy machine runs that thread at all.
     let stored = runtime.block_on(async {
-        for _ in 0..10_000 {
-            if let Some(row) = store.load(&key).await.unwrap() {
-                return Some(row);
+        let written = async {
+            loop {
+                if let Some(row) = store.load(&key).await.unwrap() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::task::yield_now().await;
-        }
-        None
+        };
+        tokio::time::timeout(Duration::from_secs(60), written).await
     });
     let row = stored.expect("the dropped request's session was finished");
     assert_eq!(row.custom.get("flag"), Some(&serde_json::json!(true)));
@@ -144,6 +149,10 @@ impl PanickingStore {
 
 impl SessionStore for PanickingStore {
     type Error = std::convert::Infallible;
+
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
 
     async fn load(
         &self,
@@ -217,7 +226,7 @@ async fn a_panic_in_the_spawned_finish_is_logged_and_sets_no_cookie() {
     let changing = tower::service_fn(|req: Request<Body>| async move {
         let (parts, _) = req.into_parts();
         let session = AuthSession::from_carrier(&parts).expect("the session layer is outside");
-        session.set_custom("flag", serde_json::json!(true)).await;
+        assert!(session.set_custom("flag", serde_json::json!(true)).await);
         Ok::<_, std::convert::Infallible>(Response::new(Body::empty()))
     });
     let store = PanickingStore(MemorySessionStore::new());
@@ -253,7 +262,7 @@ async fn a_panic_in_the_spawned_finish_of_a_required_write_answers_500() {
     let requiring = tower::service_fn(|req: Request<Body>| async move {
         let (parts, _) = req.into_parts();
         let session = AuthSession::from_carrier(&parts).expect("the session layer is outside");
-        session.set_custom("flag", serde_json::json!(true)).await;
+        assert!(session.set_custom("flag", serde_json::json!(true)).await);
         session.must_persist().await;
         Ok::<_, std::convert::Infallible>(Response::new(Body::empty()))
     });

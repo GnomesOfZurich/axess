@@ -21,6 +21,7 @@ mod attachment;
 mod bearer_workload;
 mod carried_client;
 mod fixtures;
+mod group_budget;
 mod hardening;
 mod key_bounds;
 mod login_limit;

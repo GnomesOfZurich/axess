@@ -27,7 +27,10 @@
 //! ).unwrap());
 //!
 //! let authz = store.for_user_id("user-1").unwrap();
-//! assert!(authz.is_permitted("ViewLedger", &"ledger-abc".to_string()).await);
+//! assert_eq!(
+//!     authz.is_permitted("ViewLedger", &"ledger-abc".to_string()).await,
+//!     Ok(true)
+//! );
 //! # });
 //! ```
 
@@ -36,7 +39,7 @@ use std::collections::HashMap;
 use cedar_policy::{Context, Entities, EntityUid};
 
 use crate::authz::{
-    AuthzEntityProvider, AuthzError,
+    AuthzEntityProvider, AuthzError, ProviderError,
     store::{AuthzDecision, PolicyEvaluator},
 };
 
@@ -195,14 +198,13 @@ impl MockEntityProvider {
 
 impl AuthzEntityProvider for MockEntityProvider {
     type ResourceId = String;
-    type Error = AuthzError;
 
     async fn entities_for(
         &self,
         principal: &EntityUid,
         resource_id: &String,
         action: &EntityUid,
-    ) -> Result<Entities, AuthzError> {
+    ) -> Result<Entities, ProviderError> {
         tracing::trace!(
             target: "axess::testing::mock_provider",
             ?principal,
@@ -220,7 +222,7 @@ impl AuthzEntityProvider for MockEntityProvider {
         tenant: Option<&str>,
         resource_id: &String,
         action: &EntityUid,
-    ) -> Result<Entities, AuthzError> {
+    ) -> Result<Entities, ProviderError> {
         let _ = tenant;
         self.entities_for(principal, resource_id, action).await
     }

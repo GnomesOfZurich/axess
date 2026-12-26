@@ -67,6 +67,30 @@ case_ "an empty last section is refused" 1 '"### Added" is empty' "$LISTED" \
 ### Added
 '
 
+# A section is a heading of level two, three or four. Each level has its own
+# case, because an awk can read a pattern that spans the levels as one of them.
+case_ "an empty section of level two is refused" 1 '"## Added" is empty' "$LISTED" \
+'# 1.0.0 to 1.1.0
+
+## Added
+
+## Compile breaks
+
+- One.'
+
+case_ "an empty section of level four is refused" 1 '"#### Added" is empty' "$LISTED" \
+'# 1.0.0 to 1.1.0
+
+### Compile breaks
+
+- One.
+
+#### Added
+
+#### Removed
+
+- One.'
+
 case_ "a heading inside a code block is not a section" 0 "OK" "$LISTED" \
 '# 1.0.0 to 1.1.0
 

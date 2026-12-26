@@ -109,6 +109,8 @@ mod tests {
         let global = OAuthCallbackRoute::global("sso");
         let at_acme = OAuthCallbackRoute::of_tenant(&acme, "sso");
         let at_beta = OAuthCallbackRoute::of_tenant(&beta, "sso");
+        assert_eq!(global.tenant(), None);
+        assert_eq!(at_acme.tenant(), Some(&acme));
 
         // Begun with the global registration, with and without a tenant
         // bound for the completion.

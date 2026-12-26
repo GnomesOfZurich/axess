@@ -13,7 +13,9 @@ use webauthn_rs::prelude::*;
 /// Abstraction over WebAuthn ceremony operations.
 ///
 /// Production: [`DefaultFido2Provider`] (wraps `webauthn_rs::Webauthn`).
-/// Tests: `MockFido2Provider` (`testing` feature; configurable outcomes without crypto).
+/// Tests: `MockFido2Provider` (`testing` feature) for the error paths only, as
+/// it refuses every ceremony; its documentation names what a test of a
+/// successful login uses.
 ///
 /// # Ceremonies
 ///
@@ -37,9 +39,9 @@ use webauthn_rs::prelude::*;
 /// system clock; neither can be injected through its API. Everything axess
 /// itself decides around a ceremony (its timeout, timestamps, the credential
 /// list) uses the service's injected `Clock`. A test
-/// that needs a reproducible ceremony substitutes the provider:
-/// `MockFido2Provider` returns configured outcomes with no randomness and
-/// no clock.
+/// that needs a reproducible ceremony substitutes a provider of its own;
+/// `MockFido2Provider` draws no randomness and reads no clock, and refuses
+/// every ceremony.
 pub trait Fido2Provider: Send + Sync + 'static {
     /// The relying-party id this provider's ceremonies are bound to.
     ///
@@ -159,17 +161,32 @@ pub trait Fido2Provider: Send + Sync + 'static {
 ///
 /// Construct with `WebauthnBuilder` to set relying party ID and origin:
 ///
-/// ```rust,ignore
-/// use webauthn_rs::prelude::*;
-/// use axess_factors::fido2::DefaultFido2Provider;
+/// ```
+/// use axess_factors::fido2::{AttestationCaList, DefaultFido2Provider};
+/// use webauthn_rs::prelude::{Url, WebauthnBuilder};
 ///
-/// let webauthn = WebauthnBuilder::new("example.com", &Url::parse("https://example.com")?)
-///     .unwrap()
-///     .build()
-///     .unwrap();
+/// # use axess_factors::fido2::{Fido2Ceremony, Fido2Provider};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let key = rcgen::KeyPair::generate()?;
+/// # let mut root = rcgen::CertificateParams::default();
+/// # root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+/// # let vendor_root_pem = root.self_signed(&key)?.pem();
+/// let origin = Url::parse("https://accounts.example.com")?;
+/// let webauthn = WebauthnBuilder::new("example.com", &origin)?.build()?;
+/// let vendor_roots = AttestationCaList::try_from(vendor_root_pem.as_bytes())
+///     .map_err(|refused| format!("the vendor's root: {refused:?}"))?;
 /// let provider = DefaultFido2Provider::new(webauthn)
 ///     // The attested-passkey ceremony `attested_passkey:vendor-roots`.
 ///     .with_trust_anchor("vendor-roots", vendor_roots);
+/// # assert_eq!(provider.relying_party_id(), "example.com");
+/// # let begins = |ceremony: &str| -> Result<bool, Box<dyn std::error::Error>> {
+/// #     let (ceremony, user) = (ceremony.parse::<Fido2Ceremony>()?, uuid::Uuid::from_u128(1));
+/// #     Ok(provider.start_registration(&ceremony, user, "alice", "Alice", None).is_ok())
+/// # };
+/// # assert!(begins("attested_passkey:vendor-roots")?);
+/// # assert!(!begins("attested_passkey:other-roots")?);
+/// # Ok(())
+/// # }
 /// ```
 pub struct DefaultFido2Provider {
     inner: Webauthn,

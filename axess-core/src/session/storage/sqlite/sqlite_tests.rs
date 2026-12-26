@@ -28,6 +28,16 @@ async fn store() -> SqliteSessionStore {
     store
 }
 
+/// The store as production builds it: every row sealed.
+async fn sealed_store() -> SqliteSessionStore {
+    let store = SqliteSessionStore::new(
+        memory_pool().await,
+        crate::session::crypto::SessionCrypto::new(crate::testing::test_key(9)),
+    );
+    store.init_schema().await.expect("init_schema");
+    store
+}
+
 fn sample_id() -> SessionKey {
     SessionKey::of(&SessionId::new(&SystemRng))
 }
@@ -381,12 +391,12 @@ async fn the_sweep_removes_a_row_at_the_second_it_expires() {
 
 fn oversized() -> SessionData {
     SessionData {
-        custom: serde_json::json!({"blob": "x".repeat(100 * 1024)}),
+        custom: serde_json::json!({"blob": "x".repeat(300 * 1024)}),
         ..SessionData::default()
     }
 }
 
-/// The store refuses a payload over its cap (64 KiB by default) on every
+/// The store refuses a payload over its cap (256 KiB by default) on every
 /// write path, as the Valkey store does, instead of writing session data that
 /// grows without bound.
 #[tokio::test]
@@ -399,9 +409,9 @@ async fn an_oversized_payload_is_refused_on_every_write_path() {
     assert!(
         matches!(
             saved,
-            Err(SqlStoreError::PayloadTooLarge { max: 65_536, .. })
+            Err(SqlStoreError::PayloadTooLarge { max: 262_144, .. })
         ),
-        "save wrote 100 KiB: {saved:?}"
+        "save wrote 300 KiB: {saved:?}"
     );
     store.save(&id, &payload_with_custom(), ttl).await.unwrap();
     let updated = store.update(&id, &oversized(), ttl).await;
@@ -449,11 +459,7 @@ async fn listing_sessions_by_user_is_reported_unsupported() {
 /// was saved.
 #[tokio::test]
 async fn a_session_carrying_assurance_round_trips() {
-    let store = SqliteSessionStore::new(
-        memory_pool().await,
-        crate::session::crypto::SessionCrypto::new(crate::testing::test_key(9)),
-    );
-    store.init_schema().await.expect("init_schema");
+    let store = sealed_store().await;
     let id = sample_id();
     let data = crate::session::data::assured_fixture::assured_session();
     store
@@ -499,6 +505,58 @@ async fn init_schema_finishes_a_schema_a_crash_left_partial() {
         &SqliteCatalog(&store.pool),
         &["sessions", "idx_sessions_expires_at"],
         || store.init_schema(),
+    )
+    .await;
+}
+
+/// A rotation that cannot write the new row leaves the old one: the session
+/// the request loaded is still there for the layer to end and record. The
+/// new row is refused once for its size and once by the database.
+#[tokio::test]
+async fn a_rotation_by_revision_that_cannot_write_keeps_the_old_row() {
+    let ttl = Duration::from_secs(60);
+    let seen = SessionData {
+        revision: 3,
+        ..payload_with_custom()
+    };
+    let large = SessionData {
+        custom: serde_json::json!({ "k": "v".repeat(8192) }),
+        ..seen.clone()
+    };
+
+    let store = store().await.with_max_payload(4096);
+    let (old, new) = (sample_id(), sample_id());
+    store.save(&old, &seen, ttl).await.unwrap();
+    let refused = store
+        .cycle_if_revision(&old, &new, &large, ttl, true, 3)
+        .await;
+    assert!(
+        matches!(refused, Err(SqlStoreError::PayloadTooLarge { .. })),
+        "{refused:?}"
+    );
+    assert!(store.load(&old).await.unwrap().is_some(), "too large");
+
+    sqlx::query(
+        "CREATE TRIGGER refuse BEFORE INSERT ON sessions \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    let refused = store
+        .cycle_if_revision(&old, &new, &seen, ttl, true, 3)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(store.load(&old).await.unwrap().is_some(), "refused insert");
+    assert!(store.load(&new).await.unwrap().is_none());
+}
+
+/// What a session accepts as custom data, this store holds.
+#[tokio::test]
+async fn it_holds_what_a_session_accepts() {
+    crate::session::storage::storable_tests::assert_accepted_is_stored(
+        sealed_store().await,
+        Some(crate::session::storage::session_codec::DEFAULT_MAX_PAYLOAD_BYTES),
     )
     .await;
 }

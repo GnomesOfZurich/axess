@@ -1,6 +1,6 @@
 [package]
 name = "axess-fuzz"
-version = "0.21.0"
+version = "0.22.0"
 publish = false
 edition = "2024"
 
@@ -17,25 +17,32 @@ libfuzzer-sys = "0.4.13"
 serde_json = "1.0.157"
 rmp-serde = "1.3.1"
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-# `device-keys` and `testing` for the entry points to the device-key
-# parsers that are private to the crate (`testing::device_key_parsers`).
-axess-core = { path = "../axess-core", features = ["memory", "oauth", "jwt-rust-crypto", "sqlite", "valkey", "service-secret", "device-keys", "testing", "allow-testing-in-release"] }
-# The egress module, the logout-token decoder, the PKCE predicate and the
-# device-key proof parser.
-axess-factors = { path = "../axess-factors", features = ["oidc", "key-proof"] }
+# `testing` for the entry points to the parsers that are private to the
+# crate: those of device keys (`device-keys`), stored rows (`sqlite`), the
+# SPIFFE Workload API (`spire`) and AWS STS (`aws-sts`). `local-idp` signs
+# the token `bearer_token` changes.
+axess-core = { path = "../axess-core", features = ["memory", "oauth", "jwt-rust-crypto", "sqlite", "valkey", "service-secret", "device-keys", "trace-context", "spire", "outbound-mtls", "aws-sts", "delegated-stored-encrypted", "local-idp", "testing", "allow-testing-in-release"] }
+# The egress module, the logout-token decoder, the PKCE predicate, the
+# device-key proof parser, the bearer check and the certificate reader.
+axess-factors = { path = "../axess-factors", features = ["oidc", "key-proof", "bearer", "mtls"] }
 # The Cedar types an entity provider takes, the release axess-core's
 # `require_authz!` gate builds on.
-cedar-policy = "4.15.0"
+cedar-policy = "4.16.0"
 # The Clock trait, for a fixed clock in the service-secret target, and the
 # reader of RFC 3339 text.
 axess-clock = { path = "../axess-clock" }
 axum = { version = "0.8.9", default-features = false }
-# The oracle of `validation_predicates`: the patterns the format helpers of
+# The oracle of `validation_predicates`, the patterns the format helpers of
 # `axess_core::validation` were written as, which the library no longer
-# compiles.
+# compiles; and the grammars `htu_compare` and `traceparent_header` state.
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-case", "unicode-gencat", "unicode-perl"] }
+# The signature of the proofs `dpop_proof` makes.
+jsonwebtoken = { version = "12.0.0", default-features = false }
 tokio = { version = "1.54.1", features = ["rt"] }
 tower = { version = "0.5.3", features = ["util"] }
+# The oracle of `request_host`, and the browser's reading of a location in
+# `login_redirect`.
+url = "2.5.9"
 # libfuzzer-sys re-exports `arbitrary`; no separate dependency.
 
 # Each fuzz target is a separate `[[bin]]` so cargo-fuzz can build them
@@ -136,6 +143,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "refresh_skipped_header"
+path = "fuzz_targets/refresh_skipped_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "timestamp_rfc3339"
 path = "fuzz_targets/timestamp_rfc3339.rs"
 test = false
@@ -145,6 +159,132 @@ bench = false
 [[bin]]
 name = "validation_predicates"
 path = "fuzz_targets/validation_predicates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_host"
+path = "fuzz_targets/request_host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ip_networks"
+path = "fuzz_targets/ip_networks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "named_cookie"
+path = "fuzz_targets/named_cookie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_safe_text"
+path = "fuzz_targets/log_safe_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "htu_compare"
+path = "fuzz_targets/htu_compare.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ldap_escapes"
+path = "fuzz_targets/ldap_escapes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identifier_text"
+path = "fuzz_targets/identifier_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spire_messages"
+path = "fuzz_targets/spire_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sts_answers"
+path = "fuzz_targets/sts_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_rows"
+path = "fuzz_targets/sealed_rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bearer_token"
+path = "fuzz_targets/bearer_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_and_csrf_cookies"
+path = "fuzz_targets/session_and_csrf_cookies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login_redirect"
+path = "fuzz_targets/login_redirect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "traceparent_header"
+path = "fuzz_targets/traceparent_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_text"
+path = "fuzz_targets/policy_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_certificate"
+path = "fuzz_targets/peer_certificate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spire_peer"
+path = "fuzz_targets/spire_peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dpop_proof"
+path = "fuzz_targets/dpop_proof.rs"
 test = false
 doc = false
 bench = false
