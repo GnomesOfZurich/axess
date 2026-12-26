@@ -107,7 +107,7 @@ async fn load_with_registry(
         Fingerprints::default(),
         &MockRng::new(1),
         &LoadPolicy {
-            registry: Some(registry.as_ref()),
+            registry: Some(&registry),
             unknown: UnknownLiveness::Reject,
             clock: &clock,
             metrics: None,

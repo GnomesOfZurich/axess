@@ -12,6 +12,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -29,6 +33,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -46,6 +54,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -63,6 +75,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -80,6 +96,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -97,6 +117,10 @@ note: inside `ResourceTemplate::<false>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -114,6 +138,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -131,6 +159,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -148,6 +180,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -165,6 +201,10 @@ note: inside `ResourceTemplate::<false>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -182,6 +222,10 @@ note: inside `ResourceTemplate::<false>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -199,6 +243,10 @@ note: inside `ResourceTemplate::<false>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -216,6 +264,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -233,6 +285,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -250,6 +306,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -267,6 +327,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -284,6 +348,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -301,6 +369,10 @@ note: inside `ResourceTemplate::<false>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -318,6 +390,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -335,6 +411,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -352,6 +432,10 @@ note: inside `ResourceTemplate::<true>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -369,6 +453,10 @@ note: inside `ResourceTemplate::<false>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -386,6 +474,10 @@ note: inside `ResourceTemplate::<false>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation
 
@@ -403,5 +495,9 @@ note: inside `ResourceTemplate::<false>::checked`
    |
   ::: $WORKSPACE/axess-core/src/authz/gate/template.rs
    |
+   | impl<const PATH: bool> ResourceTemplate<PATH> {
+...
+   |     pub const fn checked(template: &'static str) -> Self {
+   |         if let Some(fault) = resource_template_fault(template) {
    |             panic!("{}", fault);
    |             ------------------- in this macro invocation

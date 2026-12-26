@@ -73,25 +73,56 @@ impl From<ShortString> for KindTag {
 /// A kind enum whose `Display` writes the dotted form
 /// (`"auth.login_attempt.v2"`), and the payload enum:
 ///
-/// ```ignore
+#[cfg_attr(feature = "serde", doc = "```")]
+#[cfg_attr(not(feature = "serde"), doc = "```ignore")]
+/// use axess_events::{EventPayload, KindTag};
+/// use serde::Serialize;
+///
 /// pub enum AuthEventKind {
 ///     LoginAttemptV1,
 ///     DeviceFirstSeenV1,
 /// }
-/// impl core::fmt::Display for AuthEventKind { /* dotted form */ }
 ///
+/// impl std::fmt::Display for AuthEventKind {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str(match self {
+///             Self::LoginAttemptV1 => "auth.login_attempt.v1",
+///             Self::DeviceFirstSeenV1 => "auth.device.first_seen.v1",
+///         })
+///     }
+/// }
+///
+/// #[derive(Clone, Debug, Serialize)]
+/// pub struct LoginAttempt {
+///     pub succeeded: bool,
+/// }
+///
+/// #[derive(Clone, Debug, Serialize)]
+/// pub struct DeviceFirstSeen {
+///     pub platform: String,
+/// }
+///
+/// #[derive(Clone, Debug, Serialize)]
 /// pub enum AuthEventPayload {
 ///     LoginAttempt(LoginAttempt),
 ///     DeviceFirstSeen(DeviceFirstSeen),
 /// }
+///
 /// impl AuthEventPayload {
-///     fn kind(&self) -> AuthEventKind { /* match self … */ }
-/// }
-/// impl axess_events::EventPayload for AuthEventPayload {
-///     fn kind_tag(&self) -> axess_events::KindTag {
-///         axess_events::KindTag::new(&self.kind().to_string())
+///     fn kind(&self) -> AuthEventKind {
+///         match self {
+///             Self::LoginAttempt(_) => AuthEventKind::LoginAttemptV1,
+///             Self::DeviceFirstSeen(_) => AuthEventKind::DeviceFirstSeenV1,
+///         }
 ///     }
-///     #[cfg(feature = "serde")]
+/// }
+///
+/// impl EventPayload for AuthEventPayload {
+///     fn kind_tag(&self) -> KindTag {
+///         KindTag::new(&self.kind().to_string())
+///     }
+///
+///     // Required with the `serde` feature of `axess-events`, on by default.
 ///     fn to_inner_json(&self) -> serde_json::Value {
 ///         match self {
 ///             Self::LoginAttempt(v) => serde_json::to_value(v).unwrap_or_default(),
@@ -99,6 +130,10 @@ impl From<ShortString> for KindTag {
 ///         }
 ///     }
 /// }
+///
+/// let payload = AuthEventPayload::LoginAttempt(LoginAttempt { succeeded: true });
+/// assert_eq!(payload.kind_tag().as_str(), "auth.login_attempt.v1");
+/// assert_eq!(payload.to_inner_json(), serde_json::json!({ "succeeded": true }));
 /// ```
 pub trait EventPayload: Clone + fmt::Debug + Send + Sync + 'static {
     /// Wire-form discriminator for this payload value.
@@ -114,13 +149,24 @@ pub trait EventPayload: Clone + fmt::Debug + Send + Sync + 'static {
     /// The entity the payload is about, borrowed. `None` by default;
     /// override it where a payload carries an id a subscriber filters by:
     ///
-    /// ```ignore
+    #[cfg_attr(feature = "serde", doc = "```")]
+    #[cfg_attr(not(feature = "serde"), doc = "```ignore")]
     /// use axess_events::{EventPayload, EventSubjectRef, KindTag};
     ///
-    /// impl EventPayload for MyPayload {
-    ///     fn kind_tag(&self) -> KindTag { /* … */ }
-    ///     #[cfg(feature = "serde")]
-    ///     fn to_inner_json(&self) -> serde_json::Value { /* … */ }
+    /// # #[derive(Clone, Debug)]
+    /// # struct InvoicePaid { invoice_id: String }
+    /// # #[derive(Clone, Debug)]
+    /// # struct ApprovalRequested { target_type: String, target_id: String }
+    /// #[derive(Clone, Debug)]
+    /// enum BillingPayload {
+    ///     InvoicePaid(InvoicePaid),
+    ///     ApprovalRequested(ApprovalRequested),
+    /// }
+    ///
+    /// impl EventPayload for BillingPayload {
+    /// #   fn kind_tag(&self) -> KindTag { KindTag::from_static("billing.sample.v1") }
+    /// #   fn to_inner_json(&self) -> serde_json::Value { serde_json::Value::Null }
+    ///     // `kind_tag` and `to_inner_json` as above.
     ///
     ///     fn subject_ref(&self) -> Option<EventSubjectRef<'_>> {
     ///         Some(match self {
@@ -131,6 +177,12 @@ pub trait EventPayload: Clone + fmt::Debug + Send + Sync + 'static {
     ///         })
     ///     }
     /// }
+    /// # let paid = BillingPayload::InvoicePaid(InvoicePaid { invoice_id: "2031-7".into() });
+    /// # let subject = EventSubjectRef::Other { kind: "billing.invoice", id: "2031-7" };
+    /// # assert_eq!(paid.subject_ref(), Some(subject));
+    /// # let asked = ApprovalRequested { target_type: "order".into(), target_id: "7".into() };
+    /// # let subject = EventSubjectRef::Other { kind: "order", id: "7" };
+    /// # assert_eq!(BillingPayload::ApprovalRequested(asked).subject_ref(), Some(subject));
     /// ```
     #[inline]
     fn subject_ref(&self) -> Option<EventSubjectRef<'_>> {

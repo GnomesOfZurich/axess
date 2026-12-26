@@ -107,6 +107,43 @@ async fn a_tenant_row_with_a_bad_id_column_is_an_error_not_a_panic() {
     assert!(err.to_string().contains("updated_by"), "{err}");
 }
 
+/// A time a user or tenant row holds that is not read is an error that names
+/// the column, never the current time: a candidate account dated "now" on
+/// every read would never be old enough to be deleted.
+#[tokio::test]
+async fn an_unreadable_time_is_an_error_and_not_the_current_time() {
+    let clock = MockClock::at_reference();
+    let pool = pool(&clock).await;
+    let backend = OurBackend::new(pool.clone()).with_clock(std::sync::Arc::new(clock.clone()));
+    let alice = UserId::try_new(ALICE).expect("user id");
+    let tenant = TenantId::try_new(TENANT).expect("tenant id");
+    for text in ["garbage", "2026-01-01T12:34:60Z"] {
+        sqlx::query("UPDATE users SET created_at = ?1 WHERE id = ?2")
+            .bind(text)
+            .bind(ALICE)
+            .execute(&pool)
+            .await
+            .expect("corrupt the row");
+        let user = backend.get_user(&alice).await;
+        let error = user
+            .expect_err("an unreadable time is an error")
+            .to_string();
+        assert!(error.contains("users.created_at"), "{error}");
+
+        sqlx::query("UPDATE tenants SET updated_at = ?1 WHERE id = ?2")
+            .bind(text)
+            .bind(TENANT)
+            .execute(&pool)
+            .await
+            .expect("corrupt the row");
+        let tenant = backend.get_tenant(&tenant).await;
+        let error = tenant
+            .expect_err("an unreadable time is an error")
+            .to_string();
+        assert!(error.contains("tenants.updated_at"), "{error}");
+    }
+}
+
 /// Write one audit row the way an earlier release did: the session column
 /// holds `session`, whatever text that is.
 async fn plant_event(pool: &sqlx::SqlitePool, id: &str, session: &str) {

@@ -193,19 +193,32 @@ pub(super) async fn search_groups(
         .map_err(search_failed)?;
     let mut entries = 0u32;
     let mut groups = Vec::new();
+    let mut unnamed = 0u32;
     while let Some(entry) = stream.next().await.map_err(search_failed)? {
         entries += 1;
         if entries > size_limit {
             return Err(size_limit_reached(size_limit));
         }
+        // The directory answers in the spelling of its schema, and an
+        // attribute's name is the same in any case (RFC 4512 section 2.5).
         let entry = ldap3::SearchEntry::construct(entry);
-        if let Some(group) = entry
+        let name = entry
             .attrs
-            .get(&search.group_attr)
-            .and_then(|vals| vals.first().cloned())
-        {
-            groups.push(group);
+            .into_iter()
+            .find(|(attr, _)| attr.eq_ignore_ascii_case(&search.group_attr))
+            .and_then(|(_, values)| values.into_iter().next());
+        match name {
+            Some(group) => groups.push(group),
+            None => unnamed += 1,
         }
+    }
+    if unnamed > 0 {
+        tracing::warn!(
+            unnamed,
+            attribute = %search.group_attr,
+            "the directory answered groups without a readable value of the group attribute; \
+             they are left out of the user's groups"
+        );
     }
 
     let done = stream.finish().await;

@@ -64,3 +64,14 @@ async fn the_tenant_is_read_without_loading_the_user() {
         None
     );
 }
+
+/// The default tenant is the one the application signs its users up in, not
+/// the reserved system tenant the schema inserts before it.
+#[tokio::test]
+async fn the_default_tenant_is_not_the_system_tenant() {
+    let clock = MockClock::at_reference();
+    let pool = pool(&clock).await;
+    let backend = OurBackend::new(pool).with_clock(std::sync::Arc::new(clock.clone()));
+    let tenant = backend.default_tenant().await.expect("lookup");
+    assert_eq!(tenant.id, TenantId::try_new(TENANT).expect("tenant id"));
+}

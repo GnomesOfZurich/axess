@@ -1,8 +1,11 @@
 //! Authentication handlers: login page, login POST, TOTP verify, logout.
 
 use crate::web::app::AppState;
+use crate::web::form_token::GuestFormToken;
 use crate::web::{csrf_hidden_input, html_escape};
-use axess::authn::{FactorCredential, FactorKind, FactorOutcome, IdentityLookup, RequestAudit};
+use axess::authn::{
+    FactorCredential, FactorKind, FactorOutcome, IdentityLookup, PasswordRules, RequestAudit,
+};
 use axess::csrf::CsrfFormToken;
 use axess::{App, AuthSession};
 use axum::{
@@ -70,7 +73,7 @@ pub struct TotpForm {
 
 // ── GET /login ────────────────────────────────────────────────────────────────
 
-pub async fn login_page(csrf: CsrfFormToken) -> Html<String> {
+pub async fn login_page(GuestFormToken(csrf): GuestFormToken) -> Html<String> {
     render_with_csrf(LOGIN_HTML, &csrf)
 }
 
@@ -153,7 +156,7 @@ pub fn next_factor_response(next: FactorKind) -> axum::response::Response {
 
 // ── GET /totp ─────────────────────────────────────────────────────────────────
 
-pub async fn totp_page(csrf: CsrfFormToken) -> Html<String> {
+pub async fn totp_page(GuestFormToken(csrf): GuestFormToken) -> Html<String> {
     render_with_csrf(TOTP_HTML, &csrf)
 }
 
@@ -232,17 +235,27 @@ pub async fn logout(
     App(state): App<AppState>,
     session: AuthSession,
     audit: RequestAudit,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let service = state.service.with_audit_context(audit);
-    if let Err(err) = service.logout(&session).await {
-        tracing::warn!(error = %err, "logout error");
+    match service.logout(&session).await {
+        Ok(()) => {}
+        // The session is still in the store: the person is not told that they
+        // are signed out.
+        Err(
+            unended @ (axess::authn::AuthnError::SessionNotEnded(_)
+            | axess::authn::AuthnError::BoundSessionNotEnded),
+        ) => {
+            return unended.into_response();
+        }
+        // The session is ended whatever the audit store did.
+        Err(err) => tracing::warn!(error = %err, "logout error"),
     }
-    Redirect::to("/login")
+    Redirect::to("/login").into_response()
 }
 
 // ── GET /signup ──────────────────────────────────────────────────────────────
 
-pub async fn signup_page(csrf: CsrfFormToken) -> Html<String> {
+pub async fn signup_page(GuestFormToken(csrf): GuestFormToken) -> Html<String> {
     render_with_csrf(SIGNUP_HTML, &csrf)
 }
 
@@ -338,14 +351,18 @@ pub async fn post_signup(
         Ok(SignupOutcome::PasswordRefused(refusal)) => {
             use axess::NewPasswordError;
             let sentence = match refusal {
-                NewPasswordError::TooLong | NewPasswordError::RulesNotMet => {
-                    "The password must be at least 12 characters with upper case, lower case and a digit."
-                        .to_owned()
+                // The rules say themselves what they ask for, so the page
+                // follows a change of them. The store answers these for
+                // every tenant.
+                NewPasswordError::RulesNotMet => {
+                    format!("The password needs {}.", PasswordRules::default())
                 }
-                // The library's own sentence: the password is known from a
-                // breach, or the check could not answer and the service
-                // refuses an unscreened password.
-                NewPasswordError::Breached | NewPasswordError::BreachCheckUnavailable => {
+                // The library's own sentence: the password is too long or
+                // known from a breach, or the check could not answer and the
+                // service refuses an unscreened password.
+                NewPasswordError::TooLong
+                | NewPasswordError::Breached
+                | NewPasswordError::BreachCheckUnavailable => {
                     format!("Not accepted: {refusal}.")
                 }
             };
@@ -482,6 +499,10 @@ pub async fn setup_totp_page(
 
     if !session.is_authenticated().await {
         return Redirect::to("/login").into_response();
+    }
+
+    if session.impersonator().await.is_some() {
+        return impersonated_enrolment().into_response();
     }
 
     // Refuse to issue a fresh QR if the user already has TOTP enrolled;
@@ -629,6 +650,10 @@ pub async fn post_setup_totp(
 
     if !session.is_authenticated().await {
         return Redirect::to("/login").into_response();
+    }
+
+    if session.impersonator().await.is_some() {
+        return impersonated_enrolment().into_response();
     }
 
     let user_id = match session.user_id().await {
@@ -779,7 +804,7 @@ only time they are shown.</p>
 
 // ── GET /forgot-password ─────────────────────────────────────────────────────
 
-pub async fn forgot_password_page(csrf: CsrfFormToken) -> Html<String> {
+pub async fn forgot_password_page(GuestFormToken(csrf): GuestFormToken) -> Html<String> {
     render_with_csrf(FORGOT_PASSWORD_HTML, &csrf)
 }
 
@@ -861,7 +886,7 @@ pub struct ResetLinkQuery {
 }
 
 pub async fn reset_password_page(
-    csrf: CsrfFormToken,
+    GuestFormToken(csrf): GuestFormToken,
     axum::extract::Query(link): axum::extract::Query<ResetLinkQuery>,
 ) -> Html<String> {
     // The emailed link carries the user, tenant and token; the person only
@@ -916,9 +941,8 @@ pub async fn post_reset_password(
             return Html(format!(
                 r#"<!doctype html><html><head><title>Password Reset</title></head><body>
 <h1>Password Too Weak</h1>
-<p>The password must be at least {} characters with upper case, lower case and a digit. Your link is still valid: go back and choose another.</p>
-</body></html>"#,
-                rules.min_length
+<p>The password needs {rules}. Your link is still valid: go back and choose another.</p>
+</body></html>"#
             ))
             .into_response();
         }
@@ -981,6 +1005,17 @@ fn totp_with_error(msg: &str, csrf: &CsrfFormToken) -> String {
 <p style="color:red">{msg}</p>
 {form}
 </body></html>"#
+    )
+}
+
+/// The answer to an administrator who acts as the user: an authenticator they
+/// enrol is one the user never saw, and it would outlive the impersonation.
+/// The library refuses a passkey and a refresh token to such a session. It has
+/// no call for a TOTP enrolment, so the two handlers ask themselves.
+fn impersonated_enrolment() -> (StatusCode, Html<String>) {
+    (
+        StatusCode::FORBIDDEN,
+        error_page("An administrator acting for a user cannot enrol an authenticator."),
     )
 }
 

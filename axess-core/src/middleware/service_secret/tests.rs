@@ -563,6 +563,24 @@ async fn a_route_refuses_v1_and_a_v2_made_for_another_recipient() {
     }
 }
 
+/// An empty name is no name: two services whose setting was left empty would
+/// be one recipient, and take each other's signed requests. It is refused
+/// beside an unaddressed window as well.
+#[test]
+fn a_route_with_an_empty_audience_refuses_to_build() {
+    let until = Timestamp::from_unix_seconds(4_000_000_000).unwrap();
+    for name in ["", "  "] {
+        let config = SignedRequests::default().audience(name);
+        for config in [config.clone(), config.accept_unaddressed_until(until)] {
+            let built = ServiceSecretCheck::signed(ServiceSecrets::new(), config);
+            assert!(
+                matches!(built, Err(ServiceSecretError::MissingAudience)),
+                "{name:?}"
+            );
+        }
+    }
+}
+
 /// An unaddressed route does not build: there is no default recipient to
 /// fall back to, and the error names the missing setting.
 #[test]
@@ -960,6 +978,59 @@ async fn a_v2_only_signature_is_refused_unless_the_route_still_accepts_it() {
     );
 }
 
+/// The window of an older scheme is held to when the body has arrived: a
+/// request begun inside it whose body ends after it is refused, with a stamp
+/// that is still in the tolerance.
+#[tokio::test]
+async fn a_body_that_ends_after_an_older_schemes_window_is_refused() {
+    use http_body_util::BodyExt as _;
+    let until = Timestamp::from_unix_seconds(EPOCH + 10).expect("valid");
+    let key = secret("caller", RELAY).signing_key;
+    let v2 = signature::sign_bytes_v2(&key, EPOCH, &Method::POST, "/hook", AUDIENCE, b"a");
+    let v2: String = v2.iter().map(|b| format!("{b:02x}")).collect();
+    let v2 = Request::builder()
+        .method(Method::POST)
+        .uri("/hook")
+        .header(SIGNATURE_HEADER, format!("t={EPOCH},v2={v2}"))
+        .body(Body::from("a"))
+        .expect("request");
+    for (scheme, config, req) in [
+        (
+            "v1",
+            addressed().accept_unaddressed_until(until),
+            signed_v1(RELAY, EPOCH, "/hook", "a"),
+        ),
+        ("v2", addressed().accept_v2_until(until), v2),
+    ] {
+        for (waited, expected) in [(9, StatusCode::OK), (10, StatusCode::UNAUTHORIZED)] {
+            let clock = clock();
+            let app = signed_app(&clock, config.clone());
+            let mut head = Request::new(());
+            *head.method_mut() = req.method().clone();
+            *head.uri_mut() = req.uri().clone();
+            *head.headers_mut() = req.headers().clone();
+            let (parts, ()) = head.into_parts();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let body = Body::new(Body::from("a").with_trailers(async move {
+                released.await.expect("the test releases the body");
+                None
+            }));
+            let answer =
+                tokio::spawn(async move { send(&app, Request::from_parts(parts, body)).await.0 });
+            // On the current-thread runtime a yield runs the task to the
+            // point where it waits for the body.
+            tokio::task::yield_now().await;
+            clock.advance_secs(waited);
+            release.send(()).expect("the request waits for its body");
+            assert_eq!(
+                answer.await.expect("answered"),
+                expected,
+                "{scheme} after {waited} s"
+            );
+        }
+    }
+}
+
 /// The default body limit is 256 KiB.
 #[tokio::test]
 async fn the_default_body_limit_is_256_kib() {
@@ -1084,5 +1155,227 @@ async fn the_same_request_from_two_callers_is_not_a_replay() {
     for value in [RELAY, OTHER] {
         let req = signed(value, EPOCH, Method::POST, "/hook", "same");
         assert_eq!(send(&app, req).await.0, StatusCode::OK);
+    }
+}
+
+/// A set grows through `extend` as it does through `with`: a secret rotated
+/// in beside the old one is accepted and named, and the old one still is.
+#[test]
+fn a_secret_added_through_extend_is_accepted() {
+    let mut secrets = ServiceSecrets::new().with(secret("relay-old", RELAY));
+    secrets.extend([secret("relay-new", OTHER)]);
+    let name = |s: &str| secrets.identify(s.as_bytes()).map(|c| c.name());
+    assert_eq!(name(RELAY).as_deref(), Some("relay-old"));
+    assert_eq!(name(OTHER).as_deref(), Some("relay-new"));
+}
+
+/// Several lines of one signed header are signed as the documented recipe
+/// joins them, with `", "`: as the one line that says the same, and not as
+/// the lines run together.
+#[test]
+fn several_lines_of_a_signed_header_are_joined_with_a_comma() {
+    let signature = |lines: &[&'static str]| {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append(CONTENT_ENCODING, HeaderValue::from_static(line));
+        }
+        secret("relay", RELAY).signer().sign_for(
+            AUDIENCE,
+            EPOCH,
+            &Method::POST,
+            "/hook",
+            &headers,
+            b"body",
+        )
+    };
+    assert_eq!(signature(&["gzip", "br"]), signature(&["gzip, br"]));
+    assert_ne!(signature(&["gzip", "br"]), signature(&["gzipbr"]));
+}
+
+/// Inside the window a `v1` signature is the documented HMAC, computed here
+/// without the library's own helper: one made with the route's secret is
+/// accepted, and one made with another secret, or a constant in its place,
+/// is refused.
+#[tokio::test]
+async fn a_v1_signature_is_accepted_only_from_a_holder_of_the_secret() {
+    let header = |value: &str, body: &str| {
+        let mut key = crate::session::hmac::new_signer(value.as_bytes());
+        hmac::Mac::update(&mut key, b"axess-service-signature-v1");
+        let key = hmac::Mac::finalize(key).into_bytes();
+        let mut mac = crate::session::hmac::new_signer(&key);
+        hmac::Mac::update(
+            &mut mac,
+            format!("v1\n{EPOCH}\nPOST\n/hook\n{body}").as_bytes(),
+        );
+        let tag: [u8; 32] = hmac::Mac::finalize(mac).into_bytes().into();
+        format!("t={EPOCH},v1={}", hex_tag(tag))
+    };
+    let app = signed_app(&clock(), both_windows());
+
+    let genuine = with_header(&header(RELAY, "a"), "a");
+    let (status, _, body) = send(&app, genuine).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "relay:a"));
+
+    let wrong = header("not-a-configured-secret-0123456789abcdef", "b");
+    let zeros = format!("t={EPOCH},v1={}", hex_tag([0; 32]));
+    let ones = format!("t={EPOCH},v1={}", hex_tag([1; 32]));
+    for forged in [wrong, zeros, ones] {
+        assert_eq!(
+            send(&app, with_header(&forged, "b")).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{forged}"
+        );
+    }
+}
+
+/// A sweep is not repeated in the second of the last one. The clock reads
+/// five seconds later for one request, which is stamped as far ahead as the
+/// tolerance allows, and then the earlier second again: a sweep there would
+/// find that entry beyond the tolerance and stop counting it.
+#[tokio::test]
+async fn no_second_sweep_runs_in_the_second_of_the_last_one() {
+    let clock = clock();
+    let config = addressed().tolerance(Duration::from_secs(80));
+    let (v, secrets) = verifier(&clock, config);
+    assert_eq!(verdict(&v, &secrets, EPOCH, "a").await, StatusCode::OK);
+
+    clock.advance_secs(5);
+    assert_eq!(verdict(&v, &secrets, EPOCH + 85, "b").await, StatusCode::OK);
+    clock.advance_secs(-5);
+    assert_eq!(verdict(&v, &secrets, EPOCH, "c").await, StatusCode::OK);
+    assert_eq!(v.remembered(), 3, "all three are still counted");
+}
+
+/// A stamp exactly the tolerance old is still accepted, so a sweep at that
+/// second forgets nothing stamped then: another request with that stamp is
+/// taken, and a replay is refused.
+#[tokio::test]
+async fn a_sweep_keeps_what_is_exactly_the_tolerance_old() {
+    let clock = clock();
+    let config = addressed().tolerance(Duration::from_secs(80));
+    let (v, secrets) = verifier(&clock, config);
+    assert_eq!(verdict(&v, &secrets, EPOCH, "a").await, StatusCode::OK);
+
+    clock.advance_secs(80);
+    assert_eq!(verdict(&v, &secrets, EPOCH + 80, "b").await, StatusCode::OK);
+    assert_eq!(v.remembered(), 2, "the sweep forgot nothing");
+    assert_eq!(
+        verdict(&v, &secrets, EPOCH, "c").await,
+        StatusCode::OK,
+        "a stamp at the edge of the tolerance is not below the mark"
+    );
+    assert_eq!(
+        verdict(&v, &secrets, EPOCH, "a").await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// An entry set aside while the clock was far behind it counts again as soon
+/// as the clock is within the tolerance of its stamp, at the edge of the
+/// tolerance and inside it, not only once the clock has reached the stamp:
+/// from then on its stamp is one the route accepts.
+#[tokio::test]
+async fn an_entry_set_aside_counts_again_once_its_stamp_is_within_the_tolerance() {
+    for behind in [60, 50] {
+        let clock = clock();
+        let config = addressed()
+            .tolerance(Duration::from_secs(60))
+            .max_remembered(1);
+        let (v, secrets) = verifier(&clock, config);
+        assert_eq!(verdict(&v, &secrets, EPOCH, "a").await, StatusCode::OK);
+
+        clock.advance_secs(-200);
+        assert_eq!(
+            verdict(&v, &secrets, EPOCH - 200, "b").await,
+            StatusCode::OK,
+            "the entry ahead of the clock is set aside"
+        );
+
+        clock.advance_secs(200 - behind);
+        assert_eq!(
+            verdict(&v, &secrets, EPOCH - behind, "c").await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{behind} s ahead, the entry fills the one place again"
+        );
+        assert_eq!(
+            verdict(&v, &secrets, EPOCH, "a").await,
+            StatusCode::UNAUTHORIZED,
+            "{behind} s ahead, a replay is refused"
+        );
+    }
+}
+
+/// A signed request whose `Content-Length` says `declared`, whatever the
+/// body holds.
+fn declaring(declared: usize, body: &str) -> Request<Body> {
+    let mut req = signed(RELAY, EPOCH, Method::POST, "/hook", body);
+    req.headers_mut().insert(
+        axum::http::header::CONTENT_LENGTH,
+        HeaderValue::from(declared),
+    );
+    req
+}
+
+/// A declared length over the limit is refused by the declaration: the body
+/// here is within the limit, so a route that read it would accept it.
+#[tokio::test]
+async fn a_declared_length_over_the_limit_is_refused_whatever_the_body_holds() {
+    let app = signed_app(&clock(), addressed().max_body_bytes(4));
+    assert_eq!(
+        send(&app, declaring(5, "1234")).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+/// The limit is inclusive for a declared length, as it is for the body read.
+#[tokio::test]
+async fn a_declared_length_up_to_the_limit_is_accepted() {
+    let app = signed_app(&clock(), addressed().max_body_bytes(4));
+    for body in ["12", "1234"] {
+        assert_eq!(
+            send(&app, declaring(body.len(), body)).await.0,
+            StatusCode::OK,
+            "{body}"
+        );
+    }
+}
+
+/// `req` with a body that ends `secs` after its head arrived.
+fn ending_after(mut req: Request<Body>, clock: &MockClock, secs: i64) -> Request<Body> {
+    use http_body_util::BodyExt as _;
+    let clock = clock.clone();
+    *req.body_mut() = Body::new(std::mem::take(req.body_mut()).map_frame(move |frame| {
+        clock.advance_secs(secs);
+        frame
+    }));
+    req
+}
+
+/// A request is as old as its last byte: one whose head arrives inside the
+/// tolerance and whose body ends after it is refused as stale, or a captured
+/// request could be delivered at any time by sending its body slowly. One
+/// that ends in the last second of the tolerance is accepted.
+#[tokio::test]
+async fn a_request_whose_body_ends_after_the_tolerance_is_refused() {
+    for (secs, answer) in [(60, StatusCode::OK), (61, StatusCode::UNAUTHORIZED)] {
+        let clock = clock();
+        let app = signed_app(&clock, addressed().tolerance(Duration::from_secs(60)));
+        let req = signed(RELAY, EPOCH, Method::POST, "/hook", "x");
+        let answered = send(&app, ending_after(req, &clock, secs)).await.0;
+        assert_eq!(answered, answer, "a body that ends {secs} s after the head");
+    }
+}
+
+/// A migration window that closes while the body is on its way is closed:
+/// the older scheme is judged by the last byte too.
+#[tokio::test]
+async fn a_request_whose_body_ends_after_its_schemes_window_is_refused() {
+    for (secs, answer) in [(9, StatusCode::OK), (10, StatusCode::UNAUTHORIZED)] {
+        let clock = clock();
+        let until = Timestamp::from_unix_seconds(EPOCH + 10).expect("valid");
+        let app = signed_app(&clock, addressed().accept_unaddressed_until(until));
+        let req = signed_v1(RELAY, EPOCH, "/hook", "x");
+        let answered = send(&app, ending_after(req, &clock, secs)).await.0;
+        assert_eq!(answered, answer, "a body that ends {secs} s after the head");
     }
 }

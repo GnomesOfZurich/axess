@@ -35,8 +35,8 @@ start and stop when it returns `OtherProviderInstalled` (see
 - With no provider installed, building the client returns
   `DelegatedError::ClientBuild` naming the missing provider.
 - `TokenExchangeClient::new` and `StoredDelegationSession::new` use the
-  operating system's trust store and are refused the same way when it is
-  empty (a container with no CA bundle). Their `new_with_trust_anchors`
+  operating system's trust store and are refused the same way when it
+  cannot be read or is empty (a container with no CA bundle). Their `new_with_trust_anchors`
   take the anchors instead
   ([Security posture](../production/security-posture.md#trust-anchors)),
   and `with_client_settings` keeps them when it rebuilds the client.
@@ -71,9 +71,9 @@ downstream's (`https://mail.google.com/`, `channels:read`) and
 
 `DelegatedCredentialStore` is keyed by `(tenant, user, provider)`:
 
-```rust,ignore
-use axess_core::delegated::stored::{DelegatedCredentialStore, StoredDelegation};
-
+```rust
+# use axess::authn::{TenantId, UserId};
+# use axess::delegated::stored::{CredentialSwap, StoredDelegation};
 pub trait DelegatedCredentialStore: Send + Sync + 'static {
     fn load(
         &self,
@@ -99,6 +99,11 @@ pub trait DelegatedCredentialStore: Send + Sync + 'static {
         replacement: StoredDelegation,
     ) -> impl Future<Output = Result<CredentialSwap, String>> + Send;
 
+    /// Whether a credential could be saved now. Provided: yes.
+    fn can_save(&self) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     fn revoke(
         &self,
         tenant: &TenantId,
@@ -106,7 +111,15 @@ pub trait DelegatedCredentialStore: Send + Sync + 'static {
         provider: &str,
     ) -> impl Future<Output = Result<(), String>> + Send;
 }
+# axess_check_book::same_credential_store!(DelegatedCredentialStore);
+```
 
+The credential it stores:
+
+```rust
+# use axess::Timestamp;
+# use axess::authn::ZeroizedString;
+# use axess::delegated::stored::GrantRegistration;
 pub struct StoredDelegation {
     pub provider: String,
     pub registration: Option<GrantRegistration>,
@@ -116,6 +129,9 @@ pub struct StoredDelegation {
     pub scopes: Vec<String>,
     pub token_type: String,
 }
+# axess_check_book::same_struct!(axess::delegated::stored::StoredDelegation => StoredDelegation {
+#     provider, registration, access_token, refresh_token, expires_at, scopes, token_type,
+# });
 ```
 
 - The futures are native `impl Future`. The error is a plain `String`, so
@@ -127,6 +143,11 @@ pub struct StoredDelegation {
   `GrantRegistration` it was granted through, and every refresh keeps it.
   A store of your own persists it and returns it on `load`.
 - `save` overwrites the whole credential. The first grant uses it.
+- A refresh asks `can_save` before it sends the refresh token: a provider
+  that rotates it spends it with its answer, and an answer that cannot be
+  saved costs the user the connection. Override it when your store can know
+  that a write would fail, and ask the inner store in one that wraps
+  another. `EncryptedDelegatedCredentialStore` answers from its write key.
 - `save_if_unchanged` has no default. A refresh writes through it, so a
   credential the user disconnected meanwhile is not written back, and a
   re-seal under a new key cannot overwrite a token another request
@@ -156,6 +177,11 @@ the new one. Do not read `StoredDelegation::access_token` directly.
 - Refresh is single-flight per `(tenant, user, provider)` within the
   process: a rotating refresh token is redeemed once, and waiting callers
   read the stored result.
+- The lock is one per process. Of two instances that refresh one credential
+  at once, the one the provider refuses reads the row again, for the last
+  time half a second later, before it answers `RefreshRejected`. A provider
+  that ends the whole grant when a spent token is replayed ends it for both
+  instances: have one instance refresh a user's credential there.
 - A credential stored under another registration of the same name, or
   under none, is refused with `DelegatedError::RegistrationMismatch` before
   its access token is returned or its refresh token is sent. The user
@@ -179,10 +205,18 @@ The STS validates the subject token and applies its own policy. axess
 evaluates none of it: `TokenExchangeClient` posts the request and reads
 the answer.
 
-```rust,ignore
-use axess_core::ZeroizedString;
-use axess_core::delegated::exchange::{TokenExchangeClient, TokenExchangeRequest};
+```rust
+use axess::authn::ZeroizedString;
+use axess::delegated::exchange::{TokenExchangeClient, TokenExchangeRequest, token_types};
 
+# use axess_check_book::setup::identity::delegated_obo::Downstream;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let Downstream { token_endpoint, api } = Downstream::start().await?;
+# let token_endpoint = token_endpoint.parse()?;
+# let (client_id, client_secret) = ("example-api", "example-secret");
+# let (session_credential, http_client) = ("session-credential", reqwest::Client::new());
 let client = TokenExchangeClient::new(
     token_endpoint,
     client_id,
@@ -192,16 +226,20 @@ let client = TokenExchangeClient::new(
 let downstream_token = client
     .exchange(
         &TokenExchangeRequest::new(session_credential, token_types::ACCESS_TOKEN)
-            .with_audience("https://api.downstream.example")
+            .with_audience("https://api.example.org")
             .with_scopes(["read:data"]),
     )
     .await?;
 
+// `api` is the downstream's base URL.
 let response = http_client
-    .get("https://api.downstream.example/data")
+    .get(format!("{api}/data"))
     .bearer_auth(&*downstream_token.access_token)
     .send()
     .await?;
+# assert_eq!(response.text().await?, "the user's data");
+# Ok(())
+# }
 ```
 
 The exchange adds one round trip before the downstream call. The token is

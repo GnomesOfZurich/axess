@@ -70,7 +70,9 @@ rustls handles the validation in-process; for a load balancer in
 mTLS-terminating mode (AWS ALB with mTLS, Cloudflare with
 client-cert auth, nginx with `ssl_verify_client`), the load
 balancer forwards the certificate in a header whose name and
-format depend on the product.
+format depend on the product. Take only the header of a mode that
+verifies: an ALB in its passthrough mode forwards any certificate
+unchecked, in `X-Amzn-Mtls-Clientcert`.
 
 The edge of the stack takes the chain from one of two sources. Behind a
 terminator, `supplied_certificates(f)` names a function that parses the
@@ -79,7 +81,7 @@ process, the connect-info type your acceptor fills implements
 `CertifiedPeer`, and `peer_certificates()` reads it. *Behind an mTLS
 terminator* says which ways of serving can fill one.
 
-```rust,ignore
+```rust
 use axess::client_address::TrustedProxies;
 use axess::federation::mtls::CertificateDer;
 use axess::Edge;
@@ -96,8 +98,21 @@ fn from_terminator(headers: &HeaderMap, peer: &SocketAddr) -> Option<Vec<Certifi
     extract_cert_from_terminator(headers.get("x-forwarded-client-cert")?)
 }
 
+# use axess_check_book::setup::workload::tls::{Authority, extract_cert_from_terminator, forwarded};
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 let edge = Edge::new(TrustedProxies::new([TERMINATOR])).supplied_certificates(from_terminator);
+# drop(edge);
+# let billing = Authority::new()?.svid("spiffe://prod.example.com/billing/acme")?;
+# let headers = HeaderMap::from_iter([("x-forwarded-client-cert".parse()?, forwarded(&billing)?)]);
+# let read = |peer: [u8; 4]| from_terminator(&headers, &SocketAddr::from((peer, 443)));
+# assert_eq!(read([10, 0, 0, 5]), Some(vec![billing.certificate.clone()]));
+# assert_eq!(read([203, 0, 113, 9]), None);
+# Ok(())
+# }
 ```
+
+`extract_cert_from_terminator` is yours: it decodes your terminator's header
+into the chain, leaf first, and answers `None` for one it cannot read.
 
 The extraction must accept a certificate only from a source the
 deployment trusts. A request that arrives directly at the
@@ -114,22 +129,44 @@ connections at the network layer as well.
 checks it against the configured trust domain, looks the tenant up from
 the certificate's own slug, and produces a `Principal::Workload`.
 
-```rust,ignore
-use axess::federation::mtls::{MtlsResolver, PeerCertificates, peek_spiffe};
-use axess_identity::{PrincipalResolver, TrustDomain};
+```rust
+use std::collections::HashMap;
 
-// The slug in the certificate's SPIFFE ID is looked up by the resolver,
-// in your registry (a cached map, say), after it has parsed the leaf.
-let tenants = my_directory.tenants_by_slug(); // HashMap<String, TenantId>
+use axess::authn::TenantId;
+use axess::federation::mtls::{CertificateDer, MtlsError, MtlsResolver};
+use axess::workload::{PrincipalResolver, TrustDomain};
 
-// `certificates` is the handler's `PeerCertificates` argument.
-let resolver = MtlsResolver::from_chain(
-    &certificates.chain(),
-    TrustDomain::new("prod.example.com")?,
-    move |slug: &str| tenants.get(slug).copied(),
-)?;
-let principal = resolver.resolve().await?;   // Principal::Workload
+/// The resolver of the workload that presented `chain`.
+fn caller(
+    chain: &[CertificateDer<'static>],
+    trust_domain: TrustDomain,
+    // Your registry, a cached map say. The resolver looks up in it the slug
+    // of the certificate's SPIFFE ID, after it has parsed the leaf.
+    tenants: HashMap<String, TenantId>,
+) -> Result<MtlsResolver, MtlsError> {
+    MtlsResolver::from_chain(chain, trust_domain, move |slug| tenants.get(slug).copied())
+}
+
+# use axess::workload::IdentityError;
+# use axess_check_book::setup::workload::{tenants, tls::Authority};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let authority = Authority::new()?;
+# let chain = [authority.svid("spiffe://prod.example.com/billing/acme")?.certificate];
+# let other_chain = [authority.svid("spiffe://staging.example.com/billing/acme")?.certificate];
+let trust_domain = TrustDomain::new("prod.example.com")?;
+let principal = caller(&chain, trust_domain.clone(), tenants("acme"))?.resolve().await?;
+assert_eq!(principal.tenant_id(), &tenants("acme")["acme"]);
+
+// A workload of another trust domain is refused.
+let refused = caller(&other_chain, trust_domain, tenants("acme"))?.resolve().await;
+assert!(matches!(refused, Err(IdentityError::InvalidSpiffeId(_))));
+# Ok(())
+# }
 ```
+
+A handler gets the chain from its `PeerCertificates` argument
+(`&certificates.chain()`), and a certificate step, below, is handed it.
 
 `from_chain` takes the leaf from the chain and returns
 `MtlsError::EmptyChain` if there is none. Where you already hold a leaf, from a terminator that
@@ -142,6 +179,81 @@ The tenant always follows from the certificate being resolved: no
 tenant chosen before the certificate was read can be handed in. The
 terminator has validated the chain; the resolver parses the SAN URI and
 checks the trust domain.
+
+### A route for workloads
+
+In an Axum application the resolver is a certificate step, and the routes
+that only workloads call stand under the stack's workload check. With the
+`from_terminator` of *Where the certificate comes from*:
+
+```rust
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use axess::client_address::TrustedProxies;
+use axess::federation::mtls::{CertificateDer, MtlsResolver};
+use axess::workload::{AuthWorkloadPrincipal, TrustDomain};
+use axess::{AuthStack, Edge, Presented, Stacked, WorkloadSteps, level};
+use axum::{Router, http::HeaderMap, routing::get};
+
+async fn report(workload: AuthWorkloadPrincipal) -> String {
+    format!("hello, {}", workload.workload_id)
+}
+
+# use axess_check_book::setup::workload::tls::{Authority, extract_cert_from_terminator, forwarded};
+# use axess_check_book::setup::workload::{answer, tenants};
+# use axum::{body::Body, extract::ConnectInfo, http::Request};
+# const TERMINATOR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+# fn from_terminator(headers: &HeaderMap, peer: &SocketAddr) -> Option<Vec<CertificateDer<'static>>> {
+#     (peer.ip() == TERMINATOR).then(|| headers.get("x-forwarded-client-cert"))
+#         .flatten().and_then(extract_cert_from_terminator)
+# }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let authority = Authority::new()?;
+# let billing = authority.svid("spiffe://prod.example.com/billing/acme")?;
+# let staging = authority.svid("spiffe://staging.example.com/billing/acme")?;
+# let tenants = Arc::new(tenants("acme"));
+let edge = Edge::new(TrustedProxies::new([TERMINATOR])).supplied_certificates(from_terminator);
+let stack = AuthStack::new((), edge);
+let trust_domain = TrustDomain::new("prod.example.com")?;
+
+let svid = WorkloadSteps::with_certificates(
+    move |_: &Presented<'_>, chain: &[CertificateDer<'static>]| {
+        let tenants = tenants.clone();
+        MtlsResolver::from_chain(chain, trust_domain.clone(), move |slug| {
+            tenants.get(slug).copied()
+        })
+        .ok()
+    },
+);
+let services: Router<Stacked<level::Workload, _, _>> = Router::new().route("/report", get(report));
+let services = stack.workloads(svid, services);
+let served = stack.edge(services).serve();
+
+# let app = served.into_test_router((TERMINATOR, 443).into());
+let presenting = |client| Request::get("/report").header("x-forwarded-client-cert", client);
+
+let request = presenting(forwarded(&billing)?).body(Body::empty())?;
+let (status, body) = answer(&app, request).await?;
+assert_eq!((status, body.as_str()), (200, "hello, spiffe://prod.example.com/billing/acme"));
+
+// A workload of another trust domain, and a request with no certificate.
+let request = presenting(forwarded(&staging)?).body(Body::empty())?;
+assert_eq!(answer(&app, request).await?.0, 401);
+assert_eq!(answer(&app, Request::get("/report").body(Body::empty())?).await?.0, 401);
+
+// The header is worth nothing from an address that is not the terminator's.
+let direct = SocketAddr::from(([203, 0, 113, 9], 443));
+let request = presenting(forwarded(&billing)?).extension(ConnectInfo(direct));
+assert_eq!(answer(&app, request.body(Body::empty())?).await?.0, 401);
+# Ok(())
+# }
+```
+
+`app` is the served router, `forwarded` writes the terminator's header and
+`answer` sends a request. The step runs only when the client presented a
+certificate.
 
 ### The validation flow
 
@@ -192,16 +304,36 @@ the `TenantId` it answers into the principal.
 
 A successful validation produces:
 
-```rust,ignore
-Principal::Workload(WorkloadPrincipal {
-    workload_id: WorkloadId::parse("spiffe://prod.example.com/billing/acme")?,
-    trust_domain: TrustDomain::new("prod.example.com")?,
-    issuer: Issuer::Mtls,
-    tenant_id: acme_tenant_id, // what your lookup answered for "acme"
-    tenant_slug: "acme".into(),
-    service_name: "billing".into(),
-    attributes: BTreeMap::new(), // always empty from MtlsResolver
-})
+```rust
+use std::collections::BTreeMap;
+
+use axess::principal::Principal;
+use axess::workload::{Issuer, TrustDomain, WorkloadId, WorkloadPrincipal};
+
+# use axess::{federation::mtls::MtlsResolver, workload::PrincipalResolver};
+# use axess_check_book::setup::workload::tls::Authority;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let leaf = Authority::new()?.svid("spiffe://prod.example.com/billing/acme")?.certificate;
+# let acme_tenant_id = axess::testing::tenant("acme");
+# let lookup = move |slug: &str| (slug == "acme").then_some(acme_tenant_id);
+# let principal = MtlsResolver::new(leaf, TrustDomain::new("prod.example.com")?, lookup)
+#     .resolve()
+#     .await?;
+assert_eq!(
+    principal,
+    Principal::Workload(WorkloadPrincipal {
+        workload_id: WorkloadId::parse("spiffe://prod.example.com/billing/acme")?,
+        trust_domain: TrustDomain::new("prod.example.com")?,
+        issuer: Issuer::Mtls,
+        tenant_id: acme_tenant_id, // what your lookup answered for "acme"
+        tenant_slug: "acme".into(),
+        service_name: "billing".into(),
+        attributes: BTreeMap::new(), // always empty from MtlsResolver
+    })
+);
+# Ok(())
+# }
 ```
 
 `attributes` is always empty here. `MtlsResolver` puts nothing in it,

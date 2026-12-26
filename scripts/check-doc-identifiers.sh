@@ -2,8 +2,8 @@
 # axess: fail when the book names a Rust type that does not exist.
 #
 # `check-doc-links.sh` catches a broken *intra-doc link* in a doc comment.
-# It cannot see the book: `docs/**.md` is prose plus fenced Rust blocks,
-# and every one of them is ```rust,ignore, which nothing compiles.
+# It cannot see the book: `docs/**.md` is prose plus fenced Rust blocks.
+# The blocks are compiled (`checks/book`), the prose is not.
 # So a chapter can confidently document a struct, an enum variant or an
 # error that was renamed, or never existed, and every gate stays green. The
 # shapes it catches include:
@@ -27,17 +27,17 @@
 # README outside `docs/` (the crates', the examples', the fuzz targets'),
 # `SECURITY.md` and `CONTRIBUTING.md`. `CHANGELOG.md` is not read: it is the
 # release history, and names every name every release removed. For the
-# names of REMOVED_IN_0_21 below, the library crates' doc comments as well.
+# names of REMOVED_RECENTLY below, the library crates' doc comments as well.
 #
 # And a page of the book outside the migration pages that teaches a
 # request-extension handoff fails, unless HANDOFF_ALLOW names it and why.
 #
-# Usage: ./scripts/check-doc-identifiers.sh [--floor N] [--removed-in-0-21 NAME]...
+# Usage: ./scripts/check-doc-identifiers.sh [--floor N] [--removed NAME]...
 #                                          [--handoff-allow PAGE=N]...
 #   --floor N               refuse a run that scanned fewer than N
 #                           identifiers (200; the crafted cases of
 #                           scripts/check-doc-identifiers-tests.sh name a few)
-#   --removed-in-0-21 NAME  hold NAME in REMOVED_IN_0_21 for this run (the
+#   --removed NAME          hold NAME in REMOVED_RECENTLY for this run (the
 #                           crafted cases prove each shape the set reads)
 #   --handoff-allow PAGE=N  hold PAGE in HANDOFF_ALLOW with N lines (the same)
 set -euo pipefail
@@ -53,6 +53,7 @@ from removed_names import crates, holds_any, library_sources, report
 from removed_names import taught_in_doc_comments, taught_on_page
 from removed_earlier import NAMES as NAMES_REMOVED_EARLIER
 from removed_in_0_21 import NAMES as NAMES_REMOVED_IN_0_21
+from removed_in_0_22 import NAMES as NAMES_REMOVED_IN_0_22
 import request_handoffs
 from rust_signatures import declared_signatures
 from facade_root import root_imports, root_names
@@ -61,12 +62,12 @@ FLOOR, ADDED_REMOVED, ADDED_HANDOFF, args = 200, set(), {}, sys.argv[1:]
 while args:
     if args[0] == "--floor" and args[1:2] and args[1].isdigit():
         FLOOR = int(args[1])
-    elif args[0] == "--removed-in-0-21" and args[1:2] and args[1]:
+    elif args[0] == "--removed" and args[1:2] and args[1]:
         ADDED_REMOVED.add(args[1])
     elif args[0] == "--handoff-allow" and request_handoffs.crafted(args[1:2]):
         ADDED_HANDOFF.update(request_handoffs.crafted(args[1:2]))
     else:
-        raise SystemExit("usage: check-doc-identifiers.sh [--floor N] [--removed-in-0-21 NAME]... "
+        raise SystemExit("usage: check-doc-identifiers.sh [--floor N] [--removed NAME]... "
                          "[--handoff-allow PAGE=N]...")
     args = args[2:]
 
@@ -74,7 +75,7 @@ while args:
 # (scripts/lib/removed_earlier.py says what belongs there).
 REMOVED = set(NAMES_REMOVED_EARLIER)
 
-# The names 0.21.0 removes. Unlike REMOVED, a name here is answered only on
+# The names 0.21.0 and 0.22.0 remove. Unlike REMOVED, a name here is answered only on
 # a page under `docs/production/migrating/`. On any other page and in a
 # doc comment of a library crate's production source it is reported as a
 # removed name still taught, whether or not a `.rs` file still names it: a
@@ -84,10 +85,10 @@ REMOVED = set(NAMES_REMOVED_EARLIER)
 # (`client_ip::`), members called with arguments (`KeyEnforcement::of`),
 # macros (`require_authn!`), lowercase names unique to a removed item, and
 # crates (`axess-macros`, `axess_macros`), each matched as a token
-# (scripts/lib/removed_names.py). A removal of 0.21.0 goes into
-# scripts/lib/removed_in_0_21.py, never into REMOVED.
-REMOVED_IN_0_21 = set(NAMES_REMOVED_IN_0_21) | ADDED_REMOVED
-CRATE_ENTRIES = crates(REMOVED_IN_0_21)
+# (scripts/lib/removed_names.py). A removal of 0.22.0 goes into
+# scripts/lib/removed_in_0_22.py, never into REMOVED.
+REMOVED_RECENTLY = set(NAMES_REMOVED_IN_0_21) | set(NAMES_REMOVED_IN_0_22) | ADDED_REMOVED
+CRATE_ENTRIES = crates(REMOVED_RECENTLY)
 MIGRATING = "docs/production/migrating/"
 
 # The pages that may teach a handoff (scripts/lib/request_handoffs.py).
@@ -452,7 +453,7 @@ missing = collections.defaultdict(list)
 local_pat = re.compile(
     r"\b(?:struct|enum|trait|type|union)\s+([A-Z][A-Za-z0-9]*)"
     r"|\bimpl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>, ]+?\s+for\s+)?([A-Z][A-Za-z0-9]*)"
-    r"|\bdefine_id!\(\s*([A-Z][A-Za-z0-9]*)"
+    r"|\bdefine_id!\(\s*(?:pub\s+)?([A-Z][A-Za-z0-9]*)"
 )
 # So is a free function (no `self`) a Rust block defines, unindented and
 # with its body: that block's declarations of the name are its own, and are
@@ -477,7 +478,7 @@ def check_block(doc, start_line, body):
     global checked
     if FACADE_ROOT is not None:
         for line, name in root_imports(body):
-            if name in ALLOW or name in REMOVED or name in REMOVED_IN_0_21:
+            if name in ALLOW or name in REMOVED or name in REMOVED_RECENTLY:
                 continue
             checked += 1
             if name not in FACADE_ROOT:
@@ -524,18 +525,18 @@ for d in docs:
         if in_rust_block:
             block.append(line)
         if not migration:
-            for entry in taught_on_page(line, in_rust_block, REMOVED_IN_0_21, CRATE_ENTRIES):
+            for entry in taught_on_page(line, in_rust_block, REMOVED_RECENTLY, CRATE_ENTRIES):
                 removed_taught[entry].append(f"{d}:{i}")
         names = [m.group(1) for m in pat.finditer(line)]
         for m in variant_pat.finditer(line):
-            if f"{m.group(1)}::{m.group(2)}" not in REMOVED_IN_0_21:
+            if f"{m.group(1)}::{m.group(2)}" not in REMOVED_RECENTLY:
                 names += [m.group(1), m.group(2)]
         for m in use_pat.finditer(line):
             names += re.findall(r"\b([A-Z][A-Za-z0-9]*)\b", m.group(1))
         if in_rust_block:
             names += code_names(line)
         for name in names:
-            if name in ALLOW or name in local or name in REMOVED or name in REMOVED_IN_0_21:
+            if name in ALLOW or name in local or name in REMOVED or name in REMOVED_RECENTLY:
                 continue
             checked += 1
             if name not in defined:
@@ -543,8 +544,8 @@ for d in docs:
 
         for m in method_pat.finditer(line):
             name = m.group(1) or m.group(2)
-            # A reference that holds a name of REMOVED_IN_0_21 is judged by that set's rule.
-            if name in ALLOW or name in local or name in REMOVED or holds_any(m.group(0), REMOVED_IN_0_21):
+            # A reference that holds a name of REMOVED_RECENTLY is judged by that set's rule.
+            if name in ALLOW or name in local or name in REMOVED or holds_any(m.group(0), REMOVED_RECENTLY):
                 continue
             checked += 1
             if name not in lower_defined:
@@ -554,7 +555,7 @@ for d in docs:
             ty, member = m.group(1), m.group(2)
             if ty not in ENUMERABLE or member in EXTERNAL_MEMBERS or ty in ALLOW or f"{ty}::{member}" in ALLOW:
                 continue
-            if f"{ty}::{member}" in REMOVED or f"{ty}::{member}" in REMOVED_IN_0_21:
+            if f"{ty}::{member}" in REMOVED or f"{ty}::{member}" in REMOVED_RECENTLY:
                 continue
             checked += 1
             if member not in OWNS[ty]:
@@ -563,7 +564,7 @@ for d in docs:
         for m in feature_pat.finditer(line):
             name = m.group(1) or m.group(2)
             crates_features = m.group(2) in CRATES and line[m.end() : m.end() + 1] == "s"
-            if name in ALLOW or name in REMOVED or name in REMOVED_IN_0_21 or crates_features:
+            if name in ALLOW or name in REMOVED or name in REMOVED_RECENTLY or crates_features:
                 continue
             checked += 1
             if name not in FEATURES:
@@ -571,11 +572,11 @@ for d in docs:
 
 
 # The doc comments the library crates publish.
-if REMOVED_IN_0_21:
+if REMOVED_RECENTLY:
     manifests = [str(m) for m in tracked("*Cargo.toml")]
     sources = library_sources({str(p) for p in RS}, manifests)
     texts = {p: pathlib.Path(p).read_text(errors="ignore") for p in sources}
-    for entry, sites in taught_in_doc_comments(texts, REMOVED_IN_0_21).items():
+    for entry, sites in taught_in_doc_comments(texts, REMOVED_RECENTLY).items():
         removed_taught[entry] += sites
 
 # An empty result over an empty search space proves nothing, so say how
@@ -610,7 +611,7 @@ if missing:
         "\nEither the name is wrong (fix the chapter) or it is not ours to "
         "define (add it to ALLOW in this script, with the reason), or it "
         "is ours and deliberately removed and a migration section has to "
-        "name it (add it to REMOVED_IN_0_21, or to REMOVED for an older release).",
+        "name it (add it to REMOVED_RECENTLY, or to REMOVED for an older release).",
         file=sys.stderr,
     )
 

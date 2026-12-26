@@ -341,4 +341,31 @@ mod tests {
             .await;
         assert_eq!(outcome, DeviceResolution::Resolved(Some(id.into())));
     }
+
+    /// A resolver of an application's own may decide by the route: the
+    /// context answers the method and the whole URI of the request it is
+    /// for.
+    #[test]
+    fn the_context_answers_the_requests_own_method_and_uri() {
+        let req: Request<Body> = Request::builder()
+            .method("POST")
+            .uri("/acme/orders?page=2")
+            .body(Body::empty())
+            .unwrap();
+        let parts = req.into_parts().0;
+        let cx = ResolveContext::for_test(&parts);
+        assert_eq!(*cx.method(), axum::http::Method::POST);
+        assert_eq!(cx.uri().to_string(), "/acme/orders?page=2");
+    }
+
+    /// A build without device keys has no layer that could verify one, so it
+    /// enforces none: a device whose row carries a key from another build is
+    /// proven by its token.
+    #[cfg(not(feature = "device-keys"))]
+    #[test]
+    fn a_build_without_device_keys_enforces_none() {
+        let parts = empty_parts();
+        let cx = ResolveContext::for_test(&parts);
+        assert!(cx.keys().proven().is_none());
+    }
 }

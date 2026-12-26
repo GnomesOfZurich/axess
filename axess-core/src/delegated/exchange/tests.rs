@@ -147,14 +147,18 @@ async fn exchange_propagates_token_endpoint_error() {
     }
 }
 
-#[tokio::test]
-async fn exchange_rejects_empty_access_token_in_response() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
+/// One exchange against an endpoint whose answer carries every required
+/// field and `access_token` as its token.
+async fn exchange_answered_with(
+    access_token: &str,
+) -> Result<TokenExchangeResponse, DelegatedError> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": "",
+            "access_token": access_token,
+            "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "token_type": "Bearer",
             "expires_in": 3600,
         })))
         .mount(&server)
@@ -162,18 +166,26 @@ async fn exchange_rejects_empty_access_token_in_response() {
 
     let client =
         TokenExchangeClient::new(token_url(&server), "axess", Some("shh".into())).expect("client");
-    let req = TokenExchangeRequest::new("token", token_types::JWT);
-    let err = client
-        .exchange(&req)
+    client
+        .exchange(&TokenExchangeRequest::new("token", token_types::JWT))
+        .await
+}
+
+#[tokio::test]
+async fn exchange_rejects_empty_access_token_in_response() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
+    let err = exchange_answered_with("")
         .await
         .expect_err("empty access_token must reject");
     assert!(
-        matches!(
-            err,
-            crate::delegated::error::DelegatedError::MalformedResponse(_)
-        ),
-        "expected MalformedResponse, got {err:?}"
+        matches!(err, DelegatedError::MalformedResponse(ref why) if why == "access_token field is empty"),
+        "got {err:?}"
     );
+
+    let answered = exchange_answered_with("downstream-jwt")
+        .await
+        .expect("the same answer with a token");
+    assert_eq!(&*answered.access_token, "downstream-jwt");
 }
 
 /// RFC 8693 section 2.2.1 requires `issued_token_type`; a response without

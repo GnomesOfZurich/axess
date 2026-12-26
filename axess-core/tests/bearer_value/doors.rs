@@ -11,7 +11,9 @@ use std::time::Duration;
 use axess_clock::Timestamp;
 use axess_core::authn::ids::{TenantId, UserId};
 use axess_core::federation::backchannel_logout::{IdpSessionEnded, LogoutAudit};
-use axess_core::federation::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey};
+use axess_core::federation::sid_map::{
+    DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidLookup, SubjectSession,
+};
 use axess_core::federation::sid_store::{SidFuture, SidStore};
 use axess_core::session::store::{ConditionalUpdate, SessionStore};
 use axess_core::session::{
@@ -95,6 +97,14 @@ impl<S> RecordingStore<S> {
 
 impl<S: SessionStore> SessionStore for RecordingStore<S> {
     type Error = StoreFault<S::Error>;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        matches!(error, StoreFault::Inner(inner) if S::is_unreadable_row(inner))
+    }
+
+    fn max_row_bytes(&self) -> Option<usize> {
+        self.inner.max_row_bytes()
+    }
 
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
         self.seen.key(key);
@@ -330,15 +340,16 @@ impl SidStore for RecordingSid {
         &'a self,
         issuer: &'a str,
         subject: &'a str,
+        sid: Option<&'a str>,
         tenant: Option<TenantId>,
         user: UserId,
         session: SessionKey,
     ) -> SidFuture<'a, ()> {
         self.seen
-            .text(format!("{issuer} {subject} {tenant:?} {user}"));
+            .text(format!("{issuer} {subject} {sid:?} {tenant:?} {user}"));
         self.seen.key(&session);
         self.inner
-            .register_subject_session(issuer, subject, tenant, user, session)
+            .register_subject_session(issuer, subject, sid, tenant, user, session)
     }
 
     fn forget_subject_session<'a>(
@@ -357,13 +368,13 @@ impl SidStore for RecordingSid {
         issuer: &'a str,
         subject: &'a str,
         scope: Option<&'a TenantId>,
-    ) -> SidFuture<'a, Vec<(UserId, SessionKey)>> {
+    ) -> SidFuture<'a, Vec<SubjectSession>> {
         self.seen.text(format!("{issuer} {subject} {scope:?}"));
         Box::pin(async move {
             let sessions = self.inner.subject_sessions(issuer, subject, scope).await?;
-            for (user, session) in &sessions {
-                self.seen.text(user.to_string());
-                self.seen.key(session);
+            for held in &sessions {
+                self.seen.text(format!("{} {:?}", held.user, held.sid));
+                self.seen.key(&held.session);
             }
             Ok(sessions)
         })
@@ -388,19 +399,29 @@ impl SidStore for RecordingSid {
         self.inner.remove_session(session)
     }
 
-    fn evict_inserted_before(
+    fn mappings_before(
         &self,
         cutoff: Timestamp,
         max: usize,
     ) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
         Box::pin(async move {
-            let evicted = self.inner.evict_inserted_before(cutoff, max).await?;
+            let evicted = self.inner.mappings_before(cutoff, max).await?;
             for (key, entry) in &evicted {
                 self.seen.text(format!("{key:?}"));
                 self.entry(entry);
             }
             Ok(evicted)
         })
+    }
+
+    fn renew_mapping<'a>(
+        &'a self,
+        key: &'a SidKey,
+        session: &'a SessionKey,
+        at: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        self.seen.key(session);
+        self.inner.renew_mapping(key, session, at)
     }
 
     fn evict_oldest(&self, max: usize) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
@@ -416,6 +437,46 @@ impl SidStore for RecordingSid {
 
     fn mapping_count(&self) -> SidFuture<'_, usize> {
         self.inner.mapping_count()
+    }
+
+    fn look_up<'a>(
+        &'a self,
+        key: &'a SidKey,
+        scope: Option<&'a TenantId>,
+    ) -> SidFuture<'a, SidLookup> {
+        self.seen.text(format!("{key:?} {scope:?}"));
+        Box::pin(async move {
+            let found = self.inner.look_up(key, scope).await?;
+            if let SidLookup::Mapped(entry) = &found {
+                self.entry(entry);
+            }
+            Ok(found)
+        })
+    }
+
+    fn note_logout<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: Option<&'a str>,
+        scope: Option<&'a TenantId>,
+        at: Timestamp,
+    ) -> SidFuture<'a, ()> {
+        self.seen.text(format!("{issuer} {sid:?} {subject:?}"));
+        self.inner.note_logout(issuer, sid, subject, scope, at)
+    }
+
+    fn logout_noted_after<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: &'a str,
+        tenant: Option<&'a TenantId>,
+        after: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        self.seen.text(format!("{issuer} {sid:?} {subject}"));
+        self.inner
+            .logout_noted_after(issuer, sid, subject, tenant, after)
     }
 }
 

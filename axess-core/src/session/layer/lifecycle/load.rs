@@ -8,25 +8,31 @@
 //! ending, and a session it ended itself. [`load_current`] is the read every
 //! other step of the layer makes of a stored row.
 
+use crate::session::UncheckedSession;
 use crate::session::config::SessionConfig;
-use crate::session::data::{SESSION_DATA_VERSION, SessionData};
+use crate::session::data::{MovedTo, SESSION_DATA_VERSION, SessionData};
 use crate::session::id::SessionKey;
 use crate::session::layer::audit::SessionEndReason;
+use crate::session::layer::held::HeldData;
 use crate::session::layer::swap::StoreError;
 use crate::session::store::SessionStore;
 
-use super::{LoadPolicy, SessionVerdict, authenticated_session_verdict, ending};
+use super::{LoadPolicy, SessionVerdict, authenticated_session_verdict, ending, unchecked};
 
 /// The stored record behind a verified session cookie, as the load found it.
 pub(super) struct StoredSession {
     /// The row under the cookie's session is trusted so far.
     pub(super) stored: bool,
-    pub(super) data: SessionData,
-    /// The row as the store held it, before re-binding.
-    pub(super) loaded_row: Option<SessionData>,
+    pub(super) data: HeldData,
+    /// The row as the store held it, before re-binding: one value with
+    /// `data` until the request changes something.
+    pub(super) loaded_row: Option<HeldData>,
     /// The row was refused as revoked or too old, and this request ended
     /// it: recorded, then removed.
     pub(super) session_ended: bool,
+    /// The session the cookie names, when the store or the registry did not
+    /// answer for it. The request runs as a guest's all the same.
+    pub(super) unverified: Option<UncheckedSession>,
 }
 
 impl StoredSession {
@@ -34,9 +40,18 @@ impl StoredSession {
     pub(super) fn fresh() -> Self {
         Self {
             stored: false,
-            data: SessionData::default(),
+            data: HeldData::default(),
             loaded_row: None,
             session_ended: false,
+            unverified: None,
+        }
+    }
+
+    /// No trusted row, because a store that had to say did not answer.
+    fn unverified(session: UncheckedSession) -> Self {
+        Self {
+            unverified: Some(session),
+            ..Self::fresh()
         }
     }
 }
@@ -76,6 +91,8 @@ where
             );
             StoredSession::fresh()
         }
+        // The session that was here goes by another cookie now.
+        Ok(Some(data)) if MovedTo::on(&data).is_some() => StoredSession::fresh(),
         Ok(Some(mut data)) => {
             // Whether a request proved the device is that request's own
             // answer. No row says it for the next one, whatever a store
@@ -83,9 +100,8 @@ where
             data.device_proven = false;
             data.device_key = None;
             data.key_proven = false;
-            let row = data.clone();
             let now = policy.clock.now();
-            if let Some(claim) = row.ending {
+            if let Some(claim) = data.ending {
                 if claim.holds_at(now) {
                     tracing::debug!("another request is ending this session; refusing it");
                     return StoredSession::fresh();
@@ -96,47 +112,58 @@ where
                 // and the session is not judged again.
                 tracing::info!("finishing the ending of a session an earlier request claimed");
                 let decided = Decided {
-                    row,
+                    row: data,
                     key: *key,
                     reason: claim.reason,
                     now,
                     resumed: true,
                 };
-                return end_at_load(store, config, policy, decided).await;
+                return Box::pin(end_at_load(store, config, policy, decided)).await;
             }
             match authenticated_session_verdict(&data, config, policy, key).await {
-                SessionVerdict::Keep => StoredSession {
-                    stored: true,
-                    data,
-                    loaded_row: Some(row),
-                    session_ended: false,
-                },
+                SessionVerdict::Keep => {
+                    let data = HeldData::from(data);
+                    StoredSession {
+                        stored: true,
+                        loaded_row: Some(data.clone()),
+                        data,
+                        session_ended: false,
+                        unverified: None,
+                    }
+                }
                 SessionVerdict::End(reason) => {
                     let decided = Decided {
-                        row,
+                        row: data,
                         key: *key,
                         reason,
                         now,
                         resumed: false,
                     };
-                    end_at_load(store, config, policy, decided).await
+                    Box::pin(end_at_load(store, config, policy, decided)).await
                 }
-                SessionVerdict::Distrust => StoredSession::fresh(),
+                SessionVerdict::Distrust => StoredSession::unverified(unchecked(key, &data)),
             }
         }
         Ok(None) => StoredSession::fresh(),
         Err(e) => {
             tracing::warn!(
+                session = %key.prefix(),
                 error = %e,
                 "session store load failed; falling back to empty session"
             );
-            StoredSession::fresh()
+            if S::is_unreadable_row(&e) {
+                StoredSession::fresh()
+            } else {
+                // The row was not read, so whose it is is not known.
+                StoredSession::unverified(unchecked(key, &SessionData::default()))
+            }
         }
     }
 }
 
 /// Read the row under `key`, refusing one below the current schema
-/// version: it is no session of this release, whoever put it there.
+/// version: it is no session of this release, whoever put it there. The trace
+/// of a session that moved to another key ([`MovedTo`]) is no row.
 ///
 /// Every read of a stored row after the load goes through this (the merge
 /// of a rotation, the merging write, the release of a claim, the ending of
@@ -155,7 +182,7 @@ where
         Some(data) if data.version < SESSION_DATA_VERSION => Err(Box::new(BelowVersion {
             version: data.version,
         })),
-        row => Ok(row),
+        row => Ok(row.filter(|data| MovedTo::on(data).is_none())),
     }
 }
 
@@ -204,12 +231,11 @@ where
         now,
         resumed,
     } = decided;
-    let entries = ending::entries_left(&row, key);
     let Some(ended) = ending::ended_record(&row, key, reason) else {
         // Not a signed-in session, so its ending is nobody's audit row.
-        // The layer claims signed-in sessions only; a claim found on any
-        // other row is cleared by removing the row, so that it cannot keep
-        // the cookie refused.
+        // A failed rotation claims a row like that to remove it (see
+        // `retire_row`); a claim whose lease lapsed is cleared by removing
+        // the row, so that it cannot keep the cookie refused.
         if resumed && let Err(e) = store.delete(&key).await {
             tracing::error!(
                 error = %e,
@@ -221,6 +247,7 @@ where
     let stored_ending = ending::StoredEnding {
         store: store.clone(),
         audit: policy.audit.clone(),
+        registry: policy.registry.cloned(),
         what: ending::Ending {
             row,
             ended,
@@ -230,13 +257,10 @@ where
         },
     };
     match stored_ending.run_detached().await {
-        ending::Ended::Done => {
-            ending::release_entries(policy.registry, &entries).await;
-            StoredSession {
-                session_ended: true,
-                ..StoredSession::fresh()
-            }
-        }
-        ending::Ended::Deferred => StoredSession::fresh(),
+        ending::Ended::Done => StoredSession {
+            session_ended: true,
+            ..StoredSession::fresh()
+        },
+        ending::Ended::Deferred | ending::Ended::Overtaken => StoredSession::fresh(),
     }
 }

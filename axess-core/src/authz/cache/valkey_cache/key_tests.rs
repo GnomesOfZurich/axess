@@ -245,6 +245,25 @@ fn a_prefix_holding_a_glob_character_is_matched_literally() {
     }
 }
 
+/// The slot an invalidation walks is the slot of the cache's keys, also for
+/// a prefix whose pattern, escaped, would hash to another.
+#[test]
+fn an_invalidation_walks_the_slot_of_the_keys() {
+    let p = uid(r#"App::User::"alice""#);
+    let r = uid(r#"App::Doc::"doc-1""#);
+    let a = uid(r#"App::Action::"View""#);
+    for prefix in ["axess", "app[1]", "app*", "app?", r"app\x", "{t}:a", "a}b"] {
+        let cache = cache().with_prefix(prefix);
+        for key in [cache.cache_key(&p, None, &r, &a, None), cache.index_key(&r)] {
+            assert_eq!(
+                cache.slot(),
+                ClusterHash::Custom(redis_keyslot(key.as_bytes())),
+                "{key}"
+            );
+        }
+    }
+}
+
 /// A hash tag is the prefix's first `{` and the first `}` after it, with
 /// something between them, as the cluster reads a key.
 #[test]
@@ -255,4 +274,27 @@ fn a_hash_tag_is_read_from_the_prefix_as_the_cluster_reads_it() {
     for untagged in ["axess", "{}axess", "axess{", "axess}", "}{axess"] {
         assert!(!has_hash_tag(untagged), "{untagged}");
     }
+}
+
+/// An entry is named in the index of every entity it was built from and in
+/// the resource's own, once: also when the provider left the resource out of
+/// the set, since the entry is then still about that resource.
+#[test]
+fn an_entry_is_named_once_in_the_index_of_its_resource_and_of_each_entity() {
+    let c = cache();
+    let (doc, folder) = (uid("App::Doc::\"doc-1\""), uid("App::Folder::\"f\""));
+    let of = |uids: &[&EntityUid]| {
+        let entities = uids
+            .iter()
+            .map(|u| cedar_policy::Entity::with_uid((*u).clone()));
+        let entities = Entities::from_entities(entities, None).unwrap();
+        let mut keys = c.index_keys(&doc, &entities);
+        keys.sort();
+        keys
+    };
+    let mut both = vec![c.index_key(&doc), c.index_key(&folder)];
+    both.sort();
+    assert_eq!(of(&[&doc, &folder]), both);
+    assert_eq!(of(&[&folder]), both, "the resource is not in the set");
+    assert_eq!(of(&[]), [c.index_key(&doc)]);
 }

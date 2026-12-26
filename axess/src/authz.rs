@@ -8,39 +8,69 @@
 //! When every action builds its entities the same way: implement
 //! [`AuthzEntityProvider`] once, then call `require(action, resource_id)`.
 //!
-//! ```rust,ignore
+#![cfg_attr(feature = "testing", doc = "```")]
+#![cfg_attr(not(feature = "testing"), doc = "```ignore")]
+//! use axess::authz::{AuthzRefusal, AuthzStore};
+//! use std::sync::Arc;
+//! # use axess::testing::{MockEntityProvider, MockPolicyEvaluator};
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let policy_store = MockPolicyEvaluator::new().permit_ns("MyApp", "ViewLedger", "Resource", "main");
+//! # let policy_store = Arc::new(policy_store);
+//! # let provider = MockEntityProvider::new("MyApp");
+//! # let (user_id, main, other) = ("alice", "main".to_string(), "other".to_string());
 //! let authz = Arc::new(AuthzStore::try_new(policy_store, Arc::new(provider), "MyApp")?);
-//! let session = authz.for_user_id(&user_id)?;
-//! session.require("ViewLedger", &ledger_id).await?;
+//! let session = authz.for_user_id(user_id)?;
+//! assert_eq!(session.require("ViewLedger", &main).await, Ok(()));
+//! assert_eq!(session.require("ViewLedger", &other).await, Err(AuthzRefusal::Denied));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ## `require()` with your own entities
 //!
 //! When actions need different entity sets.
 //!
-//! ```no_run
-//! // no_run: it needs a compiled policy store and an entity set.
+//! ```
 //! use axess::authz::{AuthzRequest, PolicyStore, make_action_uid, make_entity_uid, require};
+//! use axum::http::StatusCode;
 //! use cedar_policy::{Context, Entities};
 //!
+//! /// Refuses, unless the policies on `entities` let `user_id` view the ledger.
 //! fn view_ledger(
 //!     policy_store: &PolicyStore,
 //!     entities: Entities,
 //!     user_id: &str,
 //!     ledger_id: &str,
-//! ) -> Result<(), Box<dyn std::error::Error>> {
+//! ) -> Result<(), StatusCode> {
 //!     // Build ids with `make_entity_uid`, never by formatting an id into
 //!     // Cedar source for `EntityUid::from_str`: a quote or escape in the id
 //!     // then rewrites the uid (and two different ids can collide).
+//!     let fault = |_| StatusCode::INTERNAL_SERVER_ERROR;
 //!     let req = AuthzRequest {
-//!         principal: make_entity_uid("MyApp", "User", user_id)?,
-//!         action: make_action_uid("MyApp", "ViewLedger")?,
-//!         resource: make_entity_uid("MyApp", "Ledger", ledger_id)?,
+//!         principal: make_entity_uid("MyApp", "User", user_id).map_err(fault)?,
+//!         action: make_action_uid("MyApp", "ViewLedger").map_err(fault)?,
+//!         resource: make_entity_uid("MyApp", "Ledger", ledger_id).map_err(fault)?,
 //!     };
-//!     // The context is what policies read as `context.*` (MFA status and the like).
-//!     require(policy_store, entities, &req, Context::empty()).map_err(|_| "denied")?;
-//!     Ok(())
+//!     // The context is what policies read as `context.*` (MFA status and the
+//!     // like); these policies read none.
+//!     require(policy_store, entities, &req, Context::empty()).map_err(|_| StatusCode::FORBIDDEN)
 //! }
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let schema = r#"{ "MyApp": {
+//! #     "entityTypes": { "User": {}, "Ledger": {} },
+//! #     "actions": { "ViewLedger": { "appliesTo": {
+//! #         "principalTypes": ["User"], "resourceTypes": ["Ledger"]
+//! #     } } }
+//! # } }"#;
+//! # let policies = r#"permit (principal == MyApp::User::"alice", action, resource);"#;
+//! # let store = PolicyStore::from_text(policies, schema)?;
+//! # assert_eq!(view_ledger(&store, Entities::empty(), "alice", "main"), Ok(()));
+//! # let bob = view_ledger(&store, Entities::empty(), "bob", "main");
+//! # assert_eq!(bob, Err(StatusCode::FORBIDDEN));
+//! # Ok(())
+//! # }
 //! ```
 
 pub use axess_core::authz::{
@@ -62,23 +92,35 @@ pub use axess_core::authz::{
     // Concrete types
     AuthzSession,
     AuthzStore,
+    // A check that could not be made, and how a provider says so
+    AuthzUndecided,
     BuildRequestContext,
     ContextRequest,
     FactorEvidence,
     NoContext,
     PolicyEvaluator,
     PolicyStore,
+    ProviderError,
     RequestContextProvider,
     RequestEntityProvider,
     ResourceTemplate,
     STEP_UP_ANNOTATION,
     StandardRequestContext,
+    // The entity cache and its invalidation: `EntityCache`, `CacheInvalidator`, ...
+    cache,
     make_action_uid,
     make_entity_uid,
     merge_assurance_schema,
     // Live policy reload: `Reloaded`, `PolicySource`, `ReloadCoordinator`, ...
     reload,
+    // The check a provider's `validate_schema` runs on sample entities
+    validate_sample_entities,
 };
+
+/// How a log subscriber tells the authorization decision events apart.
+pub mod audit {
+    pub use axess_core::authz::audit::{DECISION_TARGET, is_decision_event};
+}
 
 // The trusted-proxy primitives are `axess::client_address`, outside the
 // `authz` feature, so the one correct way to work out a caller's address

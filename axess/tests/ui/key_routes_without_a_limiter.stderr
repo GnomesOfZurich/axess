@@ -29,5 +29,7 @@ error[E0308]: mismatched types
 note: method defined here
   --> $WORKSPACE/axess-core/src/stack/keys.rs
    |
+   | impl<L, A, E> KeyRoutes<L, A, E>
+...
    |     pub fn gate<K>(self, limiter: RateLimiter<K>) -> LimitedKeyRoutes<L, A, E>
    |            ^^^^

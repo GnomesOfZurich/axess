@@ -90,14 +90,29 @@ pub struct WorkloadMapping {
 /// long-lived shared instance configured at process startup with the
 /// IdP's JWKS handle, expected `iss`, and expected `aud`.
 ///
-/// ```ignore
+/// ```
+/// use axess_factors::federation::workload::{WorkloadMapping, WorkloadResolver};
+/// use axess_factors::jwt::verifier::{JwtVerifier, VerifiedClaims};
+/// use axess_identity::{IdentityError, Issuer, Principal, PrincipalResolver, TrustDomain};
+/// use std::collections::{BTreeMap, HashMap};
+/// use std::sync::{Arc, RwLock};
+///
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_issuer/mod.rs"));
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let idp = ExampleIssuer::new()?;
+/// # let jwks_handle = Arc::new(RwLock::new(idp.jwks()?));
+/// # let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+/// # let tenants = HashMap::from([("acme".to_owned(), axess_identity::testing::tenant("acme"))]);
+/// # let token = idp.token(serde_json::json!({ "sub": "acme:billing" }))?;
 /// // Startup wiring:
 /// let verifier = Arc::new(
-///     JwtVerifier::new(okta_jwks_handle)
+///     JwtVerifier::new(jwks_handle)
+/// #         .with_clock(clock)
 ///         .with_issuer("https://idp.example.com")
-///         .with_audience("axess-platform"),
+///         .with_audience("example-api"),
 /// );
-/// let trust_domain = TrustDomain::new("idp.example.org").unwrap();
+/// let trust_domain = TrustDomain::new("idp.example.com")?;
 ///
 /// // Per request: the tenant registry (a cached slug → TenantId map) is the
 /// // lookup, and a claim mapper pulls the workload identity from `sub`.
@@ -105,13 +120,15 @@ pub struct WorkloadMapping {
 ///     verifier.clone(),
 ///     trust_domain.clone(),
 ///     move |slug: &str| tenants.get(slug).copied(),
-///     Issuer::OAuth, // or Issuer::custom("github_actions").unwrap(), etc.
+///     Issuer::OAuth, // or `Issuer::custom("github_actions")?`
 ///     token,
-///     |claims| {
-///         let sub = claims.sub.as_deref().ok_or_else(|| {
-///             IdentityError::InvalidComponent("missing sub claim".into())
-///         })?;
-///         // …adopter parses sub into (service, tenant_slug)…
+///     // This issuer writes `<tenant>:<service>` in `sub`.
+///     |claims: &VerifiedClaims<serde_json::Value>| {
+///         let (tenant_slug, service) = claims
+///             .sub
+///             .as_deref()
+///             .and_then(|sub| sub.split_once(':'))
+///             .ok_or_else(|| IdentityError::InvalidComponent("no service in sub".into()))?;
 ///         Ok(WorkloadMapping {
 ///             service_name: service.to_string(),
 ///             tenant_slug: tenant_slug.to_string(),
@@ -119,7 +136,12 @@ pub struct WorkloadMapping {
 ///         })
 ///     },
 /// );
-/// let principal = resolver.resolve().await?;
+/// let Principal::Workload(workload) = resolver.resolve().await? else {
+///     return Err("not a workload".into());
+/// };
+/// assert_eq!(workload.workload_id.to_string(), "spiffe://idp.example.com/billing/acme");
+/// # Ok(())
+/// # }
 /// ```
 pub struct WorkloadResolver<C, F, R = NoReplay>
 where
@@ -201,7 +223,7 @@ where
         }
         let claims = self.verifier.verify::<C>(&self.token).await.map_err(|e| {
             tracing::debug!(error = %e, "WorkloadResolver: JWT verification failed");
-            IdentityError::NotAuthenticated
+            e.into_identity_error()
         })?;
 
         let mapped = (self.claim_mapper)(&claims)?;

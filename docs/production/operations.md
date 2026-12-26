@@ -85,7 +85,7 @@ location / {
 
 A request with no address the proxy vouches for is refused with 400
 before anything else runs, with a body naming the missing header; the
-first refusal logs one error. An nginx that sets only
+first refusal for each reason logs one error. An nginx that sets only
 `proxy_set_header X-Real-IP $remote_addr;` gets that 400 until the edge
 is built from `TrustedProxies::private_transport().proxy_overwrites_real_ip()`.
 
@@ -102,11 +102,29 @@ key and the pepper have no previous-key fallback.
 The signing key HMAC-protects the session cookie. Keep the old key for
 verification during the transition:
 
-```rust,ignore
+```rust
+# use axess::{MemorySessionStore, testing::test_signing_key};
+# use axess_check_book::setup::sessions::{Browser, application, backend, routes, serve};
+# use std::time::Duration;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (state, store) = (application(backend()), MemorySessionStore::new());
+# let (authn, kept) = (state.authn.clone(), store.clone());
+# let before = authn.sessions(store.clone(), test_signing_key(1))?;
+# let (old_signing_key, new_signing_key) = (test_signing_key(1), test_signing_key(2));
+# let session_ttl = Duration::from_secs(3600);
+# let mut browser = Browser::new(serve(routes(), state.clone(), before)?);
+# assert_eq!(browser.get("/sign-in").await?, "signed in");
 let sessions = authn
     .sessions(store, new_signing_key)?
     .with_previous_signing_key(old_signing_key)?
     .with_ttl(session_ttl);
+# browser.move_to(serve(routes(), state.clone(), sessions)?);
+# assert_eq!(browser.get("/whoami").await?, "alice");
+# browser.move_to(serve(routes(), state, authn.sessions(kept, test_signing_key(3))?)?);
+# assert_eq!(browser.get("/whoami").await?, "guest", "a key nobody kept");
+# Ok(())
+# }
 ```
 
 `with_previous_signing_key` refuses a key equal to the new one. Cookies
@@ -127,17 +145,44 @@ The envelope key encrypts the session payload at rest with AES-256-GCM.
 Sessions stored before the rotation stay readable; new writes use the
 new key.
 
-```rust,ignore
+```rust
+use axess::backends::sqlite::SessionStore;
+use axess::session::SessionCrypto;
+# use axess::testing::{test_key, test_signing_key};
+# use axess_check_book::setup::sessions::{Browser, application, backend, routes, serve};
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await?;
+# let (old_envelope_key, new_envelope_key) = (test_key(1), test_key(2));
+# let state = application(backend());
+# let over = |store| Ok::<_, Box<dyn std::error::Error>>(
+#     serve(routes(), state.clone(), state.authn.sessions(store, test_signing_key(3))?)?);
+# let under = |key| SessionStore::new(pool.clone(), SessionCrypto::new(key));
+# let (before, after, neither) = (under(test_key(1)), under(test_key(2)), under(test_key(9)));
+# before.init_schema().await?;
+# let mut browser = Browser::new(over(before)?);
+# assert_eq!(browser.get("/sign-in").await?, "signed in");
 let crypto = SessionCrypto::new(new_envelope_key)
     .with_previous_key(old_envelope_key);
-let store = SessionStore::new(pool, crypto);
+let store = SessionStore::new(pool.clone(), crypto);
+# let mut stranger = browser.clone();
+# stranger.move_to(over(neither)?);
+# assert_ne!(stranger.get("/whoami").await?, "alice", "a store without the old key");
+# browser.move_to(over(store)?);
+# assert_eq!(browser.get("/whoami").await?, "alice");
+# browser.move_to(over(after)?);
+# assert_eq!(browser.get("/whoami").await?, "alice", "re-sealed by the read");
+# Ok(())
+# }
 ```
 
 The sequence is the signing key's, with a window of one session TTL. A
 store re-seals a session under the new key when it reads it and on its
 next write, so after the window every stored session is re-sealed or
-expired. With a long TTL, finish sooner with a background scan that
-rewrites stored sessions.
+expired. With a long TTL, finish sooner with the store's
+`reseal_earlier_rows`, which reads every row and re-seals the ones that
+need it (see [Re-sealing every row](#re-sealing-every-row)).
 
 #### The envelope key has no write budget
 
@@ -155,7 +200,11 @@ count.
 
 Only a caller that seals with `SessionCrypto::encrypt_with_aad` directly
 draws on the budget. `SessionCrypto::seals` counts those calls per
-process: sum it across replicas and alert well before 2^32.
+process: sum it across replicas and alert well before 2^32. After a
+rotation, and before the previous key is dropped, such a caller passes each
+blob it stored through `SessionCrypto::reseal_with_aad`, which answers the
+blob to write in its place, or `None` for one that is under the current key
+already.
 
 **Older blob forms.**
 
@@ -165,17 +214,21 @@ process: sum it across replicas and alert well before 2^32.
   read re-seals it in the current form: one extra write per row the first
   time it is read.
 - A blob in the current form whose record key was derived under the
-  envelope key itself is read and re-sealed by the read, for sessions,
-  device rows and device-bindings blobs alike.
-- A session in any older form is not read, whatever the policy; its user
+  envelope key itself, which 0.20.0 sealed, is refused as
+  `CryptoError::EarlierForm`, for sessions, device rows and device-bindings
+  blobs alike. The row is kept, and
+  [`reseal_earlier_rows`](#re-sealing-every-row) writes it in the current
+  form.
+- A session in any older form is not read by the sweep either, whatever the policy; its user
   signs in again.
 
-**No rollback.** 0.20.0 cannot open what 0.21.0 seals, and a read in
-0.21.0 re-seals what it finds. After a 0.21.0 node has served traffic, the previous release reads those sessions as
-decryption failures (the user signs in again) and those device rows and
-bindings blobs as device-store decryption errors. Upgrade every node
-that shares a session or device store together, and plan the upgrade as
-one that is not rolled back.
+**No rollback from 0.21.0.** 0.20.0 cannot open what 0.21.0 seals, and a
+read in 0.21.0 re-seals what it finds. After a 0.21.0 node has served
+traffic, 0.20.0 reads those sessions as decryption failures (the user signs
+in again) and those device rows and bindings blobs as device-store
+decryption errors. Upgrade every node that shares a session or device store
+together, and plan that upgrade as one that is not rolled back. 0.21.0 and
+0.22.0 seal one form and read each other's rows.
 
 #### Device store rows
 
@@ -191,26 +244,79 @@ so a concurrent save is not overwritten. A row nobody reads or writes
 keeps the old key. The SQL stores (`SqliteDeviceStore`,
 `PostgresDeviceStore`, `MysqlDeviceStore`) take the key in the
 `SessionCrypto` they are built with; `ValkeyDeviceStore` takes it through
-`ValkeyDeviceStore::with_crypto` or `with_previous_key`:
+`ValkeyDeviceStore::with_crypto` or `with_previous_key`. In the facade
+each is `DeviceStore` in its module of `axess::backends`:
 
-```rust,ignore
+```rust,no_run
+use axess::backends::valkey::DeviceStore; // `ValkeyDeviceStore`
+use axess::session::SessionCrypto;
+# let (new_envelope_key, old_envelope_key) = ([1; 32], [2; 32]);
+# let client = fred::clients::Client::default();
+
 let crypto = SessionCrypto::new(new_envelope_key)
     .with_previous_key(old_envelope_key);
-let devices = ValkeyDeviceStore::with_crypto(client, crypto);
+let devices = DeviceStore::with_crypto(client, crypto);
+# drop(devices);
 ```
 
-Drop the previous key only after every row has been read or written
-since the rotation:
+Drop the previous key only after every row has been re-sealed since the
+rotation: run the store's `reseal_earlier_rows`, below.
 
-- On Valkey, `DeviceStore::sweep` reads every row of a tenant, so one
-  full sweep of every tenant covers the rows still there.
-- The SQL stores re-seal on the reads that find a row. Run a pass that
-  lists each user's devices, or keep the previous key for the longest
-  configured device retention.
+Dropping it early makes unread rows fail to decode: a lookup of such a
+device returns an error, the list of its user's devices leaves it out with a
+warning, and on a SQL store a save of it overwrites its bindings blob.
 
-Dropping it early makes unread rows fail to decode: lookups return an
-error, and on a SQL store a save of such a device overwrites its bindings
-blob.
+#### Re-sealing every row
+
+Every session and device store has `reseal_earlier_rows`, which reads each
+row and writes the ones that are not in the current form under the current
+key back in it. Run it after a rotation, before the previous key is dropped,
+and before an upgrade whose migration page asks for it:
+
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use axess::{backends::sqlite::DeviceStore, session::SessionCrypto, testing::test_key};
+# let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await?;
+# let devices = DeviceStore::new(pool, SessionCrypto::new(test_key(2)).with_previous_key(test_key(1)));
+# devices.init_schema().await?;
+let report = devices.reseal_earlier_rows().await?;
+tracing::info!(?report, "device rows re-sealed");
+if report.resealed + report.changed + report.refused > 0 {
+    // Not a last run yet: look into the refused rows, and run it again.
+}
+if report.legacy > 0 {
+    // Keep the previous key: these rows can still be sealed under it.
+}
+# assert_eq!((report.resealed, report.refused, report.legacy), (0, 0, 0));
+# Ok(())
+# }
+```
+
+It runs beside serving nodes: each write is conditional on the bytes that
+were read, keeps the row's expiry and is a statement (or a script) of its
+own. It can be stopped at any row and run again, since a row already moved is
+left alone. The report counts the rows it `resealed`, those that were
+`current`, those that `changed` under it, those `legacy` ones that stay for
+their next write, those it `refused`, each named in a warning with the
+reason, and the session rows it `skipped`, whose id is no session key and
+which no load asks for. A refused row is one the store cannot read: it was
+sealed under a key that is no longer configured, copied from another row, or
+damaged. The rows are all carried over when a run ends without an error and
+counts none as `resealed`, `changed` or `refused`.
+
+A previous key can be dropped only when that run counts no `legacy` row
+either. Such a row is a SQL store's bindings blob from before row binding, or
+an empty bindings column, read under the `LegacyBlobs` policy. The run does
+not re-seal it and does not say which key it is sealed under, and without
+that key the device no longer loads. The next write of the device's bindings
+moves it; a device that is not used again is deleted.
+
+On a Valkey cluster the run asks the cluster for its primaries and walks
+each. When a slot moves to another primary meanwhile (a reshard, a failover)
+the run may have missed a row, and it ends with an error that says so. Run it
+again once the slots are in place, and keep the previous key until a run has
+ended without an error.
 
 ### CSRF key
 
@@ -269,43 +375,83 @@ seconds). Then the session store's pool closes and the process exits.
 
 The audit trail needs no drain: axess awaits each
 `IdentityAuthnLog::record_event` on the request path and buffers nothing.
-The one buffer is the optional analytics stream. With
-`AuditLogWithAnalytics`, call its `shutdown` and await the handle
-`AnalyticsWorker::spawn` returned, with a bound of your own. Events still
-queued when the process exits are lost.
+The one buffer is the optional analytics stream. Once the server has
+drained, call `shutdown()` on the `AuditLogWithAnalytics` the service was
+built over (`authn.identity_store()`) and await the handle
+`AnalyticsWorker::spawn` returned, both under one time limit of your own:
+the worker sends what is queued and finishes. Events still queued when the
+process exits are lost.
 
 ## Health checks and metrics
 
 `/healthz` confirms the backends are reachable; `/metrics` exposes the
 counters.
 
-```rust,ignore
-let health = Arc::new(
-    CompositeHealthCheck::new()
-        .add("session_store", session_store.clone())
-        .add("identity_store", identity_store.clone())
-        .add("device_store", device_store.clone())
-);
-// `identity_store` here must implement `HealthCheck`. axess does not
-// implement it for your identity backend; the sqlite example shows a
-// bounded `SELECT 1`.
+```rust
+use axess::prelude::*;
+use axess::{App, CompositeHealthCheck, HealthCheck, HealthStatus, Sessionless, Stacked};
+use axum::{Json, Router, http::StatusCode, routing::get};
+use std::{pin::Pin, sync::Arc, time::Duration};
+# use axess::{AuthStack, testing::test_edge};
+# use axess_check_book::setup::sessions::{Browser, PROXY};
+# use axum::{body::Body, http::Request};
 
-async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
-    let status = state.health.check_all().await;
-    let code = if status.is_healthy() {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    if !status.is_healthy() {
-        // Detail goes to the log, never to an unauthenticated caller.
-        tracing::warn!(components = ?status.components, "health check failed");
-    }
-    let body = serde_json::json!({
-        "status": if status.is_healthy() { "healthy" } else { "unhealthy" },
-    });
-    (code, axum::Json(body))
+/// Your identity store: axess does not implement `HealthCheck` for it.
+#[derive(Clone)]
+struct IdentityStore {
+    pool: sqlx::SqlitePool,
 }
+
+impl HealthCheck for IdentityStore {
+    fn check(&self) -> Pin<Box<dyn Future<Output = HealthStatus> + Send + '_>> {
+        Box::pin(async {
+            let probe = sqlx::query("SELECT 1").execute(&self.pool);
+            match tokio::time::timeout(Duration::from_secs(2), probe).await {
+                Ok(Ok(_)) => HealthStatus::Healthy,
+                Ok(Err(error)) => HealthStatus::Unhealthy(error.to_string()),
+                Err(_) => HealthStatus::Unhealthy("no answer in two seconds".into()),
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    health: Arc<CompositeHealthCheck>,
+}
+
+async fn healthz(App(state): App<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let status = state.health.check_all().await;
+    if status.is_healthy() {
+        return (StatusCode::OK, Json(serde_json::json!({ "status": "healthy" })));
+    }
+    // Detail goes to the log, never to an unauthenticated caller.
+    tracing::warn!(components = ?status.components, "health check failed");
+    let body = serde_json::json!({ "status": "unhealthy" });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body))
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
+# let identity_store = IdentityStore { pool: pool.clone() };
+# let (session_store, device_store) = (axess::MemorySessionStore::new(), axess::device::MemoryDeviceStore::new());
+let health = CompositeHealthCheck::new()
+    .add("session_store", session_store.clone())
+    .add("identity_store", identity_store.clone())
+    .add("device_store", device_store.clone());
+let state = AppState { health: Arc::new(health) };
+let open: Router<Stacked<Sessionless, AppState>> =
+    Router::new().route("/healthz", get(healthz));
+# let served = AuthStack::new(state, test_edge()).edge(open).serve();
+# let mut probe = Browser::new(served.into_test_router(PROXY));
+# assert_eq!(probe.get("/healthz").await?, r#"{"status":"healthy"}"#);
+# pool.close().await;
+# assert_eq!(probe.get("/healthz").await?, r#"{"status":"unhealthy"}"#);
+# let answer = probe.send(Request::get("/healthz").body(Body::empty())?).await?;
+# assert_eq!(answer.status(), 503);
+# Ok(())
+# }
 ```
 
 Each backend that implements `HealthCheck` has its own probe (typically
@@ -313,18 +459,48 @@ a bounded `SELECT 1`, or `PING` on Valkey). The endpoint returns 200 when
 all are healthy and 503 otherwise. Serve any detailed probe on an
 internal listener only.
 
-A metrics endpoint, here from the sqlite example's atomic counters:
+A metrics endpoint, here from the sqlite example's atomic counters. Serve it
+on an internal listener or behind a network policy, never on the public port:
+the counters tell a caller how a login just failed, and so which names exist.
 
-```rust,ignore
-async fn metrics_endpoint(State(state): State<AppState>) -> impl IntoResponse {
-    let m = &state.metrics;
-    axum::Json(serde_json::json!({
-        "auth_attempts": m.auth_attempts.load(Ordering::Relaxed),
-        "auth_successes": m.auth_successes.load(Ordering::Relaxed),
-        "auth_failures": m.auth_failures.load(Ordering::Relaxed),
-        "rate_limit_rejections": m.rate_limit_rejections.load(Ordering::Relaxed),
+```rust
+use axess::App;
+use axum::Json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+# use axess::{AuthStack, Sessionless, Stacked, testing::test_edge};
+# use axess_check_book::setup::sessions::{Browser, PROXY};
+# use axum::{Router, routing::get};
+
+/// The counters, which the exporter's trait methods add to.
+#[derive(Default)]
+struct Counters {
+    auth_attempts: AtomicU64,
+    auth_successes: AtomicU64,
+    auth_failures: AtomicU64,
+    rate_limit_rejections: AtomicU64,
+}
+
+/// `GET /metrics`, on the internal listener only.
+async fn metrics_endpoint(App(metrics): App<Arc<Counters>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "auth_attempts": metrics.auth_attempts.load(Ordering::Relaxed),
+        "auth_successes": metrics.auth_successes.load(Ordering::Relaxed),
+        "auth_failures": metrics.auth_failures.load(Ordering::Relaxed),
+        "rate_limit_rejections": metrics.rate_limit_rejections.load(Ordering::Relaxed),
     }))
 }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let counters = Arc::new(Counters::default());
+# let routes: Router<Stacked<Sessionless, _>> = Router::new().route("/metrics", get(metrics_endpoint));
+# let served = AuthStack::new(counters.clone(), test_edge()).edge(routes).serve();
+# let mut scraper = Browser::new(served.into_test_router(PROXY));
+# assert!(scraper.get("/metrics").await?.contains(r#""auth_failures":0"#));
+# counters.auth_failures.fetch_add(2, Ordering::Relaxed);
+# assert!(scraper.get("/metrics").await?.contains(r#""auth_failures":2"#));
+# Ok(())
+# }
 ```
 
 The endpoint serialises the counters in the format the metrics system

@@ -6,11 +6,10 @@
 
 use super::internal::{
     DROP_ORPHANS_SCRIPT, END_ONE_SCRIPT, ENDED_AT_MEMBER, KEEP_ONE_ABSENT, KEEP_ONE_HELD,
-    KEEP_ONE_MOVED, KEEP_ONE_SCRIPT, MOVE_FULL, MOVE_GONE, MOVE_MOVED, MOVE_SCRIPT,
-    REGISTER_ENDED_SINCE, REGISTER_REGISTERED, REGISTER_SCRIPT, UserKeys, ValkeyStoreError,
-    oldest_first, registry_cutoff_ms, registry_key_ttl_secs, registry_member_live,
-    registry_member_ttl_ms, revocation_session_channel, revocation_user_channel,
-    script_unavailable, user_keys,
+    KEEP_ONE_MOVED, KEEP_ONE_SCRIPT, MOVE_FULL, MOVE_GONE, MOVE_MOVED, MOVE_SCRIPT, Member,
+    UserKeys, ValkeyStoreError, oldest_first, registry_cutoff_ms, registry_key_ttl_secs,
+    registry_member_due, registry_member_ttl_ms, revocation_session_channel,
+    revocation_user_channel, script_refused, script_unavailable, user_keys,
 };
 use super::subscriber::SharedSubscriber;
 use crate::authn::ids::UserId;
@@ -18,20 +17,25 @@ use crate::session::{
     id::SessionKey,
     store::{
         Admission, CutOff, MAX_MOVE_RECORDS_PER_USER, MissedNotice, MoveOutcome, RegisterOutcome,
-        SessionRegistry,
+        SessionRegistry, StandOutcome,
     },
 };
+use crate::valkey_once::{ANSWER_KEPT_SECS, call_mark};
 use axess_clock::Clock;
-use axess_rng::SecureRng;
+use axess_rng::{SecureRng, SystemRng};
 use fred::prelude::*;
 use fred::types::sorted_sets::{Ordering, ZRange, ZRangeBound, ZRangeKind};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 
+mod admit;
 mod build;
+mod former_key;
 mod plain;
 mod watch;
+
+use former_key::moved_to;
 
 /// Lower bound of the expired range: every score from the beginning.
 fn expired_min() -> ZRange {
@@ -125,13 +129,14 @@ pub(super) fn parse_server_time_ms(reply: &[String]) -> Option<i64> {
 ///
 /// Each user has a sorted set containing their valid session IDs, scored by
 /// the time the session was registered or last found in use, in epoch
-/// milliseconds. A member lives for the registry's `ttl` after its score,
-/// which `is_valid` moves forward for a session that is used (so an active
-/// session never lapses): reads treat an older member as absent
-/// and prune it, so a session whose own key has long expired neither counts
+/// milliseconds. `is_valid` moves the score of a session that is used
+/// forward once an eighth of the registry's `ttl` has gone, and a member lives
+/// for nine eighths of it after its score, so for at least a whole `ttl` after
+/// the check that last found it (an active session never lapses): reads treat
+/// an older member as absent and prune it, so a session whose own key has long expired neither counts
 /// toward `max_sessions_per_user` nor validates. Forced logout removes the
 /// set (or a single member). An ending of every session also records its
-/// time beside the set, for the registry's `ttl`: a registration of a
+/// time beside the set, for as long as a member lives: a registration of a
 /// session admitted at or before it is refused, in the same script that
 /// would write it, and `is_valid` holds no member admitted at or before it.
 /// Clone is cheap: the inner client is `Arc`-based.
@@ -147,16 +152,18 @@ pub(super) fn parse_server_time_ms(reply: &[String]) -> Option<i64> {
 pub struct ValkeySessionRegistry {
     pub(super) client: Client,
     prefix: Arc<str>,
-    /// TTL for registry entries. Should be >= session TTL to avoid
-    /// premature eviction. Default: 24 hours.
+    /// How long a member lives after the session's last use, at the least.
+    /// Should be >= session TTL to avoid premature eviction. Default: 24
+    /// hours.
     ttl: Duration,
     /// Injected clock for the score and the expiry cutoff. `None` reads the
-    /// Valkey server's own clock (`TIME`), so app nodes with skewed clocks
-    /// agree; tests override via [`with_clock`](Self::with_clock).
+    /// clock (`TIME`) of the Valkey server that holds the user's keys, so app
+    /// nodes with skewed clocks agree; tests override via [`with_clock`](Self::with_clock).
     clock: Option<Arc<dyn Clock>>,
-    /// Random source for the delay before a watcher's recheck after dropped
-    /// messages. Defaults to [`SystemRng`](axess_rng::SystemRng); tests
-    /// override via [`with_rng`](Self::with_rng).
+    /// Random source for the delays of the revocation watchers: before a
+    /// recheck after dropped messages, and between two polls. Nothing else is
+    /// drawn from it. Defaults to [`SystemRng`]; tests override via
+    /// [`with_rng`](Self::with_rng).
     rng: Arc<dyn SecureRng>,
     /// The subscriber connection shared by this registry's revocation
     /// watchers and those of its clones.
@@ -174,29 +181,60 @@ impl ValkeySessionRegistry {
         self
     }
 
-    /// Inject the [`SecureRng`] that draws the delay each revocation watcher
-    /// waits before it rechecks the registry after dropped pub/sub messages.
-    /// Defaults to [`SystemRng`](axess_rng::SystemRng).
+    /// Inject the [`SecureRng`] that draws the delays of the revocation
+    /// watchers: before one rechecks the registry after dropped pub/sub
+    /// messages, and between its polls while it has no subscriber connection.
+    /// Defaults to [`SystemRng`]. The mark that tells one ending from another
+    /// is always drawn from [`SystemRng`]: two registries given the same seed
+    /// still end what each was asked to.
     pub fn with_rng(mut self, rng: Arc<dyn SecureRng>) -> Self {
         self.rng = rng;
         self
     }
 
-    /// The current time in epoch milliseconds: the injected clock's, or the
-    /// Valkey server's.
-    async fn now_ms(&self) -> Result<i64, ValkeyStoreError> {
+    /// The current time in epoch milliseconds: the injected clock's, or that
+    /// of the Valkey server which holds `keys`. Every instance asks that one,
+    /// so the times written under one user's keys are of one clock while the
+    /// keys stay on one server. A failover, a slot that moves, and an
+    /// instance whose map of the cluster is out of date bring another
+    /// server's clock in, so the servers of a cluster keep their clocks in
+    /// step (NTP).
+    async fn now_ms(&self, keys: &UserKeys) -> Result<i64, ValkeyStoreError> {
         if let Some(clock) = &self.clock {
             return Ok(clock.now().unix_millis());
         }
-        let command =
-            fred::types::CustomCommand::new_static("TIME", fred::types::ClusterHash::Random, false);
-        let reply: Vec<String> = self.client.custom(command, Vec::<String>::new()).await?;
+        let reply: Vec<String> = self
+            .client
+            .custom(time_of(keys), Vec::<String>::new())
+            .await?;
         parse_server_time_ms(&reply).ok_or_else(|| {
             ValkeyStoreError::Connection(fred::error::Error::new(
                 fred::error::ErrorKind::Protocol,
                 "malformed TIME reply",
             ))
         })
+    }
+
+    /// Write the time at which every session of the user ends, for the
+    /// registry's lifetime. `GT` keeps a later time already there: an ending
+    /// that read the clock first and lands last does not move the time back.
+    async fn stamp_ending(&self, keys: &UserKeys) -> Result<(), ValkeyStoreError> {
+        let now_ms = self.now_ms(keys).await?;
+        let stamp = self.client.pipeline();
+        stamp
+            .zadd::<(), _, _>(
+                &keys.ended_at,
+                None,
+                Some(Ordering::GreaterThan),
+                false,
+                false,
+                (now_ms as f64, ENDED_AT_MEMBER),
+            )
+            .await?;
+        stamp
+            .expire::<(), _>(&keys.ended_at, registry_key_ttl_secs(self.ttl), None)
+            .await?;
+        Ok(stamp.all::<()>().await?)
     }
 
     /// Tell the watchers of `channel` that their session is revoked. The
@@ -259,114 +297,60 @@ impl ValkeySessionRegistry {
     }
 }
 
+/// The question for the time of the server that holds `keys`: `TIME` names no
+/// key, so it is sent to the slot of theirs.
+fn time_of(keys: &UserKeys) -> fred::types::CustomCommand {
+    let slot = fred::util::redis_keyslot(keys.registry.as_bytes());
+    fred::types::CustomCommand::new_static("TIME", fred::types::ClusterHash::Custom(slot), false)
+}
+
 impl SessionRegistry for ValkeySessionRegistry {
     type Error = ValkeyStoreError;
 
-    /// One server-side script over the user's keys and the time of their
-    /// last ending, which share a slot: the check of that time and the
-    /// write are one step. On a server that stopped running scripts after
-    /// the registry was built, the registration takes a plain form of
-    /// separate commands, with a `warn` line: an ending that falls between
-    /// its check and its write leaves a member admitted before the ending,
-    /// which `is_valid` holds not valid, so the session is refused all the
-    /// same.
     async fn register(
         &self,
         user_id: &UserId,
         session: &SessionKey,
         admission: Admission,
     ) -> Result<RegisterOutcome, Self::Error> {
-        let keys = user_keys(&self.prefix, user_id)?;
-        // A member is the 64 characters of the session's key, never its id.
-        let member = session.to_string();
-        let ttl_secs = registry_key_ttl_secs(self.ttl);
-        // The score and the cutoff are the server's clock unless one is
-        // injected, so a `MockClock` gives deterministic ordering. The time
-        // the session was admitted is that clock set back by the age the
-        // caller measured on its own: the two clocks need not agree.
-        let now_ms = self.now_ms().await?;
-        let cutoff = registry_cutoff_ms(now_ms, registry_member_ttl_ms(self.ttl));
-        let age_ms = i64::try_from(admission.age().as_millis()).unwrap_or(i64::MAX);
-        let admitted_ms = now_ms.saturating_sub(age_ms);
-        let scripted: Result<String, _> = self
-            .client
-            .eval(
-                REGISTER_SCRIPT,
-                keys.with_ended_at(),
-                vec![
-                    Value::from(member.as_str()),
-                    Value::from(now_ms.to_string().as_str()),
-                    Value::from(cutoff.to_string().as_str()),
-                    Value::from(ttl_secs.to_string().as_str()),
-                    Value::from(admitted_ms.to_string().as_str()),
-                    Value::from(ENDED_AT_MEMBER),
-                ],
-            )
-            .await;
-        let reply = match scripted {
-            Ok(reply) => reply,
-            Err(e) if script_unavailable(&e) => {
-                tracing::warn!(
-                    target: "axess::session::valkey",
-                    user_id = %user_id,
-                    error = %e,
-                    "the server refuses scripts, so a session was registered by separate commands"
-                );
-                return self
-                    .register_by_commands(&keys, &member, (now_ms, cutoff), admitted_ms)
-                    .await;
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let outcome = match reply.as_str() {
-            REGISTER_REGISTERED => RegisterOutcome::Registered,
-            REGISTER_ENDED_SINCE => RegisterOutcome::EndedSince,
-            _ => {
-                return Err(ValkeyStoreError::Connection(fred::error::Error::new(
-                    fred::error::ErrorKind::Protocol,
-                    "the register script answered neither registered nor ended-since",
-                )));
-            }
-        };
-        debug!(
-            user_id = %user_id,
-            session_id = %session.prefix(),
-            outcome = ?outcome,
-            "session registration in valkey registry"
-        );
-        Ok(outcome)
+        self.enter(user_id, session, admission, false).await
+    }
+
+    async fn register_pending(
+        &self,
+        user_id: &UserId,
+        session: &SessionKey,
+        admission: Admission,
+    ) -> Result<RegisterOutcome, Self::Error> {
+        self.enter(user_id, session, admission, true).await
+    }
+
+    async fn stand(
+        &self,
+        user_id: &UserId,
+        session: &SessionKey,
+    ) -> Result<StandOutcome, Self::Error> {
+        self.settle_pending(user_id, session).await
     }
 
     async fn is_valid(&self, user_id: &UserId, session: &SessionKey) -> Result<bool, Self::Error> {
+        let keys = user_keys(&self.prefix, user_id)?;
+        // The registry set decides: a key the session was moved away from
+        // has a record and no member, so it is not valid. A member registered
+        // at or before the user's last ending is not valid either.
+        let member = session.to_string();
+        let (held, ended) = self.read_member(&keys, &member).await?;
+        let now_ms = self.now_ms(&keys).await?;
         let UserKeys {
             registry: key,
             registered_at: registered_key,
             forward,
             forward_order,
-            ended_at: ended_key,
-        } = user_keys(&self.prefix, user_id)?;
-        // The registry set decides: a key the session was moved away from
-        // has a record and no member, so it is not valid. A member admitted
-        // at or before the user's last ending is not valid either. The
-        // three reads go in one round trip.
-        let member = session.to_string();
-        let reads = self.client.pipeline();
-        reads.zscore::<(), _, _>(&key, &member).await?;
-        reads.zscore::<(), _, _>(&registered_key, &member).await?;
-        reads
-            .zscore::<(), _, _>(&ended_key, ENDED_AT_MEMBER)
-            .await?;
-        let (score, admitted, ended): (Option<f64>, Option<f64>, Option<f64>) = reads.all().await?;
-        let now_ms = self.now_ms().await?;
+            ..
+        } = keys;
+        let score = held.seen;
         let member_ttl_ms = registry_member_ttl_ms(self.ttl);
-        // A member registered before the registration set existed is taken
-        // as admitted when it was last seen, the best time known for it.
-        let after_ending = match (ended, admitted.or(score)) {
-            (Some(ended), Some(admitted)) => admitted > ended,
-            _ => true,
-        };
-        let live = after_ending
-            && score.is_some_and(|score| registry_member_live(score, now_ms, member_ttl_ms));
+        let live = held.stands(ended, now_ms, member_ttl_ms);
         if score.is_some() && !live {
             // Expired member: drop it so it stops occupying a slot. The
             // removal is by score range, the same one `register` and
@@ -382,11 +366,11 @@ impl SessionRegistry for ValkeySessionRegistry {
             // A session that is used keeps its member: a session lives as
             // long as it is active, so a member that lapsed a fixed time
             // after `register` would log an active user out. The score moves
-            // forward once half the lifetime has gone, so the check writes
-            // at most twice per lifetime. `XX` never creates a member (a
+            // forward once an eighth of the TTL has gone, so the check
+            // writes at most eight times per TTL. `XX` never creates a member (a
             // concurrent revocation is not undone) and `GT` never moves a
             // score back.
-            if now_ms as f64 - score >= member_ttl_ms as f64 / 2.0 {
+            if registry_member_due(score, now_ms, self.ttl) {
                 let pipeline = self.client.pipeline();
                 pipeline
                     .zadd::<(), _, _>(
@@ -422,36 +406,25 @@ impl SessionRegistry for ValkeySessionRegistry {
     async fn invalidate_user(&self, user_id: &UserId) -> Result<(), Self::Error> {
         // The time of the ending is written first, for the registry's
         // lifetime: a registration admitted before it is refused from then
-        // on, and a member left by a `DEL` that failed below is not valid.
-        // `GT` keeps a later time already there: an ending that read the
-        // clock first and lands last does not move the time back. The user's
-        // four keys share a slot, so one `DEL` then removes the sessions,
-        // their registration times and the records of their moves.
+        // on, and a member left by a `DEL` that failed is not valid. The
+        // user's keys share a slot, so one `DEL` then removes the sessions,
+        // their registration times and the records of their moves. It is sent
+        // whatever the write of the time answered: a server at its memory
+        // limit refuses that write and takes a `DEL`.
         let keys = user_keys(&self.prefix, user_id)?;
-        let now_ms = self.now_ms().await?;
-        let stamp = self.client.pipeline();
-        stamp
-            .zadd::<(), _, _>(
-                &keys.ended_at,
-                None,
-                Some(Ordering::GreaterThan),
-                false,
-                false,
-                (now_ms as f64, ENDED_AT_MEMBER),
-            )
-            .await?;
-        stamp
-            .expire::<(), _>(&keys.ended_at, registry_key_ttl_secs(self.ttl), None)
-            .await?;
-        stamp.all::<()>().await?;
-        self.client.del::<(), _>(keys.all()).await?;
+        let stamped = self.stamp_ending(&keys).await;
+        let removed = self.client.del::<(), _>(keys.all()).await;
 
         // Publish on the user-level revocation channel so any watcher
-        // subscribed to *any* of this user's sessions wakes up.
-        // A notice that fails is logged by the publish: the sessions are
-        // ended, which is what the answer says.
+        // subscribed to *any* of this user's sessions wakes up: after a
+        // failure too, since either command may have ended the sessions, and
+        // after two refusals as well: a watcher told for nothing loses one
+        // connection, and one not told keeps an ended session's open. A
+        // notice that fails is logged by the publish.
         let channel = revocation_user_channel(&self.prefix, user_id.to_string().as_str());
         let _ = self.publish_revocation(&channel).await;
+        stamped?;
+        removed?;
 
         debug!(
             user_id = %user_id,
@@ -460,29 +433,32 @@ impl SessionRegistry for ValkeySessionRegistry {
         Ok(())
     }
 
-    /// One server-side script over the user's four keys: it ends the
+    /// One server-side script over the user's four keys, the time of their
+    /// last ending and the key that keeps this call's answer: it ends the
     /// session the key names, or the one a move took it to. On a server that
-    /// stopped running scripts after the registry was built, the ending is a
-    /// revocation that must not fail, so it takes a plain form of separate
-    /// commands, which ends the session and leaves the records that led to
-    /// it until the user's keys expire.
+    /// refuses the script or a command in it since the registry was built,
+    /// the ending is a revocation that must not fail, so it takes a plain
+    /// form of separate commands, which ends the session and leaves the
+    /// records that led to it until the user's keys expire.
     async fn invalidate_session(
         &self,
         user_id: &UserId,
         session: &SessionKey,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<Option<SessionKey>, Self::Error> {
         let keys = user_keys(&self.prefix, user_id)?;
         let member = session.to_string();
-        let now_ms = self.now_ms().await?;
+        let now_ms = self.now_ms(&keys).await?;
         let cutoff = registry_cutoff_ms(now_ms, registry_member_ttl_ms(self.ttl));
         let scripted: Result<String, _> = self
             .client
             .eval(
                 END_ONE_SCRIPT,
-                keys.all(),
+                keys.with_answer(&call_mark(&SystemRng)),
                 vec![
                     Value::from(member.as_str()),
                     Value::from(cutoff.to_string().as_str()),
+                    Value::from(ENDED_AT_MEMBER),
+                    Value::from(ANSWER_KEPT_SECS),
                 ],
             )
             .await;
@@ -527,37 +503,44 @@ impl SessionRegistry for ValkeySessionRegistry {
             session_id = %session.prefix(),
             "session removed from valkey registry"
         );
-        Ok(())
+        Ok(target)
     }
 
-    /// One server-side script over the user's four keys, which share a
+    /// One server-side script over the user's four keys, the time of their
+    /// last ending and the key that keeps this call's answer, which share a
     /// slot, so it runs on a cluster as on a single node. A server that
-    /// refuses scripts cannot take the step at all: the call fails with
+    /// refuses the script cannot take the step at all: the call fails with
     /// [`ValkeyStoreError::Unsupported`] and ends nothing, where a sequence
     /// of commands would let a session registered or moved between two of
-    /// them outlive the cut-off.
+    /// them outlive the cut-off. One that refuses a command in the script
+    /// ends nothing either, and its text, which names the command, is the
+    /// error.
     async fn invalidate_other_sessions(
         &self,
         user_id: &UserId,
         keep: &SessionKey,
     ) -> Result<CutOff, Self::Error> {
         let keys = user_keys(&self.prefix, user_id)?;
-        let now_ms = self.now_ms().await?;
+        let now_ms = self.now_ms(&keys).await?;
         let cutoff = registry_cutoff_ms(now_ms, registry_member_ttl_ms(self.ttl));
         let scripted: Result<Vec<String>, _> = self
             .client
             .eval(
                 KEEP_ONE_SCRIPT,
-                keys.all(),
+                keys.with_answer(&call_mark(&SystemRng)),
                 vec![
                     Value::from(keep.to_string().as_str()),
                     Value::from(cutoff.to_string().as_str()),
+                    Value::from(now_ms.to_string().as_str()),
+                    Value::from(registry_key_ttl_secs(self.ttl).to_string().as_str()),
+                    Value::from(ENDED_AT_MEMBER),
+                    Value::from(ANSWER_KEPT_SECS),
                 ],
             )
             .await;
         let mut reply = match scripted {
             Ok(reply) => reply,
-            Err(e) if script_unavailable(&e) => {
+            Err(e) if script_refused(&e) => {
                 tracing::error!(
                     target: "axess::session::valkey",
                     error = %e,
@@ -612,11 +595,14 @@ impl SessionRegistry for ValkeySessionRegistry {
         })
     }
 
-    /// One server-side script over the user's four keys, which share a
-    /// slot. A server that refuses scripts cannot take the step: the call
-    /// fails with [`ValkeyStoreError::Unsupported`] and changes nothing,
-    /// where a sequence of commands would hold both keys, or neither, while
-    /// a cut-off or an ending ran between two of them.
+    /// One server-side script over the user's four keys and the time of their
+    /// last ending, which share a slot. A server that refuses the script
+    /// cannot take the step: the call fails with
+    /// [`ValkeyStoreError::Unsupported`] and changes nothing, where a sequence
+    /// of commands would hold both keys, or neither, while a cut-off or an
+    /// ending ran between two of them. One that refuses a command in the
+    /// script leaves the session under `old`, and its text, which names the
+    /// command, is the error.
     async fn move_session(
         &self,
         user_id: &UserId,
@@ -624,13 +610,13 @@ impl SessionRegistry for ValkeySessionRegistry {
         new: &SessionKey,
     ) -> Result<MoveOutcome, Self::Error> {
         let keys = user_keys(&self.prefix, user_id)?;
-        let now_ms = self.now_ms().await?;
+        let now_ms = self.now_ms(&keys).await?;
         let cutoff = registry_cutoff_ms(now_ms, registry_member_ttl_ms(self.ttl));
         let scripted: Result<String, _> = self
             .client
             .eval(
                 MOVE_SCRIPT,
-                keys.all(),
+                keys.with_ended_at(),
                 vec![
                     Value::from(old.to_string().as_str()),
                     Value::from(new.to_string().as_str()),
@@ -638,12 +624,13 @@ impl SessionRegistry for ValkeySessionRegistry {
                     Value::from(cutoff.to_string().as_str()),
                     Value::from(registry_key_ttl_secs(self.ttl).to_string().as_str()),
                     Value::from(MAX_MOVE_RECORDS_PER_USER.to_string().as_str()),
+                    Value::from(ENDED_AT_MEMBER),
                 ],
             )
             .await;
         let reply = match scripted {
             Ok(reply) => reply,
-            Err(e) if script_unavailable(&e) => {
+            Err(e) if script_refused(&e) => {
                 return Err(ValkeyStoreError::Unsupported(
                     "moving a session needs a server that runs scripts",
                 ));
@@ -672,7 +659,8 @@ impl SessionRegistry for ValkeySessionRegistry {
     }
 
     /// Plain reads, no script: the member's score, the time, the record
-    /// under the key and its target's score. Nothing is written.
+    /// under the key and its target's score (`moved_to`). Nothing is
+    /// written.
     async fn current_key(
         &self,
         user_id: &UserId,
@@ -680,38 +668,40 @@ impl SessionRegistry for ValkeySessionRegistry {
     ) -> Result<Option<SessionKey>, Self::Error> {
         let keys = user_keys(&self.prefix, user_id)?;
         let member = session.to_string();
-        let score: Option<f64> = self.client.zscore(&keys.registry, &member).await?;
-        let now_ms = self.now_ms().await?;
+        let (held, ended) = self.read_member(&keys, &member).await?;
+        let now_ms = self.now_ms(&keys).await?;
         let member_ttl_ms = registry_member_ttl_ms(self.ttl);
-        let live = |score: Option<f64>| {
-            score.is_some_and(|score| registry_member_live(score, now_ms, member_ttl_ms))
-        };
-        if live(score) {
+        if held.stands(ended, now_ms, member_ttl_ms) {
             return Ok(Some(*session));
         }
-        let Some(target) = self
-            .client
-            .hget::<Option<String>, _, _>(&keys.forward, &member)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let score: Option<f64> = self.client.zscore(&keys.registry, &target).await?;
-        if !live(score) {
-            return Ok(None);
-        }
-        target.parse().map(Some).map_err(|_| member_not_a_key())
+        let target = moved_to::<ValkeyStoreError, _, _>(
+            || async { Ok(self.client.hget(&keys.forward, &member).await?) },
+            |target| {
+                let keys = &keys;
+                async move {
+                    let (held, ended) = self.read_member(keys, &target).await?;
+                    Ok(held.stands(ended, now_ms, member_ttl_ms))
+                }
+            },
+        )
+        .await?;
+        target
+            .map(|target| target.parse().map_err(|_| member_not_a_key()))
+            .transpose()
     }
 
     async fn active_sessions(&self, user_id: &UserId) -> Result<Vec<SessionKey>, Self::Error> {
-        // The trait promises oldest registration first, which
+        // A session whose login does not stand yet is held and not listed.
+        // The trait promises oldest registration first, behind the sessions
+        // unused for a lifetime, which
         // `max_sessions_per_user` enforcement relies on for FIFO eviction.
         // The live members come from the registry set; their order comes
         // from the registration set, because a used session's score there
         // has moved forward.
         let keys = user_keys(&self.prefix, user_id)?;
-        let now_ms = self.now_ms().await?;
-        let cutoff = registry_cutoff_ms(now_ms, registry_member_ttl_ms(self.ttl));
+        let now_ms = self.now_ms(&keys).await?;
+        let member_ttl_ms = registry_member_ttl_ms(self.ttl);
+        let cutoff = registry_cutoff_ms(now_ms, member_ttl_ms);
         self.client
             .zremrangebyscore::<(), _, _, _>(&keys.registry, expired_min(), expired_max(cutoff))
             .await?;
@@ -730,10 +720,53 @@ impl SessionRegistry for ValkeySessionRegistry {
             self.client.zmscore(&keys.registered_at, members).await?
         };
         self.drop_orphan_registrations(&keys).await?;
-        listed_keys(oldest_first(live, &registered))
+        let ended: Option<f64> = self.client.zscore(&keys.ended_at, ENDED_AT_MEMBER).await?;
+        let (live, registered): (Vec<_>, Vec<_>) = live
+            .into_iter()
+            .zip(registered.into_iter().chain(std::iter::repeat(None)))
+            .filter(|((_, seen), registered)| {
+                let held = Member {
+                    seen: Some(*seen),
+                    registered: *registered,
+                };
+                !held.pending() && held.stands(ended, now_ms, member_ttl_ms)
+            })
+            .unzip();
+        // A session whose last recorded use is a TTL or more ago is listed
+        // first, so the limit ends it before one in use.
+        let ttl_ms = self.ttl.as_millis().min(i64::MAX as u128) as i64;
+        let unused_since = registry_cutoff_ms(now_ms, ttl_ms);
+        listed_keys(oldest_first(live, &registered, unused_since))
     }
 
     async fn watch_revocation(&self, user_id: &UserId, session: &SessionKey) {
         self.watch(user_id, session).await;
+    }
+}
+
+#[cfg(test)]
+mod moved_to_tests;
+
+#[cfg(test)]
+mod order_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The nodes of a cluster have clocks of their own, so each instance asks
+    /// the time of the node that holds the user's keys.
+    #[test]
+    fn the_time_is_asked_of_the_server_that_holds_the_users_keys() {
+        let user = crate::authn::ids::testing::user("alice");
+        for prefix in ["axess", "{axess}"] {
+            let keys = user_keys(prefix, &user).unwrap();
+            let slot = fred::util::redis_keyslot(keys.ended_at.as_bytes());
+            assert_eq!(
+                time_of(&keys).cluster_hash,
+                fred::types::ClusterHash::Custom(slot),
+                "{prefix}"
+            );
+        }
     }
 }

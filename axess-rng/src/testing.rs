@@ -2,7 +2,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! axess-rng = { version = "0.21", features = ["testing"] }
+//! axess-rng = { version = "0.22", features = ["testing"] }
 //! ```
 //!
 //! A release build with this feature fails to compile unless
@@ -108,5 +108,31 @@ impl NumericRng for MockNumericRng {
                 "MockNumericRng sequence exhausted: test consumed more draws than programmed",
             ),
         }
+    }
+}
+
+#[cfg(all(test, feature = "numeric"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seeded_mock_draws_what_the_generator_of_that_seed_draws() {
+        let (mut mock, mut real) = (MockNumericRng::from_seed(7), Xoshiro256pp::new(7));
+        for _ in 0..10 {
+            assert_eq!(mock.next_u64(), real.next_u64());
+        }
+    }
+
+    #[test]
+    fn a_programmed_mock_replays_its_values_in_order() {
+        let mut mock = MockNumericRng::from_sequence([5, 0, u64::MAX]);
+        assert_eq!([mock.next_u64(), mock.next_u64()], [5, 0]);
+        assert_eq!(mock.next_uniform(), 1.0 - f64::EPSILON / 2.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "sequence exhausted")]
+    fn a_programmed_mock_panics_past_its_last_value() {
+        MockNumericRng::from_sequence([]).next_u64();
     }
 }

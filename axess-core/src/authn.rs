@@ -58,7 +58,7 @@ pub use service::OtherSessionsError;
 pub use service::{
     ActiveSessionsError, Actor, AuthnService, AuthnServiceBuilder, ChosenPasswordError,
     FactorOutcome, LoginOutcome, NoSessionRegistryError, PrepareOutcome, RequestAuthnService,
-    SessionValidator, SignupOutcome, SignupVerification,
+    SessionUnverified, SessionValidator, SignupOutcome, SignupVerification,
 };
 #[cfg(feature = "oauth")]
 pub use service::{DEFAULT_JWKS_REFRESH_INTERVAL, DEFAULT_SID_MAP_CAPACITY};

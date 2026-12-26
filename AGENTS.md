@@ -236,7 +236,7 @@ All tests deterministic and reproducible, no flaky timing dependencies.
 - **Secret zeroization**: password hashes (`ZeroizedString`), TOTP/HOTP secrets (`Zeroizing`), signing and encryption keys (`Zeroizing`).
 - **Timing equalization**: `begin_login` runs dummy queries on the unknown-user path so its store calls match a known user's, but it is identifier-first: a known account answers `FactorRequired` (and names the factor kind) where an unknown one answers `InvalidCredentials`, so used alone it tells a caller whether an account exists. A combined username-and-password form uses `login_with_password`, which answers every path alike and spends one Argon2id run on each.
 - **Refresh token security**: SHA-256 hash-only storage, family tracking (reuse of rotated token revokes entire family); `device` feature adds cascade revocation across refresh families.
-- **Session hardening**: ID cycling (fixation prevention), HMAC fingerprint binding, `max_custom_bytes` DoS limit (64 KiB).
+- **Session hardening**: ID cycling (fixation prevention), HMAC fingerprint binding, `max_custom_bytes` DoS limit (64 KiB), and an edit of custom data the store's row could not hold is refused at the call.
 - **OAuth/OIDC**: HTTPS enforced on discovery URLs (loopback exempted), PKCE on all authorization code flows. `openidconnect` activated with `timing-resistant-secret-traits` (secret-bearing types refuse `PartialEq` / `Hash`, forcing constant-time comparison). `azp` checked when `aud` is multi-element array.
 - **Back-channel logout token validation**: claim helpers in `axess_factors::oidc::logout_token` enforce 8 KiB size cap, ±60 s clock-skew + 5 min `iat` window, `aud`/`azp` checks, `events` URI match. Signature verification uses the per-provider JWKS cache.
 
@@ -343,7 +343,8 @@ axess intentionally ships **no `full` feature**. Pick the features your deployme
 ./scripts/test-all.sh                            # full pipeline (lib+tests+doc+clippy+fmt)
 cargo test --workspace --all-features            # all tests
 cargo test --workspace --all-features --lib      # unit tests only
-cargo test --workspace --all-features -- --ignored  # integration tests (needs Valkey)
+cargo test --workspace --all-features -- --ignored --skip wide_walks:: --skip instructions::  # integration tests (needs Valkey)
+./scripts/walk-session-orders.sh                 # every order of two and three requests on the session layer
 cargo test --doc --workspace --all-features      # doc-tests
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 ./scripts/mutants.sh [args]                      # cargo-mutants in isolated worktree
@@ -355,8 +356,8 @@ Integration tests require a running Valkey instance at `redis://localhost:6379`.
 
 ### Documentation gates
 
-Six of them, each covering something the others cannot see. All are
-sub-second except the two documentation builds. The first five run in
+Seven of them, each covering something the others cannot see. All are
+sub-second except the two documentation builds. All but the docs.rs build run in
 `test-all.sh`, `release-preflight.sh` and CI; the docs.rs build needs the
 dated nightly of `nightly-toolchain.toml` and runs in
 `release-preflight.sh` and CI's Docs.rs Build job.
@@ -365,7 +366,8 @@ dated nightly of `nightly-toolchain.toml` and runs in
 |---|---|---|
 | `check-doc-links.sh` | rustdoc, `-D warnings` | broken intra-doc links in Rust source |
 | `check-docsrs-build.sh` | each published crate's docs, built on the pinned nightly with its docs.rs features and `--cfg docsrs`, `-D warnings` | documentation that builds everywhere but on docs.rs: a `doc(cfg(..))` in a crate that does not switch `doc_cfg` on in its root, or a link only the nightly cannot resolve or reports as redundant |
-| `check-doc-identifiers.sh` | the book's prose and its fenced blocks, every README, `SECURITY.md` and `CONTRIBUTING.md`, and for a name the release removes the library crates' doc comments | a page naming a type, method, variant or feature the workspace does not have: every Rust block of the book is ```rust,ignore, so nothing compiles them; and a removed name still taught outside the migration pages |
+| `check-doc-identifiers.sh` | the book's prose and its fenced blocks, every README, `SECURITY.md` and `CONTRIBUTING.md`, and for a name the release removes the library crates' doc comments | a page whose prose names a type, method, variant or feature the workspace does not have, which no compiler reads; and a removed name still taught outside the migration pages |
+| `check-uncompiled-examples.sh` | the Rust blocks of the book and of every doc comment | a block marked `ignore` with no reason on the line before its fence (`<!-- not compiled: why -->`), beyond the count `scripts/uncompiled-examples-baseline.txt` keeps, which only goes down; and a chapter `checks/book` does not compile |
 | `check-markdown-links.sh` | every tracked `.md` | a Markdown link, relative **or** an absolute `github.com/.../blob/...` URL into this repo, pointing at a file that does not exist |
 | `check-doc-versions.sh` | version and MSRV snippets in prose | a documented `axess = { version = "..." }` that has drifted from the workspace |
 | `check-prose-style.sh` | every tracked `.rs`, `.md`, `.toml`, `.sh`, `.yml` | an em dash. The house style elaborates with a colon and joins clauses with a semicolon. En dashes are fine in numeric ranges |

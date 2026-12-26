@@ -147,9 +147,11 @@ async fn regenerate_rotates_session_id_eagerly() {
 #[tokio::test]
 async fn take_custom_consumes_value_atomically() {
     let session = test_session();
-    session
-        .set_custom("ceremony", serde_json::json!({"state": "abc"}))
-        .await;
+    assert!(
+        session
+            .set_custom("ceremony", serde_json::json!({"state": "abc"}))
+            .await
+    );
 
     let first = session.take_custom("ceremony").await;
     assert_eq!(first, Some(serde_json::json!({"state": "abc"})));
@@ -170,9 +172,11 @@ async fn take_custom_consumes_value_atomically() {
 #[tokio::test]
 async fn take_custom_only_one_racer_wins() {
     let session = test_session();
-    session
-        .set_custom("ceremony", serde_json::json!("only-once"))
-        .await;
+    assert!(
+        session
+            .set_custom("ceremony", serde_json::json!("only-once"))
+            .await
+    );
 
     let s1 = session.clone();
     let s2 = session.clone();
@@ -333,7 +337,7 @@ async fn clear_resets_to_guest() {
 #[tokio::test]
 async fn custom_data_round_trip() {
     let session = test_session();
-    session.set_custom("foo", serde_json::json!(42)).await;
+    assert!(session.set_custom("foo", serde_json::json!(42)).await);
     let v = session.get_custom("foo").await;
     assert_eq!(v.unwrap(), serde_json::json!(42));
 }

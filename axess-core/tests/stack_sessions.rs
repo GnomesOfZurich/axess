@@ -179,6 +179,36 @@ async fn a_guarded_slot_gate_answers_an_anonymous_post_before_csrf() {
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// A tower layer in the guarded slot runs before CSRF: it sees the `POST`
+/// without a token that CSRF then refuses.
+#[tokio::test]
+async fn a_guarded_slot_layer_sees_a_post_that_csrf_refuses() {
+    let clock = common::test_clock();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = {
+        let seen = seen.clone();
+        tower::util::MapRequestLayer::new(move |request: Request| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            request
+        })
+    };
+    let routes: Routes = Router::new().route("/change", post(|| async { "changed" }));
+    let stack = AuthStack::new((), test_edge());
+    let guarded = stack
+        .guarded(routes)
+        .csrf(csrf())
+        .layer(counter)
+        .sessions(
+            sessions(&clock),
+            axess_core::principal::SessionPrincipals::session(),
+        )
+        .unwrap();
+    let app = stack.edge(guarded).serve().into_test_router(TEST_PEER);
+    let res = send(&app, Request::post("/change").body(Body::empty()).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
 /// A sessionless route merged after `sessions(..)` stands outside the
 /// session and CSRF: a `POST` with no token is answered, and no session
 /// cookie is set.
@@ -594,4 +624,31 @@ async fn the_presenter_keeps_a_user_agent_binding() {
         "guest",
         "the binding refused another agent"
     );
+}
+
+/// The presenter adds its cookie to the request's own: a handler reads every
+/// other cookie the client sent, and a CSRF cookie left from another session
+/// gives way to the presented one.
+#[tokio::test]
+async fn the_presenter_keeps_the_other_cookies_and_replaces_a_stale_csrf_cookie() {
+    let routes: Routes = Router::new().route(
+        "/cookies",
+        post(|headers: axum::http::HeaderMap| async move {
+            headers[header::COOKIE].to_str().unwrap().to_owned()
+        }),
+    );
+    let app = serve_presented(routes, csrf(), sessions(&common::test_clock()));
+    let request = Request::post("/cookies")
+        .header(header::COOKIE, "theme=dark; axess.csrf=stale; lang=en")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&app, request).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let sent = text(res).await;
+    let (presented, others): (Vec<&str>, Vec<&str>) = sent
+        .split("; ")
+        .partition(|pair| pair.starts_with("axess.csrf="));
+    assert_eq!(others, ["theme=dark", "lang=en"]);
+    assert_eq!(presented.len(), 1, "{sent}");
+    assert_ne!(presented[0], "axess.csrf=stale");
 }

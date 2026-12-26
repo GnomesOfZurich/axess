@@ -27,6 +27,38 @@ where
     /// applies its own refresh debounce on its own clock, so a call inside
     /// the debounce window is a cheap no-op for providers refreshed
     /// moments ago.
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "testing"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "testing")]
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # use axess_core::{InMemoryBackend, authn::AuthnService, testing::oauth_provider::oauth_setup_provider_on};
+    /// # use axess_testing::oauth_wiremock::{oauth_generate_rsa_keypair, oauth_mount_oidc_endpoints};
+    /// # let clock = axess_clock::testing::MockClock::at_reference();
+    /// # let idp = wiremock::MockServer::start().await;
+    /// # oauth_mount_oidc_endpoints(&idp, &oauth_generate_rsa_keypair().1).await;
+    /// # let provider = oauth_setup_provider_on(&idp.uri(), std::sync::Arc::new(clock.clone())).await;
+    /// # let authn = AuthnService::builder_from_backend(InMemoryBackend::new())
+    /// #     .with_oauth_provider(provider)
+    /// #     .build();
+    /// # let key_set_reads = async || {
+    /// #     let requests = idp.received_requests().await.unwrap_or_default();
+    /// #     requests.iter().filter(|request| request.url.path() == "/jwks").count()
+    /// # };
+    /// # let at_discovery = key_set_reads().await;
+    /// // On a timer of the application's own:
+    /// for (provider, error) in authn.refresh_all_jwks().await {
+    ///     eprintln!("the key set of {provider} was not refreshed: {error}");
+    /// }
+    /// # assert_eq!(key_set_reads().await, at_discovery + 1);
+    /// # idp.reset().await;
+    /// # clock.advance(axess_clock::SignedDuration::minutes(2));
+    /// # assert_eq!(authn.refresh_all_jwks().await.len(), 1, "the identity provider is down");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn refresh_all_jwks(
         &self,
     ) -> Vec<(std::sync::Arc<str>, axess_factors::oauth::OAuthError)> {
@@ -52,13 +84,7 @@ where
     /// provider Arcs for the rest of the process lifetime.
     ///
     /// To stop the task, hold the `JoinHandle` and call `.abort()` on
-    /// shutdown:
-    ///
-    /// ```rust,ignore
-    /// let jwks_task = authn.spawn_jwks_refresh(std::time::Duration::from_secs(3600));
-    /// // …on shutdown:
-    /// jwks_task.abort();
-    /// ```
+    /// shutdown, as the example does.
     ///
     /// # Runtime boundary
     ///
@@ -81,18 +107,29 @@ where
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// let authn = Arc::new(
-    ///     AuthnService::builder(identity, factors)
-    ///         .with_oauth_provider("google", google_provider)
-    ///         .build(),
-    /// );
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::authn::AuthnService;
+    /// use std::time::Duration;
+    /// # use axess_core::testing::{MockFactorStore, MockIdentityStore};
+    /// # use axess_factors::oauth::MockOAuthProvider;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let (identity, factors) = (MockIdentityStore::new(), MockFactorStore::new());
+    /// # let provider = MockOAuthProvider::new("sso");
     ///
-    /// // Refresh JWKS every hour. Keep the handle and abort on shutdown
+    /// let authn = AuthnService::builder(identity, factors)
+    ///     .with_oauth_provider(provider)
+    ///     .build();
+    ///
+    /// // Refresh the key sets every hour. Keep the handle and abort on shutdown
     /// // (or this task lives forever).
     /// let jwks_task = authn.spawn_jwks_refresh(Duration::from_secs(3600));
-    /// // …
+    /// // On shutdown:
     /// jwks_task.abort();
+    /// assert!(jwks_task.await.is_err_and(|ended| ended.is_cancelled()));
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn spawn_jwks_refresh(&self, interval: std::time::Duration) -> tokio::task::JoinHandle<()> {
         spawn_refresh_loop(

@@ -95,6 +95,14 @@ pub struct AuthSnapshot {
     /// The administrator acting in the user's name, and since when; `None`
     /// for the user's own session. See [`ReadOnlySession::impersonation`].
     pub impersonation: Option<Impersonation>,
+    /// How long, from when the snapshot was taken, until the session layer
+    /// ends the session at an age cap
+    /// ([`SessionConfig::max_authenticated_age`](crate::session::SessionConfig::max_authenticated_age),
+    /// [`Sessions::with_max_impersonation_age`](crate::session::Sessions::with_max_impersonation_age)):
+    /// what a connection that outlives the request is held to. `None` when no
+    /// cap applies. An idle session may end sooner, and so may one that is
+    /// revoked.
+    pub remaining: Option<std::time::Duration>,
 }
 
 impl ReadOnlySession {
@@ -177,18 +185,55 @@ impl ReadOnlySession {
             .is_authenticated()
     }
 
+    /// Whether this request may belong to a session that could not be
+    /// checked: it brought a session cookie, and the session store, the
+    /// session registry (under
+    /// [`UnknownLiveness::Reject`](crate::session::UnknownLiveness::Reject))
+    /// or a store behind its device key's proof did not answer. It then runs
+    /// as a guest's, with the client's session as it was: nothing of this
+    /// request's session is stored and no session cookie is set, whatever the
+    /// handler writes to it. The calls of the service that begin or complete a
+    /// sign-in refuse it
+    /// ([`AuthnError::SessionUnverified`](crate::authn::AuthnError::SessionUnverified)); a
+    /// handler that must not lose a write of its own calls
+    /// [`must_persist`](AuthSession::must_persist) and is answered 503 in
+    /// place of its response.
+    ///
+    /// The gates answer such a request 503 with a `Retry-After`, where they
+    /// refuse a guest as not signed in. A handler that decides on
+    /// [`snapshot`](Self::snapshot) or
+    /// [`is_authenticated`](Self::is_authenticated) itself asks this before
+    /// it tells a person that they are signed out:
+    /// [`SessionUnverified`](crate::authn::SessionUnverified) is the answer
+    /// the gates give.
+    pub async fn is_unverified(&self) -> bool {
+        self.handle().is_unverified().await
+    }
+
+    /// Refuse a request whose session could not be checked: what every call
+    /// that begins or completes something on the session asks first.
+    pub(crate) async fn require_checked(&self) -> Result<(), crate::authn::SessionUnverified> {
+        if self.is_unverified().await {
+            return Err(crate::authn::SessionUnverified);
+        }
+        Ok(())
+    }
+
     /// The administrator who is impersonating the user this session is
-    /// authenticated as, or `None` for an ordinary session.
+    /// authenticated as, also while it waits for the factor of a step-up, or
+    /// `None` for an ordinary session.
     ///
     /// Set by `begin_impersonation` as part of the authenticated state, so
     /// it survives anything done to the custom data and ends only with the
     /// state (`end_impersonation`, logout, a new login). The library refuses
-    /// refresh token issuance and factor enrolment or deletion for such a
+    /// refresh token issuance and passkey enrolment or deletion for such a
     /// session unless the service was built with
     /// `with_impersonated_credential_changes_allowed`, and every audit row a
     /// request under impersonation writes names the administrator as
     /// actor. Check it before anything else an administrator should not do
-    /// in a user's name. The session's authentication time and its login
+    /// in a user's name, a TOTP enrolment or new recovery codes among them:
+    /// those are written through the `FactorStore`, where no session is
+    /// asked. The session's authentication time and its login
     /// time are the administrator's, not a fresh login's, and so is its
     /// device: the browser is the administrator's, and nothing about it is
     /// recorded for the user. [`impersonation`](Self::impersonation) also
@@ -327,13 +372,38 @@ impl ReadOnlySession {
         data.key_binding_in_force().is_some() && data.key_proven
     }
 
+    /// Set when the request presented the cookie of a session bound to a
+    /// device key and no proof of the key, and so runs as a guest; `None`
+    /// for every other request, and under
+    /// [`KeyBindingPolicy::Off`](crate::device_key::KeyBindingPolicy).
+    ///
+    /// The session it named is untouched and is served again to a request
+    /// that proves the key. An application asks this before it answers a
+    /// guest with a login page: a browser that could not refresh its proof
+    /// says why in
+    /// [`refresh_skipped`](crate::device_key::MissingKeyProof::refresh_skipped)
+    /// and needs a page that says to try again. Whoever copied the cookie
+    /// can say the same, so serve such a request nothing a guest is not
+    /// served.
+    ///
+    /// Write nothing to the session of such a request. A guest session that
+    /// is written gets a cookie of its own, which takes the place of the
+    /// bound session's in the browser and signs its user out. A sign-out on
+    /// such a request ends nothing, and
+    /// [`logout`](crate::authn::service::RequestAuthnService::logout) says so
+    /// with
+    /// [`AuthnError::BoundSessionNotEnded`](crate::authn::AuthnError::BoundSessionNotEnded).
+    pub async fn missing_key_proof(&self) -> Option<crate::device_key::MissingKeyProof> {
+        self.handle().0.read().await.missing_key_proof
+    }
+
     /// Return a clone of the full session data: the row as the request
     /// holds it, before the judgements the readers above make. A key
     /// binding or a device that does not hold for the person at the browser
     /// still shows here until the row is written; ask
     /// [`key_bound`](Self::key_bound) and [`device_id`](Self::device_id).
     pub async fn data(&self) -> SessionData {
-        self.handle().0.read().await.data.clone()
+        (*self.handle().0.read().await.data).clone()
     }
 
     /// Invoke `f` against a borrow of the current [`AuthState`]
@@ -393,6 +463,11 @@ impl ReadOnlySession {
                 authn_time: *authn_time,
                 signed_in_at: *signed_in_at,
                 impersonation: *impersonator,
+                remaining: guard
+                    .shared
+                    .ages
+                    .as_ref()
+                    .and_then(|caps| caps.remaining(*signed_in_at, impersonator.as_ref())),
             }),
             _ => None,
         }

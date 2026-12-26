@@ -33,148 +33,7 @@ use crate::device::store::{
     BindingsUpdate, OwnerClaim, SweepConfig, TrustTransition, window_seconds,
 };
 use crate::device::types::{Device, DeviceBinding, DeviceTrustLevel, FingerprintHash};
-use crate::session::crypto::{
-    Binding, BoundFormat, CryptoError, SessionCrypto, device_row_id, device_row_id_v1,
-};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-
-/// Codec for the bindings column on a device row.
-///
-/// Serialises `Vec<DeviceBinding>` with `rmp-serde` (MessagePack) and
-/// optionally encrypts with AES-256-GCM. The output is then base64-encoded
-/// so the column stays TEXT (the session stores write a binary column).
-///
-/// # Binding to the device row
-///
-/// An encrypted blob is `AXD 0xC2 || salt(16) || ciphertext+tag` (marker
-/// bytes `0x41 0x58 0x44 0xC2`), sealed under a key derived for the record;
-/// the earlier `AXD 0x02 || nonce(12) || ciphertext+tag` under the key
-/// itself is a legacy blob. The AES-GCM additional authenticated data is
-/// `"axess.device-bindings.v2" || 0x00 || len(tenant_id) || tenant_id ||
-/// len(device_id) || device_id`, each length a big-endian `u32` and each id
-/// its UTF-8 bytes, so two different id pairs can never produce the same
-/// AAD. The ids are supplied again on every read, so a bindings blob copied
-/// into another device's row fails authentication. A blob with a marker is
-/// never opened under an empty AAD. The 0.11.0 form (`AXD 0x01`, the ids
-/// joined by one zero byte) and a blob without any marker (which predates
-/// binding and opens under any ids) are read only under a
-/// [`LegacyBlobs`](crate::session::crypto::LegacyBlobs) policy that reads
-/// them. The bindings carry no ids of their own, so the policy's cutoff is the
-/// protection against a moved legacy blob.
-/// A bindings write seals the current form, and so does a read that finds an
-/// older form that is bound to its row (a conditional write of the exact
-/// bytes it read); a blob with no binding waits for the device's next write.
-/// Plaintext codecs have nothing to bind.
-///
-/// `SessionCrypto` is reused as a *generic* AES-256-GCM envelope
-/// primitive. The "session" prefix in its name is historical; the
-/// implementation has no session-specific behaviour. Renaming to
-/// `EnvelopeCrypto` is a separate refactor (would touch every
-/// session-store call site).
-#[derive(Clone)]
-pub(crate) struct BindingsCodec {
-    crypto: Option<SessionCrypto>,
-}
-
-impl BindingsCodec {
-    pub fn encrypted(crypto: SessionCrypto) -> Self {
-        Self {
-            crypto: Some(crypto),
-        }
-    }
-
-    pub fn plaintext() -> Self {
-        Self { crypto: None }
-    }
-
-    /// Serialise (and optionally encrypt) the bindings vector.
-    pub fn encode(
-        &self,
-        tenant_id: &str,
-        device_id: &str,
-        bindings: &[DeviceBinding],
-    ) -> Result<String, SqlDeviceStoreError> {
-        let bytes = rmp_serde::to_vec_named(bindings)?;
-        let payload = match &self.crypto {
-            Some(crypto) => crypto.seal_bound(
-                BoundFormat::DEVICE_BINDINGS,
-                &device_row_id(tenant_id, device_id),
-                &bytes,
-            )?,
-            None => bytes,
-        };
-        Ok(BASE64.encode(payload))
-    }
-
-    /// Deserialise (and optionally decrypt) the bindings vector.
-    /// Empty input is treated as `Vec::new()` so legacy NULL columns
-    /// or rows written before the bindings column existed still load.
-    pub fn decode(
-        &self,
-        tenant_id: &str,
-        device_id: &str,
-        stored: &str,
-    ) -> Result<Vec<DeviceBinding>, SqlDeviceStoreError> {
-        self.decode_checked(tenant_id, device_id, stored)
-            .map(|(bindings, _)| bindings)
-    }
-
-    /// Like [`decode`](Self::decode), and also reports whether the reader
-    /// should re-seal the stored blob: it is bound to its row (the format of
-    /// 0.11.0, or the current format under the previous key) but not in the
-    /// form a write seals. A blob of the earlier format whose row ids hold a
-    /// zero byte could have been sealed for another pair of ids with the same
-    /// joined form, so it is not re-sealed either. A blob without any binding, read under the
-    /// [`LegacyBlobs`](crate::session::crypto::LegacyBlobs) window, is not
-    /// re-sealed by a read: the bindings name no device or tenant, so nothing
-    /// in the plaintext can confirm the blob belongs to the row it sits
-    /// under, and a re-seal would bind a copy from another device's row to
-    /// this one for good. The row's next bindings write seals what the
-    /// application holds. An empty column and a plaintext codec are never
-    /// re-sealed.
-    pub fn decode_checked(
-        &self,
-        tenant_id: &str,
-        device_id: &str,
-        stored: &str,
-    ) -> Result<(Vec<DeviceBinding>, bool), SqlDeviceStoreError> {
-        if stored.is_empty() {
-            return Ok((Vec::new(), false));
-        }
-        let payload = BASE64
-            .decode(stored)
-            .map_err(|_| SqlDeviceStoreError::Crypto(CryptoError))?;
-        let (plaintext, stale) = match &self.crypto {
-            Some(crypto) => {
-                let opened = crypto.open_bound(
-                    BoundFormat::DEVICE_BINDINGS,
-                    &device_row_id(tenant_id, device_id),
-                    &[(
-                        BoundFormat::DEVICE_BINDINGS_V1,
-                        device_row_id_v1(tenant_id, device_id),
-                    )],
-                    &payload,
-                )?;
-                (
-                    opened.plaintext,
-                    opened.stale
-                        && match opened.binding {
-                            Binding::Current => true,
-                            // The earlier format joined the ids with a zero
-                            // byte, so it names the row unambiguously only
-                            // when neither id holds one.
-                            Binding::Earlier => {
-                                !tenant_id.contains('\0') && !device_id.contains('\0')
-                            }
-                            Binding::Unbound => false,
-                        },
-                )
-            }
-            None => (payload, false),
-        };
-        Ok((rmp_serde::from_slice(&plaintext)?, stale))
-    }
-}
+use crate::session::crypto::CryptoError;
 
 /// A stale bindings blob read from a row, with the current-format blob
 /// that should replace it. The write is conditional on the exact bytes
@@ -494,6 +353,54 @@ pub(crate) fn decode_all(
     Ok((devices, reseals))
 }
 
+impl SqlDeviceStoreError {
+    /// Whether the error is that of one stored row which does not open or
+    /// decode.
+    pub(crate) fn is_of_one_row(&self) -> bool {
+        match self {
+            Self::Decode(_)
+            | Self::Crypto(_)
+            | Self::UnknownTrustLevel(_)
+            | Self::MalformedRow(_) => true,
+            Self::Db(_)
+            | Self::NotFound { .. }
+            | Self::CreateLockTimeout { .. }
+            | Self::Contended { .. }
+            | Self::Encode(_) => false,
+        }
+    }
+}
+
+/// Fetched rows decoded each on its own.
+pub(crate) struct ReadableRows {
+    /// The rows that decode, in order.
+    pub(crate) devices: Vec<Device>,
+    /// The re-seals the stale blobs among them need.
+    pub(crate) reseals: Vec<Reseal>,
+    /// The device id of each other row, and why it does not decode.
+    pub(crate) unreadable: Vec<(String, SqlDeviceStoreError)>,
+}
+
+/// Decode fetched rows in order, setting apart those that fail.
+pub(crate) fn decode_readable(codec: &BindingsCodec, rows: Vec<DeviceRow>) -> ReadableRows {
+    let mut read = ReadableRows {
+        devices: Vec::with_capacity(rows.len()),
+        reseals: Vec::new(),
+        unreadable: Vec::new(),
+    };
+    for row in rows {
+        let id = row.id.clone();
+        match row.into_device(codec) {
+            Ok((device, reseal)) => {
+                read.devices.push(device);
+                read.reseals.extend(reseal);
+            }
+            Err(error) => read.unreadable.push((id, error)),
+        }
+    }
+    read
+}
+
 /// A stored `trust_level` column value read back as a level; `None` when
 /// the row is absent.
 pub(crate) fn parse_stored_trust(
@@ -771,9 +678,12 @@ pub(crate) fn push_family_rows<DB>(
     });
 }
 
+mod bindings_codec;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 pub(crate) mod create_lock;
 pub(crate) mod ops;
+pub(crate) mod renew;
+pub(crate) use bindings_codec::{BindingsCodec, Renewal};
 
 #[cfg(test)]
 mod device_sql_common_tests {

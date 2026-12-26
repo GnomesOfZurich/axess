@@ -33,12 +33,39 @@ fn a_signed_cookie_reads_back_as_the_same_session() {
     assert!(!verified.verified_by_previous);
 }
 
+/// Every part of a cookie holds exactly its bytes: no shorter or longer id or
+/// tag, no padding and no other text is read as one, whatever its length. That
+/// holds for an id or a tag with more text after it, whose first bytes are the
+/// ones signed.
+#[test]
+fn a_cookie_of_any_other_shape_is_refused() {
+    let ring = SigningKeyRing::from_master(&[0x5A; 32]);
+    let signed = ring.sign_cookie(&CookieSession::mint(&MockRng::new(14)));
+    assert_eq!(signed.len(), COOKIE_VALUE_CHARS);
+    assert!(ring.decode_cookie(&signed).is_some());
+    let (id, tag) = signed.split_once('.').unwrap();
+    for length in 0..200 {
+        let other = "A".repeat(length);
+        for value in [
+            format!("{other}.{tag}"),
+            format!("{id}.{other}"),
+            format!("{signed}{other}="),
+            format!("{other}={signed}"),
+            format!("{id}A{other}.{tag}"),
+            format!("{signed}A{other}"),
+            other.clone(),
+        ] {
+            assert!(ring.decode_cookie(&value).is_none(), "{value}");
+        }
+    }
+}
+
 /// The key a decoded cookie carries is the key of the id in that cookie,
 /// not of another value the decoder had at hand (the encoded text, the
 /// signature).
 #[test]
 fn a_decoded_cookie_holds_the_key_of_the_id_it_carries() {
-    let key = [0xA5; 32];
+    let key = new_signer(&[0xA5; 32]);
     let id = SessionId::from_bytes([0xC3; 16]);
     let cookie = format!(
         "{}.{}",

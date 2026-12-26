@@ -1,7 +1,7 @@
 //! The start-up pass that moves every tenant OAuth credential to the current
 //! key and binding, so the earlier binding can be refused at use.
 
-use super::{StoredTenantOAuthProviders, store_error};
+use super::{StoredTenantOAuthProviders, same_record, store_error};
 use crate::authn::factor_secret::{FactorSecretCipher, FactorSecretError};
 use crate::authn::ids::TenantId;
 use crate::federation::oauth_tenant::{TenantOAuthProviderRecord, TenantOAuthProviderStore};
@@ -140,7 +140,11 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
         Ok(report)
     }
 
-    /// Move one record's credential, re-reading it when its revision moved.
+    /// Move one record's credential, re-reading it when it changed. The
+    /// record is read and compared just before each write, as
+    /// [`move_to_current_binding`](Self::move_to_current_binding) does: the
+    /// list may be old by the time a record's turn comes, and one removed
+    /// and registered again meanwhile can be at the same revision.
     async fn reseal_one(
         &self,
         cipher: &FactorSecretCipher,
@@ -153,6 +157,19 @@ impl<S: TenantOAuthProviderStore> StoredTenantOAuthProviders<S> {
             let Some(plain) = due else {
                 return Ok(Resealed::Left);
             };
+            match self
+                .store
+                .get(&record.tenant_id, &record.name)
+                .await
+                .map_err(store_error)?
+            {
+                Some(current) if same_record(&current, &record) => {}
+                Some(current) => {
+                    record = current;
+                    continue;
+                }
+                None => return Ok(Resealed::Left),
+            }
             let mut resealed = record.clone();
             resealed
                 .reseal(cipher, &plain)

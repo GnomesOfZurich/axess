@@ -89,6 +89,10 @@ pub enum DeviceKeyError<E: std::error::Error + Send + Sync + 'static> {
     /// A request proof's `jti` was recorded before: the proof is a replay.
     #[error("the request proof was presented before")]
     Replayed,
+    /// The device presented more request proofs than the replay store keeps
+    /// for one sender: this one was not recorded, so it was refused.
+    #[error("the device holds its share of the replay store")]
+    TooManyProofs,
     /// The replay store could not answer, so the request proof was refused.
     #[error("the replay store could not answer: {0}")]
     ReplayStore(String),
@@ -132,12 +136,15 @@ pub struct DeviceKeyService<S: DeviceStore> {
 
 impl<S: DeviceStore> DeviceKeyService<S> {
     /// A service over `store`. Refuses a configuration
-    /// [`DeviceKeyConfig::validate`] refuses.
+    /// [`DeviceKeyConfig::validate`] refuses, and warns of a proof lifetime
+    /// too short for a browser to keep up with
+    /// ([`DeviceKeyConfig::with_proof_ttl`]).
     pub fn new(
         store: S,
         config: DeviceKeyConfig,
     ) -> Result<Self, super::config::DeviceKeyConfigError> {
         config.validate()?;
+        config.warn_of_a_short_lifetime();
         Ok(Self {
             store,
             config: Arc::new(config),
@@ -336,6 +343,7 @@ impl<S: DeviceStore> DeviceKeyService<S> {
                 DeviceKeyError::Registered
                 | DeviceKeyError::NotOwner
                 | DeviceKeyError::Replayed
+                | DeviceKeyError::TooManyProofs
                 | DeviceKeyError::ReplayStore(_)
                 | DeviceKeyError::RequestProofsOff,
             ) => {}
@@ -355,7 +363,8 @@ impl<S: DeviceStore> DeviceKeyService<S> {
     /// as a theft and writes no row.
     ///
     /// For a device that has a key, [`DeviceKeyError::Proof`] means the
-    /// caller holds the secret and not the key, which is the theft signal;
+    /// caller holds the secret and not the key, or that the proof was made
+    /// for another method or URL, which is the theft signal;
     /// the caller acts on it (a refresh revokes the token's family) and this
     /// records it as `Suspicious`. A sound signature over a stale challenge
     /// is [`DeviceKeyError::Stale`]: nothing happened, sign the current one.
@@ -409,6 +418,7 @@ impl<S: DeviceStore> DeviceKeyService<S> {
                 DeviceKeyError::Registered
                 | DeviceKeyError::NotOwner
                 | DeviceKeyError::Replayed
+                | DeviceKeyError::TooManyProofs
                 | DeviceKeyError::ReplayStore(_)
                 | DeviceKeyError::RequestProofsOff,
             ) => {}
@@ -451,7 +461,15 @@ impl<S: DeviceStore> DeviceKeyService<S> {
                 });
             }
             if order == Order::ChallengeFirst {
-                signed().map_err(DeviceKeyError::Proof)?;
+                signed().map_err(|fault| {
+                    DeviceKeyError::Proof(match fault {
+                        // The proof's own algorithm was read above, so this
+                        // is one that signs on another curve than the stored
+                        // key's: the current challenge, signed by another key.
+                        KeyProofError::Algorithm => KeyProofError::Signature,
+                        fault => fault,
+                    })
+                })?;
             }
             // The proof stands. Accepting it and replacing the challenge are
             // one write, so the same proof cannot be accepted twice.
@@ -550,8 +568,9 @@ impl<S: DeviceStore> DeviceKeyService<S> {
     }
 
     /// Remove the key from a device, `true` when it had one. The device is
-    /// then proven by its token again, and a session bound to the key can no
-    /// longer be served. The maintenance call a rollback to a release
+    /// then proven by its token again, and a session bound to the key is
+    /// served no longer than a proof cookie already minted lasts: at most
+    /// the proof lifetime and the grace. The maintenance call a rollback to a release
     /// without device keys needs, since that release cannot read a row that
     /// holds one.
     pub async fn forget_device_key(
@@ -580,9 +599,14 @@ impl<S: DeviceStore> DeviceKeyService<S> {
     }
 
     /// Whether a challenge issued at `issued_at` is too old to answer at
-    /// `now`: it is good for the configured lifetime and not at its end.
+    /// `now`: it is good for the configured lifetime and not at its end. One
+    /// dated further ahead than that lifetime counts as too old.
     fn is_expired(&self, issued_at: Timestamp, now: Timestamp) -> bool {
-        axess_clock::SignedDuration::try_from(self.config.challenge_ttl())
+        let ttl = self.config.challenge_ttl();
+        if super::cookie::too_far_ahead(axess_clock::Until::At(issued_at), ttl, now) {
+            return true;
+        }
+        axess_clock::SignedDuration::try_from(ttl)
             .ok()
             .and_then(|ttl| issued_at.checked_add(ttl))
             .is_none_or(|end| now >= end)

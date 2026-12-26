@@ -190,6 +190,11 @@ fn alice() -> axess_core::authn::types::User {
 
 /// Alice, with passkey `AAAA` stored and a passkey-only login method.
 fn fixture() -> Fixture {
+    fixture_with_method(vec![FactorKind::Fido2])
+}
+
+/// As [`fixture`], with a login method that asks for `kinds` in order.
+fn fixture_with_method(kinds: Vec<FactorKind>) -> Fixture {
     let user = alice();
     let scope = AuthnScope::User {
         tenant_id: user.tenant_id,
@@ -200,7 +205,7 @@ fn fixture() -> Fixture {
     let factors = MockFactorStore::new()
         .with_method(
             &user.id,
-            AuthMethod::sequential("passkey", vec![FactorKind::Fido2], scope.clone()),
+            AuthMethod::sequential("passkey", kinds, scope.clone()),
         )
         .with_factor(
             scope.clone(),
@@ -279,6 +284,69 @@ async fn a_failed_passwordless_begin_retires_the_earlier_tenant_bound_ceremony()
         "the first challenge finished after a failed begin: {finished:?}"
     );
     assert!(!session.is_authenticated().await);
+}
+
+/// A begin that succeeds retires the earlier ceremony whole, its tenant
+/// included: a passwordless ceremony begun for no tenant is not held to the
+/// tenant the one before it was begun for.
+#[tokio::test]
+async fn a_new_passwordless_begin_drops_the_tenant_of_the_earlier_ceremony() {
+    let f = fixture();
+    let session = test_session();
+    let another_tenant = axess_identity::testing::tenant("another-tenant");
+    f.service
+        .begin_discoverable_login_in_tenant(&another_tenant, &session)
+        .await
+        .unwrap();
+    let kept = session
+        .get_custom("axess.fido2.disc_state")
+        .await
+        .expect("the ceremony is kept");
+    assert_eq!(
+        kept["tenant"],
+        serde_json::json!(another_tenant.to_string()),
+        "the first ceremony is bound to its tenant"
+    );
+
+    f.service.begin_discoverable_login(&session).await.unwrap();
+
+    let finished = f
+        .service
+        .finish_discoverable_login(&assertion(), &alice(), &f.credentials, &session)
+        .await;
+    assert!(
+        matches!(finished, Ok(FactorOutcome::Authenticated)),
+        "the second ceremony was held to the first one's tenant: {finished:?}"
+    );
+}
+
+/// The finish takes the ceremony state out of the session. A login that goes
+/// on to another factor keeps the rest of the session, so the state's absence
+/// is the finish's own work, and a second finish that still reads the start
+/// time is refused for want of the state.
+#[tokio::test]
+async fn a_passwordless_finish_takes_the_ceremony_state_with_it() {
+    const STARTED: &str = "axess.fido2.disc_started";
+    let f = fixture_with_method(vec![FactorKind::Fido2, FactorKind::Totp]);
+    let session = test_session();
+    f.service.begin_discoverable_login(&session).await.unwrap();
+    let started = session.get_custom(STARTED).await.unwrap();
+    let first = f
+        .service
+        .finish_discoverable_login(&assertion(), &alice(), &f.credentials, &session)
+        .await;
+    assert!(
+        matches!(first, Ok(FactorOutcome::FactorRequired(FactorKind::Totp))),
+        "{first:?}"
+    );
+    assert_eq!(session.get_custom("axess.fido2.disc_state").await, None);
+    assert!(session.set_custom(STARTED, started).await);
+
+    let again = f
+        .service
+        .finish_discoverable_login(&assertion(), &alice(), &f.credentials, &session)
+        .await;
+    assert!(matches!(again, Err(AuthnError::NoFlow)), "{again:?}");
 }
 
 /// The same ceremony finished twice: the second finish finds nothing.
@@ -394,6 +462,13 @@ async fn a_login_steps_challenge_is_refused_past_the_ceremony_timeout() {
         "{outcome:?}"
     );
     assert!(!signed_in);
+}
+
+/// Another instance issued the challenge, by a clock that is a little ahead.
+#[tokio::test]
+async fn a_login_steps_challenge_is_answered_by_a_clock_a_little_behind() {
+    let (outcome, signed_in) = answer_a_login_challenge_after(-60).await;
+    assert!(signed_in, "{outcome:?}");
 }
 
 #[tokio::test]

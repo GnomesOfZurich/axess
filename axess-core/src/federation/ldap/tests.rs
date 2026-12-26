@@ -6,6 +6,7 @@ use std::time::Duration;
 /// the health check connects as a login does and says so.
 #[tokio::test]
 async fn the_health_check_connects_with_the_providers_transport_settings() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ldap://{}", listener.local_addr().unwrap());
     let silent = tokio::spawn(async move {
@@ -20,7 +21,10 @@ async fn the_health_check_connects_with_the_providers_transport_settings() {
     let status = tokio::time::timeout(Duration::from_secs(10), provider.check())
         .await
         .expect("the check ends by itself");
-    assert!(status.is_unhealthy(), "{status:?}");
+    let HealthStatus::Unhealthy(reason) = &status else {
+        panic!("expected the upgrade to go unanswered, got {status:?}");
+    };
+    assert!(reason.contains("timeout"), "{reason}");
     drop(silent);
 }
 

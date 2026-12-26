@@ -4,29 +4,33 @@
 use super::*;
 use std::time::Duration;
 
-/// A too-short TOTP secret must be refused.
+/// A secret under 128 bits is refused even for the code it gives at this
+/// time: only its length stands against it.
 #[test]
 fn totp_rejects_short_secret() {
     use axess_clock::Timestamp;
-    let short_raw: [u8; 8] = [0xab; 8];
-    let short_b32 = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &short_raw);
-    // Pinned timestamp; short-secret rejection is time-independent
-    // by design, but reading the system clock here would still bypass the
-    // workspace's Clock discipline and teach the wrong pattern.
     let now = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let result = verify_totp(
-        &short_b32,
-        "123456",
-        now,
-        TotpVerifyParams {
-            length: Some(6),
-            period: Some(Duration::from_secs(30)),
-            past_window: Some(1),
-            future_window: Some(1),
-            algorithm: TotpAlgorithm::SHA1,
-        },
-    );
-    assert!(result.is_none(), "TOTP must reject sub-128-bit secrets");
+    for short in [8, MIN_OTP_SECRET_BYTES - 1] {
+        let raw = vec![0xab_u8; short];
+        let b32 = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &raw);
+        let code = format!(
+            "{:06}",
+            totp_value(&raw, 1_700_000_000, 30, 6, TotpAlgorithm::SHA1)
+        );
+        let result = verify_totp(
+            &b32,
+            &code,
+            now,
+            TotpVerifyParams {
+                length: Some(6),
+                period: Some(Duration::from_secs(30)),
+                past_window: Some(0),
+                future_window: Some(0),
+                algorithm: TotpAlgorithm::SHA1,
+            },
+        );
+        assert_eq!(result, None, "a secret of {short} bytes must be refused");
+    }
 }
 
 // RFC 6238 Appendix B test vectors share the SHA-1 secret with RFC 4226 §5.1.
@@ -211,29 +215,34 @@ fn verify_totp_accepts_minimum_length_secret() {
     );
 }
 
-/// `verify_totp` MUST reject a `length` that exceeds [`MAX_TOTP_DIGITS`].
+/// `verify_totp` MUST reject a `length` that exceeds [`MAX_TOTP_DIGITS`],
+/// even for the right code of that length.
 /// The bound is 8 because RFC 6238 §1.2 allows 6 to 8 digits.
 #[test]
 fn verify_totp_rejects_length_above_max() {
     use axess_clock::Timestamp;
     let b32 = rfc_4226_secret_b32();
-    let now = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let over = MAX_TOTP_DIGITS + 1;
-    let code: String = std::iter::repeat_n('1', over).collect();
-    let result = verify_totp(
-        &b32,
-        &code,
-        now,
-        TotpVerifyParams {
-            length: Some(over),
+    let time: u64 = 1_700_000_000;
+    let now = Timestamp::from_unix_seconds(time as i64).unwrap();
+    let verify = |length: usize| {
+        let value = totp_value(RFC_4226_SECRET, time, 30, length, TotpAlgorithm::SHA1);
+        let params = TotpVerifyParams {
+            length: Some(length),
             period: Some(Duration::from_secs(30)),
-            past_window: Some(1),
-            future_window: Some(1),
+            past_window: Some(0),
+            future_window: Some(0),
             algorithm: TotpAlgorithm::SHA1,
-        },
+        };
+        verify_totp(&b32, &format!("{value:0>length$}"), now, params)
+    };
+    assert_eq!(
+        verify(MAX_TOTP_DIGITS),
+        Some(time / 30),
+        "the bound itself is allowed"
     );
-    assert!(
-        result.is_none(),
+    assert_eq!(
+        verify(MAX_TOTP_DIGITS + 1),
+        None,
         "verify_totp must reject length > MAX_TOTP_DIGITS"
     );
 }
@@ -314,23 +323,32 @@ fn build_totp_uri_known_output() {
     assert!(uri.contains("period=30"), "period missing: {uri}");
 }
 
-/// A code length below six is brute-forceable and a period of zero would
-/// divide by zero; both are refused before any code is compared.
+/// A code length below six is brute-forceable, so it is refused even for the
+/// right code of that length; a period of zero would divide by zero.
 #[test]
 fn totp_rejects_short_length_and_zero_period() {
     use axess_clock::Timestamp;
     let raw: [u8; 20] = [0xab; 20];
     let b32 = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &raw);
-    let now = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let short = TotpVerifyParams {
-        length: Some(1),
-        period: Some(Duration::from_secs(30)),
-        ..TotpVerifyParams::default()
+    let time: u64 = 1_700_000_000;
+    let now = Timestamp::from_unix_seconds(time as i64).unwrap();
+    let verify = |length: usize| {
+        let value = totp_value(&raw, time, 30, length, TotpAlgorithm::SHA1);
+        let params = TotpVerifyParams {
+            length: Some(length),
+            period: Some(Duration::from_secs(30)),
+            ..TotpVerifyParams::default()
+        };
+        verify_totp(&b32, &format!("{value:0>length$}"), now, params)
     };
-    assert!(
-        verify_totp(&b32, "1", now, short).is_none(),
-        "a one-digit code must be refused"
+    assert_eq!(
+        verify(MIN_OTP_DIGITS),
+        Some(time / 30),
+        "length 6 is the floor and is accepted"
     );
+    for length in 0..MIN_OTP_DIGITS {
+        assert_eq!(verify(length), None, "length {length} must be refused");
+    }
     let zero_period = TotpVerifyParams {
         length: Some(6),
         period: Some(Duration::ZERO),
@@ -557,4 +575,41 @@ fn the_provisioning_uri_is_unchanged_byte_for_byte() {
         .unwrap(),
         "otpauth://totp/I:a?secret=JBSWY3DPEHPK3PXP&issuer=I&algorithm=SHA512&digits=8&period=60"
     );
+}
+
+/// A window over the bound is narrowed, and the log says which one was; at
+/// the bound nothing is narrowed and nothing is said.
+#[test]
+fn a_clamped_window_is_named_in_the_log() {
+    let warned = |past: u64, future: u64| {
+        let log = axess_testing::mock_tracing::TracingCapture::install();
+        let params = TotpVerifyParams {
+            past_window: Some(past),
+            future_window: Some(future),
+            ..TotpVerifyParams::default()
+        };
+        let now = axess_clock::Timestamp::from_unix_seconds(1_700_000_000).unwrap();
+        verify_totp(&rfc_4226_secret_b32(), "000000", now, params);
+        [
+            log.contains_at_level(tracing::Level::WARN, "past_window clamped"),
+            log.contains_at_level(tracing::Level::WARN, "future_window clamped"),
+        ]
+    };
+    let max = MAX_TOTP_WINDOW;
+    assert_eq!(warned(max, max), [false, false]);
+    assert_eq!(warned(1, 1), [false, false]);
+    assert_eq!(warned(max + 1, max), [true, false]);
+    assert_eq!(warned(max, max + 1), [false, true]);
+}
+
+#[test]
+fn an_algorithm_prints_the_name_its_uri_carries() {
+    for (algorithm, name) in [
+        (TotpAlgorithm::SHA1, "SHA1"),
+        (TotpAlgorithm::SHA256, "SHA256"),
+        (TotpAlgorithm::SHA512, "SHA512"),
+    ] {
+        assert_eq!(algorithm.to_string(), name);
+        assert_eq!(algorithm.as_str(), name);
+    }
 }

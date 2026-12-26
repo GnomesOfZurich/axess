@@ -99,15 +99,33 @@ impl LocalIdpMetadata {
 /// who want custom paths or different middleware stacks wire these
 /// directly:
 ///
-/// ```rust,ignore
+/// ```
+/// use axess_core::local_idp::discovery::handlers::{jwks, openid_configuration};
+/// use axess_core::local_idp::{LocalIdp, LocalIdpSigningKey, MemoryLocalIdpKeyStore};
 /// use axum::{Router, routing::get};
-/// use axess::local_idp::discovery::handlers::{openid_configuration, jwks};
+/// # use axum::{body::Body, http::Request};
+/// # use tower::ServiceExt;
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+///
+/// let keys = MemoryLocalIdpKeyStore::with_current(LocalIdpSigningKey::generate_es256());
+/// let idp = LocalIdp::from_key_store("https://idp.example.com", keys).await?;
 ///
 /// let app: Router = Router::new()
-///     .route("/idp/discover", get(openid_configuration::<MyKeyStore>))
-///     .route("/idp/keys", get(jwks::<MyKeyStore>))
-///     .with_state(local_idp.clone());
+///     .route("/idp/discover", get(openid_configuration::<MemoryLocalIdpKeyStore>))
+///     .route("/idp/keys", get(jwks::<MemoryLocalIdpKeyStore>))
+///     .with_state(idp);
+/// # for path in ["/idp/discover", "/idp/keys"] {
+/// #     let answer = app.clone().oneshot(Request::get(path).body(Body::empty())?).await?;
+/// #     assert!(answer.status().is_success(), "{path}");
+/// # }
+/// # Ok(())
+/// # }
 /// ```
+///
+/// The discovery document still names `/jwks.json` under the base URL as its
+/// `jwks_uri`, so a verifier that reads the document needs the key set there
+/// too.
 pub mod handlers {
     use crate::local_idp::{LocalIdp, LocalIdpKeyStore};
     use axum::extract::State;

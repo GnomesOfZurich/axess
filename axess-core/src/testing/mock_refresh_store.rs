@@ -105,16 +105,20 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
     }
 
     async fn revoke_token(&self, token_id: &RefreshTokenId) -> Result<(), Self::Error> {
+        let serial = self.issue_lock.lock().await;
         self.revoke_as(token_id, RevocationReason::Explicit, None);
+        drop(serial);
         Ok(())
     }
 
     async fn revoke_user_tokens(&self, user_id: &UserId) -> Result<(), Self::Error> {
+        let serial = self.issue_lock.lock().await;
         for (id, token) in self.inner.snapshot() {
             if &token.user_id == user_id {
                 self.revoke_as(&id, RevocationReason::Explicit, None);
             }
         }
+        drop(serial);
         Ok(())
     }
 
@@ -123,11 +127,13 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
         user_id: &UserId,
         family_id: &TokenFamilyId,
     ) -> Result<(), Self::Error> {
+        let serial = self.issue_lock.lock().await;
         for (id, token) in self.inner.snapshot() {
             if &token.user_id == user_id && token.family_id.as_ref() == Some(family_id) {
                 self.revoke_as(&id, RevocationReason::Compromise, None);
             }
         }
+        drop(serial);
         Ok(())
     }
 
@@ -136,6 +142,7 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
         tenant_id: &TenantId,
         device_id: &DeviceId,
     ) -> Result<DeviceTokenRevocation, Self::Error> {
+        let serial = self.issue_lock.lock().await;
         let mut tokens = 0;
         for (id, token) in self.inner.snapshot() {
             if &token.tenant_id == tenant_id
@@ -146,6 +153,7 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
                 tokens += 1;
             }
         }
+        drop(serial);
         Ok(DeviceTokenRevocation::Revoked { tokens })
     }
 
@@ -163,18 +171,17 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
 
     // ── Required transactional methods ──────────────────────────────────
     //
-    // The in-memory store is single-process and infallible, so atomicity
-    // is trivially satisfied: each individual `update`/`put` call holds
-    // the shared map lock for the duration of its mutation, and the
-    // observable end state matches a transactional revoke+insert.
+    // Each takes several steps on the shared map, and so do the revocations.
+    // The lock makes one of them at a time: a revocation that ran between the
+    // two steps of a rotation would miss the token the rotation stores.
 
     async fn issue_capped(
         &self,
         new_token: &RefreshToken,
         max_per_user: usize,
     ) -> Result<(), Self::Error> {
-        // One issue at a time per store: the count, the evictions and the
-        // insert below are a single step to every other issuer.
+        // The count, the evictions and the insert are a single step to every
+        // other issuer.
         let serial = self.issue_lock.lock().await;
         let active = self.active_tokens(&new_token.user_id).await?;
         let surplus = (active.len() + 1).saturating_sub(max_per_user);
@@ -191,6 +198,7 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
         parent_id: &RefreshTokenId,
         new_token: &RefreshToken,
     ) -> Result<RotationOutcome, Self::Error> {
+        let serial = self.issue_lock.lock().await;
         // Conditional, as the contract requires: the parent is revoked only
         // if it was not already, and that test-and-set happens under the
         // map's per-entry lock. A parent already revoked (or gone) means a
@@ -208,6 +216,7 @@ impl RefreshTokenStore for MemoryRefreshTokenStore {
             return Ok(RotationOutcome::ParentAlreadyRevoked);
         }
         self.store_token(new_token).await?;
+        drop(serial);
         Ok(RotationOutcome::Rotated)
     }
 }
@@ -236,6 +245,7 @@ mod tests {
             authn_time: None,
             revoked_reason: None,
             revoked_at: None,
+            tenant_provider: None,
         }
     }
 
@@ -256,6 +266,34 @@ mod tests {
         assert!(store.find_token("h").await.unwrap().is_some());
         clock.advance(axess_clock::SignedDuration::hours(2));
         assert!(store.find_token("h").await.unwrap().is_none());
+    }
+
+    /// A revocation of all of a user's tokens beside a rotation of one leaves
+    /// none in use, whichever comes first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_revocation_beside_a_rotation_leaves_no_token() {
+        let rng = MockRng::new(5);
+        let user = axess_identity::testing::user("u1");
+        for round in 0..2000 {
+            let store = MemoryRefreshTokenStore::new()
+                .with_clock(Arc::new(axess_clock::testing::MockClock::at_reference()));
+            let parent = token(&rng, user, &format!("parent-{round}"));
+            let child = token(&rng, user, &format!("child-{round}"));
+            store.store_token(&parent).await.unwrap();
+            let start = Arc::new(tokio::sync::Barrier::new(2));
+            let rotation = {
+                let (store, start) = (store.clone(), start.clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    store.rotate_token(&parent.id, &child).await.unwrap()
+                })
+            };
+            start.wait().await;
+            store.revoke_user_tokens(&user).await.unwrap();
+            rotation.await.unwrap();
+            let left = store.active_tokens(&user).await.unwrap().len();
+            assert_eq!(left, 0, "round {round}");
+        }
     }
 
     /// Of N parallel rotations of one parent, exactly one stores a child.

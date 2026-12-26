@@ -21,7 +21,12 @@ use common::{test_tenant, test_user};
 const PASSWORD: &str = "Sample2+LongEnough";
 
 fn service() -> RequestAuthnService<MockIdentityStore, MockFactorStore> {
-    let clock = common::test_clock();
+    service_at(common::test_clock())
+}
+
+fn service_at(
+    clock: axess_core::testing::MockClock,
+) -> RequestAuthnService<MockIdentityStore, MockFactorStore> {
     let mut existing = test_user("u1", "alice@example.com");
     existing.status = EntityState::Active;
     let identity = MockIdentityStore::new()
@@ -123,6 +128,68 @@ async fn a_taken_identifier_leaves_the_session_as_a_free_one_does() {
         matches!(again_taken, SignupOutcome::Started(_)),
         "a resubmitted taken identifier still answers as a free one: {again_taken:?}"
     );
+}
+
+/// Send a GET with `cookie` to `app`.
+async fn get(app: &axum::Router, path: &str, cookie: Option<&str>) -> axum::response::Response {
+    use tower::ServiceExt as _;
+    let mut request = axum::http::Request::get(path);
+    if let Some(cookie) = cookie {
+        request = request.header(axum::http::header::COOKIE, cookie);
+    }
+    app.clone()
+        .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// The secret of a signup is mailed, and only the session it began in
+/// completes it. When that session is not stored the response is a 500, for
+/// a free identifier and a taken one alike, in place of a page that sends
+/// the person to a mail that opens nothing.
+#[tokio::test]
+async fn a_signup_whose_session_is_not_stored_answers_500_for_every_identifier() {
+    use axess_core::session::extractor::AuthSession;
+    use axess_core::session::store::{MemorySessionStore, SessionStore};
+    use axum::http::{StatusCode, header};
+
+    let clock = common::test_clock();
+    let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
+    let ended = store.clone();
+    let svc = service_at(clock.clone());
+    let app = axess_core::testing::fixtures::serve_session_only(
+        axum::Router::new()
+            .route(
+                "/visit",
+                axum::routing::get(|session: AuthSession| async move {
+                    assert!(session.set_custom("cart", 1.into()).await);
+                }),
+            )
+            // Begins a signup in a session that is ended meanwhile.
+            .route(
+                "/signup/{who}",
+                axum::routing::get(
+                    move |axum::extract::Path(who): axum::extract::Path<String>,
+                          session: AuthSession| async move {
+                        ended.delete(&session.session_key().await).await.unwrap();
+                        svc.begin_signup(candidate(&who), None, "default", &session)
+                            .await
+                            .unwrap();
+                    },
+                ),
+            ),
+        axess_core::testing::test_sessions(store).with_clock(clock),
+    );
+
+    for who in ["bob@example.com", "alice@example.com"] {
+        let visit = get(&app, "/visit", None).await;
+        let cookie = visit.headers()[header::SET_COOKIE].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+
+        let answer = get(&app, &format!("/signup/{who}"), Some(&cookie)).await;
+
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR, "{who}");
+    }
 }
 
 /// A service whose stores write every call to `log`, holding the active
@@ -261,4 +328,37 @@ async fn a_signup_past_the_bounds_of_its_pending_record_is_refused_first() {
         );
         assert_eq!(log.calls(), vec!["record_event"], "only the refusal row");
     }
+}
+
+/// While the audit store does not answer, a taken identifier is refused as a
+/// free one is, and leaves the session as a free one leaves it: with a new id,
+/// pending a signup.
+#[tokio::test]
+async fn an_audit_outage_tells_no_taken_identifier_from_a_free_one() {
+    let mut seen = Vec::new();
+    for identifier in ["bob@example.com", "alice@example.com"] {
+        let clock = common::test_clock();
+        let identity = MockIdentityStore::new()
+            .with_clock(clock.clone())
+            .with_tenant(test_tenant())
+            .with_user(test_user("u1", "alice@example.com"));
+        let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
+            .with_clock(clock)
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+        identity.arm_record_event_failure();
+        let session = test_session();
+        let before = session.session_key().await;
+
+        let begun = svc
+            .begin_signup(candidate(identifier), None, "default", &session)
+            .await;
+
+        assert!(begun.is_err(), "{identifier}: {begun:?}");
+        let rotated = session.session_key().await != before;
+        let pending = session.pending_user_id().await.is_some();
+        seen.push((rotated, pending));
+    }
+    assert_eq!(seen[0], (true, true), "a free identifier's");
+    assert_eq!(seen[1], seen[0], "a taken one's");
 }

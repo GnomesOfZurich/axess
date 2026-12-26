@@ -57,28 +57,25 @@ ignore = [
     #
     # Where it is used. No axess signature names it: the time types are
     # axess-clock's own, on the standard library. It reaches the tree
-    # through cedar-policy-core (`authz`, on by default in the `axess`
-    # facade), and oauth2 and openidconnect (`oidc`, `oauth`); directly
-    # only as axess-factors' private boundary with openidconnect, behind
-    # `oauth`, and as axess-clock's dev-dependency for its tests.
+    # through oauth2 and openidconnect (`oidc`, `oauth`); directly only as
+    # axess-factors' private boundary with openidconnect, behind `oauth`,
+    # and as axess-clock's dev-dependency for its tests.
     # scripts/check-chrono-edges.sh refuses any other edge from a workspace
-    # crate. cargo-deny holds the ignore to these five dependents, so any
+    # crate. cargo-deny holds the ignore to these four dependents, so any
     # other crate that depends on chrono in the all-features graph, upstream
     # or in the workspace, fails `cargo deny check advisories`. cargo-audit
     # cannot scope an ignore, so its entry covers the whole lockfile.
     #
     # Resolution: the entry goes when no crate in the lock depends on
-    # chrono. cedar-policy-core 4.16.0 drops it, and the workspace stays on
-    # 4.15.0 until that release is past the seven-day cooldown; oauth2 5.0.0
-    # and openidconnect 4.1.0, their newest releases, still hold it.
+    # chrono. oauth2 5.0.0 and openidconnect 4.1.0, their newest releases,
+    # still hold it.
     # axess-factors' `oauth` boundary and axess-clock's dev-dependency go
     # with them, and serde_with must leave too: its weak `chrono_0_4?`
     # features keep chrono in Cargo.lock although nothing turns them on.
     # cargo-audit reads Cargo.lock and cargo-deny the resolved graph, so the
     # two may stop matching on different days. No chrono release fixes the
     # advisory, so the weekly `advisory-fix-watch` workflow watches the
-    # dependents: it opens an issue when the newest release of
-    # cedar-policy-core, oauth2 or openidconnect no longer depends on
-    # chrono.
+    # dependents: it opens an issue when the newest release of oauth2 or
+    # openidconnect no longer depends on chrono.
     "RUSTSEC-2026-0543",
 ]

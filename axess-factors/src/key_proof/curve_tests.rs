@@ -1,9 +1,10 @@
-//! Proofs over P-384: the app shape takes `ES384` over a P-384 key at
-//! registration, under the stored key and as a request proof; the browser
-//! shape keeps the `ES256` the server offers; and a key of one curve
-//! verifies no proof whose `alg` names the other.
+//! Proofs over P-384: both shapes take `ES384` over a P-384 key at
+//! registration and under the stored key, and the app shape as a request
+//! proof; and a key of one curve verifies no proof whose `alg` names the
+//! other.
 
 use super::*;
+use crate::key_proof::testing::SoftwareKey;
 use jsonwebtoken::{Algorithm, EncodingKey};
 use p384::elliptic_curve::sec1::ToSec1Point as _;
 use p384::pkcs8::EncodePrivateKey as _;
@@ -57,6 +58,21 @@ impl P384 {
         format!("{input}.{signature}")
     }
 
+    /// A browser-shaped proof over the challenge, carrying the key when
+    /// `with_key` is set.
+    fn browser_proof(&self, alg: &str, with_key: bool) -> String {
+        let mut header = json!({ "alg": alg, "typ": browser_draft::PROOF_TYP });
+        let mut claims = json!({ (browser_draft::PROOF_CHALLENGE_CLAIM): CHALLENGE });
+        if with_key {
+            let holder = match browser_draft::PROOF_KEY_PLACE {
+                browser_draft::KeyPlace::Header => &mut header,
+                browser_draft::KeyPlace::Claims => &mut claims,
+            };
+            holder[browser_draft::PROOF_KEY_MEMBER] = self.jwk();
+        }
+        self.sign(&header, &claims)
+    }
+
     /// An app-shaped proof over the challenge, carrying the key when
     /// `with_key` is set.
     fn app_proof(&self, alg: &str, with_key: bool) -> String {
@@ -104,22 +120,47 @@ fn an_app_shape_proof_signed_es384_registers_and_proves() {
     assert_eq!(proved.thumbprint, registered.thumbprint);
 }
 
-/// A browser signs with the algorithm the server offered it, `ES256`, so a
-/// browser-shaped proof that says `ES384` is refused before its key is read.
+/// A browser that picks `ES384` from the offer registers a P-384 key and
+/// proves it later under the stored one.
 #[test]
-fn a_browser_shape_proof_signed_es384_is_refused() {
+fn a_browser_shape_proof_signed_es384_registers_and_proves() {
     let key = P384::new(0x22);
-    let mut header = json!({ "alg": "ES384", "typ": browser_draft::PROOF_TYP });
-    let mut claims = json!({ (browser_draft::PROOF_CHALLENGE_CLAIM): CHALLENGE });
-    match browser_draft::PROOF_KEY_PLACE {
-        browser_draft::KeyPlace::Header => header[browser_draft::PROOF_KEY_MEMBER] = key.jwk(),
-        browser_draft::KeyPlace::Claims => claims[browser_draft::PROOF_KEY_MEMBER] = key.jwk(),
+    let registered = verify(
+        &key.browser_proof("ES384", true),
+        KeyProofShape::Browser,
+        ProofKey::Embedded,
+    )
+    .expect("an ES384 registration over P-384 verifies");
+    assert_eq!(registered.key.to_jwk(), key.jwk());
+
+    let stored = registered.key;
+    let proved = verify(
+        &key.browser_proof("ES384", false),
+        KeyProofShape::Browser,
+        ProofKey::Stored(&stored),
+    )
+    .expect("a later ES384 proof verifies under the stored P-384 key");
+    assert_eq!(proved.thumbprint, registered.thumbprint);
+}
+
+/// The draft lets a server offer `RS256` and `none` as well. Neither is
+/// offered here, and a browser-shaped proof that names one is refused by
+/// its `alg`, whatever key it carries.
+#[test]
+fn a_browser_shape_proof_with_an_algorithm_never_offered_is_refused() {
+    let key = P384::new(0x27);
+    for alg in ["RS256", "none", "ES512", "es384", ""] {
+        assert_eq!(
+            verify(
+                &key.browser_proof(alg, true),
+                KeyProofShape::Browser,
+                ProofKey::Embedded
+            )
+            .map(|v| v.thumbprint),
+            Err(KeyProofError::Algorithm),
+            "{alg:?}"
+        );
     }
-    let jws = key.sign(&header, &claims);
-    assert_eq!(
-        verify(&jws, KeyProofShape::Browser, ProofKey::Embedded).map(|v| v.thumbprint),
-        Err(KeyProofError::Algorithm)
-    );
 }
 
 /// One key, one algorithm: an `ES256` proof carrying a P-384 key, an
@@ -129,22 +170,25 @@ fn a_browser_shape_proof_signed_es384_is_refused() {
 fn a_key_of_one_curve_verifies_no_proof_whose_alg_names_the_other() {
     let p384 = super::testing::SoftwareKey::p384_from_seed([0x23; 48]);
     let p256 = super::testing::SoftwareKey::from_seed([0x24; 32]);
-    for (signer, alg) in [(&p384, "ES256"), (&p256, "ES384")] {
-        let (mut header, claims) = signer.proof_parts(KeyProofShape::App, TARGET, CHALLENGE, true);
-        header["alg"] = json!(alg);
-        let jws = signer.sign_parts(&header, &claims);
-        assert_eq!(
-            verify(&jws, KeyProofShape::App, ProofKey::Embedded).map(|v| v.thumbprint),
-            Err(KeyProofError::Algorithm),
-            "{alg}"
-        );
-    }
-    for (signer, stored) in [(&p384, p256.public()), (&p256, p384.public())] {
-        let jws = signer.sign(KeyProofShape::App, TARGET, CHALLENGE, false);
-        assert_eq!(
-            verify(&jws, KeyProofShape::App, ProofKey::Stored(&stored)).map(|v| v.thumbprint),
-            Err(KeyProofError::Algorithm)
-        );
+    for shape in [KeyProofShape::App, KeyProofShape::Browser] {
+        for (signer, alg) in [(&p384, "ES256"), (&p256, "ES384")] {
+            let (mut header, claims) = signer.proof_parts(shape, TARGET, CHALLENGE, true);
+            header["alg"] = json!(alg);
+            let jws = signer.sign_parts(&header, &claims);
+            assert_eq!(
+                verify(&jws, shape, ProofKey::Embedded).map(|v| v.thumbprint),
+                Err(KeyProofError::Algorithm),
+                "{shape:?} {alg}"
+            );
+        }
+        for (signer, stored) in [(&p384, p256.public()), (&p256, p384.public())] {
+            let jws = signer.sign(shape, TARGET, CHALLENGE, false);
+            assert_eq!(
+                verify(&jws, shape, ProofKey::Stored(&stored)).map(|v| v.thumbprint),
+                Err(KeyProofError::Algorithm),
+                "{shape:?}"
+            );
+        }
     }
 }
 
@@ -198,5 +242,17 @@ fn an_es384_request_proof_verifies_under_its_stored_key() {
 #[test]
 fn each_shape_names_its_algorithms() {
     assert_eq!(KeyProofShape::App.algorithms(), ["ES384", "ES256"]);
-    assert_eq!(KeyProofShape::Browser.algorithms(), ["ES256"]);
+    assert_eq!(KeyProofShape::Browser.algorithms(), ["ES384", "ES256"]);
+}
+
+/// A test key is a secret all the same: its `Debug` names the type and none
+/// of the key.
+#[test]
+fn a_software_key_does_not_print_its_secret() {
+    for key in [
+        SoftwareKey::from_seed([7; 32]),
+        SoftwareKey::generate_p384(&axess_rng::testing::MockRng::new(7)),
+    ] {
+        assert_eq!(format!("{key:?}"), "SoftwareKey(***)");
+    }
 }

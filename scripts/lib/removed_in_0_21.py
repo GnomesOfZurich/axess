@@ -1,9 +1,9 @@
-"""The names 0.21.0 removes: the REMOVED_IN_0_21 set of
+"""The names 0.21.0 removes: with those of
+scripts/lib/removed_in_0_22.py, the REMOVED_RECENTLY set of
 scripts/check-doc-identifiers.sh, which answers each only on a page under
 `docs/production/migrating/` and reports it on any other page and in a doc
 comment of a library crate's production source (scripts/lib/removed_names.py
-says how an entry is matched). A commit that removes a name adds it here,
-under the change that removed it.
+says how an entry is matched).
 
 Run with `python3 -I`; the caller puts this directory on sys.path.
 """
@@ -11,7 +11,7 @@ Run with `python3 -I`; the caller puts this directory on sys.path.
 NAMES = {
     # The client an egress policy builds carries whichever policy built it,
     # unscreened included, so it is named for where it may connect. The old
-    # name stays a deprecated alias through 0.21.x.
+    # name was a deprecated alias through 0.21.x.
     "ScreenedClient",
     # A `require_authz!` resource id is one path value, taken whole: the
     # template filling, the separator guard and the checks of the joined

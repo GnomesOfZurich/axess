@@ -10,7 +10,7 @@ use axess_rng::SystemRng;
 
 fn make_parts_with_session(data: SessionData) -> Parts {
     let inner = SessionInner {
-        data,
+        data: data.into(),
         ..SessionInner::detached(Arc::new(axess_rng::SystemRng))
     };
     let handle = SessionHandle::new(inner);

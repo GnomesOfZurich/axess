@@ -120,6 +120,10 @@ fn pepper() -> RecoveryCodePepper {
 fn a_short_pepper_is_refused() {
     let err = RecoveryCodePepper::new(vec![1u8; 31]).unwrap_err();
     assert_eq!(err, PepperTooShort { got: 31 });
+    assert_eq!(
+        err.to_string(),
+        "recovery-code pepper is 31 bytes, shorter than the 32 minimum"
+    );
     assert!(RecoveryCodePepper::new(vec![1u8; 32]).is_ok());
 }
 
@@ -277,4 +281,81 @@ fn a_set_keyed_under_the_retired_pepper_verifies_through_the_rotating_entry_poin
     let hit = verify_recovery_code_rotating(&fresh.config, shown, at(1), Some(&new), Some(&old))
         .expect("current pepper matches");
     assert!(!hit.matched_previous_pepper);
+}
+
+/// Each byte of the generator picks the symbol it is worth modulo the
+/// alphabet, so all 32 are drawn and each by eight of the 256 bytes: the
+/// 50 bits a code is said to hold.
+#[test]
+fn every_symbol_is_drawn_by_as_many_bytes_as_any_other() {
+    for byte in 0..=u8::MAX {
+        let set = generate_recovery_codes_peppered(
+            &FixedRng(byte),
+            1,
+            &RecoveryCodePepper::new([1; 32]).expect("32 bytes"),
+        );
+        let symbol = char::from(RECOVERY_CODE_ALPHABET[usize::from(byte % 32)]).to_string();
+        let half = symbol.repeat(RECOVERY_CODE_LENGTH / 2);
+        assert_eq!(&*set.display[0], format!("{half}-{half}"), "byte {byte}");
+    }
+}
+
+/// A row that is no keyed one says nothing of a pepper, and a pepper given
+/// in both places is the current one: neither match asks for a new set.
+#[test]
+fn only_a_row_under_the_retired_pepper_alone_is_reported_so() {
+    let (now, retired) = (pepper(), RecoveryCodePepper::new(vec![9u8; 32]).unwrap());
+    let verify = |set: &GeneratedRecoveryCodes, previous: &RecoveryCodePepper| {
+        let shown: &str = set.display[0].as_ref();
+        verify_recovery_code_rotating(&set.config, shown, at(1), Some(&now), Some(previous))
+            .expect("the code verifies")
+            .matched_previous_pepper
+    };
+    let argon = generate_recovery_codes(&FixedRng(5), 1);
+    assert!(!verify(&argon, &retired), "an Argon2id row");
+    let keyed = generate_recovery_codes_peppered(&FixedRng(5), 1, &now);
+    assert!(!verify(&keyed, &now), "one pepper given twice");
+}
+
+/// Of two rows with one code the first is spent, whichever pepper it is
+/// under, so the second still stands for the next login.
+#[test]
+fn of_two_rows_that_match_the_first_is_spent() {
+    let p = pepper();
+    let set = generate_recovery_codes_peppered(&FixedRng(6), 2, &p);
+    let shown: &str = set.display[0].as_ref();
+    let after = verify_recovery_code(&set.config, shown, at(1), Some(&p)).expect("a match");
+    let used = |config: &RecoveryCodesConfig| {
+        let codes = config.codes.iter();
+        codes.map(|code| code.used_at).collect::<Vec<_>>()
+    };
+    assert_eq!(used(&after), [Some(at(1)), None]);
+    let after = verify_recovery_code(&after, shown, at(2), Some(&p)).expect("the second row");
+    assert_eq!(used(&after), [Some(at(1)), Some(at(2))]);
+}
+
+/// A spent Argon2id row is not hashed against, an unspent one is once,
+/// whether or not an earlier row matched.
+#[test]
+fn only_the_unspent_argon2id_rows_cost_a_verification() {
+    let mut set = generate_recovery_codes(&FixedRng(4), 3);
+    set.config.codes[1].used_at = Some(at(1));
+    let shown: &str = set.display[0].as_ref();
+    let recording = crate::password::recording::start();
+    let after = verify_recovery_code(&set.config, shown, at(2), None).expect("row 0 matches");
+    assert_eq!(recording.take().len(), 2, "rows 0 and 2");
+    assert_eq!(after.codes[0].used_at, Some(at(2)));
+}
+
+/// Text that cannot be a code is refused before any row is hashed against:
+/// one of the right length with a symbol outside the alphabet, and one of
+/// the alphabet with another length.
+#[test]
+fn text_that_cannot_be_a_code_costs_no_verification() {
+    let set = generate_recovery_codes(&FixedRng(4), 1);
+    let recording = crate::password::recording::start();
+    for typed in ["ABCDE-FGHJ0", "ABCDE-FGHJ", "ABCDE-FGHJKL", ""] {
+        assert!(verify_recovery_code(&set.config, typed, at(1), None).is_none());
+        assert!(recording.take().is_empty(), "{typed:?}");
+    }
 }

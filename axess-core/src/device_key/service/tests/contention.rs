@@ -45,6 +45,10 @@ impl Contending {
 impl DeviceStore for Contending {
     type Error = <MemoryDeviceStore as DeviceStore>::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        MemoryDeviceStore::is_unreadable_row(error)
+    }
+
     async fn replace_bindings(
         &self,
         t: &TenantId,
@@ -114,6 +118,13 @@ impl DeviceStore for Contending {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
         self.inner.find_for_user(t, u, limit)
+    }
+    fn find_ids_by_refresh_family(
+        &self,
+        t: &TenantId,
+        f: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        self.inner.find_ids_by_refresh_family(t, f)
     }
     fn find_by_refresh_family(
         &self,

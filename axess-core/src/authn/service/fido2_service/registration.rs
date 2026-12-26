@@ -1,6 +1,8 @@
 //! FIDO2 registration: beginning and finishing the typed ceremony.
 
+use super::deletion::Removal;
 use super::{RequestAuthnService, fido2_keys};
+use crate::authn::service::detached::{answer_in_time, run_to_end, write_in_time};
 use crate::authn::{
     error::AuthnError,
     event::{AuthEventBuilder, AuthEventType, AuthFailureReason},
@@ -68,6 +70,7 @@ where
         session: &AuthSession,
         ceremony: &crate::authn::factor::Fido2Ceremony,
     ) -> Result<serde_json::Value, AuthnError<I::Error>> {
+        session.require_checked().await?;
         // An earlier registration ends here: whatever becomes of this
         // begin, the challenge the browser already holds cannot be finished.
         self.clear_ceremony_state(session, fido2_keys::REG_STATE)
@@ -159,7 +162,10 @@ where
     /// Re-checks the session on the terms of
     /// [`begin_fido2_registration`](Self::begin_fido2_registration), so a
     /// session swapped, impersonated or aged out between begin and finish
-    /// cannot complete the ceremony.
+    /// cannot complete the ceremony. The registry is asked once more before the
+    /// passkey is stored: a session it no longer holds is refused with
+    /// [`AuthnError::NoFlow`], and a registry that fails with
+    /// [`AuthnError::ExternalService`]. Neither leaves an audit row.
     ///
     /// A user whose stored [`webauthn_id`](crate::authn::types::User::webauthn_id)
     /// is no longer the handle the challenge carried is refused with
@@ -178,6 +184,22 @@ where
     /// so two registrations racing for one id cannot both pass. A failed
     /// claim fails the registration. A credential write that fails returns
     /// its own error and keeps the claim, which stays with the user.
+    ///
+    /// A factor store that does not answer that write within ten seconds is
+    /// [`AuthnError::ExternalService`]. The write goes on for five minutes: the
+    /// passkey may be stored all the same, and its audit row is written when it
+    /// is. The registry is asked again then: a passkey whose session has ended
+    /// since is removed, with its `FactorDisabled` row and a failed
+    /// `FactorSetup` row naming `session_not_registered`.
+    ///
+    /// A passkey is stored whether or not a login can begin with it. When
+    /// none of the user's methods accepts `Fido2` in its first step,
+    /// [`finish_discoverable_login`](Self::finish_discoverable_login) refuses
+    /// the user, so the registration logs one warning with the user's id.
+    /// An application that saves a passkey-only method once this call has
+    /// succeeded can expect it: saved before, such a method locks out a user
+    /// whose registration then fails. A security key is not warned of, as it
+    /// takes no part in a passwordless login.
     #[tracing::instrument(
         skip(self, user, response, credential_name, session),
         fields(credential_name = %crate::authn::service::log_text::logged_request_text(credential_name))
@@ -189,6 +211,7 @@ where
         credential_name: &str,
         session: &AuthSession,
     ) -> Result<(), AuthnError<I::Error>> {
+        session.require_checked().await?;
         let fido2 = self.fido2_provider("finish a passkey registration");
         let webauthn = match &fido2 {
             Some(w) => w,
@@ -213,9 +236,8 @@ where
         }
         self.clear_ceremony_timestamp(session, fido2_keys::REG_STATE)
             .await;
-        let state_json = match state_json {
-            Some(v) if !v.is_null() => v,
-            _ => return Err(AuthnError::NoFlow),
+        let Some(state_json) = state_json else {
+            return Err(AuthnError::NoFlow);
         };
 
         // The state names the ceremony that began it and the handle its
@@ -255,42 +277,133 @@ where
             }
         };
 
-        // Capture the credential id before `key` moves into the factor
-        // config below; needed for the post-save device-binding hook so the
-        // `Fido2Provider` impl can durably bind this credential to the
-        // resolved `DeviceId`.
         let cred_id = key.cred_id().clone();
+        let discoverable = key.passkey().is_some();
 
+        // The session may have been ended since the request came in, and a
+        // passkey signs in without it.
+        self.require_registered(session, &user.id, "passkey registration")
+            .await?;
         self.claim_credential_id(user, session, &cred_id).await?;
 
-        let user_scope = AuthnScope::User {
-            tenant_id: user.tenant_id,
-            user_id: user.id,
+        // From the write on, the row that says so must follow whatever the
+        // caller does: on a task of its own, which this future waits for.
+        let passkey = crate::authn::factor::Fido2Credential::new(
+            key,
+            credential_name,
+            self.inner.clock.now(),
+        );
+        let made = Registered {
+            user: user.clone(),
+            by: session.session_key().await,
+            session: session.clone(),
+            fido2: (**webauthn).clone(),
+            id: cred_id,
         };
-        // Read-modify-write under compare-and-swap: a failed read aborts
-        // (never saves just the new passkey over the existing ones), and a
-        // concurrent registration or deletion is merged rather than lost.
-        let registered_at = self.inner.clock.now();
-        let added = self
-            .update_fido2_credentials(&user_scope, |credentials| {
-                if credentials.iter().any(|c| c.cred_id() == &cred_id) {
-                    return None;
-                }
-                credentials.push(crate::authn::factor::Fido2Credential::new(
-                    key.clone(),
-                    credential_name,
-                    registered_at,
-                ));
-                Some(())
-            })
-            .await;
-        let added = added.map_err(|error| claim_kept_after_failed_write(user, error))?;
+        let service = self.clone();
+        let storing = run_to_end("a passkey registration", async move {
+            service.store_passkey(made, passkey).await
+        });
+        storing.await??;
+
+        if discoverable {
+            self.warn_if_no_method_begins_with_passkey(user).await;
+        }
+        Ok(())
+    }
+
+    /// Store the passkey a registration ended with and do what follows
+    /// ([`passkey_stored`](Self::passkey_stored)), also for a store that
+    /// answers too late for the caller.
+    async fn store_passkey(
+        &self,
+        made: Registered,
+        passkey: crate::authn::factor::Fido2Credential,
+    ) -> Result<(), AuthnError<I::Error>> {
+        let storing = {
+            let (service, id) = (self.clone(), made.id.clone());
+            let user_scope = AuthnScope::User {
+                tenant_id: made.user.tenant_id,
+                user_id: made.user.id,
+            };
+            // Read-modify-write under compare-and-swap: a failed read aborts
+            // (never saves just the new passkey over the existing ones), and a
+            // concurrent registration or deletion is merged rather than lost.
+            async move {
+                service
+                    .update_fido2_credentials(&user_scope, |credentials| {
+                        if credentials.iter().any(|c| *c.cred_id() == id) {
+                            return None;
+                        }
+                        credentials.push(passkey.clone());
+                        Some(())
+                    })
+                    .await
+            }
+        };
+        let (service, late) = (self.clone(), made.clone());
+        let late = move |added: Result<Option<()>, AuthnError<I::Error>>| async move {
+            let done = match added {
+                Ok(Some(())) => service.passkey_stored_late(&late).await,
+                Ok(None) => Ok(()),
+                Err(error) => Err(claim_kept_after_failed_write(&late.user, error)),
+            };
+            if let Err(error) = done {
+                tracing::error!(
+                    user_id = %late.user.id,
+                    %error,
+                    "a passkey registration failed after its caller had been answered"
+                );
+            }
+        };
+        let added = write_in_time("the factor store", storing, late)
+            .await?
+            .map_err(|error| claim_kept_after_failed_write(&made.user, error))?;
         // `None` is a credential id that is already registered: nothing was
         // stored, so no device binding and no `FactorSetup` audit.
         if added.is_none() {
             return Err(AuthnError::NoFlow);
         }
+        self.passkey_stored(&made).await
+    }
 
+    /// What follows a passkey the store answered for only once the caller had
+    /// been answered without it. Whoever ended the session since could not know
+    /// of the passkey, which signs in without it. So one whose session the
+    /// registry no longer holds, or does not answer for, is removed again, and
+    /// the registration recorded as failed.
+    async fn passkey_stored_late(&self, made: &Registered) -> Result<(), AuthnError<I::Error>> {
+        let asking = self.require_registered(&made.session, &made.user.id, "a passkey stored late");
+        let held = answer_in_time("the session registry", asking).await;
+        if held.and_then(|held| held).is_ok() {
+            return self.passkey_stored(made).await;
+        }
+        let removal = Removal {
+            user: made.user.clone(),
+            by: made.by,
+            id: made.id.clone(),
+        };
+        if let Err(error) = self.remove_passkey(removal, 0).await {
+            tracing::error!(
+                user_id = %made.user.id,
+                %error,
+                "a passkey stored late, whose session has ended, may still be stored"
+            );
+            return self.passkey_stored(made).await;
+        }
+        self.emit_audit(
+            AuthEventBuilder::failure(AuthEventType::FactorSetup)
+                .attributed_to(&made.user.id, &made.user.tenant_id)
+                .with_factor(FactorKind::Fido2)
+                .with_session(made.by)
+                .with_error(AuthFailureReason::SessionNotRegistered),
+        )
+        .await
+    }
+
+    /// Tell the provider of the device a stored passkey was made on, and write
+    /// its `FactorSetup` row.
+    async fn passkey_stored(&self, made: &Registered) -> Result<(), AuthnError<I::Error>> {
         // Auto-invoke the device-binding hook. Adopters that wire the
         // `device` subsystem override `Fido2Provider::on_credential_used`
         // to record a `DeviceBinding::WebAuthn` row; the default impl is
@@ -298,17 +411,44 @@ where
         // The hook is handed the device this request proved; a request that
         // proved none (no resolver, a device kept from an earlier request,
         // or the `device` feature off) skips the call.
-        super::credential_used(webauthn, &cred_id, session).await;
+        super::credential_used(&made.fido2, &made.id, &made.session).await;
 
         self.emit_audit(
             AuthEventBuilder::success(AuthEventType::FactorSetup)
-                .attributed_to(&user.id, &user.tenant_id)
+                .attributed_to(&made.user.id, &made.user.tenant_id)
                 .with_factor(FactorKind::Fido2)
-                .with_session(session.session_key().await),
+                .with_session(made.by),
         )
-        .await?;
+        .await
+    }
 
-        Ok(())
+    /// Say at `warn` that the passkey just stored signs `user` in at no
+    /// passwordless login, when none of their methods begins with one. The
+    /// credential is stored and audited by now, so a failed read is logged
+    /// and does not fail the registration.
+    async fn warn_if_no_method_begins_with_passkey(&self, user: &crate::authn::types::User) {
+        match self
+            .inner
+            .factors
+            .available_methods(&user.id, &user.tenant_id)
+            .await
+        {
+            Ok(methods) if methods.iter().any(super::begins_with_passkey) => {}
+            Ok(_) => tracing::warn!(
+                tenant_id = %user.tenant_id,
+                user_id = %user.id,
+                "passkey registered, but none of the user's methods begins with a passkey: \
+                 every passwordless login with it is refused until the user has a method \
+                 whose first step accepts FactorKind::Fido2"
+            ),
+            Err(error) => tracing::warn!(
+                tenant_id = %user.tenant_id,
+                user_id = %user.id,
+                %error,
+                "passkey registered, but the user's methods could not be read: \
+                 whether one of the user's methods begins with it is not known"
+            ),
+        }
     }
 
     /// The WebAuthn user handle `user` registers under, as the identity store
@@ -439,6 +579,18 @@ where
 struct RegistrationInFlight {
     handle: uuid::Uuid,
     state: axess_factors::fido2::Fido2Registration,
+}
+
+/// A passkey a registration ended with: whose it is, the session it was made
+/// in, by its key and as the request holds it, the provider that verified it,
+/// and its credential id.
+#[derive(Clone)]
+struct Registered {
+    user: crate::authn::types::User,
+    by: crate::session::id::SessionKey,
+    session: AuthSession,
+    fido2: std::sync::Arc<dyn axess_factors::fido2::Fido2Provider>,
+    id: webauthn_rs::prelude::CredentialID,
 }
 
 /// Log a registration whose credential write failed, and hand its error back.

@@ -23,7 +23,7 @@ impl RequestEntityProvider for FolderedProvider {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -263,6 +263,36 @@ mod valkey_cluster {
                 "the invalidation dropped the entry"
             );
             drop(sweep);
+        }
+
+        /// On a cluster, a prefix that holds a glob character names a slot as
+        /// it is written, not as a pattern escapes it: an invalidation walks
+        /// the node the entries are on. The two slots of one prefix can be on
+        /// one node, so several prefixes are asked.
+        #[tokio::test]
+        #[ignore = "requires a Valkey cluster (VALKEY_CLUSTER_URL)"]
+        async fn a_prefix_holding_a_glob_character_invalidates_whole() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let sweep = crate::testing::valkey_sweep::on_cluster("authz");
+            let client = crate::testing::valkey_cluster::cluster_client().await;
+            let docs = &many_docs()[..2];
+            for glob in ["[1]", "[2]", "[3]", "*", "**", "?", "??", r"\x"] {
+                let cached = ValkeyEntityCache::with_options(
+                    FolderedProvider {
+                        calls: calls.clone(),
+                        folder: EntityUid::from_str("App::Folder::\"f1\"").unwrap(),
+                    },
+                    client.clone(),
+                    format!("{}{glob}", sweep.prefix()),
+                    Duration::from_secs(60),
+                );
+                calls.store(0, Ordering::SeqCst);
+
+                let (before, after) = builds_around_an_invalidation(&cached, &calls, docs).await;
+
+                assert_eq!(before, docs.len(), "{glob}: the second load was cached");
+                assert_eq!(after - before, docs.len(), "{glob}: every entry dropped");
+            }
         }
 
         /// On a cluster, a hash-tag prefix keeps every entry in one slot: the

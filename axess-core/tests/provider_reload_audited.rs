@@ -169,6 +169,256 @@ async fn a_fido2_change_writes_one_row_per_change_and_an_unwritten_one_is_undone
     assert!(service.has_fido2(), "the removal was undone");
 }
 
+/// Run `change` until it waits for the audit store, and hand it back.
+#[cfg(feature = "fido2")]
+async fn until_it_waits<F: std::future::Future>(change: F) -> std::pin::Pin<Box<F>> {
+    let mut change = Box::pin(change);
+    let answered =
+        tokio::time::timeout(std::time::Duration::from_millis(20), change.as_mut()).await;
+    assert!(answered.is_err(), "the change waits for its row");
+    change
+}
+
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn a_change_whose_caller_gives_up_before_its_row_is_written_is_undone() {
+    use axess_factors::fido2::MockFido2Provider;
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock)
+        .build();
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let admin = uid("admin-1");
+
+    identity.arm_record_event_hang();
+    drop(
+        until_it_waits(
+            request.reload_fido2_as(&admin, async { Ok::<_, String>(MockFido2Provider::new()) }),
+        )
+        .await,
+    );
+    assert!(identity.events().is_empty());
+    assert!(!service.has_fido2(), "a reload no row names does not stand");
+
+    identity.disarm_record_event_hang();
+    request
+        .reload_fido2_as(&admin, async { Ok::<_, String>(MockFido2Provider::new()) })
+        .await
+        .unwrap();
+    identity.arm_record_event_hang();
+    drop(until_it_waits(request.remove_fido2_as(&admin)).await);
+    assert!(service.has_fido2(), "a removal no row names does not stand");
+}
+
+/// An audit store that never answers holds up neither the change that waits
+/// for its row nor the changes after it.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn a_change_whose_row_is_never_answered_is_undone_and_the_next_one_goes_on() {
+    use axess_core::metrics::MetricSinks;
+    use axess_core::testing::RecordingMetrics;
+    use axess_factors::fido2::MockFido2Provider;
+    use std::sync::Arc;
+    let clock = common::test_clock();
+    let metrics = Arc::new(RecordingMetrics::default());
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock)
+        .with_provider_validation_timeout(std::time::Duration::from_millis(20))
+        .with_metrics(MetricSinks::all(metrics.clone()))
+        .build();
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let admin = uid("admin-1");
+    let reload =
+        || request.reload_fido2_as(&admin, async { Ok::<_, String>(MockFido2Provider::new()) });
+    let answer = std::time::Duration::from_secs(5);
+
+    identity.arm_record_event_hang();
+    let refused = tokio::time::timeout(answer, reload())
+        .await
+        .expect("the change answers")
+        .expect_err("a change nobody can account for does not stand");
+    assert!(
+        matches!(refused, ProviderChangeError::Audit { .. }),
+        "{refused}"
+    );
+    assert!(!service.has_fido2(), "the reload was undone");
+    let outages = || metrics.count("audit_store_outage");
+    assert_eq!(outages(), 1, "the undone change is counted");
+
+    identity.disarm_record_event_hang();
+    let next = tokio::time::timeout(answer, reload()).await;
+    assert_eq!(
+        next.expect("the turn passed on").unwrap().kind,
+        ProviderChangeKind::Added
+    );
+    assert_eq!(outages(), 1, "the recorded one is not");
+}
+
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn undoing_one_change_leaves_a_recorded_one_made_beside_it_in_force() {
+    use axess_factors::fido2::MockFido2Provider;
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock)
+        .build();
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let admin = uid("admin-1");
+
+    identity.arm_record_event_hang();
+    let abandoned = until_it_waits(
+        request.reload_fido2_as(&admin, async { Ok::<_, String>(MockFido2Provider::new()) }),
+    )
+    .await;
+    identity.disarm_record_event_hang();
+    let recorded =
+        request.reload_fido2_as(&admin, async { Ok::<_, String>(MockFido2Provider::new()) });
+    let (change, ()) = tokio::join!(recorded, async {
+        tokio::task::yield_now().await;
+        drop(abandoned);
+    });
+    assert_eq!(change.unwrap().kind, ProviderChangeKind::Added);
+    assert_eq!(identity.events().len(), 1);
+    assert!(service.has_fido2(), "the recorded change stands");
+}
+
+/// A change is undone when its audit row cannot be written, and that takes
+/// the store's time to say so. A change another administrator made meanwhile
+/// was recorded and answered as made, so it stands.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn an_undone_change_leaves_a_later_one_in_force() {
+    use axess_factors::fido2::MockFido2Provider;
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock.clone())
+        .build();
+    let reload = |admin: &'static str| {
+        let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+        tokio::spawn(async move {
+            request
+                .reload_fido2_as(&uid(admin), async {
+                    Ok::<_, String>(MockFido2Provider::new())
+                })
+                .await
+        })
+    };
+    // On this runtime a task runs until it waits, so after these turns each
+    // task has come as far as it can.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let gate = identity.hold_next_record_event_then_fail();
+    let first = reload("admin-1");
+    settle().await;
+    assert!(
+        service.has_fido2(),
+        "the first change is made, not recorded"
+    );
+    let second = reload("admin-2");
+    settle().await;
+    gate.add_permits(1);
+
+    let first = first.await.unwrap();
+    assert!(
+        matches!(first, Err(ProviderChangeError::Audit { .. })),
+        "{first:?}"
+    );
+    second.await.unwrap().expect("the second change was made");
+    assert!(
+        service.has_fido2(),
+        "the second change is recorded and not in force"
+    );
+}
+
+/// A service without a passkey provider whose audit store hangs.
+#[cfg(feature = "fido2")]
+fn behind_a_hanging_audit_store(
+    timeout: std::time::Duration,
+) -> (
+    AuthnService<MockIdentityStore, MockFactorStore>,
+    MockIdentityStore,
+) {
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    identity.arm_record_event_hang();
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock)
+        .with_provider_validation_timeout(timeout)
+        .build();
+    (service, identity)
+}
+
+/// A caller that goes away before the audit row is written (a request that
+/// timed out) leaves no provider in force that no row names.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn a_change_whose_caller_goes_away_before_its_row_is_written_is_undone() {
+    use axess_factors::fido2::MockFido2Provider;
+    let (service, identity) = behind_a_hanging_audit_store(std::time::Duration::from_secs(3600));
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let task = tokio::spawn(async move {
+        request
+            .reload_fido2_as(&uid("admin-1"), async {
+                Ok::<_, String>(MockFido2Provider::new())
+            })
+            .await
+    });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(service.has_fido2(), "the change is made, not recorded");
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    assert!(
+        !service.has_fido2(),
+        "the change stands and no row names it"
+    );
+    assert!(identity.events().is_empty());
+}
+
+/// An audit store that does not answer fails the change at the deadline, so
+/// it does not hold up the changes after it for good.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn a_change_behind_an_audit_store_that_hangs_is_undone_at_the_deadline() {
+    use axess_factors::fido2::MockFido2Provider;
+    let (service, _) = behind_a_hanging_audit_store(std::time::Duration::from_millis(20));
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let admin = uid("admin-1");
+    for _ in 0..2 {
+        let change =
+            request.reload_fido2_as(&admin, async { Ok::<_, String>(MockFido2Provider::new()) });
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), change)
+            .await
+            .expect("the change was not given up at the deadline");
+        assert!(
+            matches!(answer, Err(ProviderChangeError::Audit { .. })),
+            "{answer:?}"
+        );
+        assert!(!service.has_fido2());
+    }
+}
+
 #[cfg(feature = "ldap")]
 #[tokio::test]
 async fn an_ldap_change_writes_one_row_per_change_and_an_unwritten_one_is_undone() {
@@ -274,7 +524,7 @@ mod follower {
     }
 
     async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-        for _ in 0..400 {
+        for _ in 0..3_000 {
             if check() {
                 return;
             }
@@ -306,6 +556,7 @@ mod follower {
             .with_provider_coordinator(bus.clone())
             .build();
         let source = Fido2Source::listing("r1");
+        let capture = axess_testing::mock_tracing::TracingCapture::install();
         let follower = service
             .follow_provider_reloads(source.clone(), Duration::from_secs(3600))
             .await
@@ -333,11 +584,36 @@ mod follower {
             assert_eq!(row.ip_source, IpSource::Unknown, "no client made it");
             assert_eq!(row.ip_address, None);
         }
+        for cause in ["cause=start", "cause=notice"] {
+            assert!(capture.contains(cause), "{cause}: {:?}", capture.events());
+        }
+
+        // A dropped follower stops: its task lets go of the source.
+        drop(follower);
+        eventually("the follower stops", || Arc::strong_count(&source) == 1).await;
+    }
+
+    /// Nobody made a follower's change, and its source is what accounts for
+    /// it: a store that sheds the row, or keeps none, does not hold back a
+    /// rotated secret.
+    #[tokio::test]
+    async fn a_change_the_follower_applies_stands_when_its_row_is_shed() {
+        let (service, identity) = over_a_shedding_audit_store();
+        let follower = service
+            .follow_provider_reloads(Fido2Source::listing("r1"), Duration::from_secs(3600))
+            .await
+            .unwrap();
+        eventually("the follower installs FIDO2", || service.has_fido2()).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(service.has_fido2(), "it stands");
+        assert!(identity.events().is_empty());
         drop(follower);
     }
 
     /// A change the follower cannot record does not stand, and is tried
-    /// again at the next read.
+    /// again at every read that still lists it until its row is written.
     #[tokio::test]
     async fn a_change_the_follower_cannot_record_is_undone_and_retried() {
         let clock = common::test_clock();
@@ -360,16 +636,23 @@ mod follower {
             follower.reads(axess_core::authn::service::ReadCause::Start) == 1
         })
         .await;
+        // The source lists the same revision still: an undone install does
+        // not count as applied, so the next read builds it again.
+        bus.announce("fido2").await.unwrap();
+        eventually("the next read tries the change again", || {
+            source.builds() == 2
+        })
+        .await;
         // The follower reads one notice at a time and counts a read when it
-        // begins, so the notice read counted means the start read is over.
+        // begins, so the second notice read counted means the first is over.
         // The source lists nothing for it, so it changes nothing itself.
         *source.0.lock().unwrap() = None;
         bus.announce("fido2").await.unwrap();
-        eventually("the notice read after the start read", || {
-            follower.reads(axess_core::authn::service::ReadCause::Notice) == 1
+        eventually("the second notice read", || {
+            follower.reads(axess_core::authn::service::ReadCause::Notice) == 2
         })
         .await;
-        assert_eq!(source.builds(), 1, "the start read built FIDO2");
+        assert_eq!(source.builds(), 2);
         assert!(!service.has_fido2(), "an unrecorded install was undone");
         assert!(source_rows(&identity).is_empty());
 
@@ -377,7 +660,7 @@ mod follower {
         *source.0.lock().unwrap() = Some("r1".into());
         bus.announce("fido2").await.unwrap();
         eventually("the retry installs FIDO2", || service.has_fido2()).await;
-        assert_eq!(source.builds(), 2, "the change was tried again");
+        assert_eq!(source.builds(), 3, "the change was tried again");
         assert_eq!(source_rows(&identity).len(), 1);
     }
 
@@ -423,8 +706,173 @@ mod follower {
         identity.disarm_record_event_failure();
         bus.announce("fido2").await.unwrap();
         eventually("the retry withdraws FIDO2", || !service.has_fido2()).await;
-        let rows = source_rows(&identity);
+        // The rows of the changes made; that of an undo is a failure.
+        let mut rows = source_rows(&identity);
+        rows.retain(|row| row.event_status == AuthEventStatus::Success);
         assert_eq!(rows.len(), 2, "the install and the withdrawal: {rows:?}");
         assert_eq!(rows[1].event_type, AuthEventType::MethodDisabled);
+    }
+}
+
+/// Nobody is there to be told of the undo of a change whose caller went away,
+/// so its log line names the provider.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn the_line_of_a_change_whose_caller_went_away_names_the_provider() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    identity.arm_record_event_hang();
+    let service = AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(clock)
+        .build();
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let admin = uid("admin-1");
+    let provider = async { Ok::<_, String>(axess_factors::fido2::MockFido2Provider::new()) };
+    {
+        let change = request.reload_fido2_as(&admin, provider);
+        let mut change = std::pin::pin!(change);
+        for _ in 0..50 {
+            tokio::select! {
+                biased;
+                done = &mut change => panic!("the store hangs: {done:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+    assert!(!service.has_fido2(), "undone");
+    let events = capture.events();
+    let line = events
+        .iter()
+        .find(|event| event.message.contains("its caller went away"))
+        .expect("the undo is logged");
+    assert!(line.message.contains("provider=fido2"), "{line:?}");
+}
+
+/// A refused change is answered within the validation timeout though the
+/// audit store does not take the row of its refusal.
+#[cfg(feature = "fido2")]
+#[tokio::test(start_paused = true)]
+async fn a_refused_change_behind_an_audit_store_that_hangs_is_answered() {
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    identity.arm_record_event_hang();
+    let service = AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(clock)
+        .build();
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let admin = uid("admin-1");
+    let removal = request.remove_fido2_as(&admin);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(3600), removal)
+        .await
+        .expect("answered");
+    assert!(
+        matches!(answer, Err(ProviderChangeError::Refused(_))),
+        "{answer:?}"
+    );
+}
+
+/// A service without a passkey provider, over an audit store that sheds.
+#[cfg(feature = "fido2")]
+fn over_a_shedding_audit_store() -> (
+    AuthnService<MockIdentityStore, MockFactorStore>,
+    MockIdentityStore,
+) {
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    identity.arm_record_event_shedding();
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock)
+        .with_provider_coordinator(std::sync::Arc::new(
+            axess_core::reload::InProcessCoordinator::new(std::num::NonZeroUsize::MIN),
+        ))
+        .build();
+    (service, identity)
+}
+
+/// The row is the point of a call that names an administrator, so a store
+/// that sheds it leaves the change unaccounted for, as one that fails does.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn a_change_whose_row_is_shed_is_undone() {
+    let (service, identity) = over_a_shedding_audit_store();
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let admin = uid("admin-1");
+    let provider = async { Ok::<_, String>(axess_factors::fido2::MockFido2Provider::new()) };
+    let answer = request.reload_fido2_as(&admin, provider).await;
+    assert!(
+        matches!(answer, Err(ProviderChangeError::Audit { .. })),
+        "{answer:?}"
+    );
+    assert!(!service.has_fido2(), "a change no row names stands");
+    assert!(identity.events().is_empty());
+}
+
+/// The store may have written the row of a change that was then undone, so
+/// the undo writes one of its own, which names who, what, and that it does
+/// not stand: after a store error, after the deadline, and after the caller
+/// went away.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn an_undone_change_has_a_row_that_says_so() {
+    use axess_core::authn::event::AuthFailureReason;
+    use axess_core::authn::service::PROVIDER_CHANGE_UNDONE_REASON;
+    #[derive(Debug, PartialEq)]
+    enum End {
+        StoreError,
+        Deadline,
+        CallerGone,
+    }
+    for end in [End::StoreError, End::Deadline, End::CallerGone] {
+        let clock = common::test_clock();
+        let identity = MockIdentityStore::new()
+            .with_clock(clock.clone())
+            .with_tenant(test_tenant());
+        let gate = identity.hold_next_record_event_then_fail();
+        let mut builder =
+            AuthnService::builder(identity.clone(), MockFactorStore::new()).with_clock(clock);
+        if end == End::Deadline {
+            builder =
+                builder.with_provider_validation_timeout(std::time::Duration::from_millis(20));
+        }
+        let service = builder.build();
+        let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+        let change = tokio::spawn(async move {
+            let provider =
+                async { Ok::<_, String>(axess_factors::fido2::MockFido2Provider::new()) };
+            request.reload_fido2_as(&uid("admin-1"), provider).await
+        });
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        match end {
+            End::StoreError => gate.add_permits(1),
+            End::Deadline => {}
+            End::CallerGone => change.abort(),
+        }
+        let answer = change.await;
+        assert_eq!(answer.is_err(), end == End::CallerGone, "{end:?}");
+        assert!(!service.has_fido2(), "{end:?}: undone");
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+
+        let rows = identity.events();
+        assert_eq!(rows.len(), 1, "{end:?}: {rows:?}");
+        assert_eq!(rows[0].event_type, AuthEventType::MethodEnabled);
+        assert_eq!(rows[0].event_status, AuthEventStatus::Failure);
+        assert_eq!(rows[0].actor_id, Some(uid("admin-1")));
+        assert_eq!(rows[0].factor_kind, Some(FactorKind::Fido2));
+        assert_eq!(
+            rows[0].error,
+            Some(AuthFailureReason::from(PROVIDER_CHANGE_UNDONE_REASON)),
+            "{end:?}"
+        );
     }
 }

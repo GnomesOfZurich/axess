@@ -6,7 +6,8 @@ use crate::kind::EventPayload;
 use core::marker::PhantomData;
 
 /// Errors a sink can report. Concrete sinks define their own variants
-/// behind this façade so the trait stays object-safe.
+/// behind this façade so a producer handles one error type
+/// whatever the sink.
 #[derive(Debug, thiserror::Error)]
 pub enum SinkError {
     /// Sink could not reach its backend (broker, store, etc.).

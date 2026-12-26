@@ -23,7 +23,8 @@ pub(super) struct UserKeys {
     pub(super) forward_order: String,
     /// When the user's sessions were last ended: a sorted set whose one
     /// member, [`ENDED_AT_MEMBER`], is scored in epoch milliseconds. A
-    /// session admitted at or before it is refused. An ending writes the
+    /// session admitted at or before it is refused. A cut-off of all but one
+    /// writes it a millisecond back. An ending writes the
     /// score with `GT`, so it never moves back: of two endings that
     /// overlap, the later time stays, whichever lands last. Not among
     /// [`all`](Self::all), which an ending removes.
@@ -47,10 +48,19 @@ impl UserKeys {
     }
 
     /// The four keys of [`all`](Self::all), then the time of the user's
-    /// last ending: what the registration script takes.
+    /// last ending: what the scripts that judge a member take.
     pub(super) fn with_ended_at(&self) -> Vec<String> {
         let mut keys = self.all();
         keys.push(self.ended_at.clone());
+        keys
+    }
+
+    /// The keys of [`with_ended_at`](Self::with_ended_at), then the one that
+    /// keeps the answer to the call `mark` names. It begins as the first key
+    /// does, the hash tag included, so it lies in the same slot.
+    pub(super) fn with_answer(&self, mark: &str) -> Vec<String> {
+        let mut keys = self.with_ended_at();
+        keys.push(format!("{}:answer:{mark}", self.registry));
         keys
     }
 }

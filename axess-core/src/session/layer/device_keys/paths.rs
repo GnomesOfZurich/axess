@@ -18,22 +18,24 @@ where
         .route(
             registration_path,
             axum::routing::post(|request: Request<Body>| async move {
-                not_embeddable(register(request).await)
+                for_its_client_alone(register(request).await)
             }),
         )
         .route(
             refresh_path,
             axum::routing::post(|request: Request<Body>| async move {
-                not_embeddable(refresh(request).await)
+                for_its_client_alone(refresh(request).await)
             }),
         )
 }
 
-/// Mark an answer of a key path as one no other origin may embed or read.
-/// The draft recommends it for the refresh endpoint, whose timing says
+/// Mark an answer of a key path, whatever it says, as one for the client that
+/// asked: no cache keeps it, and no other origin may embed or read it. The
+/// draft recommends the second for the refresh endpoint, whose timing says
 /// whether a session exists.
-fn not_embeddable(mut response: Response) -> Response {
+fn for_its_client_alone(mut response: Response) -> Response {
     let headers = response.headers_mut();
+    crate::session::layer::lifecycle::mark_cookie_response(headers);
     headers.insert(
         HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("same-origin"),
@@ -45,7 +47,9 @@ fn not_embeddable(mut response: Response) -> Response {
 /// A final refusal at the refresh path: not the challenge's status, which a
 /// browser answers by sending the same refresh again.
 fn refused() -> Response {
-    empty(StatusCode::from_u16(draft::REFRESH_REFUSED_STATUS).unwrap_or(StatusCode::BAD_REQUEST))
+    StatusCode::from_u16(draft::REFRESH_REFUSED_STATUS)
+        .unwrap_or(StatusCode::BAD_REQUEST)
+        .into_response()
 }
 
 /// The proof a request carries and the front-end that sent it.
@@ -57,14 +61,24 @@ fn presented_proof(headers: &HeaderMap) -> Option<(&str, KeyProofShape)> {
         .or_else(|| read(APP_PROOF_HEADER).map(|jws| (jws, KeyProofShape::App)))
 }
 
-fn empty(status: StatusCode) -> Response {
-    let mut response = status.into_response();
-    crate::session::layer::lifecycle::mark_cookie_response(response.headers_mut());
-    response
-}
-
 fn identifier(tenant: &TenantId, device: &DeviceId) -> String {
     format!("{tenant}.{device}")
+}
+
+/// Why the browser says it sent a request without refreshing the
+/// registration of this device first. A claim: any client can send it.
+pub(super) fn refresh_skipped(
+    headers: &HeaderMap,
+    tenant: &TenantId,
+    device: &DeviceId,
+) -> Option<RefreshSkipped> {
+    let identifier = identifier(tenant, device);
+    headers
+        .get_all(draft::SKIPPED_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|value| draft::SkipReason::read(value, &identifier))
+        .map(RefreshSkipped::from)
 }
 
 /// Add the challenge to a response in both front-ends' headers.
@@ -132,14 +146,13 @@ impl KeyGate {
         if let Some(cookie) = self.proof_cookie((tenant, device), String::new(), 0) {
             response.headers_mut().append(header::SET_COOKIE, cookie);
         }
-        crate::session::layer::lifecycle::mark_cookie_response(response.headers_mut());
         response
     }
 
     /// The answer that only hands out the challenge to sign.
     fn challenged(&self, challenge: &KeyChallenge, id: &str) -> Response {
         let status = StatusCode::from_u16(draft::CHALLENGE_STATUS).unwrap_or(StatusCode::FORBIDDEN);
-        let mut response = empty(status);
+        let mut response = status.into_response();
         put_challenge(response.headers_mut(), challenge, id);
         response
     }
@@ -153,7 +166,7 @@ impl KeyGate {
     ) -> serde_json::Value {
         use draft::session as s;
         let config = self.keys.config();
-        serde_json::json!({
+        let mut description = serde_json::json!({
             (s::IDENTIFIER): id,
             (s::REFRESH_URL): config.refresh_path(),
             (s::SCOPE): { (s::SCOPE_ORIGIN): origin, (s::SCOPE_INCLUDE_SITE): false },
@@ -162,7 +175,12 @@ impl KeyGate {
                 (s::CREDENTIAL_NAME): key_cookie::proof_cookie_name(config.proof_cookie_name(), tenant, device),
                 (s::CREDENTIAL_ATTRIBUTES): self.cookie_attributes(),
             }],
-        })
+        });
+        let initiators = config.refresh_initiators();
+        if !initiators.is_empty() {
+            description[s::ALLOWED_REFRESH_INITIATORS] = serde_json::json!(initiators);
+        }
+        description
     }
 }
 
@@ -213,20 +231,25 @@ async fn register(request: Request<Body>) -> Response {
         request.extensions().get::<Arc<KeyGate>>().cloned(),
         request.extensions().get::<SessionHandle>().cloned(),
     ) else {
-        return empty(StatusCode::NOT_FOUND);
+        return StatusCode::NOT_FOUND.into_response();
     };
     let config = gate.keys.config();
     // A host this deployment does not serve has no registration path.
     let Some(origin) = config.origin_for(RequestHead::of(&request)) else {
-        return empty(StatusCode::NOT_FOUND);
+        return StatusCode::NOT_FOUND.into_response();
     };
     let (session, headers) = (AuthSession::from_handle(session), request.headers());
+    // Whose the session is could not be asked: the registration is not
+    // refused, and may be sent again.
+    if session.is_unverified().await {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let now = gate.now();
     let (Some(who), Some((jws, shape))) = (
         registrant(&gate, &session, now).await,
         presented_proof(headers),
     ) else {
-        return empty(StatusCode::FORBIDDEN);
+        return StatusCode::FORBIDDEN.into_response();
     };
     // The offer is whatever the proof says it answers; it must be one this
     // layer made to this session for this device, and not expired.
@@ -243,7 +266,7 @@ async fn register(request: Request<Body>) -> Response {
             now,
         )
     }) else {
-        return empty(StatusCode::FORBIDDEN);
+        return StatusCode::FORBIDDEN.into_response();
     };
     let url = config.registration_url(&origin);
     let registered = gate
@@ -266,11 +289,11 @@ async fn register(request: Request<Body>) -> Response {
         Ok(registered) => registered,
         Err(DeviceKeyError::Store(e)) => {
             tracing::warn!(error = %e, "device key registration: the device store failed");
-            return empty(StatusCode::SERVICE_UNAVAILABLE);
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         // The row kept changing under the write: nothing is wrong with the
         // request, and it may be sent again.
-        Err(DeviceKeyError::Contended) => return empty(StatusCode::SERVICE_UNAVAILABLE),
+        Err(DeviceKeyError::Contended) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         // A proof that does not stand, a second key, another user's device,
         // a device that is revoked or gone: no registration.
         Err(
@@ -278,7 +301,7 @@ async fn register(request: Request<Body>) -> Response {
             | DeviceKeyError::Registered
             | DeviceKeyError::NotOwner
             | DeviceKeyError::Ended,
-        ) => return empty(StatusCode::FORBIDDEN),
+        ) => return StatusCode::FORBIDDEN.into_response(),
         // A registration answers an offer, never a challenge, adds a key
         // where there is none, and takes no request proof: it is refused in
         // none of these ways, and were one to come, nothing is registered.
@@ -286,9 +309,10 @@ async fn register(request: Request<Body>) -> Response {
             DeviceKeyError::Keyless
             | DeviceKeyError::Stale { .. }
             | DeviceKeyError::Replayed
+            | DeviceKeyError::TooManyProofs
             | DeviceKeyError::ReplayStore(_)
             | DeviceKeyError::RequestProofsOff,
-        ) => return empty(StatusCode::FORBIDDEN),
+        ) => return StatusCode::FORBIDDEN.into_response(),
     };
     bind_registrant(&session, &who, registered.thumbprint, now).await;
 
@@ -308,7 +332,6 @@ async fn register(request: Request<Body>) -> Response {
         gate.put_proof(response.headers_mut(), &proven, now);
     }
     put_challenge(response.headers_mut(), &registered.challenge, &id);
-    crate::session::layer::lifecycle::mark_cookie_response(response.headers_mut());
     response
 }
 
@@ -377,11 +400,11 @@ pub(crate) fn named_device(headers: &HeaderMap) -> Option<(TenantId, DeviceId)> 
 /// fresh, so the request that signs its user in is already proven.
 async fn refresh(request: Request<Body>) -> Response {
     let Some(gate) = request.extensions().get::<Arc<KeyGate>>().cloned() else {
-        return empty(StatusCode::NOT_FOUND);
+        return StatusCode::NOT_FOUND.into_response();
     };
     // A host this deployment does not serve has no refresh path.
     let Some(origin) = gate.keys.config().origin_for(RequestHead::of(&request)) else {
-        return empty(StatusCode::NOT_FOUND);
+        return StatusCode::NOT_FOUND.into_response();
     };
     let headers = request.headers();
     let Some((tenant, device)) = named_device(headers) else {
@@ -390,7 +413,9 @@ async fn refresh(request: Request<Body>) -> Response {
     let now = gate.now();
     let id = identifier(&tenant, &device);
     let url = gate.keys.config().refresh_url(&origin);
-    let outcome = match presented_proof(headers) {
+    let presented = presented_proof(headers);
+    let browser = matches!(presented, Some((_, KeyProofShape::Browser)));
+    let outcome = match presented {
         Some((jws, shape)) => {
             let proof = KeyProof {
                 jws,
@@ -412,7 +437,14 @@ async fn refresh(request: Request<Body>) -> Response {
     };
     match outcome {
         Ok(proved) => {
-            let mut response = empty(StatusCode::OK);
+            // A browser takes over what its description says now; an app
+            // reads none.
+            let mut response = match browser {
+                true => {
+                    axum::Json(gate.description(&id, (&tenant, &device), &origin)).into_response()
+                }
+                false => StatusCode::OK.into_response(),
+            };
             let proven = ProvenKey {
                 tenant,
                 device,
@@ -426,9 +458,9 @@ async fn refresh(request: Request<Body>) -> Response {
         Err(DeviceKeyError::Ended | DeviceKeyError::Keyless) => gate.ended(&tenant, &device),
         Err(DeviceKeyError::Store(e)) => {
             tracing::warn!(error = %e, "device key refresh: the device store failed");
-            empty(StatusCode::SERVICE_UNAVAILABLE)
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        Err(DeviceKeyError::Contended) => empty(StatusCode::SERVICE_UNAVAILABLE),
+        Err(DeviceKeyError::Contended) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         // A value that is no proof, a proof for another request, a
         // signature that is not the key's: final, and said with a status a
         // browser does not read as "sign again".
@@ -440,6 +472,7 @@ async fn refresh(request: Request<Body>) -> Response {
             DeviceKeyError::Registered
             | DeviceKeyError::NotOwner
             | DeviceKeyError::Replayed
+            | DeviceKeyError::TooManyProofs
             | DeviceKeyError::ReplayStore(_)
             | DeviceKeyError::RequestProofsOff,
         ) => refused(),

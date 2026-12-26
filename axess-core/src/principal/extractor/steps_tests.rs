@@ -3,7 +3,8 @@
 //! session and two workload steps. A request presents a workload credential
 //! in the `x-workload` header (and, for the second step, in
 //! `x-workload-2`): `acme` is admitted, `beta` is another workload, `bad`
-//! and `anon` are refused, `human` makes the resolver answer a human.
+//! and `anon` are refused, `human` makes the resolver answer a human, and
+//! `down` finds the resolver without an answer.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,6 +58,7 @@ fn resolver_for(presented: &Presented<'_>, header: &str) -> Option<MockResolver>
             impersonator: None,
             attributes: Default::default(),
         })),
+        "down" => MockResolver::unavailable("the agent did not answer"),
         "bad" => MockResolver::invalid_component("not a workload of this domain"),
         _ => MockResolver::not_authenticated(),
     })
@@ -105,13 +107,15 @@ fn parts_with(
     }
     if let Some(data) = session {
         let inner = SessionInner {
-            data,
+            data: data.into(),
             shared: HandleShared::new(
                 Arc::new(SystemRng),
                 principals.into_steps(
                     #[cfg(feature = "mtls")]
                     crate::principal::read_chain::<std::net::SocketAddr>,
                 ),
+                None,
+                None,
                 None,
             ),
             ..SessionInner::detached(Arc::new(SystemRng))
@@ -461,6 +465,51 @@ fn every_rejection_keeps_its_status() {
     );
 }
 
+/// A resolver that did not answer has refused no one: every extractor answers
+/// 503 with a `Retry-After`, whoever the session is.
+#[tokio::test]
+async fn every_extractor_answers_503_when_a_step_has_no_answer() {
+    for session in [signed_in as fn() -> SessionData, guest] {
+        let shape = || Shape {
+            principals: session_and_workload,
+            session: Some(session()),
+            workload: Some("down"),
+            ..Default::default()
+        };
+        assert_eq!(answers(shape).await, expect("503", "503", "503"));
+    }
+    let response = PrincipalRejection::Unavailable.into_response();
+    assert!(
+        response
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER)
+    );
+}
+
+/// A session that could not be checked is not a guest's: neither the
+/// extractors nor the session's own resolver call the caller unauthenticated,
+/// and a workload credential beside it does not decide for the request.
+#[tokio::test]
+async fn a_session_that_could_not_be_checked_answers_503() {
+    for workload in [None, Some("acme")] {
+        let unverified = || {
+            let mut parts = parts_with(session_and_workload(), None, workload, None);
+            let inner = SessionInner::detached_unverified();
+            parts.extensions.insert(SessionHandle::new(inner));
+            parts
+        };
+        assert!(matches!(
+            AuthPrincipal::from_request_parts(&mut unverified(), &guarded()).await,
+            Err(PrincipalRejection::Unavailable)
+        ));
+        let session = AuthSession::from_carrier(&unverified()).expect("a session");
+        assert!(matches!(
+            SessionResolver::new(session).resolve().await,
+            Err(IdentityError::Unavailable(_))
+        ));
+    }
+}
+
 #[test]
 fn the_principals_list_their_workload_steps() {
     assert_eq!(
@@ -543,7 +592,7 @@ async fn the_session_is_read_afresh_by_each_reader() {
         .get::<SessionHandle>()
         .cloned()
         .expect("handle");
-    handle.0.write().await.data = signed_in();
+    handle.0.write().await.data = signed_in().into();
     let human = AuthHumanPrincipal::from_request_parts(&mut request, &guarded())
         .await
         .expect("the signed-in human");

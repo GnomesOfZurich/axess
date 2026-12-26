@@ -95,6 +95,18 @@ pub trait SessionStore: Send + Sync + Clone + 'static {
         key: &SessionKey,
     ) -> impl std::future::Future<Output = Result<Option<SessionData>, Self::Error>> + Send;
 
+    /// Whether `error`, answered by [`load`](Self::load), says that the one
+    /// row asked for cannot be read (it does not open or decode), by a store
+    /// that answers otherwise.
+    ///
+    /// Such a session is lost: the request runs as a guest's and its user
+    /// signs in again. An error of the store itself says nothing of the
+    /// session: the request runs as a guest's too, and a gate answers it 503
+    /// and not as signed out. A store whose rows always read answers `false`.
+    /// Required, so that a store wrapped around another cannot answer for it
+    /// without asking it.
+    fn is_unreadable_row(error: &Self::Error) -> bool;
+
     /// Persist session data with a time-to-live.
     fn save(
         &self,
@@ -183,6 +195,11 @@ pub trait SessionStore: Send + Sync + Clone + 'static {
     /// otherwise deletes the old key and then writes the new one. Writing
     /// the new key must be idempotent: a retry of the same rotation succeeds.
     ///
+    /// When the store does not answer, and nothing says whether this call or
+    /// another request removed the old row, the layer records the ending of
+    /// the session and ends it: the person signs in again, and nobody goes on
+    /// with a session whose row is in doubt.
+    ///
     /// # Orphan window
     ///
     /// There is a narrow race where `cycle` commits successfully but the
@@ -230,6 +247,31 @@ pub trait SessionStore: Send + Sync + Clone + 'static {
             }
             self.cycle(old, new, data, ttl, require_old).await
         }
+    }
+
+    /// The most bytes a session row may take in this store, sealed as it is
+    /// written; `None`, the default, for a store that states no limit.
+    ///
+    /// The session layer reads it once, when an assembly takes the sessions.
+    /// A custom-data cap
+    /// ([`with_max_custom_bytes`](crate::session::Sessions::with_max_custom_bytes))
+    /// that does not fit in such a row beside the most the library itself
+    /// puts there is refused then, and afterwards every edit of a session's
+    /// custom data is measured against what the row has left, so that an
+    /// edit the session accepts is one the store takes.
+    ///
+    /// The layer measures a row as the shipped stores write it, in
+    /// MessagePack; a build with none of them takes the most that encoding
+    /// can need, two and a half times the length as JSON. A store that
+    /// refuses large rows and writes another
+    /// encoding answers with what its limit holds of that measure. A store
+    /// wrapped around another hands the inner store's answer on. Its error
+    /// names the inner store's as its
+    /// [`source`](std::error::Error::source) (`#[source]` or `#[from]` with a
+    /// message of its own, not `#[error(transparent)]`), so that a refusal for
+    /// the size is logged and counted as one.
+    fn max_row_bytes(&self) -> Option<usize> {
+        None
     }
 
     /// Bulk-delete every session row whose TTL has elapsed.
@@ -311,8 +353,10 @@ pub use handles::{
 };
 pub use registry::{
     Admission, CutOff, MAX_MOVE_RECORDS_PER_USER, MissedNotice, MoveOutcome, RegisterOutcome,
-    SessionRegistry,
+    SessionRegistry, StandOutcome,
 };
+#[cfg(any(test, feature = "memory", feature = "valkey"))]
+pub(crate) use registry::{entry_lifetime, stamp_due_after};
 
 // ── MemorySessionStore ────────────────────────────────────────────────────────
 //
@@ -418,6 +462,10 @@ pub type MemoryStoreError = std::convert::Infallible;
 #[cfg(any(test, feature = "memory"))]
 impl SessionStore for MemorySessionStore {
     type Error = MemoryStoreError;
+
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
 
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
         self.inner.get(key).await
@@ -574,6 +622,21 @@ impl cas::CasRow for MemorySessionStore {
             self.maybe_auto_purge();
         }
         Ok(written)
+    }
+
+    async fn move_if(
+        &self,
+        old: &SessionKey,
+        seen: &u64,
+        new: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<cas::CasWrite, Self::Error> {
+        let removed = self.delete_if(old, seen).await?;
+        if matches!(removed, cas::CasWrite::Done) {
+            self.save(new, data, ttl).await?;
+        }
+        Ok(removed)
     }
 }
 

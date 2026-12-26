@@ -9,29 +9,33 @@
 //!
 //! Use [`StandardRequestContext`] for most applications:
 //!
-//! ```rust,ignore
-//! use axess_core::authz::context::StandardRequestContext;
-//!
-//! // Default: emits `mfa_verified` (+ `ip_address` if Some) only.
-//! // `mfa_complete` is the application's own fact, derived from what it
-//! // recorded when the user finished the factors its policy demands.
-//! let ctx = StandardRequestContext::new(
-//!     mfa_complete,
-//!     Some("192.168.1.1".parse().unwrap()),
-//! );
-//!
-//! // Opt-in timestamp from an injectable Clock (DST-friendly). Only
-//! // emitted when explicitly provided; Cedar schema must then declare
-//! // `timestamp` as well.
-//! let ctx = StandardRequestContext::at(
-//!     mfa_complete,
-//!     Some(client_address.ip()),
-//!     clock.now(),
-//! );
-//!
-//! let authz = state.authz.for_user_id_with_context(&user_id, ctx)?;
-//! authz.require("PostJournalEntry", &ledger_id).await?;
 //! ```
+//! use axess_core::authz::context::{BuildRequestContext, StandardRequestContext};
+//! # use axess_core::Timestamp;
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let mfa_complete = true;
+//! # let client_ip = std::net::IpAddr::from([192, 0, 2, 7]);
+//! # let now = Timestamp::from_utc(2031, 3, 1, 12, 30, 5).ok_or("no such time")?;
+//!
+//! // Emits `mfa_verified`, and `ip_address` when it is `Some`. `mfa_complete`
+//! // is the application's own fact, derived from the factors the session
+//! // verified; the address is the `ClientAddress` the edge resolved.
+//! let ctx = StandardRequestContext::new(mfa_complete, Some(client_ip));
+//! let context = ctx.to_cedar_context()?;
+//! assert!(context.get("mfa_verified").is_some() && context.get("ip_address").is_some());
+//! assert!(context.get("timestamp").is_none());
+//!
+//! // Emits `timestamp` as well, the `now()` of your `Clock`; the Cedar schema
+//! // must then declare it.
+//! let ctx = StandardRequestContext::at(mfa_complete, Some(client_ip), now);
+//! assert!(ctx.to_cedar_context()?.get("timestamp").is_some());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Hand it to
+//! [`AuthzStore::for_session`](super::session::AuthzStore::for_session) or
+//! another of the store's builders.
 //!
 //! For applications that do not need ABAC context, use [`NoContext`]; it
 //! produces an empty Cedar `Context` with zero overhead.
@@ -66,6 +70,7 @@ use axum::http::{Extensions, HeaderMap, Method, Uri};
 use cedar_policy::{Context, RestrictedExpression};
 
 use super::error::AuthzError;
+use super::undecided::ProviderError;
 use crate::client_address::{ClientAddress, Resolved};
 use crate::request_target::{RouteParams, only_value};
 use crate::session::ReadOnlySession;
@@ -132,13 +137,21 @@ pub trait BuildRequestContext: Send + Sync {
 ///
 /// # Errors
 ///
-/// An `Err` is treated as a denial: the gate answers 403 and logs the error.
+/// No error lets the request through. A [`ProviderError::Deny`] is a denial:
+/// a value of the request does not read (a header the client wrote, say), and
+/// the gate answers 403. A [`ProviderError::Undecided`] is a check that could
+/// not be made (a store did not answer, the context could not be built): the
+/// gate answers 503 with a `Retry-After`, and the decision event says
+/// `undecided`. Answer `Deny` for what the client sent, so that a malformed
+/// request is not told to try again.
 pub trait RequestContextProvider: Send + Sync {
     /// Produce the Cedar context for this request.
     fn context_for<'a>(
         &'a self,
         request: &'a ContextRequest<'_>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Context, ProviderError>> + Send + 'a>,
+    >;
 }
 
 // ── ContextRequest ────────────────────────────────────────────────────────────
@@ -344,8 +357,12 @@ pub struct StandardRequestContext {
     /// Whether the current session has completed all required MFA factors.
     pub mfa_verified: bool,
 
-    /// Source IP address, if available. Passed as a string; use Cedar's
-    /// `ip()` extension function in policies if you need range checks.
+    /// Source IP address, if available. Passed as a string, which a policy
+    /// compares or matches with `like`. Cedar's `ip()` takes only a literal
+    /// in a set validated strictly, as [`PolicyStore`](super::PolicyStore)
+    /// validates, so a set that calls it on this attribute does not load:
+    /// for a range check, supply a context of your own that holds the
+    /// address as Cedar's `ipaddr` type.
     pub ip_address: Option<std::net::IpAddr>,
 
     /// Optional request timestamp. `None` (the default from [`new`])

@@ -59,7 +59,8 @@ federation, use an Authorization Server. `LocalIdp` stops at issuance.
 
 You implement persistence against your own key material:
 
-```rust,ignore
+```rust
+# use axess::local_idp::{LoadedKeys, LocalIdpSigningKey};
 pub trait LocalIdpKeyStore: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -70,14 +71,22 @@ pub trait LocalIdpKeyStore: Send + Sync + 'static {
 
     async fn retire(&self, key_id: &str) -> Result<bool, Self::Error>;
 }
+# axess_check_book::same_key_store!(LocalIdpKeyStore);
+```
 
+`load_all` returns the current and historical keys from one consistent read:
+
+```rust
+# mod listed {
+# use axess::local_idp::LocalIdpSigningKey;
 pub struct LoadedKeys {
     pub current: LocalIdpSigningKey,
     pub historical: Vec<LocalIdpSigningKey>,
 }
+# }
+# axess_check_book::same_struct!(axess::local_idp::LoadedKeys => listed::LoadedKeys { current, historical });
 ```
 
-`load_all` returns the current and historical keys from one consistent read.
 The JWKS at `/jwks.json` holds all of them, so tokens signed under a
 rotated-out key keep verifying until that key is removed from the store.
 
@@ -102,14 +111,18 @@ so an audit can still verify what it signed.
 `MemoryLocalIdpKeyStore` keeps keys in process memory, for development and
 tests:
 
-```rust,ignore
+```rust
 use axess::local_idp::{LocalIdp, LocalIdpSigningKey, MemoryLocalIdpKeyStore};
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let key = LocalIdpSigningKey::generate_es256().with_key_id("v1");
 let store = MemoryLocalIdpKeyStore::with_current(key);
 let idp = LocalIdp::from_key_store("https://idp.example.com", store)
-    .await
-    .expect("load keys");
+    .await?;
+assert_eq!(idp.jwks_url(), "https://idp.example.com/jwks.json");
+# Ok(())
+# }
 ```
 
 It is not for production: a restart loses the keys and publishes a fresh JWKS,
@@ -120,13 +133,17 @@ key management backend.
 
 ### Minting
 
-```rust,ignore
+```rust
 use axess::local_idp::MintClaims;
 use axess::{Clock, SignedDuration};
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let idp = axess_check_book::setup::oauth::local_idp().await?;
+# let clock = axess::SystemClock;
 // `clock` is the one the deployment gave the IdP (`with_clock`).
 let now = clock.now();
-let expires = now.checked_add(SignedDuration::minutes(5)).expect("inside the range");
+let expires = now.checked_add(SignedDuration::minutes(5)).ok_or("past the last time")?;
 let token = idp
     .mint(
         &MintClaims::new("worker-1", expires)
@@ -134,6 +151,13 @@ let token = idp
             .with_issued_at(now),
     )
     .await?;
+# let verifier = axess::jwt::verifier::JwtVerifier::new(idp.jwks_handle().await)
+#     .with_issuer("https://idp.example.com")
+#     .with_audience("https://api.example.com");
+# let claims = verifier.verify::<serde_json::Value>(&token).await?;
+# assert_eq!(claims.sub.as_deref(), Some("worker-1"));
+# Ok(())
+# }
 ```
 
 A new `LocalIdp` is strict by default:
@@ -157,9 +181,20 @@ The IdP sets `kid` and `alg` from the signing key and clears `jku`, `jwk`,
 
 ### Rotation
 
-```rust,ignore
+```rust
+use axess::local_idp::LocalIdpSigningKey;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let idp = axess_check_book::setup::oauth::local_idp().await?;
 let new_key = LocalIdpSigningKey::generate_es256().with_key_id("v2");
 idp.rotate_signing_key(new_key).await?;
+
+let jwks = idp.jwks().await;
+let published: Vec<_> = jwks.keys.iter().map(|key| key.common.key_id.as_deref()).collect();
+assert_eq!(published, [Some("v2"), Some("v1")]);
+# Ok(())
+# }
 ```
 
 The call:
@@ -217,10 +252,21 @@ unsupported algorithm, `WeakKey` for an RSA key under 2048 bits.
 
 `LocalIdp::router()` returns an Axum router for the two endpoints:
 
-```rust,ignore
+```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let idp = axess_check_book::setup::oauth::local_idp().await?;
+# let issue = || async {};
 let app = axum::Router::new()
-    .nest("/", idp.router())
+    .merge(idp.router())
     .route("/issue", axum::routing::post(issue));
+# for path in ["/.well-known/openid-configuration", "/jwks.json"] {
+#     let request = axum::http::Request::get(path).body(axum::body::Body::empty())?;
+#     let answer = tower::ServiceExt::oneshot(app.clone(), request).await?;
+#     assert!(answer.status().is_success(), "{path}");
+# }
+# Ok(())
+# }
 ```
 
 - `GET /.well-known/openid-configuration`: the OIDC Discovery document
@@ -274,19 +320,22 @@ It needs the `testing` and `local-idp` features and lives at
 
 ### Construction
 
-```rust,ignore
+```rust
 use axess::local_idp::LocalIdpFixture;
 
 let idp = LocalIdpFixture::new("https://test.idp.local");
+assert_eq!(idp.issuer(), "https://test.idp.local");
+# assert_eq!(idp.algorithm(), axess::local_idp::Algorithm::ES384);
 ```
 
 `new(issuer)` generates a fresh P-384 keypair per call and signs with ES384.
 Other constructors:
 
 - `LocalIdpFixture::with_algorithm(issuer, Algorithm::ES256)`: a key for the
-  given algorithm: ES256 or ES384, or RS256, RS384 and RS512 with
-  `local-idp-rsa`. `try_with_algorithm` returns `UnsupportedAlgorithm` instead
-  of panicking for any other algorithm, and for RSA without that feature.
+  given algorithm (`axess::local_idp::Algorithm`, the type of `jsonwebtoken`):
+  ES256 or ES384, or RS256, RS384 and RS512 with `local-idp-rsa`.
+  `try_with_algorithm` returns `UnsupportedAlgorithm` instead of panicking for
+  any other algorithm, and for RSA without that feature.
 - `LocalIdpFixture::new_rsa(issuer)` (feature `local-idp-rsa`): a fresh
   RSA-3072 keypair under RS256, for a verifier that cannot take EC.
 - `LocalIdpFixture::with_signing_key(issuer, key)`: an explicit key, for a
@@ -312,11 +361,13 @@ Builder methods:
 
 ### Minting in a test
 
-```rust,ignore
+```rust
 use axess::local_idp::{LocalIdpFixture, MintClaims};
 use axess::testing::{MockClock, Shift};
 use axess::{Clock, SignedDuration};
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // The fixture mints at the time of the clock the test's world runs on.
 let clock = MockClock::at_reference();
 let idp = LocalIdpFixture::new("https://test.idp.local").with_clock(clock.clone());
@@ -337,20 +388,52 @@ let svid = idp.mint_jwt_svid(
     "sts.amazonaws.com",            // audience
     SignedDuration::minutes(5),     // signed, so a test can mint an expired token
 );
+# let verifier = axess::jwt::verifier::JwtVerifier::new(idp.jwks_handle())
+#     .with_issuer(idp.issuer())
+#     .allow_any_audience()
+#     .with_clock(std::sync::Arc::new(clock));
+# let workload = "spiffe://test.example.org/worker/acme";
+# for (token, subject, audience) in [
+#     (token, "alice", "https://api.example.com"),
+#     (svid, workload, "sts.amazonaws.com"),
+# ] {
+#     let claims = verifier.verify::<serde_json::Value>(&token).await?;
+#     assert_eq!(claims.sub.as_deref(), Some(subject));
+#     assert_eq!(claims.aud, Some(vec![audience.to_owned()]));
+# }
+# Ok(())
+# }
 ```
 
 ### Sharing the JWKS with `JwtVerifier`
 
-```rust,ignore
+```rust
 use axess::jwt::policy::JwsPolicy;
 use axess::jwt::verifier::JwtVerifier;
+# use axess::local_idp::{LocalIdpFixture, MintClaims};
+# use axess::{Clock, SignedDuration};
 
+#[derive(serde::Deserialize)]
+struct MyClaims {
+    role: String,
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let idp = LocalIdpFixture::new("https://test.idp.local");
+# let expires = axess::SystemClock.now().checked_add(SignedDuration::minutes(5)).ok_or("a time")?;
+# let claims = MintClaims::new("alice", expires).with_audience("https://api.example.com");
+# let token = idp.mint(&claims.with_custom_claim("role", "admin"));
 let verifier = JwtVerifier::new(idp.jwks_handle())
     .with_issuer(idp.issuer())
     .with_audience("https://api.example.com")
     .with_policy(JwsPolicy::new(idp.verifier_algorithms())?);
 
 let claims = verifier.verify::<MyClaims>(&token).await?;
+assert_eq!(claims.sub.as_deref(), Some("alice")); // a registered claim
+assert_eq!(claims.custom.role, "admin"); // one of yours
+# Ok(())
+# }
 ```
 
 `jwks_handle()` returns an `Arc<RwLock<JwkSet>>` holding a snapshot of the
@@ -362,9 +445,15 @@ verifier.
 
 `mint_jwt_svid` produces SPIFFE-shaped tokens for cloud STS exchange tests:
 
-```rust,ignore
-use axess::workload::outbound::cloud_sts::aws::AwsStsClient;
+```rust
+use axess::SignedDuration;
+# use axess::jwt::verifier::JwtVerifier;
+use axess::local_idp::LocalIdpFixture;
+use axess::workload::outbound::cloud_sts::aws::{AssumeRoleWithWebIdentityRequest, AwsStsClient};
 
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
 let idp = LocalIdpFixture::new("https://oidc.test.local");
 let token = idp.mint_jwt_svid(
     "test.example.org", "worker", "acme",
@@ -372,8 +461,19 @@ let token = idp.mint_jwt_svid(
     SignedDuration::minutes(5),
 );
 
-// Hand the token to a mocked AWS STS endpoint to exercise the
-// AssumeRoleWithWebIdentity flow without hitting real AWS.
+# let verifier = JwtVerifier::new(idp.jwks_handle())
+#     .with_issuer(idp.issuer())
+#     .with_audience("sts.amazonaws.com");
+# let mock_sts = axess_check_book::setup::oauth::aws_sts(verifier).await?;
+// `mock_sts` is the URL of your mocked AWS STS; no request reaches AWS.
+let sts = AwsStsClient::new()?.with_endpoint(mock_sts.parse()?);
+let request = AssumeRoleWithWebIdentityRequest::new(
+    "arn:aws:iam::123456789012:role/reader", "worker", token,
+);
+let assumed = sts.assume_role_with_web_identity(&request).await?;
+assert_eq!(assumed.subject_from_web_identity_token, "spiffe://test.example.org/worker/acme");
+# Ok(())
+# }
 ```
 
 ---

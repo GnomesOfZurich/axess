@@ -2,7 +2,7 @@
 //! established, with or without an ID-token `sid`, and capacity eviction of
 //! the `sid` map never hides a live session from it.
 
-use super::super::helpers::compute_claim_lock;
+use super::claim_lock::leave_finished;
 use crate::authn::service::AuthnService;
 use crate::federation::backchannel_logout::{BackChannelLogoutHandler, LogoutParams};
 use crate::session::id::SessionKey;
@@ -13,7 +13,7 @@ use crate::testing::{
     tenant_record_at, test_session, user_record_at,
 };
 use axess_clock::testing::MockClock;
-use axess_factors::oauth::{MockOAuthProvider, OAuthClaims, OAuthProvider, types::keys};
+use axess_factors::oauth::{MockOAuthProvider, OAuthClaims, OAuthProvider};
 use axum::{extract::State, http::StatusCode};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::Arc;
@@ -23,12 +23,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const PROVIDER: &str = "test-idp";
 const ISSUER: &str = "https://test-idp.example.com";
 
-/// A registry that answers `is_valid` with an error while `failing` is set,
-/// and `invalidate_session` with an error while `invalidate_failing` is set.
+/// A registry that answers `is_valid` and `current_key` with an error while
+/// `failing` is set, and `invalidate_session` with an error while
+/// `invalidate_failing` is set.
 fn flaky_registry(failing: Arc<AtomicBool>, invalidate_failing: Arc<AtomicBool>) -> RegistryDouble {
     RegistryDouble::new().before(move |call, _| {
         let down = match call.op() {
-            RegistryOp::IsValid => failing.load(Ordering::SeqCst),
+            RegistryOp::IsValid | RegistryOp::CurrentKey => failing.load(Ordering::SeqCst),
             RegistryOp::InvalidateSession => invalidate_failing.load(Ordering::SeqCst),
             _ => false,
         };
@@ -46,6 +47,8 @@ struct Harness {
     failing: Arc<std::sync::atomic::AtomicBool>,
     invalidate_failing: Arc<std::sync::atomic::AtomicBool>,
     svc: AuthnService<MockIdentityStore, MockFactorStore>,
+    /// The registry the service asks, with its record of the calls.
+    asked: RegistryDouble,
     registry: MemorySessionRegistry,
     clock: MockClock,
     user: crate::authn::types::User,
@@ -70,7 +73,7 @@ fn harness(capacity: usize) -> Harness {
     let flaky = flaky_registry(failing.clone(), invalidate_failing.clone());
     let registry = flaky.inner().clone();
     let svc = AuthnService::builder(identity, MockFactorStore::new())
-        .with_registry(flaky)
+        .with_registry(flaky.clone())
         .with_clock(clock.clone())
         .with_sid_map_capacity(capacity)
         .with_oauth_provider(MockOAuthProvider::new(PROVIDER))
@@ -79,6 +82,7 @@ fn harness(capacity: usize) -> Harness {
         failing,
         invalidate_failing,
         svc,
+        asked: flaky,
         registry,
         clock,
         user,
@@ -106,10 +110,15 @@ impl Harness {
             dpop_key: None,
         };
         let session = test_session();
-        let lock = compute_claim_lock(PROVIDER, &claims.subject, &session).await;
-        session
-            .set_custom(keys::CLAIM_LOCK, serde_json::Value::String(lock))
-            .await;
+        leave_finished(
+            &self.svc,
+            &session,
+            PROVIDER,
+            &claims.subject,
+            Some(ISSUER),
+            None,
+        )
+        .await;
         let req = self
             .svc
             .with_audit_context(crate::authn::RequestAudit::for_test(
@@ -210,6 +219,8 @@ async fn evicted_sid_mapping_is_still_ended_through_sub() {
 }
 
 /// Eviction forgets a subject entry only when its session is already gone.
+/// The eviction is called on its own: a login sweeps the subject registry
+/// before it evicts, and the sweep would have forgotten the gone session.
 #[tokio::test]
 async fn capacity_eviction_forgets_only_sessions_that_are_gone() {
     let h = harness(2);
@@ -220,10 +231,15 @@ async fn capacity_eviction_forgets_only_sessions_that_are_gone() {
         .await
         .unwrap();
 
-    h.login(Some("sid-2")).await;
+    h.svc.evict_for_capacity(&h.svc.sid_store(), 2).await;
 
     let map = h.svc.sid_map();
-    assert_eq!(map.subject_len(), 2, "the dead session left, two live stay");
+    assert!(map.is_empty(), "both mappings were evicted");
+    assert_eq!(
+        map.subject_len(),
+        1,
+        "the dead session left, the live stays"
+    );
     assert!(
         !map.forget_subject_session(ISSUER, &h.user.id, &gone),
         "the gone session was already forgotten"
@@ -270,6 +286,7 @@ async fn registry_outage_does_not_drop_live_subject_entries() {
     let first = h.login(Some("sid-0")).await;
     let second = h.login(None).await;
     h.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let asked_before = h.asked.count(RegistryOp::CurrentKey);
 
     // Capacity eviction and the sweep both run during these logins, and the
     // registry errors on every liveness question.
@@ -281,6 +298,10 @@ async fn registry_outage_does_not_drop_live_subject_entries() {
         h.svc.sid_map().subject_len(),
         sessions.len(),
         "nothing was forgotten on an unknown answer"
+    );
+    assert!(
+        h.asked.count(RegistryOp::CurrentKey) > asked_before,
+        "the logins asked for the sessions during the outage"
     );
 
     h.failing.store(false, std::sync::atomic::Ordering::SeqCst);

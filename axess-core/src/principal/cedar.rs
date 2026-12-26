@@ -10,9 +10,22 @@
 //! the Cedar surface lives behind a [`ToCedarEntity`] trait here
 //! instead of inherent methods. Call sites bring the trait into scope:
 //!
-//! ```ignore
+//! ```
 //! use axess_core::ToCedarEntity;
+//! # use axess_core::SystemRng;
+//! # use axess_core::authn::{TenantId, UserId};
+//! # use axess_core::principal::{HumanPrincipal, Principal};
+//! # let user_id = UserId::new(&SystemRng);
+//! # let principal = Principal::Human(HumanPrincipal {
+//! #     user_id,
+//! #     tenant_id: TenantId::new(&SystemRng),
+//! #     session_key: None,
+//! #     impersonator: None,
+//! #     attributes: Default::default(),
+//! # });
 //! let entity = principal.to_cedar_entity()?;
+//! assert_eq!(entity.uid().to_string(), format!("axess::Human::\"{user_id}\""));
+//! # Ok::<(), axess_core::AuthzError>(())
 //! ```
 //!
 //! # Attribute shapes
@@ -224,10 +237,10 @@ fn merge_attribute_map(
 ///   (Cedar has no native floating-point or arbitrary-precision type)
 /// - `Null`, `Array`, `Object` → JSON-encoded string
 ///
-/// The string fallback for non-scalar shapes preserves the data so
-/// adopter policies can `contains(...)`-test it; future iterations
-/// may map arrays onto Cedar sets natively when a concrete use case
-/// demands it.
+/// A policy can compare such a string or match it with `like`. It is not a
+/// Cedar set: `contains` on it is a type error, and a policy that errors does
+/// not apply. Put a membership a policy tests in a boolean attribute of its
+/// own.
 pub fn json_to_restricted_expression(v: &serde_json::Value) -> RestrictedExpression {
     match v {
         serde_json::Value::Bool(b) => RestrictedExpression::new_bool(*b),

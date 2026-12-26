@@ -5,12 +5,13 @@
 //! does not fit is reached here, on a session whose limit admits what the
 //! callback left and nothing more.
 
+use super::super::complete::claim_lock::Finished;
 use super::super::state::record_ceremony_kind;
 use crate::authn::RequestAudit;
 use crate::authn::event::{AuditContext, AuthEventStatus, AuthEventType};
 use crate::authn::factor::FederatedProvider;
 use crate::authn::service::AuthnService;
-use crate::session::data::json_byte_len;
+use crate::session::data::{CustomLimits, json_byte_len};
 use crate::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use crate::testing::test_session;
 use axess_clock::testing::MockClock;
@@ -53,9 +54,17 @@ async fn seal_with_room(room: usize) -> (Result<(), OAuthError>, bool, usize) {
     );
     {
         let mut inner = session.handle().0.write().await;
-        inner.max_custom_bytes = json_byte_len(&inner.data.custom) + room;
+        inner.custom_limits = CustomLimits::cap(json_byte_len(&inner.data.custom) + room);
     }
-    let sealed = svc.seal_finished_login("idp", &claims(), &session).await;
+    let finished = Finished {
+        at: MockClock::reference_time(),
+        issuer: Some("https://idp.example.org".into()),
+        binding: None,
+        kind: FederatedProvider::Custom("idp".into()),
+    };
+    let sealed = svc
+        .seal_finished_login("idp", &claims(), finished, &session)
+        .await;
     let lock = session.get_custom(keys::CLAIM_LOCK).await.is_some();
     let rows = identity
         .events()

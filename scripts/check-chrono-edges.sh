@@ -46,12 +46,9 @@
 # 4. The tree an adopter gets with no feature chosen. For each published
 #    crate, `cargo tree -e normal --no-default-features` holds no chrono,
 #    neither directly nor through an upstream crate. chrono reaches a build
-#    through three upstream crates only when a feature asks for them:
-#    `cedar-policy-core` (authorization, which is Cedar: Cedar's core
-#    depends on chrono for its own datetime extension, and no axess
-#    signature names chrono there, the request context hands Cedar the time
-#    as text), `oauth2` and `openidconnect`. A tree that holds chrono with
-#    those three pruned is refused as a new path, and one that holds it
+#    through two upstream crates only when a feature asks for them:
+#    `oauth2` and `openidconnect`. A tree that holds chrono with
+#    those two pruned is refused as a new path, and one that holds it
 #    through them as a crate that turns such a feature on whatever the
 #    adopter chooses (a feature named on a dependency line is always on).
 #
@@ -125,7 +122,7 @@ else
 fi
 
 # ── Part 4: the tree with no feature chosen ──────────────────────────────────
-UPSTREAM=(cedar-policy-core oauth2 openidconnect)
+UPSTREAM=(oauth2 openidconnect)
 
 tree_of() { cargo tree -p "$1" -e normal --no-default-features --prefix none --locked "${@:2}" 2>&1; }
 holds() { grep -qE "^$1 v"; }

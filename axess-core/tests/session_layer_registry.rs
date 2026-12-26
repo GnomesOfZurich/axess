@@ -51,6 +51,13 @@ fn app(layer: Sessions<MemorySessionStore>, reg: Arc<dyn SessionRegistryHandle>)
                 }),
             )
             .route(
+                "/note",
+                get(|s: AuthSession| async move {
+                    assert!(s.set_custom("note", 1.into()).await);
+                    "noted"
+                }),
+            )
+            .route(
                 "/whoami",
                 get(|s: AuthSession| async move {
                     if s.is_authenticated().await {
@@ -101,6 +108,49 @@ async fn a_layer_built_with_a_registry_ends_a_revoked_session_on_any_route() {
     assert_eq!(call(&app, &mut jar, "/whoami").await, "user");
     reg.invalidate_user(&testing::user("u1")).await.unwrap();
     assert_eq!(call(&app, &mut jar, "/whoami").await, "guest");
+}
+
+/// Every write moves the row's expiry to a full lifetime from now, so a
+/// session written less than a lifetime ago is the person's still. The
+/// registry's entry is stamped less often than the row is written, and must
+/// not lapse before the row does; the row lapses when it should.
+#[tokio::test]
+async fn a_session_written_within_its_lifetime_is_still_held_by_the_registry() {
+    const LIFETIME: i64 = 1_000;
+    let lifetime = std::time::Duration::from_secs(LIFETIME as u64);
+    for (wait, seen) in [(LIFETIME - 1, "user"), (LIFETIME, "guest")] {
+        // The write falls before the entry is stamped again, and as it is.
+        for written_at in [1, LIFETIME / 2 - 1, LIFETIME / 2, LIFETIME - 1] {
+            let clock = common::test_clock();
+            let reg: Arc<dyn SessionRegistryHandle> = Arc::new(SessionRegistryAdapter(
+                MemorySessionRegistry::new()
+                    .with_ttl(lifetime)
+                    .with_clock(Arc::new(clock.clone())),
+            ));
+            let layer = Sessions::new(
+                MemorySessionStore::new().with_clock(Arc::new(clock.clone())),
+                axess_core::session::SigningKey::try_from(KEY).unwrap(),
+                reg.clone(),
+                axess_core::session::UnrecordedSessionEnds::insecure(),
+            )
+            .with_ttl(lifetime)
+            .with_clock(clock.clone())
+            .with_secure(false);
+            let app = app(layer, reg);
+            let mut jar = None;
+            assert_eq!(call(&app, &mut jar, "/login").await, "in");
+            clock.advance_secs(written_at);
+            assert_eq!(call(&app, &mut jar, "/note").await, "noted");
+
+            clock.advance_secs(wait);
+
+            assert_eq!(
+                call(&app, &mut jar, "/whoami").await,
+                seen,
+                "written {written_at} s after the login, then left alone for {wait} s"
+            );
+        }
+    }
 }
 
 #[tokio::test]

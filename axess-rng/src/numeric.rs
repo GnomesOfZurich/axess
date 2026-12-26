@@ -82,6 +82,85 @@ fn splitmix64(state: &mut u64) -> u64 {
 mod tests {
     use super::*;
 
+    /// The first outputs of the reference `splitmix64.c`
+    /// (<https://prng.di.unimi.it/splitmix64.c>) from one state, as the
+    /// `rand_xoshiro` crate records them too.
+    #[test]
+    fn splitmix64_gives_the_outputs_of_its_reference() {
+        let mut state = 1_477_776_061_723_855_037;
+        let expected: [u64; 10] = [
+            1_985_237_415_132_408_290,
+            2_979_275_885_539_914_483,
+            13_511_426_838_097_143_398,
+            8_488_337_342_461_049_707,
+            15_141_737_807_933_549_159,
+            17_093_170_987_380_407_015,
+            16_389_528_042_912_955_399,
+            13_177_319_091_862_933_652,
+            10_841_969_400_225_389_492,
+            17_094_824_097_954_834_098,
+        ];
+        for (i, want) in expected.into_iter().enumerate() {
+            assert_eq!(splitmix64(&mut state), want, "output {i}");
+        }
+    }
+
+    /// The first outputs of the reference `xoshiro256plusplus.c`
+    /// (<https://prng.di.unimi.it/xoshiro256plusplus.c>) from the state
+    /// 1, 2, 3, 4, as the `rand_xoshiro` crate records them too.
+    #[test]
+    fn xoshiro256pp_gives_the_outputs_of_its_reference() {
+        let mut rng = Xoshiro256pp { s: [1, 2, 3, 4] };
+        let expected: [u64; 10] = [
+            41_943_041,
+            58_720_359,
+            3_588_806_011_781_223,
+            3_591_011_842_654_386,
+            9_228_616_714_210_784_205,
+            9_973_669_472_204_895_162,
+            14_011_001_112_246_962_877,
+            12_406_186_145_184_390_807,
+            15_849_039_046_786_891_736,
+            10_450_023_813_501_588_000,
+        ];
+        for (i, want) in expected.into_iter().enumerate() {
+            assert_eq!(rng.next_u64(), want, "output {i}");
+        }
+    }
+
+    /// The state is the first four words SplitMix64 gives from the seed, in
+    /// their order, as the authors of xoshiro advise.
+    #[test]
+    fn the_seed_expands_to_four_splitmix64_words_in_order() {
+        let rng = Xoshiro256pp::new(1_477_776_061_723_855_037);
+        assert_eq!(
+            rng.s,
+            [
+                1_985_237_415_132_408_290,
+                2_979_275_885_539_914_483,
+                13_511_426_838_097_143_398,
+                8_488_337_342_461_049_707,
+            ]
+        );
+    }
+
+    /// A uniform draw is the upper 53 bits of the word over 2^53: the top
+    /// word stays below one and the lowest 11 bits do not count.
+    #[test]
+    fn a_uniform_draw_is_the_upper_53_bits() {
+        struct Fixed(u64);
+        impl NumericRng for Fixed {
+            fn next_u64(&mut self) -> u64 {
+                self.0
+            }
+        }
+        assert_eq!(Fixed(0).next_uniform(), 0.0);
+        assert_eq!(Fixed((1 << 11) - 1).next_uniform(), 0.0);
+        assert_eq!(Fixed(1 << 11).next_uniform(), f64::EPSILON / 2.0);
+        assert_eq!(Fixed(1 << 63).next_uniform(), 0.5);
+        assert_eq!(Fixed(u64::MAX).next_uniform(), 1.0 - f64::EPSILON / 2.0);
+    }
+
     #[test]
     fn deterministic_seeding() {
         let mut a = Xoshiro256pp::new(42);

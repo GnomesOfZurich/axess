@@ -17,12 +17,30 @@
 //! forced-logout support, gate the routes with
 //! [`AuthGate::live`](crate::stack::AuthGate::live) instead:
 //!
-//! ```rust,ignore
-//! use axess::prelude::*;
-//! use axess::AuthGate;
+#![cfg_attr(all(feature = "testing", feature = "memory"), doc = "```")]
+#![cfg_attr(not(all(feature = "testing", feature = "memory")), doc = "```ignore")]
+//! use axess_core::authn::AuthnService;
+//! use axess_core::stack::prelude::*;
+//! use axess_core::stack::{AuthGate, Guarded, Stacked};
+//! use axum::{Router, routing::get};
+//! # use axess_core::authn::{FactorOutcome, RequestAudit};
+//! # use axess_core::testing::{test_csrf, test_edge, test_signing_key};
+//! # use axess_core::{AuthSession, AuthStack, principal::SessionPrincipals};
+//! # use axess_core::session::UnrecordedSessionEnds;
+//! # use axess_core::{InMemoryBackend, MemorySessionRegistry, MemorySessionStore};
+//! # use axess_core::{SessionRegistry, Sessions};
+//! # use axum::{body::Body, http::Request};
+//! # use tower::ServiceExt;
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let store = InMemoryBackend::new()
+//! #     .with_default_tenant("acme", "Acme Inc.")
+//! #     .with_user_password("alice", "acme", "Sample2+Sample");
+//! # let (registry, my_handler) = (MemorySessionRegistry::new(), || async { "signed in" });
+//! # let alice = axess_identity::testing::user("alice");
 //!
-//! let authn = AuthnService::builder(identity, factors)
-//!     .with_registry(registry)
+//! let authn = AuthnService::builder_from_backend(store)
+//!     .with_registry(registry.clone())
 //!     .build();
 //!
 //! let validator = authn.session_validator();
@@ -30,6 +48,37 @@
 //! let routes: Router<Stacked<Guarded>> = Router::new()
 //!     .route("/api/protected", get(my_handler))
 //!     .gate(AuthGate::live(validator));
+//! # let logins = authn.clone();
+//! # let login = move |session: AuthSession, audit: RequestAudit| async move {
+//! #     let service = logins.with_audit_context(audit);
+//! #     let login = service.login_with_password("alice", "acme", "Sample2+Sample", &session).await;
+//! #     matches!(login, Ok(FactorOutcome::Authenticated)).to_string()
+//! # };
+//! # let routes = routes.route("/login", get(login));
+//! # // No registry behind the sessions, so the gate alone asks it.
+//! # let sessions = Sessions::without_registry_insecure(
+//! #     MemorySessionStore::new(), test_signing_key(42), UnrecordedSessionEnds::insecure(),
+//! # );
+//! # let stack = AuthStack::new((), test_edge());
+//! # let routes = stack
+//! #     .guarded(routes)
+//! #     .csrf(test_csrf())
+//! #     .sessions(sessions, SessionPrincipals::session())?;
+//! # let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+//! # let answer = app.clone().oneshot(Request::get("/login").body(Body::empty())?).await?;
+//! # let set = answer.headers().get_all("set-cookie").iter();
+//! # let cookies: Vec<_> = set.filter_map(|c| c.to_str().ok()?.split(';').next()).collect();
+//! # let cookie = cookies.join("; ");
+//! # let status = async |path: &str, cookie: &str| {
+//! #     let asked = Request::get(path).header("cookie", cookie).body(Body::empty());
+//! #     Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(asked?).await?.status())
+//! # };
+//! # assert_eq!(status("/api/protected", "").await?, 401);
+//! # assert_eq!(status("/api/protected", &cookie).await?, 200);
+//! # registry.invalidate_user(&alice).await?;
+//! # assert_eq!(status("/api/protected", &cookie).await?, 401);
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! [`SessionValidator`] is a lightweight, `Clone` handle that avoids threading
@@ -40,8 +89,10 @@
 mod account;
 mod builder;
 mod chosen_password;
+mod detached;
 mod factor_pipeline;
 mod factor_secrets;
+mod identity_store;
 #[cfg(feature = "device")]
 mod known_device;
 pub(crate) mod log_text;
@@ -49,6 +100,7 @@ mod login;
 #[cfg(feature = "oauth")]
 mod logout_audit;
 pub mod outcomes;
+mod pending_entries;
 #[cfg(any(feature = "oauth", feature = "fido2", feature = "ldap"))]
 pub mod provider_reload;
 mod refresh_tokens;
@@ -56,9 +108,13 @@ mod reset_cooldown;
 mod revocation;
 mod rotation;
 mod session_end_audit;
+mod session_limit;
 mod sessions;
 #[cfg(feature = "device")]
 pub mod step_up;
+mod unchecked_session;
+#[cfg(test)]
+mod unverified_tests;
 mod verification;
 
 #[cfg(feature = "fido2")]
@@ -99,14 +155,16 @@ pub use provider_reload::{
 };
 #[cfg(any(feature = "oauth", feature = "fido2", feature = "ldap"))]
 pub use provider_reload::{
-    DEFAULT_PROVIDER_VALIDATION_TIMEOUT, PROVIDER_SOURCE_REASON, ProviderChange,
-    ProviderChangeError, ProviderChangeKind, ProviderEntry, ProviderFollower, ProviderKey,
-    ProviderReloadError, ProviderSource, ProviderSourceError, ReadCause,
+    DEFAULT_PROVIDER_VALIDATION_TIMEOUT, PROVIDER_CHANGE_UNDONE_REASON, PROVIDER_SOURCE_REASON,
+    ProviderChange, ProviderChangeError, ProviderChangeKind, ProviderEntry, ProviderFollower,
+    ProviderKey, ProviderReloadError, ProviderSource, ProviderSourceError, ReadCause,
 };
 pub use revocation::{
     Actor, OTHER_SESSIONS_NOT_ENDED_REASON, OtherSessionsError, REFRESH_TOKENS_NOT_REVOKED_REASON,
 };
-pub use session_validator::{ActiveSessionsError, NoSessionRegistryError, SessionValidator};
+pub use session_validator::{
+    ActiveSessionsError, NoSessionRegistryError, SessionUnverified, SessionValidator,
+};
 #[cfg(feature = "device")]
 pub use step_up::{
     StepUpPolicy, StepUpPolicyBuilder, decide_step_up_for_optional, decide_step_up_for_user,
@@ -278,24 +336,69 @@ where
     /// the handler assembled. Call it once per request, and let the result
     /// die with the request:
     ///
-    /// ```ignore
+    #[cfg_attr(all(feature = "testing", feature = "memory"), doc = "```")]
+    #[cfg_attr(not(all(feature = "testing", feature = "memory")), doc = "```ignore")]
+    /// use axess_core::authn::{AuthnService, FactorOutcome, RequestAudit};
+    /// use axess_core::stack::App;
+    /// use axess_core::{AuthSession, InMemoryBackend};
+    /// use axum::{Form, http::StatusCode};
+    /// # use axess_core::{AuthStack, MemorySessionStore, principal::SessionPrincipals};
+    /// # use axess_core::testing::{test_edge, test_sessions};
+    /// # use axum::{Router, body::Body, http::Request, routing::post};
+    /// # use tower::ServiceExt;
+    ///
+    /// /// Your own stores in place of `InMemoryBackend`.
+    /// type Authn = AuthnService<InMemoryBackend, InMemoryBackend>;
+    /// # #[derive(serde::Deserialize)]
+    /// # struct LoginForm { identifier: String, password: String }
+    ///
     /// async fn post_login(
-    ///     State(state): State<AppState>,
-    ///     audit: RequestAudit,          // the extractor; reads what the edge resolved
+    ///     App(authn): App<Authn>,
+    ///     session: AuthSession,
+    ///     audit: RequestAudit, // the extractor; reads what the edge resolved
     ///     Form(form): Form<LoginForm>,
-    /// ) -> Response {
-    ///     let svc = state.authn.with_audit_context(audit);
-    ///     svc.begin_login(&form.identifier, &tenant, &session).await?;
-    ///     svc.verify_factor(&credential, &session).await?;
+    /// ) -> Result<&'static str, StatusCode> {
+    ///     let service = authn.with_audit_context(audit);
+    ///     let outcome = service
+    ///         .login_with_password(&form.identifier, "acme", &form.password, &session)
+    ///         .await;
+    ///     match outcome {
+    ///         Ok(FactorOutcome::Authenticated) => Ok("signed in"),
+    ///         Ok(_) => Err(StatusCode::UNAUTHORIZED),
+    ///         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    ///     }
     /// }
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let store = InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme Inc.")
+    /// #     .with_user_password("alice", "acme", "Sample2+Sample");
+    /// # let authn = AuthnService::builder_from_backend(store.clone()).build();
+    /// # let stack = AuthStack::new(authn, test_edge());
+    /// # let sessions = test_sessions(MemorySessionStore::new());
+    /// # let routes = stack
+    /// #     .session_without_csrf(Router::new().route("/login", post(post_login)))
+    /// #     .sessions(sessions, SessionPrincipals::session())?;
+    /// # let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+    /// # for (password, status) in [("Sample2%2BSample", 200), ("wrong", 401)] {
+    /// #     let form = format!("identifier=alice&password={password}");
+    /// #     let asked = Request::post("/login")
+    /// #         .header("content-type", "application/x-www-form-urlencoded")
+    /// #         .body(Body::from(form))?;
+    /// #     assert_eq!(app.clone().oneshot(asked).await?.status(), status);
+    /// # }
+    /// # let rows = store.identity_store().events();
+    /// # assert!(!rows.is_empty() && rows.iter().all(|row| row.ip_address.is_some()));
+    /// # Ok(())
+    /// # }
     /// ```
     ///
-    /// Both calls go through `svc` because there is no other way to make
-    /// them: `begin_login` and `verify_factor` are on
-    /// [`RequestAuthnService`], not on this type. Were they on both,
-    /// reaching back to `state.authn` for the second call would write that
-    /// row with no address, which in a login handler is the failed-password
-    /// row: the one a brute-force query counts.
+    /// The login goes through `service` because there is no other way to make
+    /// it: `login_with_password`, `begin_login` and `verify_factor` are on
+    /// [`RequestAuthnService`], not on this type. Were they on both, a call
+    /// on `authn` would write its row with no address, which in a login
+    /// handler is the failed-password row: the one a brute-force query
+    /// counts.
     ///
     /// The collaborators are shared, so this costs a refcount bump and one
     /// small allocation; only the context differs between handles.
@@ -376,16 +479,30 @@ where
         self.inner.profile_deviations()
     }
 
-    /// Return the OAuth provider registry as of this call, for introspection.
+    /// Return the OAuth provider registry as of this call.
     ///
     /// The registry is a snapshot: a later reload or removal does not change
     /// it, call again to see the current one.
     ///
     /// Use `oauth_providers().provider_names()` or `oauth_providers().provider_count()`
-    /// to list or count the configured providers.
+    /// to list or count the configured providers, and
+    /// `oauth_providers().providers()` for the providers themselves. A
+    /// back-channel logout handler takes
+    /// [`live_oauth_providers`](Self::live_oauth_providers) instead, which
+    /// follows a reload.
     #[cfg(feature = "oauth")]
     pub fn oauth_providers(&self) -> Arc<crate::federation::oauth::OAuthProviderRegistry> {
         self.inner.oauth_providers.load()
+    }
+
+    /// The OAuth providers of this service as they are whenever they are
+    /// read, a later reload or removal included. Hand it to
+    /// [`BackChannelLogoutHandler::for_live_providers`](crate::federation::backchannel_logout::BackChannelLogoutHandler::for_live_providers)
+    /// so a logout token is verified by the providers in force.
+    #[cfg(feature = "oauth")]
+    #[must_use]
+    pub fn live_oauth_providers(&self) -> crate::federation::oauth::LiveOAuthProviders {
+        self.inner.oauth_providers.live()
     }
 
     /// The per-tenant provider source, when one is configured with
@@ -402,7 +519,7 @@ where
 
     /// The OIDC `sid` map this service fills on every OAuth login that
     /// carries a `sid`. Hand it to
-    /// [`BackChannelLogoutHandler::new`](crate::federation::backchannel_logout::BackChannelLogoutHandler::new)
+    /// [`BackChannelLogoutHandler::for_live_providers`](crate::federation::backchannel_logout::BackChannelLogoutHandler::for_live_providers)
     /// and the front-channel handler so an IdP-initiated logout finds the
     /// sessions this service created. Clones share one map.
     ///
@@ -473,6 +590,13 @@ where
     /// [`ActiveSessionsError::NoRegistry`] when no registry is wired, and
     /// [`ActiveSessionsError::Registry`] when the registry could not list the
     /// user's sessions: an outage is never answered with an empty list.
+    ///
+    /// # Example
+    ///
+    /// The list a "your devices" page shows, oldest first, with the caller's own
+    /// session marked:
+    ///
+    #[doc = include_str!("service/active_sessions.md")]
     pub async fn active_sessions(
         &self,
         user_id: &crate::authn::ids::UserId,
@@ -589,6 +713,16 @@ where
         builder: crate::authn::event::AuthEventBuilder,
         event_time: axess_clock::Timestamp,
     ) -> Result<(), crate::authn::error::AuthnError<I::Error>> {
+        self.audit_outcome_at(builder, event_time).await.map(|_| ())
+    }
+
+    /// As [`emit_audit_at`](Self::emit_audit_at), and tell whether the store
+    /// kept the row or shed it: for a flow that does not go on without one.
+    pub(crate) async fn audit_outcome_at(
+        &self,
+        builder: crate::authn::event::AuthEventBuilder,
+        event_time: axess_clock::Timestamp,
+    ) -> Result<crate::authn::store::AuditOutcome, crate::authn::error::AuthnError<I::Error>> {
         // With `record_audit_carrying_on`, the point every emit site funnels
         // through, and so where the per-request context is applied. It is
         // not optional here: reaching this method at all means a caller held a
@@ -604,12 +738,14 @@ where
         // that branch so a recorded event pays for no strings.
         let (event_type, event_status) = (event.event_type.clone(), event.event_status.clone());
         match self.inner.identity.record_event(event).await {
-            Ok(crate::authn::store::AuditOutcome::Recorded) => Ok(()),
+            Ok(crate::authn::store::AuditOutcome::Recorded) => {
+                Ok(crate::authn::store::AuditOutcome::Recorded)
+            }
             Ok(crate::authn::store::AuditOutcome::Shed) => {
                 // A deliberate drop, not a failure: the sink is protecting
                 // its storage. Proceed, and let the metric carry it.
                 self.inner.metrics.audit.audit_event_shed();
-                Ok(())
+                Ok(crate::authn::store::AuditOutcome::Shed)
             }
             Err(e) => {
                 tracing::error!(

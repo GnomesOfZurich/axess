@@ -13,9 +13,8 @@ use super::OAuthProviderConfig;
 use std::sync::Arc;
 
 /// Request a device + user code pair from the IdP's device authorization
-/// endpoint. Requires the endpoint to have been configured via
-/// [`OAuthProviderBuilder::with_device_authorization_endpoint`](super::OAuthProviderBuilder::with_device_authorization_endpoint); it is not
-/// part of standard OIDC discovery.
+/// endpoint: the one its metadata names, or the one set with
+/// [`OAuthProviderBuilder::with_device_authorization_endpoint`](super::OAuthProviderBuilder::with_device_authorization_endpoint).
 pub(super) async fn request_device_code(
     cfg: &OAuthProviderConfig,
     scopes: &[&str],
@@ -25,7 +24,9 @@ pub(super) async fn request_device_code(
         .as_deref()
         .ok_or_else(|| {
             OAuthError::DeviceAuthorization(
-                "no device_authorization_endpoint configured; call with_device_authorization_endpoint()".to_string(),
+                "the IdP's metadata names no device_authorization_endpoint; \
+                 set it with with_device_authorization_endpoint()"
+                    .to_string(),
             )
         })?;
 
@@ -114,20 +115,14 @@ pub(super) async fn poll_device_token(
                     crate::remote_text::parse_error(&e)
                 ))
             })?;
-        if let Some(signer) = dpop {
-            OAuthProviderConfig::check_bound_response(&token_response, signer.key)?;
-        }
+        OAuthProviderConfig::check_token_type(&token_response, dpop.map(|s| s.key))?;
 
-        // Nonce IS allowed in device flows. When the caller
-        // generated one in `request_device_authorization` and stashed it,
-        // pass it here so the verifier enforces the binding. When no
-        // nonce was generated (`None`), preserve the previous behavior
-        // of empty-string-skips-validation. The empty-string sentinel is
-        // a quirk of openidconnect 4.x; passing `""` is interpreted as
-        // "no nonce expected"; any non-empty string activates the check.
-        let nonce_for_verify = nonce.unwrap_or("");
+        // The device authorization request of RFC 8628 has no nonce, so an
+        // ordinary ID token has none either, and with `None` one that has is
+        // refused. A caller that did send one names it, and the ID token must
+        // carry it.
         let mut claims = cfg
-            .extract_claims_from_response(&token_response, nonce_for_verify)
+            .extract_claims_from_response(&token_response, nonce)
             .await
             .map_err(|e| {
                 OAuthError::IdTokenValidation(format!(

@@ -1,9 +1,10 @@
 //! The registry calls one OAuth login makes run concurrently, within a bound,
 //! instead of one round trip after another.
 
-use super::super::helpers::compute_claim_lock;
+use super::claim_lock::leave_finished;
 use super::concurrent::REGISTRY_CONCURRENCY;
 use crate::authn::service::AuthnService;
+use crate::session::MemorySessionRegistry;
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::SessionRegistry;
 use crate::testing::registry_double::{RegistryDouble, RegistryOp, Step};
@@ -11,7 +12,7 @@ use crate::testing::{
     mock_authn::{MockFactorStore, MockIdentityStore},
     tenant_record_at, test_session, user_record_at,
 };
-use axess_factors::oauth::{OAuthClaims, types::keys as oauth_keys};
+use axess_factors::oauth::OAuthClaims;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -19,9 +20,10 @@ use std::time::Duration;
 /// A registry whose `is_valid`, `current_key` and `invalidate_session` take
 /// a few milliseconds and record in `peak` the most calls ever in flight at
 /// once.
-fn slow_registry(peak: Arc<AtomicUsize>) -> RegistryDouble {
+fn slow_registry(peak: Arc<AtomicUsize>, clock: axess_clock::testing::MockClock) -> RegistryDouble {
     let in_flight = Arc::new(AtomicUsize::new(0));
-    RegistryDouble::new().before(move |call, _| {
+    let inner = MemorySessionRegistry::new().with_clock(Arc::new(clock));
+    RegistryDouble::over(inner).before(move |call, _| {
         let (in_flight, peak) = (in_flight.clone(), peak.clone());
         async move {
             if matches!(
@@ -66,6 +68,14 @@ struct Harness {
 }
 
 fn harness(capacity: usize) -> Harness {
+    harness_over(capacity, slow_registry)
+}
+
+/// [`harness`] over the registry `make` builds of the counter and the clock.
+fn harness_over(
+    capacity: usize,
+    make: impl FnOnce(Arc<AtomicUsize>, axess_clock::testing::MockClock) -> RegistryDouble,
+) -> Harness {
     let user = user_record_at(
         "u1",
         "t1",
@@ -78,8 +88,8 @@ fn harness(capacity: usize) -> Harness {
         ))
         .with_user(user.clone());
     let peak = Arc::new(AtomicUsize::new(0));
-    let registry = slow_registry(peak.clone());
     let clock = axess_clock::testing::MockClock::at_reference();
+    let registry = make(peak.clone(), clock.clone());
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_registry(registry.clone())
         .with_clock(clock.clone())
@@ -103,10 +113,7 @@ impl Harness {
             ));
         let session = test_session();
         let c = claims("external-sub", sid);
-        let lock = compute_claim_lock("test", &c.subject, &session).await;
-        session
-            .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-            .await;
+        leave_finished(&self.svc, &session, "test", &c.subject, None, None).await;
         req.complete_oauth_login(&self.user, &c, &session)
             .await
             .expect("login");
@@ -128,9 +135,14 @@ async fn the_subject_sweep_asks_the_registry_concurrently_within_the_bound() {
         let session = SessionKey::of(&SessionId::new(&axess_rng::testing::MockRng::new(
             rand_seed(),
         )));
-        h.svc
-            .sid_map()
-            .register_subject_session("test", "stale-sub", None, h.user.id, session);
+        h.svc.sid_map().register_subject_session(
+            "test",
+            "stale-sub",
+            None,
+            None,
+            h.user.id,
+            session,
+        );
     }
     h.peak();
 
@@ -159,9 +171,9 @@ async fn displaced_sessions_are_ended_concurrently_and_all_of_them() {
         sessions.push(h.login(Some(&format!("sid-{n}"))).await);
     }
     h.peak();
-    // Move past the 24 h TTL, so the next login's prune ends all 40 in one
-    // call.
-    h.clock.advance_secs(25 * 3600);
+    // Unused for so long that the registry holds none of them, so the next
+    // login's prune ends all 40 in one call.
+    h.clock.advance_secs(40 * 3600);
 
     h.login(Some("fresh")).await;
 
@@ -183,4 +195,32 @@ async fn displaced_sessions_are_ended_concurrently_and_all_of_them() {
 fn rand_seed() -> u64 {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     NEXT.fetch_add(1, Ordering::SeqCst) as u64
+}
+
+/// A registry that cannot say whether a session lives has not said that it
+/// ended: the check of the aged mappings then drops none and ends nobody.
+#[tokio::test]
+async fn a_registry_that_cannot_answer_ends_no_session_of_an_aged_mapping() {
+    let h = harness_over(10_000, |_, clock| {
+        let inner = MemorySessionRegistry::new().with_clock(Arc::new(clock));
+        RegistryDouble::over(inner).before(|call, _| async move {
+            if call.op() == RegistryOp::CurrentKey {
+                Step::Fail("down")
+            } else {
+                Step::Forward
+            }
+        })
+    });
+    let used = h.login(Some("used")).await;
+    for _ in 0..4 {
+        h.clock.advance_secs(8 * 3600);
+        let held = h.registry.inner().is_valid(&h.user.id, &used).await;
+        assert!(held.unwrap());
+    }
+    h.login(Some("other")).await;
+
+    let held = h.registry.inner().is_valid(&h.user.id, &used).await;
+    assert!(held.unwrap(), "an outage ended the session");
+    let key = ("test".to_string(), "used".to_string());
+    assert!(h.svc.sid_map().contains_key(&key), "its mapping stays");
 }

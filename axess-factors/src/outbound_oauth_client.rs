@@ -271,10 +271,13 @@ pub struct OutboundOAuthClient {
     egress: crate::egress::EgressPolicy,
 }
 
-/// The HTTP client of the token fetch, one that carries credentials: the
-/// default timeouts, then the caller's settings (timeouts held to the
-/// maxima), then the policy's own, which follow no redirect (a 307 or 308
-/// would re-POST the credentials) and come last so nothing undoes them.
+/// The HTTP client of the token fetch, one that carries credentials: a connect
+/// timeout, and the longest request timeout there is, since a fetch as a whole
+/// is held to the client's own bound
+/// ([`OutboundOAuthClient::with_request_timeout`]); then the caller's settings
+/// (timeouts held to the maxima), then the policy's own, which follow no
+/// redirect (a 307 or 308 would re-POST the credentials) and come last so
+/// nothing undoes them.
 fn build_http_client(
     policy: &crate::egress::EgressPolicy,
     configure: impl FnOnce(crate::egress::ClientSettings) -> crate::egress::ClientSettings,
@@ -284,7 +287,7 @@ fn build_http_client(
             configure(
                 settings
                     .connect_timeout(Duration::from_secs(10))
-                    .timeout(DEFAULT_REQUEST_TIMEOUT),
+                    .timeout(crate::egress::MAX_CREDENTIAL_REQUEST_TIMEOUT),
             )
         })
         .map(crate::egress::EgressClient::into_inner)
@@ -380,7 +383,8 @@ impl OutboundOAuthClient {
     ///   and not a loopback host: the request carries the client secret or
     ///   assertion.
     /// * [`OAuthClientError::ClientBuild`] when the default HTTP client cannot
-    ///   be built: no crypto provider, or a trust store with no certificate.
+    ///   be built: no crypto provider, or a trust store that cannot
+    ///   be read or holds no certificate.
     /// * [`OAuthClientError::EgressRefused`] when the egress policy refuses the
     ///   token URL, naming the setting and the reason.
     pub fn new(token_url: Url, auth_method: ClientAuthMethod) -> Result<Self, OAuthClientError> {

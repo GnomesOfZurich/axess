@@ -114,7 +114,11 @@ impl World {
     }
 
     /// One request carrying the session's cookie, judged by `registry`.
-    async fn load(&self, registry: &dyn SessionRegistryHandle, unknown: UnknownLiveness) -> Seen {
+    async fn load(
+        &self,
+        registry: &Arc<dyn SessionRegistryHandle>,
+        unknown: UnknownLiveness,
+    ) -> Seen {
         let audit: Arc<dyn SessionEndAudit> = self.sink.clone();
         self.load_telling(registry, unknown, &audit).await
     }
@@ -122,7 +126,7 @@ impl World {
     /// [`load`](Self::load), telling `audit` of the session it ends.
     async fn load_telling(
         &self,
-        registry: &dyn SessionRegistryHandle,
+        registry: &Arc<dyn SessionRegistryHandle>,
         unknown: UnknownLiveness,
         audit: &Arc<dyn SessionEndAudit>,
     ) -> Seen {
@@ -168,7 +172,8 @@ impl World {
     /// One request judged by the world's own registry, which fails closed
     /// when it cannot answer.
     async fn request(&self) -> Seen {
-        let registry = SessionRegistryAdapter(self.registry.clone());
+        let registry: Arc<dyn SessionRegistryHandle> =
+            Arc::new(SessionRegistryAdapter(self.registry.clone()));
         self.load(&registry, UnknownLiveness::Reject).await
     }
 
@@ -338,7 +343,7 @@ async fn a_session_the_registry_cannot_answer_for_is_neither_ended_nor_recorded(
         let w = World::holding(&authenticated()).await;
         let before = w.store.load(&SessionKey::of(&w.id)).await.unwrap();
 
-        let seen = w.load(&*unanswering(), unknown).await;
+        let seen = w.load(&unanswering(), unknown).await;
 
         assert_eq!(seen.kept, kept, "{unknown:?}");
         assert!(
@@ -589,7 +594,8 @@ async fn the_sink_that_records_nothing_lets_the_ending_go_ahead() {
     let w = World::holding(&authenticated()).await;
     w.clock.advance_secs(3601);
     let audit: Arc<dyn SessionEndAudit> = std::sync::Arc::new(UnrecordedSessionEnds::quiet());
-    let registry = SessionRegistryAdapter(w.registry.clone());
+    let registry: Arc<dyn SessionRegistryHandle> =
+        Arc::new(SessionRegistryAdapter(w.registry.clone()));
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         axum::http::header::COOKIE,
@@ -723,7 +729,8 @@ async fn a_panic_in_the_sink_at_the_load_runs_the_request_as_a_guest() {
     let capture = axess_testing::mock_tracing::TracingCapture::install();
     let w = World::holding(&authenticated()).await;
     w.clock.advance_secs(3601);
-    let registry = SessionRegistryAdapter(w.registry.clone());
+    let registry: Arc<dyn SessionRegistryHandle> =
+        Arc::new(SessionRegistryAdapter(w.registry.clone()));
     let panicking: Arc<dyn SessionEndAudit> = Arc::new(PanickingSink);
 
     let seen = w

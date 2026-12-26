@@ -20,7 +20,8 @@ where
     /// Called from `verify_factor` when the current factor is `LdapBind`.
     /// `reserved` is the count `reserve_guess` took for this attempt. A check
     /// that ends before the bind (no provider, an oversized password, a bad
-    /// DN) keeps its reservation, so it counts as the failure it is.
+    /// DN) keeps its reservation and leaves a failed row, so it counts as the
+    /// failure it is.
     ///
     /// The user submits a `FactorCredential::Password`: same input as local
     /// password auth, but verified against the directory instead of a stored hash.
@@ -34,31 +35,43 @@ where
         session: &AuthSession,
         reserved: Option<u32>,
     ) -> Result<FactorOutcome, AuthnError<I::Error>> {
+        self.inner.metrics.factors.factor_attempt();
+        // What is refused before the directory is asked is counted and leaves
+        // the row a refused bind does.
+        let refused = || {
+            self.record_factor_failure_after(
+                reserved,
+                user_id,
+                tenant_id,
+                &FactorKind::LdapBind,
+                session,
+            )
+        };
         let ldap_provider = self.inner.ldap.load_full();
         let ldap = match &ldap_provider {
             Some(l) => l,
             None => {
                 tracing::error!("LdapBind factor configured but no LdapProvider attached");
-                return Ok(FactorOutcome::InvalidCredential);
+                return refused().await;
             }
         };
 
         // Extract the password from the credential.
         let password: &str = match credential {
             FactorCredential::Password(p) => p.as_ref(),
-            _ => return Ok(FactorOutcome::InvalidCredential),
+            _ => return refused().await,
         };
 
         // Reject an empty password before the network call: many directories
         // treat a simple bind with no password as an unauthenticated bind and
         // answer success, which must never log anyone in.
         if password.is_empty() {
-            return Ok(FactorOutcome::InvalidCredential);
+            return refused().await;
         }
 
         // Reject oversized passwords before the network call.
         if password.len() > crate::validation::MAX_PASSWORD_BYTES {
-            return Ok(FactorOutcome::InvalidCredential);
+            return refused().await;
         }
 
         // Look up the user's identifier for the bind DN template and group filter.
@@ -72,30 +85,25 @@ where
 
         // Determine the bind DN: per-user override or provider template.
         let Some(bind_dn) = Self::ldap_bind_dn(&***ldap, config, &user, user_id) else {
-            return Ok(FactorOutcome::InvalidCredential);
+            return refused().await;
         };
-
-        self.inner.metrics.factors.factor_attempt();
 
         // Attempt the LDAP bind. Pass the clean identifier for group search.
         match ldap.verify_bind(&user.identifier, &bind_dn, password).await {
+            Ok(result) if session.lacks_room_for(&result.groups).await => {
+                self.ldap_login_stopped(reserved, user_id, tenant_id, session)
+                    .await
+            }
             Ok(result) => {
                 self.ldap_bind_succeeded(result.groups, reserved, user_id, tenant_id, session)
                     .await
             }
             Err(axess_factors::ldap::LdapError::InvalidCredentials) => {
                 // Route through the canonical failure helper so LDAP
-                // matches the audit ordering (audit BEFORE counter increment)
-                // and store-error muting. Earlier this arm hand-rolled
-                // the same logic with the audit and counter calls swapped.
-                self.record_factor_failure_after(
-                    reserved,
-                    user_id,
-                    tenant_id,
-                    &FactorKind::LdapBind,
-                    session,
-                )
-                .await
+                // matches its order (the counter moves BEFORE the audit row
+                // is written) and store-error muting. Earlier this arm
+                // hand-rolled the same logic with the two calls swapped.
+                refused().await
             }
             Err(e) => {
                 self.ldap_unavailable(&e, reserved, user_id, tenant_id, session)
@@ -208,6 +216,19 @@ where
         // The DN is the user's directory identity: it identifies the
         // person in a log line, so the user id stands in for it.
         tracing::error!(error = %e, user_id = %user_id, "LDAP bind failed (non-credential error)");
+        self.ldap_login_stopped(reserved, user_id, tenant_id, session)
+            .await
+    }
+
+    /// The answer to a login the directory's side stopped, which says
+    /// nothing about the credential.
+    async fn ldap_login_stopped(
+        &self,
+        reserved: Option<u32>,
+        user_id: &UserId,
+        tenant_id: &TenantId,
+        session: &AuthSession,
+    ) -> Result<FactorOutcome, AuthnError<I::Error>> {
         self.inner.metrics.factors.factor_failure();
         // An outage says nothing about the credential: the guess it
         // reserved is given back.
@@ -231,9 +252,9 @@ where
 impl crate::session::extractor::ReadOnlySession {
     /// The group memberships the directory returned when this session's
     /// LDAP bind factor verified, or `None` when the session did not
-    /// authenticate through an LDAP bind (or the provider has no
-    /// [`LdapGroupSearch`](axess_factors::ldap::LdapGroupSearch), which
-    /// gives an empty list).
+    /// authenticate through an LDAP bind. The list is empty when the provider
+    /// has no [`LdapGroupSearch`](axess_factors::ldap::LdapGroupSearch) and
+    /// when the directory names no group for the person.
     ///
     /// The groups are those of the login that produced this session; a
     /// later change in the directory is seen at the next login. Map them to
@@ -245,6 +266,25 @@ impl crate::session::extractor::ReadOnlySession {
 }
 
 impl AuthSession {
+    /// Whether the session's row cannot hold `groups`, so that the login
+    /// they came with could not be stored. The groups are not cut to what
+    /// fits: a policy may deny by one of those cut.
+    async fn lacks_room_for(&self, groups: &[String]) -> bool {
+        let guard = self.handle().0.read().await;
+        let Some(past) = guard.custom_limits.refuses_groups(&guard.data, groups) else {
+            return false;
+        };
+        tracing::error!(
+            groups = groups.len(),
+            size = past.size,
+            max = past.max,
+            "an LDAP bind returned more groups than the session store's row holds beside the \
+             session's custom data; the login is refused. Narrow the provider's group filter \
+             or raise the store's limit (with_max_payload)"
+        );
+        true
+    }
+
     /// Record the groups an LDAP bind returned on the login in flight; see
     /// `AuthState::set_ldap_groups`.
     pub(crate) async fn set_ldap_groups(&self, groups: Vec<String>) {
@@ -253,3 +293,6 @@ impl AuthSession {
         guard.modified = true;
     }
 }
+
+#[cfg(test)]
+mod room_tests;

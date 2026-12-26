@@ -3,11 +3,13 @@
 //! impersonates, and readers of the audit rows it writes.
 
 use axess_clock::{Clock, testing::MockClock};
+use axess_core::Admission;
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::service::{AuthnService, RequestAuthnService};
 use axess_core::session::extractor::AuthSession;
+use axess_core::session::store::{MemorySessionRegistry, SessionRegistry};
 use axess_core::testing::AuthSessionTestExt;
 use axess_core::testing::fixtures as common;
 use axess_core::testing::{
@@ -27,7 +29,15 @@ pub struct Rig {
 }
 
 pub fn rig_with(configure: impl FnOnce(AuthnServiceBuilder) -> AuthnServiceBuilder) -> Rig {
-    let clock = common::test_clock();
+    rig_on(&common::test_clock(), configure)
+}
+
+/// [`rig_with`] on a clock the test built its own store on.
+pub fn rig_on(
+    clock: &MockClock,
+    configure: impl FnOnce(AuthnServiceBuilder) -> AuthnServiceBuilder,
+) -> Rig {
+    let clock = clock.clone();
     let admin = test_user("admin", "ops");
     let target = test_user("u2", "bob");
     let identity = MockIdentityStore::new()
@@ -35,8 +45,12 @@ pub fn rig_with(configure: impl FnOnce(AuthnServiceBuilder) -> AuthnServiceBuild
         .with_tenant(test_tenant())
         .with_user(admin.clone())
         .with_user(target.clone());
-    let builder =
-        AuthnService::builder(identity.clone(), MockFactorStore::new()).with_clock(clock.clone());
+    let own = axess_core::authn::types::AuthnScope::User {
+        tenant_id: target.tenant_id,
+        user_id: target.id,
+    };
+    let factors = MockFactorStore::new().with_factor(own, common::password_config("Sample2+"));
+    let builder = AuthnService::builder(identity.clone(), factors).with_clock(clock.clone());
     let svc = configure(builder)
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
@@ -55,12 +69,31 @@ pub fn rig() -> Rig {
     rig_with(|b| b)
 }
 
+/// The admin's own session, held by `registry` as a login leaves it.
+pub async fn signed_in(r: &Rig, registry: &MemorySessionRegistry) -> AuthSession {
+    let session = test_session();
+    session
+        .set_authenticated(r.admin.id, r.admin.tenant_id, r.clock.now())
+        .await;
+    let key = session.registered_key().await;
+    registry
+        .register(&r.admin.id, &key, Admission::immediate())
+        .await
+        .expect("the admin's session is registered");
+    session
+}
+
 /// The admin's own authenticated session, impersonating the target.
 pub async fn impersonating(r: &Rig) -> AuthSession {
     let session = test_session();
     session
         .set_authenticated(r.admin.id, r.admin.tenant_id, r.clock.now())
         .await;
+    impersonate(r, session).await
+}
+
+/// `session`, the admin's own, impersonating the target.
+pub async fn impersonate(r: &Rig, session: AuthSession) -> AuthSession {
     r.svc
         .begin_impersonation(&r.admin, &r.target, &session)
         .await

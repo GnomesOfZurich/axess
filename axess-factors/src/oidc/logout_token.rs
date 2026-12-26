@@ -19,9 +19,11 @@ pub const MAX_IAT_FUTURE: Duration = Duration::from_secs(60);
 
 /// How long a logout token's `jti` must be remembered to refuse a replay: a
 /// token is accepted from [`MAX_IAT_FUTURE`] before its `iat` until
-/// [`MAX_IAT_AGE`] after it, so the same token can arrive this far apart.
+/// [`MAX_IAT_AGE`] after it, both seconds included, so the same token can
+/// arrive this far apart. The last second is accepted whole, hence the one
+/// more: without it a replay late in that second is no longer remembered.
 pub const JTI_RETENTION: Duration =
-    Duration::from_secs(MAX_IAT_AGE.as_secs() + MAX_IAT_FUTURE.as_secs());
+    Duration::from_secs(MAX_IAT_AGE.as_secs() + MAX_IAT_FUTURE.as_secs() + 1);
 
 /// Maximum logout token size (8 KiB). Real OIDC logout tokens are typically
 /// well under 2 KiB; the larger limit allows headroom for unusual claim
@@ -334,3 +336,6 @@ mod iat_overflow_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod claim_tests;

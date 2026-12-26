@@ -38,6 +38,9 @@ pub(super) fn jwt_error(e: JwtError) -> OAuthError {
         JwtError::WeakRsaKey { bits, min_bits } => OAuthError::IdTokenValidation(format!(
             "the RSA key is {bits} bits, under the {min_bits}-bit minimum"
         )),
+        JwtError::ReplayStore(msg) => {
+            OAuthError::IdTokenValidation(format!("jti replay store: {msg}"))
+        }
         JwtError::VerificationFailed(msg) => {
             OAuthError::IdTokenValidation(format!("JWT signature verification failed: {msg}"))
         }

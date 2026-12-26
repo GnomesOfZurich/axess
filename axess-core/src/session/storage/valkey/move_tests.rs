@@ -13,7 +13,7 @@ use super::internal::{ValkeyStoreError, revocation_session_channel, user_keys};
 use super::registry::ValkeySessionRegistry;
 use super::registry_tests::connect;
 use super::subscriber::connection_name;
-use super::watch_tests::{eventually, subscriber_connections};
+use super::watch_tests::{eventually, subscribed};
 use crate::authn::ids::UserId;
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::{CutOff, MAX_MOVE_RECORDS_PER_USER, MoveOutcome, SessionRegistry};
@@ -29,6 +29,10 @@ use std::time::Duration;
 /// A lifetime unlike any default, so a test cannot pass on the default by
 /// chance.
 const TTL: Duration = Duration::from_secs(90);
+
+/// The least number of whole seconds after its last use at which an entry has
+/// lapsed: nine eighths of [`TTL`] are 101.25 s.
+const LAPSED_AFTER_SECS: i64 = 102;
 
 /// How many times each race runs, with fresh users.
 pub(super) const RACE_RUNS: usize = 200;
@@ -157,6 +161,36 @@ async fn current(
         .expect("current_key")
 }
 
+/// A move that was made already is made, as in the memory registry, while its
+/// target is live.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_move_asked_for_again_is_made_while_its_target_is_live() {
+    let sweep = Sweep::node("mvagain");
+    let registry = sweep.registry().await;
+    let user = UserId::new(&SystemRng);
+    let (first, second, third) = (new_key(), new_key(), new_key());
+    registry
+        .register(&user, &first, crate::Admission::immediate())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            moved(&registry, &user, &first, &second).await,
+            MoveOutcome::Moved
+        );
+        assert_eq!(registry.active_sessions(&user).await.unwrap(), [second]);
+    }
+    assert_eq!(
+        moved(&registry, &user, &second, &third).await,
+        MoveOutcome::Moved
+    );
+    assert_eq!(
+        moved(&registry, &user, &first, &second).await,
+        MoveOutcome::OldGone
+    );
+}
+
 /// The registry keeps the whole registry contract on a single node.
 #[tokio::test]
 #[ignore = "requires a running Valkey (VALKEY_URL)"]
@@ -236,7 +270,7 @@ async fn valkey_a_lapsed_session_does_not_move() {
         .register(&user, &old, crate::Admission::immediate())
         .await
         .unwrap();
-    clock.advance_secs(91);
+    clock.advance_secs(LAPSED_AFTER_SECS);
     assert_eq!(
         moved(&registry, &user, &old, &new).await,
         MoveOutcome::OldGone
@@ -307,7 +341,7 @@ async fn valkey_a_record_lives_with_its_target() {
         );
     }
 
-    clock.advance_secs(91);
+    clock.advance_secs(LAPSED_AFTER_SECS);
     assert_eq!(current(&registry, &user, &a).await, None);
     let (c, d) = (new_key(), new_key());
     registry
@@ -346,7 +380,7 @@ async fn valkey_a_cut_off_does_not_follow_a_record_to_a_lapsed_session() {
         .register(&user, &other, crate::Admission::immediate())
         .await
         .unwrap();
-    clock.advance_secs(46);
+    clock.advance_secs(LAPSED_AFTER_SECS - 45);
     assert_eq!(
         registry
             .invalidate_other_sessions(&user, &a)
@@ -381,7 +415,7 @@ async fn valkey_a_registered_key_is_not_a_former_key() {
         .unwrap();
     clock.advance_secs(45);
     assert!(registry.is_valid(&user, &b).await.unwrap());
-    clock.advance_secs(46);
+    clock.advance_secs(LAPSED_AFTER_SECS - 45);
     assert!(!registry.is_valid(&user, &a).await.unwrap(), "a lapsed");
     assert_eq!(current(&registry, &user, &a).await, None);
 }
@@ -501,6 +535,51 @@ async fn valkey_the_earliest_record_goes_whichever_sessions_it_is() {
     assert_eq!(current(&registry, &user, &a[1]).await, None);
     assert_eq!(current(&registry, &user, &a[0]).await, Some(a[2]));
     assert_eq!(current(&registry, &user, &b[1]).await, Some(b_last));
+}
+
+/// The record to give up may be one of the very key that moves, left by a
+/// registration by separate commands that broke off before it dropped the
+/// record. The move writes its own in that place, and the key it left is
+/// followed.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_move_at_the_bound_keeps_its_own_record() {
+    let sweep = Sweep::node("mvown");
+    let registry = sweep.registry().await;
+    let user = UserId::new(&SystemRng);
+    let chain: Vec<SessionKey> = (0..=MAX_MOVE_RECORDS_PER_USER).map(|_| new_key()).collect();
+    registry
+        .register(&user, &chain[0], crate::Admission::immediate())
+        .await
+        .unwrap();
+    for pair in chain.windows(2) {
+        assert_eq!(
+            moved(&registry, &user, &pair[0], &pair[1]).await,
+            MoveOutcome::Moved
+        );
+    }
+    // The earliest record that is not a first former key is that of `again`.
+    let (again, now) = (chain[1], new_key());
+    let keys = user_keys(sweep.prefix(), &user).expect("one slot");
+    let last = chain[MAX_MOVE_RECORDS_PER_USER].to_string();
+    for set in [&keys.registry, &keys.registered_at] {
+        let at: f64 = registry.client.zscore(set, &last).await.expect("ZSCORE");
+        let _: i64 = registry
+            .client
+            .zadd(set, None, None, false, false, (at, again.to_string()))
+            .await
+            .expect("ZADD");
+    }
+
+    assert_eq!(
+        moved(&registry, &user, &again, &now).await,
+        MoveOutcome::Moved
+    );
+    assert_eq!(current(&registry, &user, &again).await, Some(now));
+    assert_eq!(
+        records(&registry.client, sweep.prefix(), &user).await.len(),
+        MAX_MOVE_RECORDS_PER_USER
+    );
 }
 
 /// A move is refused only when every record of the user is the first
@@ -743,9 +822,10 @@ async fn valkey_a_move_racing_an_ending_by_the_old_key_leaves_none() {
 }
 
 /// A move publishes nothing: a pattern subscriber on every channel the
-/// registry publishes on receives, as its first message, one published by
-/// hand after the move, and a watcher of the key moved from is still
-/// waiting once the watcher told by that message has ended.
+/// registry publishes on receives, as its first message but for the probes of
+/// the watchers' connection, one published by hand after the move, and a
+/// watcher of the key moved from is still waiting once the watcher told by
+/// that message has ended.
 #[tokio::test]
 #[ignore = "requires a running Valkey (VALKEY_URL)"]
 async fn valkey_a_move_publishes_nothing() {
@@ -780,10 +860,10 @@ async fn valkey_a_move_publishes_nothing() {
     })
     .await;
     let connection = connection_name(sweep.prefix());
-    eventually("the watchers' connection is subscribed", || async {
-        subscriber_connections(&admin, &connection).await == 1
-    })
-    .await;
+    subscribed(&registry, &admin, &connection, 1).await;
+    // Each asks the registry once more when its subscription is heard, and a
+    // key moved by then is one it no longer holds.
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     assert_eq!(
         moved(&registry, &user, &old, &new).await,
@@ -799,10 +879,17 @@ async fn valkey_a_move_publishes_nothing() {
         !watching_old.is_finished(),
         "a watcher of the key moved from was woken by the move"
     );
-    let first = tokio::time::timeout(Duration::from_secs(5), published.recv())
-        .await
-        .expect("the hand-published message arrives")
-        .expect("a message");
+    let probes = revocation_session_channel(sweep.prefix(), "probe:");
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let message = published.recv().await.expect("a message");
+            if !message.channel.starts_with(probes.as_str()) {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("the hand-published message arrives");
     assert_eq!(
         first.channel.to_string(),
         marker,

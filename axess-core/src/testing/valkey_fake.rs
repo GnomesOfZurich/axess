@@ -51,7 +51,7 @@ impl FakeValkey {
         self.log.lock().expect("fake lock").clone()
     }
 
-    /// Run `hook` once, right after the next `command` (`"SPOP"`, `"DEL"`,
+    /// Run `hook` once, right after the next `command` (`"SRANDMEMBER"`, `"SREM"`, `"DEL"`,
     /// `"SADD"`, `"SET"`) completes: the moment another pod gets to write.
     pub(crate) fn after_next(
         &self,
@@ -137,44 +137,56 @@ impl FakeValkey {
         }
     }
 
-    /// Take up to `count` members out of the SET at `key` (`SPOP`).
-    fn pop_now(&self, key: &str, count: usize) -> Vec<String> {
-        let taken: Vec<String> = {
-            let mut sets = self.sets.lock().expect("fake lock");
-            let mut taken = Vec::new();
-            let mut now_empty = false;
-            if let Some(set) = sets.get_mut(key) {
-                taken = set.iter().take(count).cloned().collect();
-                for member in &taken {
-                    set.remove(member);
-                }
-                now_empty = set.is_empty();
-            }
-            if now_empty {
-                sets.remove(key);
-            }
-            taken
+    /// Up to `count` members of the SET at `key` (`SRANDMEMBER`).
+    fn read_now(&self, key: &str, count: usize) -> Vec<String> {
+        let read: Vec<String> = {
+            let sets = self.sets.lock().expect("fake lock");
+            let set = sets.get(key).into_iter().flatten();
+            set.take(count).cloned().collect()
         };
-        self.record(format!("SPOP {key} {count}"), "SPOP");
-        taken
+        self.record(format!("SRANDMEMBER {key} {count}"), "SRANDMEMBER");
+        read
+    }
+
+    /// Take `members` out of the SET at `key` (`SREM`).
+    fn remove_now(&self, key: &str, members: &[String]) {
+        {
+            let mut sets = self.sets.lock().expect("fake lock");
+            if let Some(set) = sets.get_mut(key) {
+                set.retain(|member| !members.contains(member));
+                if set.is_empty() {
+                    sets.remove(key);
+                }
+            }
+        }
+        self.record(format!("SREM {key} {}", members.join(" ")), "SREM");
     }
 
     /// Empty the index SET at `key` and delete the entries it named, as the
     /// invalidation on another pod does, from inside a hook.
     pub(crate) fn drain_now(&self, key: &str) {
         loop {
-            let members = self.pop_now(key, 256);
+            let members = self.read_now(key, 256);
             if members.is_empty() {
                 return;
             }
+            self.del_now(&members);
+            self.remove_now(key, &members);
             self.del_now(&members);
         }
     }
 }
 
 impl IndexOps for FakeValkey {
-    async fn pop_members(&self, key: &str, count: usize) -> Result<Vec<String>, Error> {
-        Ok(self.pop_now(key, count))
+    async fn read_members(&self, key: &str, count: usize) -> Result<Vec<String>, Error> {
+        self.fault("SRANDMEMBER")?;
+        Ok(self.read_now(key, count))
+    }
+
+    async fn remove_members(&self, key: &str, members: Vec<String>) -> Result<(), Error> {
+        self.fault("SREM")?;
+        self.remove_now(key, &members);
+        Ok(())
     }
 
     async fn delete(&self, keys: Vec<String>) -> Result<(), Error> {

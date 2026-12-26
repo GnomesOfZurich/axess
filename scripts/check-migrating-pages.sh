@@ -44,8 +44,10 @@ for page in "$DIR"/*.md; do
   while IFS= read -r empty; do
     problems+=("$rel: the section \"$empty\" is empty")
   done < <(awk '
+    # Levels two to four, spelled out: some builds of mawk read {2,4} as {2}.
+    # No bar either: check-workflow-pins.sh reads one as a pipe.
     /^```/ { fence = !fence }
-    !fence && /^#{2,4} / { if (heading != "" && body == 0) print heading; heading = $0; body = 0; next }
+    !fence && /^###?#? / { if (heading != "" && body == 0) print heading; heading = $0; body = 0; next }
     /[^[:space:]]/ { body++ }
     END { if (heading != "" && body == 0) print heading }' "$page")
 done

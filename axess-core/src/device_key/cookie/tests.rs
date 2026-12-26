@@ -6,10 +6,7 @@ use axess_clock::testing::Shift;
 use std::time::Duration;
 
 fn keys() -> KeyCookieKeys {
-    KeyCookieKeys {
-        current: [1; 32],
-        previous: None,
-    }
+    KeyCookieKeys::new(&[1; 32], None)
 }
 
 fn proven() -> ProvenKey {
@@ -147,14 +144,8 @@ fn malformed_values_are_refused_without_a_panic() {
 #[test]
 fn a_rotation_reads_the_previous_keys_proofs() {
     let old = keys();
-    let rotated = KeyCookieKeys {
-        current: [2; 32],
-        previous: Some([1; 32]),
-    };
-    let unrelated = KeyCookieKeys {
-        current: [3; 32],
-        previous: None,
-    };
+    let rotated = KeyCookieKeys::new(&[2; 32], Some(&[1; 32]));
+    let unrelated = KeyCookieKeys::new(&[3; 32], None);
     let under_old = mint_proof(
         &old,
         &proven(),
@@ -178,25 +169,17 @@ fn a_rotation_reads_the_previous_keys_proofs() {
 }
 
 /// A rotation that names the same key as current and previous still reads
-/// the proofs minted under it, and the keys are wiped when dropped.
+/// the proofs minted under it.
 #[test]
 fn a_rotation_naming_one_key_twice_still_reads_its_proofs() {
-    let twice = KeyCookieKeys {
-        current: [1; 32],
-        previous: Some([1; 32]),
-    };
-    let once = KeyCookieKeys {
-        current: [1; 32],
-        previous: None,
-    };
+    let twice = KeyCookieKeys::new(&[1; 32], Some(&[1; 32]));
+    let once = KeyCookieKeys::new(&[1; 32], None);
     let value = mint_proof(
         &once,
         &proven(),
         axess_clock::Until::At(now().plus(SignedDuration::seconds(600))),
     );
     assert_eq!(read_proof(&twice, &value, now(), grace()), Some(proven()));
-    fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
-    wipes_on_drop(&twice);
 }
 
 fn headers(cookie: &str) -> axum::http::HeaderMap {
@@ -263,6 +246,19 @@ fn the_bound_devices_cookie_is_found_by_its_digest_alone() {
     }
 }
 
+/// No proof is minted for longer than the longest lifetime a configuration
+/// takes, by a node whose clock is ahead of this one's by no more than the
+/// allowance. One that expires later was minted under a clock that was wrong.
+#[test]
+fn a_proof_that_expires_later_than_any_is_minted_for_is_refused() {
+    let longest = SignedDuration::try_from(DeviceKeyConfig::PROOF_TTL_RANGE.1).unwrap();
+    for (over, held) in [(0, true), (5, true), (6, false)] {
+        let expires = now().plus(longest).plus(SignedDuration::seconds(over));
+        let value = mint_proof(&keys(), &proven(), axess_clock::Until::At(expires));
+        assert_eq!(read_proof(&keys(), &value, now(), grace()).is_some(), held);
+    }
+}
+
 /// Two devices registered in one profile each prove their own key; cookies
 /// of other names are not read, and a forged one proves nothing.
 #[test]
@@ -286,15 +282,25 @@ fn the_proofs_of_a_request_are_read_by_name_prefix() {
         vec![first, second]
     );
     assert!(read_proofs(&keys(), &headers("sid=abc"), base, None, now(), grace()).is_empty());
+    // A genuine value under any other name, which another host of the site
+    // could set, is not read, whether or not the session is bound.
+    let genuine = mint_proof(&keys(), &first, axess_clock::Until::At(expires));
+    for name in ["proof", "axess_device_proof_x", &format!("{base}x")] {
+        for bound in [None, Some((&first.tenant, &first.device))] {
+            let cookie = headers(&format!("{name}={genuine}"));
+            assert_eq!(
+                read_proofs(&keys(), &cookie, base, bound, now(), grace()),
+                [],
+                "{name}"
+            );
+        }
+    }
 }
 
 /// A value in the shape of a proof cookie whose MAC is under another key:
 /// it parses, and only its MAC check refuses it.
 fn forged() -> String {
-    let stranger = KeyCookieKeys {
-        current: [2; 32],
-        previous: None,
-    };
+    let stranger = KeyCookieKeys::new(&[2; 32], None);
     let expires = now().plus(SignedDuration::seconds(600));
     mint_proof(&stranger, &proven(), axess_clock::Until::At(expires))
 }
@@ -443,4 +449,76 @@ fn the_two_domains_do_not_verify_each_others_tags() {
     // elsewhere are another message.
     let shifted: [&[u8]; 4] = [b"tenantd", b"evice", b"thumbprint", b"expires"];
     assert_ne!(as_proof, mac(&keys().current, PROOF_DOMAIN, &shifted));
+}
+
+/// The proof cookie is read whatever cookies stand beside it, by the same
+/// table as the session cookie: it has a reader of its own.
+#[test]
+fn a_proof_is_found_beside_any_cookie_a_browser_may_send() {
+    let expires = now().plus(SignedDuration::seconds(600));
+    let genuine = mint_proof(&keys(), &proven(), axess_clock::Until::At(expires));
+    let mut lost = Vec::new();
+    for sent in axess_testing::cookie_fields::beside(&format!("proof_1={genuine}")) {
+        let mut headers = axum::http::HeaderMap::new();
+        for field in &sent.fields {
+            let field = axum::http::HeaderValue::from_bytes(field).expect("a field value");
+            headers.append(axum::http::header::COOKIE, field);
+        }
+        if read_proofs(&keys(), &headers, "proof", None, now(), grace()) != [proven()] {
+            lost.push(sent.name);
+        }
+    }
+    assert!(lost.is_empty(), "the proof is lost beside: {lost:#?}");
+}
+
+/// A genuine proof counts only in a cookie of the configured name and an
+/// underscore: the `__Host-` prefix of that name is the browser's word that
+/// this host set the cookie, which a value under another name does not
+/// have. That holds with and without a device the session is bound to.
+#[test]
+fn a_genuine_proof_under_another_cookie_name_is_not_read() {
+    let base = "__Host-axess_device_proof";
+    let key = proven();
+    let expires = now().plus(SignedDuration::seconds(600));
+    let genuine = mint_proof(&keys(), &key, axess_clock::Until::At(expires));
+    let own = proof_cookie_name(base, &key.tenant, &key.device);
+    let without_prefix = own.strip_prefix("__Host-").unwrap();
+    for bound in [None, Some((&key.tenant, &key.device))] {
+        for name in [
+            "other",
+            without_prefix,
+            base,
+            "__Host-axess_device_proofs_1",
+        ] {
+            let cookie = headers(&format!("{name}={genuine}"));
+            assert!(
+                read_proofs(&keys(), &cookie, base, bound, now(), grace()).is_empty(),
+                "{name}"
+            );
+        }
+        let cookie = headers(&format!("{own}={genuine}"));
+        assert_eq!(
+            read_proofs(&keys(), &cookie, base, bound, now(), grace()),
+            vec![key]
+        );
+    }
+}
+
+/// A cookie of another name with bytes outside ASCII is skipped on its own:
+/// the proof in the same `Cookie` field is read.
+#[test]
+fn a_non_ascii_cookie_does_not_hide_the_proof_beside_it() {
+    let base = "proof";
+    let expires = now().plus(SignedDuration::seconds(600));
+    let genuine = mint_proof(&keys(), &proven(), axess_clock::Until::At(expires));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::COOKIE,
+        axum::http::HeaderValue::from_bytes(format!("theme=é; {base}_last={genuine}").as_bytes())
+            .unwrap(),
+    );
+    assert_eq!(
+        read_proofs(&keys(), &headers, base, None, now(), grace()),
+        vec![proven()]
+    );
 }

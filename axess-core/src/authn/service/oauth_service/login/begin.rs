@@ -5,7 +5,9 @@
 //! variant that pins the ceremony to a specific tenant for the
 //! `complete_oauth_login` cross-tenant rail.
 
-use super::state::{CeremonyTenant, PAR_MARKER_STATE, clear_for_begin, par_marker_is_live};
+use super::state::{
+    CeremonyTenant, PAR_MARKER_STATE, begun_for, clear_for_begin, par_marker_is_live,
+};
 use crate::authn::service::AuthnService;
 use crate::authn::store::{FactorStore, IdentityStore};
 use crate::session::extractor::AuthSession;
@@ -84,6 +86,7 @@ where
         options: &axess_factors::oauth::OAuthLoginOptions,
         session: &AuthSession,
     ) -> Result<(url::Url, String), OAuthError> {
+        session.require_checked().await?;
         let provider = self.global_provider(provider_name)?;
         self.begin_with_provider(&provider, provider_name, options, None, session)
             .await
@@ -182,12 +185,7 @@ where
             if let Some(marker) = &reservation {
                 release_par_marker(session, marker).await;
             }
-            tracing::warn!(
-                provider = %super::super::logged_provider_name(provider_name),
-                "the OAuth ceremony does not fit in the session's custom data \
-                 (max_custom_bytes); the begin is refused"
-            );
-            return Err(OAuthError::CeremonyTooLarge);
+            return Err(ceremony_too_large(provider_name));
         }
         // The redirect is only good with the ceremony stored: a session the
         // layer cannot store answers 500 in its place, before the user meets
@@ -222,6 +220,7 @@ where
         expected_tenant: &crate::authn::ids::TenantId,
         session: &AuthSession,
     ) -> Result<(url::Url, String), OAuthError> {
+        session.require_checked().await?;
         let provider = self.global_provider(provider_name)?;
         let tenant = CeremonyTenant {
             tenant: *expected_tenant,
@@ -233,12 +232,13 @@ where
 
     /// Stash the in-flight OAuth ceremony on the session, in one write held
     /// to the session's custom-data cap; `false`, with the session as it
-    /// was, when the ceremony does not fit.
+    /// was, when the ceremony does not fit. Custom data past the cap, stored
+    /// under a higher one, is cleared first.
     ///
     /// Writes every key of an in-flight ceremony (`PKCE_VERIFIER`,
-    /// `CSRF_STATE`, `NONCE`, `PROVIDER`, `STARTED`, and, when there is
-    /// one, `PROVIDER_ISSUER`, `DPOP_KEY` and `CEREMONY_TENANT`) inside one
-    /// [`AuthSession::mutate_custom_within_cap`], after removing an earlier
+    /// `CSRF_STATE`, `NONCE`, `PROVIDER`, `STARTED`, `CEREMONY_TENANT`, and,
+    /// when there is one, `PROVIDER_ISSUER` and `DPOP_KEY`) inside one
+    /// [`AuthSession::mutate_custom`], after removing an earlier
     /// ceremony's keys ([`clear_for_begin`]), so a ceremony is in the
     /// session whole or not at all and "exactly these keys constitute an
     /// in-flight OAuth ceremony" is a property of this helper. A ceremony
@@ -264,8 +264,9 @@ where
         use serde_json::Value;
         let now = self.inner.clock.now();
         let started = now.to_rfc3339_numeric_offset();
+        session.clear_custom_past_cap().await;
         session
-            .mutate_custom_within_cap(move |obj| {
+            .mutate_custom(move |obj| {
                 clear_for_begin(obj, now);
                 obj.insert(
                     oauth_keys::PKCE_VERIFIER.into(),
@@ -293,9 +294,10 @@ where
                         Value::String(super::helpers::encode_dpop_key(key)),
                     );
                 }
-                if let Some(tenant) = begun.tenant {
-                    obj.insert(oauth_keys::CEREMONY_TENANT.into(), tenant.to_value());
-                }
+                obj.insert(
+                    oauth_keys::CEREMONY_TENANT.into(),
+                    begun_for(begun.tenant, begun.csrf_state),
+                );
                 if let Some(marker) = begun.par_marker {
                     obj.insert(oauth_keys::PAR_INFLIGHT.into(), marker);
                 }
@@ -310,9 +312,11 @@ where
     /// anything is sent to the IdP. An earlier ceremony stays in place: the
     /// stash removes it in the write that adds the new one
     /// ([`stash_oauth_ceremony`](Self::stash_oauth_ceremony)), so a begin
-    /// whose push fails leaves it for its callback. The reservation is not
-    /// held to the custom-data cap; the stash is, and a ceremony that does
-    /// not fit releases the reservation. Returns the reservation, for
+    /// whose push fails leaves it for its callback, unless the custom data is
+    /// past the cap, which clears all of it. The reservation is held
+    /// to the session's limits as the stash is: a session with no room for
+    /// the marker has none for the ceremony, and nothing is sent to the IdP.
+    /// Returns the reservation, for
     /// [`release_par_marker`] to undo when the begin goes no further.
     ///
     /// The reservation holds within the session this request carries: two
@@ -329,14 +333,23 @@ where
     ) -> Result<Reservation, OAuthError> {
         let now = self.inner.clock.now();
         let marker = par_marker(now, ceremony_timeout);
-        let reserved = session
-            .mutate_custom(|obj| {
-                if par_marker_is_live(obj.get(oauth_keys::PAR_INFLIGHT), now) {
-                    return None;
-                }
-                Some(obj.insert(oauth_keys::PAR_INFLIGHT.into(), marker.clone()))
-            })
-            .await;
+        let held = session.get_custom(oauth_keys::PAR_INFLIGHT).await;
+        let reserved = if par_marker_is_live(held.as_ref(), now) {
+            Some(None)
+        } else {
+            session.clear_custom_past_cap().await;
+            session
+                .mutate_custom(|obj| {
+                    if par_marker_is_live(obj.get(oauth_keys::PAR_INFLIGHT), now) {
+                        return None;
+                    }
+                    Some(obj.insert(oauth_keys::PAR_INFLIGHT.into(), marker.clone()))
+                })
+                .await
+        };
+        let Some(reserved) = reserved else {
+            return Err(ceremony_too_large(provider_name));
+        };
         let Some(replaced) = reserved else {
             tracing::warn!(
                 provider = %super::super::logged_provider_name(provider_name),
@@ -347,6 +360,15 @@ where
         };
         Ok(Reservation { marker, replaced })
     }
+}
+
+/// The refusal of a begin whose ceremony the session has no room for.
+fn ceremony_too_large(provider_name: &str) -> OAuthError {
+    tracing::warn!(
+        provider = %super::super::logged_provider_name(provider_name),
+        "the OAuth ceremony does not fit in the session's custom data; the begin is refused"
+    );
+    OAuthError::CeremonyTooLarge
 }
 
 /// The PAR single-use marker of a begin at `now`:
@@ -388,7 +410,7 @@ fn par_marker_of_ceremony(reserved: &serde_json::Value, csrf_state: &str) -> ser
 /// the marker is removed.
 async fn release_par_marker(session: &AuthSession, reservation: &Reservation) {
     session
-        .mutate_custom(|obj| {
+        .prune_custom(|obj| {
             if obj.get(oauth_keys::PAR_INFLIGHT) != Some(&reservation.marker) {
                 return;
             }
@@ -402,4 +424,33 @@ async fn release_par_marker(session: &AuthSession, reservation: &Reservation) {
             }
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authn::{AuditContext, RequestAudit};
+    use crate::testing::mock_authn::{MockFactorStore, MockIdentityStore};
+
+    /// A live marker refuses a begin, and goes with no data past a lowered cap.
+    #[tokio::test]
+    async fn a_live_marker_refuses_a_begin_past_a_lowered_cap() {
+        let service = AuthnService::builder(MockIdentityStore::new(), MockFactorStore::new())
+            .with_clock(crate::testing::fixtures::test_clock())
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+        let timeout = std::time::Duration::from_secs(600);
+        for n in [10, 4_000] {
+            let session = crate::testing::test_session();
+            let first = service.reserve_par_marker(&session, timeout, "p").await;
+            assert!(first.is_ok());
+            {
+                let mut guard = session.handle().0.write().await;
+                guard.data.custom["cart"] = serde_json::json!("c".repeat(n));
+                guard.custom_limits = crate::session::data::CustomLimits::cap(2_000);
+            }
+            let again = service.reserve_par_marker(&session, timeout, "p").await;
+            assert!(matches!(again, Err(OAuthError::ParInFlight)), "{n}");
+        }
+    }
 }

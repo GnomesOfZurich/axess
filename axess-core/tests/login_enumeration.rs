@@ -149,9 +149,11 @@ mod on_the_wire {
                 .route(
                     "/visit",
                     get(|session: AuthSession| async move {
-                        session
-                            .set_custom("visited", serde_json::Value::Bool(true))
-                            .await;
+                        assert!(
+                            session
+                                .set_custom("visited", serde_json::Value::Bool(true))
+                                .await
+                        );
                         "visited"
                     }),
                 )

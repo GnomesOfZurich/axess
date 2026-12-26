@@ -9,12 +9,15 @@ and its holder signs in again.
 ## The version field
 
 `SessionData::version` is a `u8` set at construction and saved with the rest
-of the data. The current value is the `SESSION_DATA_VERSION` constant; a row
+of the data. The current value is `axess::session::SESSION_DATA_VERSION`; a row
 with no `version` member reads as 1.
 
-```rust,ignore
+```rust
+# use axess::{AuthState, authn::DeviceId};
+# const fn default_version() -> u8 { 1 }
 pub const SESSION_DATA_VERSION: u8 = 3;
 
+# #[derive(serde::Deserialize, serde::Serialize)]
 pub struct SessionData {
     #[serde(default = "default_version")]
     pub version: u8,
@@ -26,6 +29,11 @@ pub struct SessionData {
     // ... `revision`, `touched_at`, `key_binding` and `ending`; and
     // `device_proven`, `device_key` and `key_proven`, which are never stored.
 }
+# axess_check_book::same_struct!(axess::SessionData => .. SessionData {
+#     version, auth_state, fingerprint, device_id, custom,
+# });
+# assert_eq!(axess::session::SESSION_DATA_VERSION, SESSION_DATA_VERSION);
+# assert_eq!(axess::SessionData::default().version, SESSION_DATA_VERSION);
 ```
 
 Version 2 added `device_id`. Version 3 added the pending state's `flow`, the
@@ -74,8 +82,9 @@ field the writer always writes is required: a pending state's `flow` (`login`,
 or `{"step_up": {"signed_in_at": ...}}`), its `remaining` steps and timed
 `completed` factors, and a signed-in state's `signed_in_at` and timed
 `factors_completed`. A field the writer skips when empty (`ldap_groups`,
-`impersonator`, `assurance`) reads as empty when absent. A row in any other
-shape fails to decode in the store's `load`, whatever version it carries.
+`impersonator`, `assurance`) reads as empty when absent. A row at the
+current version or above in any other shape fails to decode in the store's
+`load`; one below it is refused for its version.
 
 The session layer logs such a row at `warn` and runs the request as a fresh
 `Guest`. The row stays until its expiry or the next cleanup. The layer cannot
@@ -85,8 +94,8 @@ a response stores a session for the guest and sets its cookie (the login, or
 earlier for pages that mint a CSRF token).
 
 A row that decodes but no longer means anything (its user was deleted, its
-tenant is gone) is ended by the account-status check on the request path, or
-by the session registry.
+tenant is gone) is ended by the session registry, or by a gate whose validator
+is `session_validator_with_identity_check()`.
 
 ## Upgrades and rollbacks
 
@@ -97,7 +106,12 @@ they sign in again. A count above zero after that means something other than
 this library writes rows to the session store.
 
 0.21.0 keeps the `SESSION_DATA_VERSION` of 0.20.0 and reads the sessions
-0.20.0 sealed, so the upgrade from 0.20.0 signs no session out.
+0.20.0 sealed, so the upgrade from 0.20.0 signs no session out. 0.22.0 keeps
+the version too and refuses what 0.20.0 sealed: such a session is served as a
+guest's, the refusal is logged with the way to carry it over, and the row is
+kept. Run the session store's
+[`reseal_earlier_rows`](../production/operations.md#re-sealing-every-row)
+before the upgrade to 0.22.0, and it signs no session out either.
 
 A rollback serves a row the newer release stored only if the older release
 decodes it in the shape it reads. A rollback from 0.21.0 to 0.20.0 finds the
@@ -116,8 +130,17 @@ says what a rollback does to them. Earlier upgrades are on the
 application-owned key in your own code, for example by wrapping it in a struct
 with its own version field:
 
-```rust,ignore
-#[derive(Serialize, Deserialize)]
+```rust
+use axess::SessionData;
+use serde::{Deserialize, Serialize};
+# #[derive(Default, Serialize, Deserialize)]
+# struct UserPreferences { theme: String }
+# #[derive(Default, Serialize, Deserialize)]
+# struct DraftForm { title: String }
+
+// `default`: a field an earlier version did not write reads as its default.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct MyAppSessionData {
     schema_version: u32,
     preferences: UserPreferences,
@@ -125,14 +148,32 @@ struct MyAppSessionData {
     draft_form_state: Option<DraftForm>,
 }
 
+impl MyAppSessionData {
+    fn upgrade_if_needed(mut self) -> Self {
+        if self.schema_version < 2 {
+            // Convert what version 1 wrote in another form, then:
+            self.schema_version = 2;
+        }
+        self
+    }
+}
+
 fn read_app_data(session: &SessionData) -> MyAppSessionData {
     session
         .custom
         .get("my_app")
         .and_then(|v| serde_json::from_value::<MyAppSessionData>(v.clone()).ok())
-        .map(|d| d.upgrade_if_needed())
         .unwrap_or_default()
+        .upgrade_if_needed()
 }
+# let mut session = SessionData::default();
+# assert_eq!(read_app_data(&session).schema_version, 2);
+# session.custom = serde_json::json!({
+#     "my_app": { "schema_version": 1, "preferences": { "theme": "dark" } }
+# });
+# let read = read_app_data(&session);
+# assert_eq!((read.schema_version, &*read.preferences.theme), (2, "dark"));
+# assert!(read.feature_flags.is_empty() && read.draft_form_state.is_none());
 ```
 
 ## What the version field does not cover

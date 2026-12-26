@@ -99,27 +99,24 @@ impl Scope {
         let Some(value) = value else {
             return Self::global();
         };
-        let tenant = value
-            .get("tenant")
-            .and_then(|t| t.as_str())
-            .and_then(|t| t.parse::<TenantId>().ok());
-        let provider = value
-            .get("provider")
-            .and_then(|p| p.as_str())
-            .filter(|p| !p.is_empty())
-            .map(str::to_string);
-        match (tenant, provider) {
-            (Some(tenant), Some(provider)) => Self {
+        match crate::session::data::read_login_tenant(value) {
+            Some((tenant, provider)) => Self {
                 source: Source::Tenant {
                     tenant,
                     only: Some(provider),
                 },
                 ..Self::global()
             },
-            _ => Self {
-                source: Source::Refused,
-                ..Self::global()
-            },
+            _ => Self::refused(),
+        }
+    }
+
+    /// The scope of a session that could not be checked: whose login it
+    /// stands for is not known, so it reaches no provider.
+    pub(crate) fn refused() -> Self {
+        Self {
+            source: Source::Refused,
+            ..Self::global()
         }
     }
 
@@ -337,11 +334,28 @@ where
     /// login, the helpers read the global registration. A login-tenant
     /// record that does not read (a tenant that is not an id, a provider
     /// name that is missing or empty) refuses every name
-    /// ([`ScopedOAuth::is_refused`]).
+    /// ([`ScopedOAuth::is_refused`]), and so does a session that could not be
+    /// checked
+    /// ([`ReadOnlySession::is_unverified`](crate::session::ReadOnlySession::is_unverified)).
+    ///
+    /// A session that [`Refresh`](crate::session::refresh::Refresh) made of a
+    /// refresh token reads what the login behind the token did: the token
+    /// carries the tenant provider's name
+    /// ([`RefreshToken::tenant_provider`](crate::session::refresh::RefreshToken::tenant_provider))
+    /// from the session it was issued to, through every rotation. A token
+    /// without one, as every token issued before the field, gives a session
+    /// that reads the global registration: name the tenant of the provider
+    /// there with [`oauth_in_tenant`](Self::oauth_in_tenant).
     ///
     /// The audit rows of the helpers name the session's user and tenant when
     /// it is authenticated.
     pub async fn oauth_for_session(&self, session: &AuthSession) -> ScopedOAuth<'_, I, F> {
+        if session.is_unverified().await {
+            return ScopedOAuth {
+                authn: self,
+                scope: Scope::refused(),
+            };
+        }
         let mut scope =
             Scope::from_login_tenant(session.get_custom(oauth_keys::LOGIN_TENANT).await.as_ref());
         scope.user = session.user_id().await;
@@ -378,17 +392,19 @@ where
     /// The tenant whose providers these helpers use, `None` for the global
     /// registration.
     ///
-    /// `None` is also what a refused scope reads: the session's login-tenant
-    /// record is present but does not read, so neither a tenant's provider
-    /// nor the global registration is used and every by-name helper answers
+    /// `None` is also what a refused scope reads: the session could not be
+    /// checked, or its login-tenant record is present but does not read, so
+    /// neither a tenant's provider nor the global registration is used and
+    /// every by-name helper answers
     /// [`OAuthError::UnknownProvider`]. Check [`is_refused`](Self::is_refused)
     /// to tell the two apart.
     pub fn tenant(&self) -> Option<&TenantId> {
         self.scope.tenant()
     }
 
-    /// Whether the scope is refused: the session's login-tenant record is
-    /// present but does not read, so no provider resolves under it.
+    /// Whether the scope is refused: the session could not be checked, or its
+    /// login-tenant record is present but does not read, so no provider
+    /// resolves under it.
     pub fn is_refused(&self) -> bool {
         matches!(self.scope.source, Source::Refused)
     }

@@ -3,10 +3,11 @@ name: Mutants
 # Mutation testing. On a pull request it mutates only the lines the PR
 # touches (`--in-diff`) and fails on a survivor; on the weekly schedule and
 # on a push to a patch line it mutates the whole workspace in shards
-# and reports the kill rate per file. The shard size is to keep every shard
-# inside the job limit at a measured per-mutant cost; the size in force is
-# provisional, set to fit GitHub's matrix cap before that cost was measured
-# under cargo-nextest (scripts/mutants-sweep.sh, Sizing).
+# and reports the kill rate per file. The shard size keeps every shard
+# inside its step limit at the per-mutant cost measured under cargo-nextest
+# (scripts/mutants-sweep.sh, Sizing). A matrix holds at most 256 shards, so
+# the shards run as two matrix jobs, `shard_a` and `shard_b`, with the same
+# steps; the plan job deals the shards between them.
 #
 # The sweep refuses to be blind. A scheduled run cancelled at the 6 h job
 # limit leaves no outcomes, and a sweep that measured nothing must not pass
@@ -70,6 +71,8 @@ env:
   # weekly sweep and a dispatched one take 10, half, so that pull-request
   # CI is not queued behind them for days. `scripts/mutants-sweep.sh width`
   # picks the value for the event; the plan job hands it to the shards.
+  # When both shard jobs hold shards, each runs at its share of the width
+  # (`scripts/mutants-sweep.sh split`), so together they hold the width.
   MUTANTS_WIDTH_RELEASE: 16
   MUTANTS_WIDTH_SWEEP: 10
   # Line tables only, set once here for every job that builds: a backtrace
@@ -87,8 +90,13 @@ jobs:
       mode: ${{ steps.scope.outputs.mode }}
       total: ${{ steps.plan.outputs.total }}
       shards: ${{ steps.plan.outputs.shards }}
-      matrix: ${{ steps.plan.outputs.matrix }}
       width: ${{ steps.plan.outputs.width }}
+      matrix_a: ${{ steps.plan.outputs.matrix_a }}
+      count_a: ${{ steps.plan.outputs.count_a }}
+      width_a: ${{ steps.plan.outputs.width_a }}
+      matrix_b: ${{ steps.plan.outputs.matrix_b }}
+      count_b: ${{ steps.plan.outputs.count_b }}
+      width_b: ${{ steps.plan.outputs.width_b }}
       live_total: ${{ steps.plan.outputs.live_total }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,6 +109,12 @@ jobs:
 
       - name: Prove the summary's refusals
         run: python3 scripts/mutants-summary.py --self-test
+
+      # Every test of the sweep runs under this watch; a watch that does not
+      # work on the runner would leave a runaway mutant free to take the
+      # runner down with its shard (scripts/mutants-memory-watch.sh says why).
+      - name: Prove the memory watch over the tests
+        run: scripts/mutants-memory-watch.sh --self-test
 
       # Bump in lockstep with the local dev environment, here and in the
       # shard and live jobs together: the plan and the shards must run the
@@ -155,7 +169,8 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           set -eu
-          echo "width=$(scripts/mutants-sweep.sh width "$EVENT")" >> "$GITHUB_OUTPUT"
+          width=$(scripts/mutants-sweep.sh width "$EVENT")
+          echo "width=$width" >> "$GITHUB_OUTPUT"
           # shellcheck disable=SC2046
           scripts/mutants-sweep.sh plan $(cat plan/args) > plan/sizing
           cat plan/sizing
@@ -174,7 +189,8 @@ jobs:
           # shellcheck disable=SC2129
           echo "total=$total" >> "$GITHUB_OUTPUT"
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          echo "matrix=$(python3 -c "import json; print(json.dumps(list(range($shards))))")" >> "$GITHUB_OUTPUT"
+          # The shards of each shard job, their count and its width.
+          scripts/mutants-sweep.sh split "$shards" "$width" >> "$GITHUB_OUTPUT"
 
       - name: Hand the plan to the shards
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -224,8 +240,10 @@ jobs:
       # above all, with margin (scripts/check-disk-floor.sh says why).
       - name: Room for the baseline run
         run: ./scripts/check-disk-floor.sh "Unmutated baseline, before the tests" 10
+      # Under the memory watch each mutant's tests run under, so a test the
+      # watch would kill fails here by name.
       - name: Test the default members with every feature, as each mutant is tested
-        run: cargo nextest run --all-features --profile mutants
+        run: scripts/mutants-baseline.sh
       # Read again after the run, whatever its end: what it wrote is still on
       # disk, so this is close to the least room it had, and a run that came
       # within 2 GiB of a full disk fails the baseline by name.
@@ -233,21 +251,116 @@ jobs:
         if: always()
         run: ./scripts/check-disk-floor.sh "Unmutated baseline, after the tests" 2
 
-  shard:
+  shard_a:
     name: cargo-mutants shard ${{ matrix.shard }}
     needs: [plan, baseline]
     if: >-
-      always() && needs.plan.result == 'success' && needs.plan.outputs.total != '0' &&
+      always() && needs.plan.result == 'success' && needs.plan.outputs.count_a != '0' &&
       (needs.baseline.result == 'success' ||
        (needs.baseline.result == 'skipped' && needs.plan.outputs.mode == 'in-diff'))
     runs-on: ubuntu-latest
     timeout-minutes: 330
     strategy:
       fail-fast: false
-      # The width the top of this file names for the event.
-      max-parallel: ${{ fromJSON(needs.plan.outputs.width) }}
+      # This job's share of the width the top of this file names for the
+      # event.
+      max-parallel: ${{ fromJSON(needs.plan.outputs.width_a) }}
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        shard: ${{ fromJSON(needs.plan.outputs.matrix_a) }}
+    env:
+      # cargo-mutants builds in a copy of the tree; this keeps its builds in
+      # the workspace's target directory, where they stay after the copy is
+      # removed and the reading after the run counts them. No cache is
+      # restored there: rust-cache keys a cache on this variable too, and no
+      # job that sets it saves one. So every shard builds from cold, the
+      # floor before its run is for a cold build of every feature as well as
+      # the mutants, and the reading after the run holds one that needed
+      # more.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      MUTANTS_BASELINE: ${{ needs.plan.outputs.mode == 'full' && 'skip' || 'run' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/disk-headroom
+      # libclang and the system SQLite header: every feature on switches
+      # `sqlite-unbundled` on, whose bindings bindgen generates.
+      - uses: ./.github/actions/build-prerequisites
+      - uses: ./.github/actions/toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mutants
+          save-if: false
+      - name: Fetch the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutants-plan
+          path: plan
+      # The version the plan job installs.
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants@27.1.0 --locked
+      # The version the baseline job installs.
+      - name: Install cargo-nextest
+        run: cargo install cargo-nextest@0.9.152 --locked
+      # Each mutant is built and tested in the step below, in a copy of the
+      # tree, so the floor is read before all of it (scripts/check-disk-floor.sh
+      # says why): a build that fails for want of space reads as an
+      # unviable mutant, and a test that fails for it as a caught one.
+      - name: Room for shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: ./scripts/check-disk-floor.sh "cargo-mutants shard $SHARD, before the mutants" 20
+      - name: Run shard ${{ matrix.shard }} of ${{ needs.plan.outputs.shards }}
+        timeout-minutes: 300
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+        run: |
+          set -eu
+          # shellcheck disable=SC2046
+          scripts/mutants-sweep.sh shard "$SHARD" "$SHARDS" out $(cat plan/args)
+      # Read again after the run, whatever its end: the target directory the
+      # mutants built into is still on disk, so this is close to the least
+      # room the run had. The summary judges a shard by its outcomes, not by
+      # its job, so a shard that came within 2 GiB of a full disk uploads
+      # none: it reads as lost and runs again, and a shard lost twice leaves
+      # the sweep red by number.
+      - name: Room left after shard ${{ matrix.shard }}
+        id: room
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: ./scripts/check-disk-floor.sh "cargo-mutants shard $SHARD, after the mutants" 2
+      - name: Upload shard ${{ matrix.shard }}
+        if: always() && steps.room.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: out/
+          retention-days: 30
+          if-no-files-found: error
+
+  # The shards past the first job's share, when the sweep has more than
+  # one matrix holds; its steps are the first job's, line for line
+  # (scripts/check-mutants-width-tests.sh holds them so). The job-level
+  # condition is read before the matrix, so with no shards of its own the
+  # job is skipped instead of failing on an empty matrix.
+  shard_b:
+    name: cargo-mutants shard ${{ matrix.shard }}
+    needs: [plan, baseline]
+    if: >-
+      always() && needs.plan.result == 'success' && needs.plan.outputs.count_b != '0' &&
+      (needs.baseline.result == 'success' ||
+       (needs.baseline.result == 'skipped' && needs.plan.outputs.mode == 'in-diff'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      # This job's share of the width the top of this file names for the
+      # event.
+      max-parallel: ${{ fromJSON(needs.plan.outputs.width_b) }}
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix_b) }}
     env:
       # cargo-mutants builds in a copy of the tree; this keeps its builds in
       # the workspace's target directory, where they stay after the copy is
@@ -333,8 +446,8 @@ jobs:
   # for any other reason alike.
   lost:
     name: Shards that did not finish
-    needs: [plan, shard]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.total != '0' && needs.shard.result != 'skipped' }}
+    needs: [plan, shard_a, shard_b]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.total != '0' && needs.shard_a.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -528,7 +641,7 @@ jobs:
 
   summary:
     name: Mutation summary
-    needs: [plan, baseline, shard, lost, retry, live]
+    needs: [plan, baseline, shard_a, shard_b, lost, retry, live]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 30

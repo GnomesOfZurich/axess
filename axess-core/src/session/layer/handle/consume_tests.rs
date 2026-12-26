@@ -3,6 +3,7 @@
 //! its retry carries the concurrent write along instead of overwriting it.
 
 use super::*;
+use crate::session::data::{CustomLimits, SessionData};
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::{ConditionalUpdate, MemorySessionStore, SessionStore};
 
@@ -34,12 +35,12 @@ fn request_holding(
 ) -> SessionInner {
     SessionInner {
         session: CookieSession::of_id(id),
-        data: loaded.clone(),
-        max_custom_bytes: 0,
+        data: loaded.clone().into(),
+        custom_limits: CustomLimits::cap(0),
         consume: Some(ConsumeTarget {
             store: Arc::new(store.clone()),
             ttl: TTL,
-            loaded: Some(loaded.clone()),
+            loaded: Some(loaded.clone().into()),
         }),
         ..SessionInner::detached(Arc::new(MockRng::new(1)))
     }
@@ -293,4 +294,73 @@ async fn a_rotated_take_does_not_carry_keys_planted_on_the_retired_row() {
         "a key planted on the retired row must not reach the new id: {:?}",
         a.data.custom
     );
+}
+
+/// A login begun over one that was left open puts its own stamp in place of
+/// the stored one, and another request of the browser writes the row in
+/// between. The take hands out the value this request set, not the one it
+/// replaced; once another request took the stored one, nothing.
+#[tokio::test]
+async fn a_rotated_take_hands_out_the_value_this_request_put_over_the_stored_one() {
+    for (left, handed_out) in [
+        (bag(&[("stamp", "old"), ("theme", "dark")]), Some("new")),
+        (bag(&[("theme", "dark")]), None),
+    ] {
+        let store = MemorySessionStore::new();
+        let id = SessionId::new(&MockRng::new(7));
+        let loaded = SessionData {
+            custom: bag(&[("stamp", "old")]),
+            ..SessionData::default()
+        };
+        store
+            .save(&SessionKey::of(&id), &loaded, TTL)
+            .await
+            .unwrap();
+        let mut a = request_holding(&store, id, &loaded);
+        a.set_custom_value("stamp".to_owned(), "new".into());
+        a.rotate_id();
+        concurrent_write(&store, &id, &loaded, left).await;
+
+        let taken = a.consume_custom("stamp").await;
+
+        assert_eq!(taken, handed_out.map(Into::into));
+    }
+}
+
+/// After a rotation, what a concurrent request stored can leave no room for
+/// the custom data this request set. The request goes on without it and
+/// knows that it is lost, so a write it requires is answered with a 500.
+#[tokio::test]
+async fn a_rotated_take_knows_when_this_requests_custom_data_is_lost() {
+    for (cap, lost) in [(400, false), (200, true)] {
+        let store = MemorySessionStore::new();
+        let id = SessionId::new(&MockRng::new(7));
+        let loaded = SessionData {
+            custom: bag(&[("reg_state", "S1")]),
+            ..SessionData::default()
+        };
+        store
+            .save(&SessionKey::of(&id), &loaded, TTL)
+            .await
+            .unwrap();
+        let mut a = request_holding(&store, id, &loaded);
+        a.custom_limits = CustomLimits::cap(cap);
+        assert!(a.set_custom_value("mine".into(), serde_json::json!("m".repeat(100))));
+        a.rotate_id();
+        let theirs = "t".repeat(120);
+        concurrent_write(
+            &store,
+            &id,
+            &loaded,
+            bag(&[("reg_state", "S1"), ("theirs", &theirs)]),
+        )
+        .await;
+
+        let taken = a.consume_custom("reg_state").await;
+
+        assert_eq!(taken, Some(serde_json::json!("S1")), "cap {cap}");
+        assert_eq!(a.data.custom["theirs"], theirs, "cap {cap}");
+        assert_eq!(a.data.custom.get("mine").is_none(), lost, "cap {cap}");
+        assert_eq!(a.custom_lost, lost, "cap {cap}");
+    }
 }

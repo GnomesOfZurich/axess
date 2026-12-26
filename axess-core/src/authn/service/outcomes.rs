@@ -266,7 +266,8 @@ pub enum SignupOutcome {
     /// The chosen password was refused: past the length limit, outside the
     /// tenant's rules, known from a breach, or not screened because the
     /// breach check could not answer. Its `Display` is the sentence to show
-    /// the person. Nothing was looked up or kept, so the answer says nothing
+    /// the person; for `RulesNotMet`, add what the rules ask for, which is
+    /// the `Display` of the tenant's `PasswordRules`. Nothing was looked up or kept, so the answer says nothing
     /// about the identifier.
     PasswordRefused(axess_factors::NewPasswordError),
     /// A user with this identifier already exists in the tenant.

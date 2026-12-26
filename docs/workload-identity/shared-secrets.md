@@ -52,17 +52,25 @@ is refused at start-up (`ServiceSecretError::TooShort`,
 
 The route:
 
-```rust,ignore
+```rust
 use axess::service_secret::{
     ServiceSecret, ServiceSecretCaller, ServiceSecretCheck, ServiceSecrets, SignedRequests,
 };
 use axess::{Stacked, level};
+use axum::{Router, http::StatusCode, routing::post};
 
 async fn bounce(caller: ServiceSecretCaller, body: String) -> StatusCode {
     tracing::info!(caller = %caller.name(), "bounce accepted");
     StatusCode::ACCEPTED
 }
 
+# use axess::AuthStack;
+# use axess_check_book::setup::workload::answer;
+# use axum::{body::Body, http::Request};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let stack = AuthStack::new((), axess::testing::test_edge());
+# let public_routes = Router::new();
 let secrets: ServiceSecrets = ServiceSecret::from_env("intake", "INTAKE_WEBHOOK_SECRET")?
     .into_iter()
     .collect();
@@ -73,6 +81,12 @@ let intake = stack.service_secrets(
     intake,
 );
 let served = stack.edge(intake.merge(public_routes)).serve();
+# // The variable is unset here, and the route is absent.
+# let app = served.into_test_router(([127, 0, 0, 1], 40_000).into());
+# let request = Request::post("/public/intake/bounce").body(Body::empty())?;
+# assert_eq!(answer(&app, request).await?.0, 404);
+# Ok(())
+# }
 ```
 
 The check covers the fallback of the routes it is given as well, and so
@@ -88,16 +102,68 @@ a gate attached with `.gate_routes(..)` leaves the fallback out.
 
 The caller:
 
-```rust,ignore
-let signer = ServiceSecret::from_env("intake", "INTAKE_WEBHOOK_SECRET")?
-    .expect("configured")
-    .signer();
-// The signature covers Content-Type and Content-Encoding: pass the headers
-// that go out (an empty map when the request sends neither).
-let mut headers = HeaderMap::new();
-headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-let header = signer.sign_for("intake", now_unix_seconds, &Method::POST, "/public/intake/bounce", &headers, &body);
-client.post(url).headers(headers).header(SIGNATURE_HEADER, header).body(body).send().await?;
+```rust
+use axess::service_secret::{SIGNATURE_HEADER, ServiceSecret};
+use axess::{Clock, SystemClock};
+use axum::http::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
+
+/// Posts `body` to the route at `base`, signed with `secret`.
+async fn report_bounce(
+    client: &reqwest::Client,
+    base: &str,
+    secret: &ServiceSecret,
+    body: String,
+) -> Result<reqwest::Response, reqwest::Error> {
+    // The signature covers Content-Type and Content-Encoding: pass the headers
+    // that go out (an empty map when the request sends neither).
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let path = "/public/intake/bounce";
+    let signature = secret.signer().sign_for(
+        "intake",
+        SystemClock.now().unix_seconds(),
+        &Method::POST,
+        path,
+        &headers,
+        body.as_bytes(),
+    );
+    client
+        .post(format!("{base}{path}"))
+        .headers(headers)
+        .header(SIGNATURE_HEADER, signature)
+        .body(body)
+        .send()
+        .await
+}
+
+# use axess::service_secret::{ServiceSecretCheck, ServiceSecrets, SignedRequests};
+# use axess::{AuthStack, Stacked, level};
+# use axum::{Router, routing::post};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let client = reqwest::Client::new();
+# let ours = ServiceSecret::new("intake", "0123456789abcdef0123456789abcdef")?;
+# let other = ServiceSecret::new("intake", "fedcba9876543210fedcba9876543210")?;
+# let check = ServiceSecretCheck::signed(
+#     ServiceSecrets::new().with(ours.clone()),
+#     SignedRequests::default().audience("intake"),
+# )?;
+# let intake: Router<Stacked<level::ServiceSecret>> =
+#     Router::new().route("/public/intake/bounce", post(async |body: String| body));
+# let stack = AuthStack::new((), axess::testing::test_edge());
+# let intake = stack.edge(stack.service_secrets(check, intake)).serve();
+# let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+# let base = format!("http://{}", listener.local_addr()?);
+# tokio::spawn(async move { axum::serve(listener, intake.into_make_service()).await });
+let accepted = report_bounce(&client, &base, &ours, r#"{"to":"alice"}"#.into()).await?;
+assert_eq!(accepted.status(), 200);
+
+// Signed with a secret the route does not hold.
+let refused = report_bounce(&client, &base, &other, r#"{"to":"alice"}"#.into()).await?;
+assert_eq!(refused.status(), 401);
+# Ok(())
+# }
 ```
 
 The route reads the body in full to check the signature (up to
@@ -111,23 +177,36 @@ outside the check), since N concurrent requests can hold N times the limit.
 The route refuses a signature whose timestamp is
 more than `SignedRequests::tolerance` (five minutes by default) from
 its clock in either direction, and one it has already accepted within
-that window. What is remembered is the request (the caller, the stamp, the
-method, the target and the body), not the signature it arrived with, so a
-request accepted under one scheme is refused when it comes again under another
-(`v3` stripped to `v2`, `v1` sent as `v2`).
+that window. The clock is read when the headers arrive and again when the body
+has, so a sender cannot hold a body back until its stamp is forgotten. What is
+remembered is the request (the caller, the stamp, the method, the target and
+the body), not the signature it arrived with, so a request accepted under one
+scheme is refused when it comes again under another (`v3` stripped to `v2`,
+`v1` sent as `v2`).
 
 The replay memory is per process. Behind several instances, a request
 replayed to a different instance inside the window is caught only through a
 replay store every instance shares, `SignedRequests::with_replay_store` (the
 `jwt` feature):
 
-```rust,ignore
-let replay = ValkeyJtiReplayStore::new(client)
+```rust,no_run
+use axess::backends::valkey::JtiReplayStore;
+use axess::service_secret::SignedRequests;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# use fred::interfaces::ClientLike as _;
+# let client = fred::clients::Client::default();
+# client.init().await?;
+let replay = JtiReplayStore::new(client)
     .await?
     .with_prefix("axess:service-signature:intake");
 let signed = SignedRequests::default()
     .audience("intake")
     .with_replay_store(replay);
+# drop(signed);
+# Ok(())
+# }
 ```
 
 Each instance still remembers what it accepted, and asks the store only about
@@ -152,7 +231,8 @@ A signature names its recipient. The route is configured with
 `SignedRequests::audience("intake")`, the caller signs with
 `ServiceSigner::sign_for("intake", ...)`, and the signature covers that name
 (`v3`), so what one recipient receives does not verify at another service
-that shares the secret. A `SignedRequests` with no audience is refused by
+that shares the secret. A `SignedRequests` whose audience is empty, or that has
+none and no `accept_unaddressed_until`, is refused by
 `ServiceSecretCheck::signed` with `ServiceSecretError::MissingAudience`.
 Even so, give every recipient its own secret: a secret shared by two
 recipients is exposed at both when either is compromised.
@@ -190,6 +270,92 @@ fixed header. Rotate the secret on a schedule, keep the route's access
 logs free of request headers, and do not accept the same secret on any
 route that does more than the caller needs.
 
+Two callers of one route, each with a secret of its own:
+
+```rust
+use axess::service_secret::{
+    ServiceSecret, ServiceSecretCaller, ServiceSecretCheck, ServiceSecrets,
+};
+use axess::{Stacked, level};
+use axum::{Router, routing::post};
+
+async fn nightly(caller: ServiceSecretCaller) -> String {
+    format!("started for {}", caller.name())
+}
+
+# use axess::AuthStack;
+# use axess_check_book::setup::workload::answer;
+# use axum::{body::Body, http::Request};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let stack = AuthStack::new((), axess::testing::test_edge());
+# let (cron_secret, relay_secret) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+let secrets = ServiceSecrets::new()
+    .with(ServiceSecret::new("cron", cron_secret)?)
+    .with(ServiceSecret::new("relay", relay_secret)?);
+let routes: Router<Stacked<level::ServiceSecret>> =
+    Router::new().route("/jobs/nightly", post(nightly));
+let routes = stack.service_secrets(ServiceSecretCheck::bearer(secrets), routes);
+
+# let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+let presenting = |secret: &str| {
+    Request::post("/jobs/nightly")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::empty())
+};
+let (status, body) = answer(&app, presenting(cron_secret)?).await?;
+assert_eq!((status, body.as_str()), (200, "started for cron"));
+let (status, body) = answer(&app, presenting(relay_secret)?).await?;
+assert_eq!((status, body.as_str()), (200, "started for relay"));
+
+// A wrong secret, and none.
+assert_eq!(answer(&app, presenting("not a secret")?).await?.0, 401);
+let bare = Request::post("/jobs/nightly").body(Body::empty())?;
+assert_eq!(answer(&app, bare).await?.0, 401);
+# Ok(())
+# }
+```
+
+`app` is the served router and `answer` sends a request to it. For a caller
+that can set only a header of its own, the check is
+`ServiceSecretCheck::header`, and the secret is the header's whole value:
+
+```rust
+use axess::service_secret::{ServiceSecret, ServiceSecretCheck, ServiceSecrets};
+use axum::http::HeaderName;
+
+# use axess::{AuthStack, Stacked, level};
+# use axess_check_book::setup::workload::answer;
+# use axum::{Router, body::Body, http::Request, routing::post};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let stack = AuthStack::new((), axess::testing::test_edge());
+# let relay_secret = "fedcba9876543210fedcba9876543210";
+# let routes: Router<Stacked<level::ServiceSecret>> =
+#     Router::new().route("/jobs/nightly", post(async || "started"));
+let check = ServiceSecretCheck::header(
+    ServiceSecrets::new().with(ServiceSecret::new("relay", relay_secret)?),
+    HeaderName::from_static("x-relay-secret"),
+);
+let routes = stack.service_secrets(check, routes);
+
+# let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+let presenting = |name: &str, value: &str| {
+    Request::post("/jobs/nightly").header(name, value).body(Body::empty())
+};
+assert_eq!(answer(&app, presenting("x-relay-secret", relay_secret)?).await?.0, 200);
+assert_eq!(answer(&app, presenting("x-relay-secret", "not a secret")?).await?.0, 401);
+
+// The same secret in another header is not read.
+let bearer = format!("Bearer {relay_secret}");
+assert_eq!(answer(&app, presenting("authorization", &bearer)?).await?.0, 401);
+# Ok(())
+# }
+```
+
+Load the secrets with `ServiceSecret::from_env`, as above, rather than from
+the source.
+
 ## In every mode
 
 - **Rotation.** Secrets are named. Configure the new one beside the old
@@ -208,4 +374,4 @@ route that does more than the caller needs.
   `{:?}` prints the caller's name alone.
 - **Unconfigured routes are absent.** With no secret configured the
   route answers `404`, as if it did not exist. A wrong or missing
-credential answers `401`.
+  credential answers `401`.

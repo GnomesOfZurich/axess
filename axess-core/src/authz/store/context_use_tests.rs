@@ -4,6 +4,7 @@
 //! can hold one, in templates as well as in policies.
 
 use super::PolicyStore;
+use axess_testing::mock_tracing::TracingCapture;
 
 /// A principal with a `name` and a `context` attribute, and a request context
 /// with an optional `mfa` flag and an optional `level`.
@@ -141,4 +142,23 @@ fn one_reading_policy_among_others_is_a_read() {
         r#"permit(principal, action, resource);
            forbid(principal, action, resource) when { principal.name == "mallory" };"#
     ));
+}
+
+/// A policy Cedar gives no syntax tree for counts as a read, and a warning
+/// names it, so a gate asks for a context provider instead of deciding on an
+/// empty context. The call with one argument too many loads because Cedar
+/// does not check what stands after `true ||`.
+#[test]
+fn a_policy_without_a_syntax_tree_counts_as_a_read_and_is_named() {
+    let capture = TracingCapture::install();
+    assert!(reads_context(
+        r#"permit(principal, action, resource) when {
+            true || decimal("1.0", "2.0") == decimal("1.0")
+        };"#
+    ));
+    assert!(
+        capture.contains_at_level(tracing::Level::WARN, "policy=policy0"),
+        "{:?}",
+        capture.events()
+    );
 }

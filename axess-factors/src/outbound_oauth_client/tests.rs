@@ -53,6 +53,7 @@ fn loopback_new(
     )
 }
 
+mod bounds;
 mod caching;
 mod client_auth;
 mod responses;

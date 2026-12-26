@@ -56,6 +56,7 @@ fn token(suffix: &str) -> RefreshToken {
         authn_time: None,
         revoked_reason: None,
         revoked_at: None,
+        tenant_provider: None,
     }
 }
 
@@ -248,6 +249,7 @@ mod compromise_revokes_the_familys_devices {
                 tenant_id: &tenant,
                 device_info: None,
                 device_id: Some(device),
+                tenant_provider: None,
             },
             &config,
             store,
@@ -303,5 +305,150 @@ mod compromise_revokes_the_familys_devices {
         let target = trusted_device(&devices).await;
         let level = reuse_on(&backend, &devices, target).await;
         assert_eq!(level, DeviceTrustLevel::Trusted);
+    }
+}
+
+mod rows_from_before_the_tenant_provider_column {
+    //! A database that ran the migrations up to the one before
+    //! `tenant_provider`, with a row written by the statement of that time.
+
+    use super::*;
+    use axess::SessionData;
+    use axess::SystemRng;
+    use axess::session::{
+        IssueRequest, Refresh, RefreshTokenConfig, issue_refresh_token_from_login,
+    };
+    use sqlx::SqlitePool;
+
+    /// Where the database starts: the migration before the WebAuthn handle
+    /// and the column, so the two are the ones `run` applies.
+    const BEFORE: i64 = 20261115000000;
+
+    /// A database at [`BEFORE`] with `token` in it, then every migration
+    /// that follows.
+    async fn migrated_with(clock: &MockClock, token: &RefreshToken) -> SqlitePool {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:").expect("in-memory url");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("connect in-memory sqlite");
+        let migrator = sqlx::migrate!();
+        migrator.run_to(BEFORE, &pool).await.expect("before");
+        seed(
+            clock,
+            &pool,
+            &axess::authn::FactorSecretCipher::new(*b"0123456789abcdef0123456789abcdeF")
+                .with_clock(std::sync::Arc::new(clock.clone())),
+        )
+        .await
+        .expect("seed");
+        sqlx::query(
+            "INSERT INTO refresh_tokens
+                 (id, user_id, tenant_id, token_hash, family_id, device_id,
+                  device_info, issued_at, expires_at, revoked, authn_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7, 0, ?8)",
+        )
+        .bind(token.id.to_string())
+        .bind(token.user_id.to_string())
+        .bind(token.tenant_id.to_string())
+        .bind(&token.token_hash)
+        .bind(token.family_id.map(|f| f.to_string()))
+        .bind(token.issued_at.to_rfc3339_numeric_offset())
+        .bind(token.expires_at.to_timestamp().to_rfc3339_numeric_offset())
+        .bind(token.authn_time.map(|t| t.to_rfc3339_numeric_offset()))
+        .execute(&pool)
+        .await
+        .expect("a row of that time");
+        migrator.run(&pool).await.expect("the migrations after");
+        pool
+    }
+
+    /// A token as the library issues it, with its plaintext.
+    async fn issued(clock: &MockClock, tenant_provider: Option<&str>) -> (String, RefreshToken) {
+        let now = MockClock::reference_time();
+        let (user, tenant) = (token("c0").user_id, token("c0").tenant_id);
+        issue_refresh_token_from_login(
+            IssueRequest {
+                user_id: &user,
+                tenant_id: &tenant,
+                device_info: None,
+                device_id: None,
+                tenant_provider: tenant_provider.map(str::to_owned),
+            },
+            &RefreshTokenConfig::default(),
+            &backend(clock).await,
+            &SystemRng,
+            now,
+            now,
+        )
+        .await
+        .expect("issued")
+    }
+
+    async fn refreshed(store: &OurBackend, plaintext: &str) -> (SessionData, String, RefreshToken) {
+        let tenant = token("c0").tenant_id;
+        let (session, rotated) = Refresh::new(plaintext, &tenant, |_| async { true })
+            .without_device_check()
+            .run(
+                store,
+                &RefreshTokenConfig::default(),
+                &SystemRng,
+                MockClock::reference_time(),
+            )
+            .await
+            .expect("the token refreshes");
+        let (next, child) = rotated.expect("rotated");
+        (session, next, child)
+    }
+
+    #[tokio::test]
+    async fn an_old_row_reads_and_refreshes_as_it_did() {
+        let clock = MockClock::at_reference();
+        let (plaintext, written) = issued(&clock, None).await;
+        let store = OurBackend::new(migrated_with(&clock, &written).await)
+            .with_clock(std::sync::Arc::new(clock.clone()));
+
+        let read = store
+            .find_token(&written.token_hash)
+            .await
+            .expect("the old row reads")
+            .expect("the old row");
+        assert_eq!(format!("{read:?}"), format!("{written:?}"));
+        assert_eq!(read.tenant_provider, None);
+
+        let (session, next, child) = refreshed(&store, &plaintext).await;
+        assert!(session.auth_state.is_authenticated());
+        assert_eq!(session.custom, SessionData::default().custom);
+        assert_eq!(child.family_id, written.family_id);
+        assert_eq!(child.tenant_provider, None);
+        refreshed(&store, &next).await;
+    }
+
+    /// Each statement that writes a token writes the provider: the plain
+    /// insert, the capped issue and the rotation.
+    #[tokio::test]
+    async fn the_provider_is_stored_by_every_way_of_writing_a_token() {
+        let clock = MockClock::at_reference();
+        let store = backend(&clock).await;
+        let named = |suffix: &str| RefreshToken {
+            tenant_provider: Some("sso".to_owned()),
+            ..token(suffix)
+        };
+        store.store_token(&named("c1")).await.expect("store");
+        store.issue_capped(&named("c2"), 10).await.expect("issue");
+        store
+            .rotate_token(&named("c1").id, &named("c3"))
+            .await
+            .expect("rotate");
+
+        for hash in ["hash-c1", "hash-c2", "hash-c3"] {
+            let row = store.find_token(hash).await.expect("find").expect("row");
+            assert_eq!(row.tenant_provider.as_deref(), Some("sso"), "{hash}");
+        }
+        let active = store.active_tokens(&token("c1").user_id).await;
+        for row in active.expect("active") {
+            assert_eq!(row.tenant_provider.as_deref(), Some("sso"));
+        }
     }
 }

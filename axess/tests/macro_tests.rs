@@ -154,7 +154,7 @@ mod authz_tests {
     use super::*;
     use axess::authz::{AuthzGates, PolicyStore, RequestEntityProvider, ResourceTemplate};
     use axess::{ReadOnlySession, SessionOnly, Stacked, require_authz};
-    use axess_core::authz::AuthzError;
+    use axess_core::authz::ProviderError;
     use axum::routing::MethodRouter;
     use axum::{Extension, http::Method};
     use cedar_policy::{Entities, Entity, EntityUid, RestrictedExpression};
@@ -242,7 +242,7 @@ mod authz_tests {
             resource: &'a EntityUid,
             action: &'a EntityUid,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+            Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
         > {
             // Synthetic test fixture; doesn't read session/action; explicit
             // acknowledgment per the axess no-`_`-prefix convention.
@@ -255,11 +255,11 @@ mod authz_tests {
                     HashMap::<String, RestrictedExpression>::new(),
                     HashSet::new(),
                 )
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))?;
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))?;
                 let res = Entity::new(resource, HashMap::new(), HashSet::new())
-                    .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))?;
+                    .map_err(|e| ProviderError::undecided(format!("{e:?}")))?;
                 Entities::from_entities(vec![user, res], None)
-                    .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                    .map_err(|e| ProviderError::undecided(format!("{e:?}")))
             })
         }
     }
@@ -692,6 +692,27 @@ mod authz_tests {
         let arm = axess_core::__private::GatedArm::new(
             get(|| async { "doc body" }),
             require_authz!(gates, "View", "Doc:{id}"),
+        );
+        let _: Router<Stacked<SessionOnly>> =
+            axess_core::__private::route_gated(Router::new(), "/docs", [arm]);
+    }
+
+    /// A limiter inside the authorization gate leaves the gate's template
+    /// readable: `route_gated` still refuses a path without the placeholder
+    /// where the router is built, and not with a 403 for every request.
+    #[test]
+    #[should_panic(expected = "names a path placeholder that the route `/docs` does not have")]
+    fn a_gate_with_a_limiter_inside_keeps_its_placeholder_check_where_the_router_is_built() {
+        let clock = axess::testing::MockClock::at_reference();
+        let gates = gates(&clock);
+        let limiter = axess::RateLimiter::by_user(
+            axess::RateLimitConfig::builder()
+                .clock(clock.clone())
+                .build(),
+        );
+        let arm = axess_core::__private::GatedArm::new(
+            get(|| async { "doc body" }),
+            require_authz!(gates, "View", "Doc:{id}").then(limiter),
         );
         let _: Router<Stacked<SessionOnly>> =
             axess_core::__private::route_gated(Router::new(), "/docs", [arm]);

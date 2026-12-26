@@ -107,6 +107,35 @@ fn a_resolver_decides_and_its_answers_are_checked() {
     assert!(format!("{config:?}").contains("Resolved(..)"));
 }
 
+/// A written port is the origin's own: the default one is matched with and
+/// without it, any other only with it.
+#[test]
+fn a_listed_origin_is_matched_at_its_own_port() {
+    let config = DeviceKeyConfig::new("https://unused.example")
+        .with_origins(["https://acme.example:443", "https://beta.example:8443"]);
+    assert_eq!(config.validate(), Ok(()));
+    for (host, expected) in [
+        ("acme.example", Some("https://acme.example")),
+        ("acme.example:443", Some("https://acme.example")),
+        ("beta.example:8443", Some("https://beta.example:8443")),
+        ("beta.example", None),
+        ("beta.example:443", None),
+    ] {
+        assert_eq!(
+            origin(&config, &request(Some(host), None)).as_deref(),
+            expected,
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn a_key_origin_reads_as_its_serialization() {
+    let host = RequestHost::parse("ACME.example:443").expect("a host");
+    assert_eq!(KeyOrigin::https(&host).as_str(), "https://acme.example");
+    assert_eq!(KeyOrigin::http(&host).as_str(), "http://acme.example:443");
+}
+
 /// Configured origins are held normalised, and matched by any spelling
 /// a client's URL serializer writes for them.
 #[test]
@@ -203,4 +232,47 @@ fn an_http_answer_needs_the_local_development_configuration() {
         origin(&local, &request(Some("acme.example"), None)).as_deref(),
         Some("http://acme.example")
     );
+}
+
+/// An origin made from a request's host reads back as its ASCII
+/// serialization: the scheme, the host in lower case, and the port unless
+/// it is the scheme's default.
+#[test]
+fn a_key_origin_reads_back_as_its_serialization() {
+    let host = |text: &str| RequestHost::parse(text).unwrap();
+    assert_eq!(
+        KeyOrigin::https(&host("ACME.example:443")).as_str(),
+        "https://acme.example"
+    );
+    assert_eq!(
+        KeyOrigin::https(&host("acme.example:8443")).as_str(),
+        "https://acme.example:8443"
+    );
+    assert_eq!(
+        KeyOrigin::http(&host("acme.example:443")).as_str(),
+        "http://acme.example:443"
+    );
+}
+
+/// A listed origin on its scheme's default port, written or not, answers a
+/// host with that port and one without; one on another port answers that
+/// port alone, never the default one, which another service may serve.
+#[test]
+fn a_listed_origin_answers_the_default_port_only_when_it_is_its_own() {
+    let config = DeviceKeyConfig::new("https://unused.example")
+        .with_origins(["https://acme.example:443", "https://beta.example:8443"]);
+    assert_eq!(config.validate(), Ok(()));
+    for (host, expected) in [
+        ("acme.example", Some("https://acme.example")),
+        ("acme.example:443", Some("https://acme.example")),
+        ("beta.example:8443", Some("https://beta.example:8443")),
+        ("beta.example", None),
+        ("beta.example:443", None),
+    ] {
+        assert_eq!(
+            origin(&config, &request(Some(host), None)).as_deref(),
+            expected,
+            "{host}"
+        );
+    }
 }

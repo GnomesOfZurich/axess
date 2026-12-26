@@ -7,7 +7,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
-use super::{CoordinationError, ReloadFuture, ReloadReceiver};
+use super::{CoordinationError, Offered, ReloadFuture, ReloadReceiver};
 use crate::authz::{
     error::AuthzError, provider::AuthzEntityProvider, session::AuthzStore, store::policy_set_digest,
 };
@@ -272,6 +272,9 @@ impl<P: AuthzEntityProvider + 'static> AuthzStore<P> {
         };
         let generation = versioned.generation();
         let bundle = versioned.into_bundle();
+        // Compared under the reload lock: two followers may read two
+        // generations at once, and the older one may be applied last.
+        let serialised = self.reload_lock().await;
         if self.policy_digest().as_deref() == Some(bundle.digest().as_str()) {
             self.record_generation(generation);
             return;
@@ -289,14 +292,14 @@ impl<P: AuthzEntityProvider + 'static> AuthzStore<P> {
             self.count_refused();
             return;
         }
-        // The refusal is logged and counted inside; the set in force stays.
-        if self
-            .reload_from(&bundle.policy_text, &bundle.schema_json, origin)
-            .await
-            .is_ok()
-        {
-            self.record_generation(generation);
-        }
+        let set = Offered {
+            policy_text: &bundle.policy_text,
+            schema_json: &bundle.schema_json,
+            generation,
+            origin,
+        };
+        // A refusal is logged and counted inside; the set in force stays.
+        let _ = self.reload_under(serialised, set).await;
     }
 
     fn generation_in_force(&self) -> Option<u64> {
@@ -306,8 +309,10 @@ impl<P: AuthzEntityProvider + 'static> AuthzStore<P> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
 
-    fn record_generation(&self, generation: Option<u64>) {
+impl<P: AuthzEntityProvider> AuthzStore<P> {
+    pub(super) fn record_generation(&self, generation: Option<u64>) {
         let Some(generation) = generation else {
             return;
         };

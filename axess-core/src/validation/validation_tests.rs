@@ -84,8 +84,9 @@ fn email_length_boundary_at_254() {
              (kills `> with ==` and `> with >=` mutations)"
     );
 
-    // Exactly 255 bytes; one over the cap.
-    let at_255 = format!("a@{}.co", "b".repeat(250));
+    // The same address with one more byte: every label is still within 63,
+    // so only the cap refuses it.
+    let at_255 = format!("{at_254}e");
     assert_eq!(at_255.len(), 255);
     assert!(
         !is_valid_email(&at_255),
@@ -676,4 +677,64 @@ fn a_name_takes_combining_marks_and_refuses_circled_letters() {
     assert!(is_valid_name("\u{915}\u{94d}\u{937}"));
     assert!(!is_valid_name("\u{24b6}\u{24b7}"));
     assert!(!is_valid_name("\u{1f130}\u{1f131}"));
+}
+
+/// A variation selector and the combining grapheme joiner are drawn as
+/// nothing, so an identifier holding one reads as another account's.
+#[test]
+fn a_mark_drawn_as_nothing_is_refused_in_an_identifier() {
+    for c in ['\u{034F}', '\u{17B4}', '\u{180B}', '\u{FE0F}', '\u{E0100}'] {
+        let identifier = format!("admin{c}");
+        assert!(
+            !is_acceptable_new_identifier(&identifier),
+            "U+{:04X}",
+            u32::from(c)
+        );
+        assert_eq!(
+            normalise_identifier(&identifier).as_deref(),
+            Some("admin"),
+            "U+{:04X}",
+            u32::from(c)
+        );
+        assert!(
+            is_acceptable_identifier(&identifier),
+            "a stored account keeps signing in: U+{:04X}",
+            u32::from(c)
+        );
+    }
+}
+
+/// A region is two capitals, both of them: one capital beside a small letter
+/// is not a region, whichever of the two it is, and neither is a code whose
+/// language is in capitals.
+#[test]
+fn a_language_region_needs_both_letters_in_upper_case() {
+    assert!(is_valid_language_code("en-US"));
+    for code in ["en-uS", "en-Us", "EN-US", "eN-US", "En-US"] {
+        assert!(!is_valid_language_code(code), "{code}");
+    }
+}
+
+/// The last two code points of every plane are noncharacters: an identifier
+/// holding one is refused, and the limiter's key does not keep one, so a
+/// spelling with one in it is not a key of its own.
+#[test]
+fn the_two_last_code_points_of_every_plane_are_refused_and_folded_away() {
+    for plane in 0..=0x10u32 {
+        for low in [0xFFFEu32, 0xFFFF] {
+            let c = char::from_u32((plane << 16) | low).expect("a scalar value");
+            let identifier = format!("ali{c}ce@example.org");
+            assert!(
+                !is_acceptable_identifier(&identifier),
+                "U+{:04X}",
+                u32::from(c)
+            );
+            assert_eq!(
+                normalise_identifier(&identifier).as_deref(),
+                Some("alice@example.org"),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
 }

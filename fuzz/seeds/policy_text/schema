@@ -1,0 +1,1 @@
+{"App":{"entityTypes":{"User":{"shape":{"type":"Record","attributes":{"a":{"type":"A"}}}},"Doc":{}},"commonTypes":{"A":{"type":"Set","element":{"type":"B"}},"B":{"type":"Long"}},"actions":{"View":{"appliesTo":{"principalTypes":["User"],"resourceTypes":["Doc"]}}}}}

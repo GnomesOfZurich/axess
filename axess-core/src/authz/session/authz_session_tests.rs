@@ -1,4 +1,5 @@
 use super::*;
+use crate::authz::ProviderError;
 use crate::authz::store::PolicyStore;
 use axess_clock::testing::Shift;
 use cedar_policy::{Entities, EntityUid, Schema};
@@ -30,14 +31,13 @@ struct ErroringProvider;
 
 impl AuthzEntityProvider for ErroringProvider {
     type ResourceId = String;
-    type Error = std::convert::Infallible;
 
     async fn entities_for(
         &self,
         principal: &EntityUid,
         resource_id: &Self::ResourceId,
         action: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         tracing::trace!(
             target: "axess::authz::test_stub",
             ?principal,
@@ -54,7 +54,7 @@ impl AuthzEntityProvider for ErroringProvider {
         _: Option<&str>,
         resource_id: &Self::ResourceId,
         action: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         self.entities_for(principal, resource_id, action).await
     }
 
@@ -98,14 +98,13 @@ struct TenantRecordingProvider {
 
 impl AuthzEntityProvider for TenantRecordingProvider {
     type ResourceId = String;
-    type Error = std::convert::Infallible;
 
     async fn entities_for(
         &self,
         principal: &EntityUid,
         resource_id: &Self::ResourceId,
         action: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         tracing::trace!(?principal, ?resource_id, ?action, "tenant-less path");
         self.seen.lock().unwrap().push(None);
         Ok(Entities::empty())
@@ -117,7 +116,7 @@ impl AuthzEntityProvider for TenantRecordingProvider {
         tenant: Option<&str>,
         resource_id: &Self::ResourceId,
         action: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         tracing::trace!(?principal, ?resource_id, ?action, "tenant path");
         self.seen.lock().unwrap().push(tenant.map(str::to_string));
         Ok(Entities::empty())
@@ -156,9 +155,15 @@ fn tenant_store() -> Arc<AuthzStore<TenantRecordingProvider>> {
 async fn the_session_tenant_reaches_the_provider() {
     let store = tenant_store();
     let authz = store.for_user_in_tenant("alice", "tenant-a").unwrap();
-    assert!(authz.is_permitted("View", &"doc1".to_string()).await);
+    assert_eq!(
+        authz.is_permitted("View", &"doc1".to_string()).await,
+        Ok(true)
+    );
     let authz = store.for_user_id("alice").unwrap();
-    assert!(authz.is_permitted("View", &"doc1".to_string()).await);
+    assert_eq!(
+        authz.is_permitted("View", &"doc1".to_string()).await,
+        Ok(true)
+    );
     let seen = store.provider.seen.lock().unwrap().clone();
     assert_eq!(seen, vec![Some("tenant-a".to_string()), None]);
 }
@@ -196,7 +201,10 @@ async fn a_denial_before_evaluation_emits_a_decision_event() {
 
     let store = tenant_store();
     let authz = store.for_user_id("alice").unwrap();
-    assert!(!authz.is_permitted("View", &"bad".to_string()).await);
+    assert_eq!(
+        authz.is_permitted("View", &"bad".to_string()).await,
+        Ok(false)
+    );
 
     let events = capture.0.lock().unwrap().clone();
     assert!(

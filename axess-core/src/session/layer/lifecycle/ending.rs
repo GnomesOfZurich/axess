@@ -8,7 +8,7 @@
 //! several requests that carry the same cookie one records the ending and
 //! the others record nothing. And the three steps run in a task the request
 //! only waits for, so a client that disconnects between two of them does
-//! not stop the third.
+//! not stop the third. The registry entries go in that task too, after the row.
 //!
 //! The claim is the decision to end the session, and it keeps the reason.
 //! A request that finds a claim older than its lease finishes that ending,
@@ -34,10 +34,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axess_clock::Timestamp;
+use tracing::Instrument;
 
-use crate::session::data::{EndingClaim, SessionData};
+use crate::session::data::{EndingClaim, SessionData, keeping_records};
 use crate::session::id::SessionKey;
 use crate::session::layer::audit::{LayerSessionEnded, SessionEndAudit, SessionEndReason};
+use crate::session::storage::row_too_large;
 use crate::session::store::{
     ConditionalUpdate, SessionRegistryHandle, SessionStore, note_revocation,
 };
@@ -68,31 +70,64 @@ pub(crate) fn ended_record(
 /// A registry entry: whose it is, and under which key.
 pub(crate) type Entry = (crate::authn::ids::UserId, SessionKey);
 
+/// The registry entries of one row. There are never more than two, so they are
+/// held in place: every signed-in request notes them, and allocates nothing
+/// for it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RowEntries([Option<Entry>; 2]);
+
+impl RowEntries {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.0.iter().copied().flatten()
+    }
+
+    pub(crate) fn contains(&self, entry: &Entry) -> bool {
+        self.0.contains(&Some(*entry))
+    }
+
+    /// Forget `entry`, when it is one of them.
+    pub(crate) fn remove(&mut self, entry: &Entry) {
+        for held in &mut self.0 {
+            held.take_if(|held| held == entry);
+        }
+    }
+}
+
+impl From<Entry> for RowEntries {
+    fn from(entry: Entry) -> Self {
+        Self([Some(entry), None])
+    }
+}
+
 /// The registry entries a session that ended leaves behind: its own, under
 /// `key`, and for an impersonation the entry its administrator holds it by.
 /// None for a session that was not signed in.
-pub(crate) fn entries_left(data: &SessionData, key: SessionKey) -> Vec<Entry> {
-    let Some(signed_in) = data.auth_state.signed_in() else {
-        return Vec::new();
-    };
-    let mut entries = vec![(*signed_in.user_id, key)];
-    if let Some(imp) = signed_in.impersonator {
-        entries.push((imp.admin, imp.registry_anchor(signed_in.user_id)));
-    }
-    entries
+pub(crate) fn entries_left(data: &SessionData, key: SessionKey) -> RowEntries {
+    let own = data.auth_state.signed_in().map(|who| (*who.user_id, key));
+    RowEntries([own, anchor_of(data)])
+}
+
+/// The entry the administrator holds an impersonation by; `None` for any
+/// other session.
+pub(crate) fn anchor_of(data: &SessionData) -> Option<Entry> {
+    let signed_in = data.auth_state.signed_in()?;
+    let imp = signed_in.impersonator?;
+    Some((imp.admin, imp.registry_anchor(signed_in.user_id)))
 }
 
 /// Remove `entries` from the registry, once each: the last step of an
 /// ending, which cannot undo it. Without it an ended session stays listed by
 /// `active_sessions`, counted by the session limit, and a socket that
 /// watches it is never told. A registry that fails is logged, as every
-/// revocation is; the entry then lapses with its lifetime.
+/// revocation is; the entry then lapses with its lifetime. Answers the keys the
+/// ended sessions were under.
 pub(crate) async fn release_entries(
     registry: Option<&dyn SessionRegistryHandle>,
     entries: &[Entry],
-) {
+) -> Vec<SessionKey> {
+    let mut ended = Vec::new();
     let Some(registry) = registry else {
-        return;
+        return ended;
     };
     let mut released: Vec<&Entry> = Vec::new();
     for entry in entries {
@@ -100,11 +135,13 @@ pub(crate) async fn release_entries(
             continue;
         }
         released.push(entry);
-        note_revocation(
+        let under = note_revocation(
             registry.invalidate_session(&entry.0, &entry.1).await,
             "removing the registry entry of a session the layer ended",
         );
+        ended.extend(under.flatten());
     }
+    ended
 }
 
 /// What became of an ending.
@@ -113,11 +150,14 @@ pub(crate) enum Ended {
     /// This call ended the session: its ending is recorded and its row
     /// removed (or left claimed, when the store failed the removal).
     Done,
-    /// This call ended nothing: another request holds the ending, the row
-    /// could not be claimed or the ending recorded, or the task that ran
-    /// the ending panicked. The row stands and the session is refused for
-    /// this request.
+    /// This call ended nothing: the row could not be claimed or the ending
+    /// recorded, or the task that ran the ending panicked. The row stands and
+    /// the session is refused for this request.
     Deferred,
+    /// This call ended nothing: another request wrote, moved or ended the row
+    /// first. The session is refused for this request, and a caller that must
+    /// end it reads the row again.
+    Overtaken,
 }
 
 /// Everything the ending of a stored session needs, owned, so that it runs
@@ -125,6 +165,8 @@ pub(crate) enum Ended {
 pub(crate) struct StoredEnding<S> {
     pub(crate) store: S,
     pub(crate) audit: Arc<dyn SessionEndAudit>,
+    /// The layer's registry, which loses the entries of the ended session.
+    pub(crate) registry: Option<Arc<dyn SessionRegistryHandle>>,
     /// What is ended, and how.
     pub(crate) what: Ending,
 }
@@ -199,13 +241,22 @@ where
     /// shutdown of the runtime cancelled, ended nothing this request can
     /// rely on: [`Ended::Deferred`].
     pub(crate) async fn run_detached(self) -> Ended {
-        join_step(tokio::spawn(self.run()), "ending a stored session")
-            .await
-            .unwrap_or(Ended::Deferred)
+        join_step(
+            tokio::spawn(Box::pin(self.run()).in_current_span()),
+            "ending a stored session",
+        )
+        .await
+        .unwrap_or(Ended::Deferred)
     }
 
     async fn run(self) -> Ended {
-        end_stored(&self.store, &*self.audit, self.what).await
+        let left = entries_left(&self.what.row, self.what.ended.session_key);
+        let ended = end_stored(&self.store, &*self.audit, self.what).await;
+        if ended == Ended::Done {
+            let left: Vec<_> = left.iter().collect();
+            release_entries(self.registry.as_deref(), &left).await;
+        }
+        ended
     }
 }
 
@@ -237,16 +288,34 @@ where
     let mut claimed = row.clone();
     claimed.revision = row.revision.wrapping_add(1);
     claimed.ending = Some(claim);
-    match store
+    let mut write = store
         .update_if_revision(&key, row.revision, &claimed, ttl)
-        .await
+        .await;
+    if let Err(e) = &write
+        && row_too_large(e).is_some()
     {
+        // Stored under a higher limit than the store has now. The session is
+        // over, and its claim needs none of the custom data: with it the row
+        // could never be ended, and a rotation that fails would leave the
+        // session standing under its old id. The library's own records stay,
+        // since a session whose ending is taken back goes on with them.
+        tracing::warn!(
+            error = %e,
+            "the row of a session that ends is larger than the store takes; \
+             ending it without its custom data"
+        );
+        keeping_records(&mut claimed.custom, |custom| {
+            *custom = serde_json::Value::default();
+        });
+        write = store
+            .update_if_revision(&key, row.revision, &claimed, ttl)
+            .await;
+    }
+    match write {
         Ok(ConditionalUpdate::Written) => {}
         Ok(ConditionalUpdate::Conflict | ConditionalUpdate::Gone) => {
-            tracing::debug!(
-                "another request wrote or ended the session first; its ending is left to it"
-            );
-            return Ended::Deferred;
+            tracing::debug!("another request wrote or ended the session first");
+            return Ended::Overtaken;
         }
         Err(e) => {
             tracing::error!(

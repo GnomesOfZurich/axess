@@ -13,6 +13,7 @@ fn request<'a>(user: &'a UserId, tenant: &'a TenantId) -> IssueRequest<'a> {
         tenant_id: tenant,
         device_info: None,
         device_id: None,
+        tenant_provider: None,
     }
 }
 
@@ -162,6 +163,7 @@ async fn a_device_string_without_a_pepper_is_an_invalid_config() {
             tenant_id: &fixture_tenant(),
             device_info: Some("laptop".to_owned()),
             device_id: None,
+            tenant_provider: None,
         },
         &config,
         &store(),
@@ -204,6 +206,7 @@ async fn allow_unkeyed_hashes_and_a_pepper_each_permit_a_device_string() {
                 tenant_id: &fixture_tenant(),
                 device_info: Some("laptop".to_owned()),
                 device_id: None,
+                tenant_provider: None,
             },
             &config,
             &store(),

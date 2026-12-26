@@ -23,6 +23,7 @@ fn token(rng: &MockRng, hash: &str, family: Option<TokenFamilyId>, dev: DeviceId
         authn_time: None,
         revoked_reason: None,
         revoked_at: None,
+        tenant_provider: None,
     }
 }
 
@@ -233,4 +234,31 @@ impl RefreshTokenStore for NoDeviceIndex {
     ) -> Result<RotationOutcome, Self::Error> {
         self.0.rotate_token(p, t).await
     }
+}
+
+/// A device already gone from the device store, whose refresh tokens could
+/// not be revoked, is left live and not gone: its tokens still refresh, so
+/// it is logged at `error` and counted.
+#[tokio::test]
+async fn a_device_already_gone_whose_tokens_stand_is_counted_as_left_live() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let recorder = Arc::new(crate::testing::RecordingMetrics::default());
+    let store = cascading(
+        NoDeviceIndex(MemoryRefreshTokenStore::new()),
+        MemoryDeviceStore::new(),
+        &recorder,
+    );
+
+    compromise_of(&store, "dev-gone").await;
+
+    assert!(
+        capture.contains_at_level(tracing::Level::ERROR, "left_live=1"),
+        "{:?}",
+        capture.events()
+    );
+    assert_eq!(
+        recorder.calls(),
+        vec![("device_cascade_shortfall", 1)],
+        "the tokens of the device still refresh"
+    );
 }

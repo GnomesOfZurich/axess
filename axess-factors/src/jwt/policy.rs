@@ -80,7 +80,7 @@ const ALGORITHMS: [Algorithm; 9] = [
 /// policy can hold (`HS*`, and any algorithm `jsonwebtoken` adds later).
 const fn bit(algorithm: Algorithm) -> u16 {
     match algorithm {
-        Algorithm::RS256 => 1 << 0,
+        Algorithm::RS256 => 1,
         Algorithm::RS384 => 1 << 1,
         Algorithm::RS512 => 1 << 2,
         Algorithm::PS256 => 1 << 3,

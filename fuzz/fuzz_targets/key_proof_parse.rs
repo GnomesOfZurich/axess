@@ -5,8 +5,8 @@
 // The target calls the library function and holds it to an independent
 // statement of the contract: a proof is parsed only when it is within the
 // size bound, has exactly three dot-separated segments whose first two are
-// URL-safe base64 of JSON objects, names as its `alg` one of its shape's
-// algorithms (`ES256`, and `ES384` in the app shape) and its shape's `typ`,
+// URL-safe base64 of JSON objects, names `ES256` or `ES384` as its `alg` and its
+// shape's `typ`,
 // and carries no `crit`; and the challenge the parsed proof reports is the
 // shape's claim as a string, or none.
 //
@@ -49,16 +49,15 @@ fn expected(jws: &str, shape: KeyProofShape) -> Option<Option<String>> {
     if header.get("crit").is_some() {
         return None;
     }
-    let (typ, claim, algorithms): (_, _, &[&str]) = match shape {
+    let (typ, claim) = match shape {
         KeyProofShape::Browser => (
             browser_draft::PROOF_TYP,
             browser_draft::PROOF_CHALLENGE_CLAIM,
-            &["ES256"],
         ),
-        KeyProofShape::App => (APP_PROOF_TYP, "nonce", &["ES256", "ES384"]),
+        KeyProofShape::App => (APP_PROOF_TYP, "nonce"),
     };
     let alg = header.get("alg").and_then(|v| v.as_str());
-    if !alg.is_some_and(|alg| algorithms.contains(&alg))
+    if !alg.is_some_and(|alg| ["ES256", "ES384"].contains(&alg))
         || header.get("typ").and_then(|v| v.as_str()) != Some(typ)
     {
         return None;

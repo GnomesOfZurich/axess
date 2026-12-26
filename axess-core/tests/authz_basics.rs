@@ -3,7 +3,7 @@
 //! permit/deny semantics, batch checks, and entity caching.
 
 use axess_core::{
-    authz::{AuthzDecision, AuthzDenied, AuthzStore},
+    authz::{AuthzDecision, AuthzRefusal, AuthzStore},
     testing::mock_policy::{MockEntityProvider, MockPolicyEvaluator},
 };
 use std::sync::Arc;
@@ -29,12 +29,11 @@ async fn require_allowed_action_succeeds() {
 }
 
 #[tokio::test]
-async fn require_denied_action_returns_authz_denied() {
+async fn require_denied_action_is_refused_as_denied() {
     let store = make_store(MockPolicyEvaluator::new()); // deny by default
     let session = store.for_user_id("alice").unwrap();
     let result = session.require("ViewDoc", &"doc-1".to_string()).await;
-    assert!(result.is_err());
-    assert_eq!(result.unwrap_err(), AuthzDenied);
+    assert_eq!(result, Err(AuthzRefusal::Denied));
 }
 
 #[tokio::test]
@@ -42,8 +41,9 @@ async fn is_permitted_returns_bool() {
     let store =
         make_store(MockPolicyEvaluator::new().permit_ns("Test", "Edit", "Resource", "doc-1"));
     let session = store.for_user_id("alice").unwrap();
-    assert!(session.is_permitted("Edit", &"doc-1".to_string()).await);
-    assert!(!session.is_permitted("Delete", &"doc-1".to_string()).await);
+    let doc = "doc-1".to_string();
+    assert_eq!(session.is_permitted("Edit", &doc).await, Ok(true));
+    assert_eq!(session.is_permitted("Delete", &doc).await, Ok(false));
 }
 
 #[tokio::test]
@@ -58,18 +58,19 @@ async fn batch_check_returns_decisions_in_order() {
     let checks = vec![("View", &doc_id), ("Delete", &doc_id)];
     let results = session.batch_check(&checks).await;
     assert_eq!(results.len(), 2);
-    assert_eq!(results[0].1, AuthzDecision::Allow);
-    assert_eq!(results[1].1, AuthzDecision::Deny);
+    assert_eq!(results[0].1, Ok(AuthzDecision::Allow));
+    assert_eq!(results[1].1, Ok(AuthzDecision::Deny));
 }
 
 #[tokio::test]
 async fn allow_all_evaluator_permits_everything() {
     let store = make_store(MockPolicyEvaluator::allow_all());
     let session = store.for_user_id("anyone").unwrap();
-    assert!(
+    assert_eq!(
         session
             .is_permitted("Anything", &"whatever".to_string())
-            .await
+            .await,
+        Ok(true)
     );
 }
 
@@ -83,5 +84,5 @@ async fn entity_cache_deduplicates_repeated_checks() {
     let r1 = session.is_permitted("View", &"doc-1".to_string()).await;
     let r2 = session.is_permitted("View", &"doc-1".to_string()).await;
     assert_eq!(r1, r2);
-    assert!(r1);
+    assert_eq!(r1, Ok(true));
 }

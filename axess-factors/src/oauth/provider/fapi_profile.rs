@@ -30,6 +30,7 @@ pub(crate) struct MtlsAliases {
     pub(super) userinfo_endpoint: Option<String>,
     pub(super) revocation_endpoint: Option<String>,
     pub(super) pushed_authorization_request_endpoint: Option<String>,
+    pub(super) device_authorization_endpoint: Option<String>,
 }
 
 impl MtlsAliases {
@@ -46,6 +47,7 @@ impl MtlsAliases {
             userinfo_endpoint: get("userinfo_endpoint"),
             revocation_endpoint: get("revocation_endpoint"),
             pushed_authorization_request_endpoint: get("pushed_authorization_request_endpoint"),
+            device_authorization_endpoint: get("device_authorization_endpoint"),
         }
     }
 }
@@ -277,8 +279,9 @@ fn check_assertion_signer(
 }
 
 impl OAuthProviderConfig {
-    /// Point the token, userinfo, revocation and PAR requests at the
-    /// `mtls_endpoint_aliases` the server advertised, for the ones it did.
+    /// Point the token, userinfo, revocation, PAR and device authorization
+    /// requests at the `mtls_endpoint_aliases` the server advertised, for the
+    /// ones it did.
     ///
     /// Discovery already screened every alias of the document it read
     /// under the egress policy it ran under, and the policy here is that
@@ -314,6 +317,10 @@ impl OAuthProviderConfig {
         if let Some(url) = aliases.pushed_authorization_request_endpoint {
             screened(&url, "mtls pushed_authorization_request_endpoint")?;
             self.par_endpoint = Some(url);
+        }
+        if let Some(url) = aliases.device_authorization_endpoint {
+            screened(&url, "mtls device_authorization_endpoint")?;
+            self.device_authorization_endpoint = Some(url);
         }
         Ok(())
     }

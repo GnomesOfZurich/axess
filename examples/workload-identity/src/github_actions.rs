@@ -9,16 +9,33 @@
 //!
 //! # Wire-up
 //!
-//! ```ignore
+//! ```
 //! use axess_example_workload_identity::github_actions::{
 //!     github_actions_mapper, GitHubActionsClaims, GitHubAllowlist,
 //! };
 //! use axess_factors::federation::workload::WorkloadResolver;
 //! use axess::profile::SecurityProfile;
 //! use axess_factors::jwt::verifier::JwtVerifier;
-//! use axess_identity::{Issuer, TrustDomain};
+//! use axess_identity::{IdentityError, Issuer, PrincipalResolver, TrustDomain};
 //! use std::sync::Arc;
 //!
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_token/mod.rs"));
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+//! # let github = ExampleIssuer::new("https://token.actions.githubusercontent.com");
+//! # let token_of = |git_ref: &str| {
+//! #     let claims = serde_json::json!({
+//! #         "repository": "example/ledger", "repository_id": "987654321",
+//! #         "repository_owner": "example", "repository_owner_id": "123456",
+//! #         "ref": git_ref, "event_name": "push",
+//! #     });
+//! #     github.token("axess-platform", claims)
+//! # };
+//! # let github_jwks_handle = github.jwks();
+//! # let (bearer_token, of_another_branch) = (token_of("refs/heads/main"), token_of("refs/heads/topic"));
+//! # let acme = axess::testing::tenant("acme");
+//! # let tenants = Arc::new(std::collections::HashMap::from([("123456".to_owned(), acme)]));
 //! // Startup wiring (cache the verifier; reuse across requests):
 //! // Under the strict profile's clock-skew tolerance. Not
 //! // `access_token_verifier`: these tokens are not access tokens and carry
@@ -26,28 +43,39 @@
 //! let verifier = Arc::new(
 //!     SecurityProfile::Strict.values().jwt_leeway_only(
 //!         JwtVerifier::new(github_jwks_handle)
+//! #           .with_clock(clock)
 //!             .with_issuer("https://token.actions.githubusercontent.com")
 //!             .with_audience("axess-platform"),
 //!     ),
 //! );
-//! let trust_domain = TrustDomain::new("github.actions").unwrap();
+//! let trust_domain = TrustDomain::new("github.actions")?;
+//! let issuer = Issuer::custom("github_actions")?;
+//! let allowlist = GitHubAllowlist::new()
+//!     .owner_id("123456")
+//!     .repository_id("987654321")
+//!     .git_ref("refs/heads/main")
+//!     .event("push");
 //!
 //! // Per-request:
-//! let resolver = WorkloadResolver::<GitHubActionsClaims, _, _>::new(
-//!     verifier.clone(),
-//!     trust_domain.clone(),
-//!     |owner_id| tenants.get(owner_id).copied(), // owners you know; None refuses
-//!     Issuer::custom("github_actions").unwrap(),
-//!     bearer_token,
-//!     github_actions_mapper(
-//!         GitHubAllowlist::new()
-//!             .owner_id("123456")
-//!             .repository_id("987654321")
-//!             .git_ref("refs/heads/main")
-//!             .event("push"),
-//!     ),
-//! );
-//! let principal = resolver.resolve().await?;
+//! let resolver = |bearer_token: String| {
+//!     let tenants = tenants.clone();
+//!     WorkloadResolver::<GitHubActionsClaims, _, _>::new(
+//!         verifier.clone(),
+//!         trust_domain.clone(),
+//!         move |owner_id: &str| tenants.get(owner_id).copied(), // owners you know; None refuses
+//!         issuer.clone(),
+//!         bearer_token,
+//!         github_actions_mapper(allowlist.clone()),
+//!     )
+//! };
+//! let principal = resolver(bearer_token).resolve().await?;
+//! assert_eq!(principal.tenant_id(), &tenants["123456"]);
+//!
+//! // A run of the same workflow on another branch.
+//! let refused = resolver(of_another_branch).resolve().await;
+//! assert!(matches!(refused, Err(IdentityError::NotAuthenticated)));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Trust is decided by what you do with the claims

@@ -176,13 +176,27 @@ reproduces as a failing test.
 
 Two traits carry the foundation. `Clock` is the first:
 
-```rust,ignore
+```rust
+# use axess::Timestamp;
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Timestamp;
 }
+# axess_check_book::same_clock!(Clock);
+```
 
-pub struct SystemClock;          // reads std::time::SystemTime::now()
-pub struct MockClock { /* ... */ } // advances under test control
+`SystemClock` reads the system's time. `MockClock` stands still until a
+test moves it:
+
+```rust
+use axess::testing::MockClock;
+use axess::{Clock, SignedDuration};
+
+let clock = MockClock::at_reference();
+let start = clock.now();
+assert_eq!(clock.now(), start);
+
+clock.advance(SignedDuration::minutes(5));
+assert_eq!(clock.now().since(start), SignedDuration::minutes(5));
 ```
 
 The reading is a `Timestamp`, one of the time types axess-clock builds on
@@ -193,13 +207,27 @@ a panic.
 
 `SecureRng` is the second:
 
-```rust,ignore
+```rust
 pub trait SecureRng: Send + Sync + 'static {
     fn fill_bytes(&self, dest: &mut [u8]);
 }
+# axess_check_book::same_rng!(SecureRng);
+```
 
-pub struct SystemRng;          // delegates to getrandom
-pub struct MockRng { /* ... */ } // seeded; reproduces byte sequence
+`SystemRng` draws from the operating system. `MockRng` repeats the bytes
+of its seed:
+
+```rust
+use axess::SecureRng;
+use axess::testing::MockRng;
+
+let draw = |rng: MockRng| {
+    let mut bytes = [0; 16];
+    rng.fill_bytes(&mut bytes);
+    bytes
+};
+assert_eq!(draw(MockRng::new(7)), draw(MockRng::new(7)));
+assert_ne!(draw(MockRng::new(7)), draw(MockRng::new(8)));
 ```
 
 `SecureRng::fill_bytes` takes `&self`, not `&mut self`, so one generator
@@ -213,7 +241,7 @@ cost of one lock per fill. `SystemRng` holds no state and takes no lock.
 over the identity store (`I`) and factor store (`F`) but type-erased
 over clock and RNG, so swapping in `MockRng` or `MockClock` does not
 change the service's type signature. Tests do this with
-`.with_rng(MockRng::new(seed))` and `.with_clock(MockClock::default())`;
+`.with_rng(MockRng::new(seed))` and `.with_clock(MockClock::at_reference())`;
 production wires `SystemRng` and `SystemClock`.
 
 Backends follow the same pattern: the production implementation talks
@@ -225,7 +253,7 @@ the same in memory.
 | `IdentityStore` / `FactorStore` | real database | `MockIdentityStore` / `MockFactorStore` |
 | `SessionRegistry` | Valkey or memory | `MemorySessionRegistry` |
 | `OAuthProvider` | HTTP plus JWKS cache | `MockOAuthProvider` |
-| `Fido2Provider` | WebAuthn ceremony | `MockFido2Provider` |
+| `Fido2Provider` | WebAuthn ceremony | `MockFido2Provider`, which refuses every ceremony ([a login that completes](../factors/fido2.md#testing-a-passkey-login)) |
 | `LdapProvider` | LDAP directory | `MockLdapProvider` |
 | `DeviceStore` | SQL or Valkey | `MemoryDeviceStore` |
 | `DeviceResolver` | header or IP | `RedactedResolver`, `NoopDeviceResolver` |
@@ -289,7 +317,7 @@ the backend module paths inside `axess-core` are internal.
 ### The generic `Store<K, V>` surface
 
 The SQLite, Postgres, MySQL and Valkey session stores also implement the
-generic `axess_core::store::Store<SessionKey, SessionData>` trait (a
+generic `axess::store::Store<SessionKey, SessionData>` trait (a
 session is stored under its key, a digest of the id its cookie carries),
 and `MemoryStore<K, V>` (feature `memory`) is its in-memory implementation. Code that wants a
 backend-agnostic key/value store with TTL holds a generic `S: Store<…>`.

@@ -264,6 +264,38 @@ async fn list_for_subject_returns_all_mappings_in_tenant() {
     );
 }
 
+/// The export of a subject in one tenant never holds what another tenant
+/// recorded under the same subject id.
+#[tokio::test]
+async fn list_for_subject_is_tenant_scoped() {
+    let store = MemoryDevicePiiStore::new();
+    let now = axess_clock::testing::MockClock::reference_time();
+    for (at, value) in [("alpha", "Alice@alpha"), ("beta", "Alice@beta")] {
+        store
+            .record(
+                &user("alice"),
+                &tenant(at),
+                DevicePiiCategory::DisplayName,
+                value.into(),
+                now,
+            )
+            .await
+            .unwrap();
+    }
+
+    for (at, value) in [("alpha", "Alice@alpha"), ("beta", "Alice@beta")] {
+        let rows = store
+            .list_for_subject(&user("alice"), &tenant(at))
+            .await
+            .unwrap();
+        let listed: Vec<_> = rows
+            .iter()
+            .map(|m| (m.tenant_id, m.value.as_str()))
+            .collect();
+        assert_eq!(listed, [(tenant(at), value)], "the export of {at}");
+    }
+}
+
 /// The auto-impl of `DevicePiiResolver` for
 /// `DevicePiiStore` collapses missing mappings to the canonical
 /// `[redacted]` placeholder. Same shape regardless of whether the

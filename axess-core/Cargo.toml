@@ -104,13 +104,14 @@ arc-swap = { version = "1.9.3" }
 # is what `UnixPeer` is connected from (`axum::serve` over a Unix listener).
 axum = { workspace = true, default-features = false, features = ["original-uri", "matched-path", "form", "json", "query", "tokio", "http1"] }
 base64 = { workspace = true }
-cedar-policy = { version = "4.15.0", optional = true }
+cedar-policy = { version = "4.16.0", optional = true }
 # Only what the Valkey code calls: the standard command families (`i-std`),
-# `EVAL` (`i-scripts`) and the pub/sub client of the policy reload
-# (`subscriber-client`). No transactions, replica routing or cluster commands.
+# `EVAL` (`i-scripts`), the pub/sub client of the policy reload
+# (`subscriber-client`) and the cluster's table of slots, for a walk over
+# every key (`i-cluster`). No transactions or replica routing.
 # `blocking-encoding` stays: it keeps large-frame encoding off the runtime
 # thread, and it is what enables tokio's `rt-multi-thread` for a Valkey build.
-fred = { version = "10.1.0", default-features = false, features = ["i-std", "i-scripts", "subscriber-client", "blocking-encoding"], optional = true }
+fred = { version = "10.1.0", default-features = false, features = ["i-std", "i-scripts", "i-cluster", "subscriber-client", "blocking-encoding"], optional = true }
 # The SPIFFE Workload API client (`spire`) speaks gRPC over HTTP/2 itself,
 # on the `h2` that hyper already puts in the lockfile (for the features that
 # make HTTP requests), with the handful of Workload API messages read and
@@ -215,6 +216,10 @@ proptest = { workspace = true }
 tower-http = { version = "0.6.11", default-features = false, features = ["limit", "timeout", "map-request-body"] }
 # rcgen mints X509-SVID certs with SPIFFE URIs in SAN for mTLS resolver tests.
 rcgen = "0.14.10"
+# `hyper::ext::Protocol`, in which a server passes on the `:protocol` of a
+# WebSocket request over HTTP/2, for the tests of the Origin check. Already in
+# the lockfile through axum.
+hyper = { version = "1.13.1", default-features = false, features = ["http2"] }
 # Match the production reqwest line: rustls only, so `native-tls` and
 # `openssl-sys` stay out of the lockfile. `json` is the live Keycloak test's
 # response decoding, `form` its token requests, `query` its admin lookups,
@@ -402,8 +407,9 @@ local-idp-rsa = ["local-idp", "dep:rsa"]
 # trust bundles from a local SPIRE agent's socket. Infra-bound (it needs an
 # agent), so it is in no umbrella. Beside `outbound-mtls` it builds rustls
 # configurations from what the agent serves; beside `jwt` it keeps key sets
-# for `JwtVerifier`.
-spire = ["dep:h2", "tokio/net", "dep:x509-parser", "dep:rustls-pki-types"]
+# for `JwtVerifier`. `axess-factors/mtls` holds the check of a certificate's
+# URI name that both readers of one share.
+spire = ["dep:h2", "tokio/net", "dep:x509-parser", "dep:rustls-pki-types", "axess-factors/mtls"]
 
 # Authz entity cache decorators (`EntityCache` is the in-tree default; this
 # is the opt-in shared alternative).

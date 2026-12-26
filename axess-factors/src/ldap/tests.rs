@@ -1,3 +1,4 @@
+use super::escape::ldap_filter_escape;
 use super::*;
 use std::num::NonZeroU32;
 
@@ -31,14 +32,36 @@ async fn mock_rejects_wrong_password() {
 }
 
 /// An empty password is an unauthenticated bind (RFC 4513 §5.1.2), which a
-/// permissive directory answers with rc=0 for any known DN; the provider
-/// refuses it before connecting, and so does the mock.
+/// permissive directory answers with rc=0 for any known DN; the mock refuses
+/// it, as the provider does.
 #[tokio::test]
 async fn empty_password_is_refused_as_an_unauthenticated_bind() {
     let provider = MockLdapProvider::new("{user}@corp.example.com").with_user("alice", "", vec![]);
     let dn = provider.build_bind_dn("alice");
     let err = provider.verify_bind("alice", &dn, "").await.unwrap_err();
     assert!(matches!(err, LdapError::InvalidCredentials));
+}
+
+/// The provider refuses an empty password before it connects. The directory
+/// here answers one bind, with success, whatever the password: the refused
+/// one leaves it for the bind that follows.
+#[tokio::test]
+async fn the_provider_refuses_an_empty_password_before_it_connects() {
+    let provider = LdapProviderConfig::new(directory_answering(0).await, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(5));
+    let dn = provider.build_bind_dn("alice");
+
+    let refused = provider.verify_bind("alice", &dn, "").await;
+    assert!(
+        matches!(refused, Err(LdapError::InvalidCredentials)),
+        "{refused:?}"
+    );
+
+    let bound = provider.verify_bind("alice", &dn, "secret").await;
+    assert!(
+        matches!(&bound, Ok(result) if result.bind_dn == dn),
+        "{bound:?}"
+    );
 }
 
 /// A directory that accepts the socket and then never answers the bind
@@ -141,6 +164,22 @@ fn ldap_dn_escape_passes_through_plain_ascii() {
 #[test]
 fn ldap_dn_escape_handles_null_byte() {
     assert_eq!(ldap_dn_escape("a\0b"), "a\\00b");
+}
+
+/// A control character is written as the hex pair of each of its bytes, and
+/// a letter outside ASCII is left as it is: escaped, it would name another
+/// entry.
+#[test]
+fn ldap_dn_escape_writes_control_characters_in_hex() {
+    for (input, expected) in [
+        ("a\nb", "a\\0ab"),
+        ("a\tb", "a\\09b"),
+        ("a\u{7f}b", "a\\7fb"),
+        ("a\u{85}b", "a\\c2\\85b"),
+        ("\u{fc}ber", "\u{fc}ber"),
+    ] {
+        assert_eq!(ldap_dn_escape(input), expected, "input={input:?}");
+    }
 }
 
 #[test]
@@ -458,9 +497,14 @@ fn search_limits(message: &[u8]) -> Option<(i64, i64)> {
 
 /// A SearchResultEntry naming one group: its DN, and `cn` holding `name`.
 fn search_entry(message_id: u8, name: &str) -> Vec<u8> {
+    search_entry_with(message_id, "cn", name)
+}
+
+/// As [`search_entry`], the attribute spelt as `attr`.
+fn search_entry_with(message_id: u8, attr: &str, name: &str) -> Vec<u8> {
     let dn = format!("cn={name},ou=groups,dc=example");
     let values = ber(0x31, &ber(0x04, name.as_bytes()));
-    let attribute = ber(0x30, &[ber(0x04, b"cn"), values].concat());
+    let attribute = ber(0x30, &[ber(0x04, attr.as_bytes()), values].concat());
     let entry = [ber(0x04, dn.as_bytes()), ber(0x30, &attribute)].concat();
     let message = [vec![0x02, 0x01, message_id], ber(0x64, &entry)].concat();
     ber(0x30, &message)
@@ -492,6 +536,18 @@ async fn directory_with_groups_and_text(
     rc: u8,
     text: &'static [u8],
 ) -> (String, tokio::task::JoinHandle<Option<(i64, i64)>>) {
+    let entry = |id: u8, group: &&str| search_entry(id, group);
+    directory_with_entries(groups, entry, rc, text).await
+}
+
+/// A directory that accepts one bind and answers the group search with what
+/// `entry` makes of each group, then `rc` and `text`.
+async fn directory_with_entries<G: Send + 'static>(
+    groups: Vec<G>,
+    entry: impl Fn(u8, &G) -> Vec<u8> + Send + 'static,
+    rc: u8,
+    text: &'static [u8],
+) -> (String, tokio::task::JoinHandle<Option<(i64, i64)>>) {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ldap://{}", listener.local_addr().unwrap());
@@ -502,7 +558,7 @@ async fn directory_with_groups_and_text(
         socket.write_all(&bind_response(id, 0)).await.ok()?;
         let search = read_message(&mut socket).await?;
         let id = ber_message_id(&search).unwrap_or(2);
-        let mut answer: Vec<u8> = groups.iter().flat_map(|g| search_entry(id, g)).collect();
+        let mut answer: Vec<u8> = groups.iter().flat_map(|g| entry(id, g)).collect();
         answer.extend(search_done(id, rc, text));
         socket.write_all(&answer).await.ok()?;
         // The unbind, or the close of a client that gave up.
@@ -530,6 +586,27 @@ async fn the_group_search_asks_the_directory_for_a_size_and_a_time_limit() {
     assert_eq!(bound.groups, ["engineers", "admins"]);
     let limits = directory.await.expect("the directory ran");
     assert_eq!(limits, Some((1000, 3)), "(size limit, time limit)");
+}
+
+/// An attribute's name is the same in any case (RFC 4512 section 2.5), and a
+/// directory answers with the spelling of its own schema: a search that
+/// names `CN` reads the `cn` it is sent.
+#[tokio::test]
+async fn the_group_attribute_is_read_in_whatever_case_the_directory_spells_it() {
+    let (url, directory) = directory_with_groups(vec!["suspended"], 0).await;
+    let mut search = group_search();
+    search.group_attr = "CN".to_owned();
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(5))
+        .with_group_search(search);
+
+    let bound = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await
+        .expect("the bind and the search pass");
+
+    assert_eq!(bound.groups, ["suspended"]);
+    drop(directory);
 }
 
 /// A directory that stops at the size limit answers `sizeLimitExceeded`
@@ -608,6 +685,24 @@ async fn the_group_search_asks_for_the_size_limit_it_was_given() {
     assert_eq!(bound.groups, ["engineers"]);
     let limits = directory.await.expect("the directory ran");
     assert_eq!(limits, Some((5, 1)), "(size limit, time limit)");
+}
+
+/// A user in exactly as many groups as the size limit allows signs in with
+/// all of them.
+#[tokio::test]
+async fn as_many_entries_as_the_size_limit_allows_are_all_returned() {
+    let (url, directory) = directory_with_groups(vec!["one", "two"], 0).await;
+    let search = group_search().with_size_limit(NonZeroU32::new(2).unwrap());
+    let provider = LdapProviderConfig::new(url, "uid={user},dc=example")
+        .with_timeout(Duration::from_secs(5))
+        .with_group_search(search);
+
+    let bound = provider
+        .verify_bind("alice", "uid=alice,dc=example", "secret")
+        .await
+        .expect("the bind and the search pass");
+    assert_eq!(bound.groups, ["one", "two"]);
+    drop(directory);
 }
 
 /// A directory that ignores the size limit it was sent is still held to
@@ -754,4 +849,40 @@ fn a_new_group_search_has_the_default_size_limit() {
     let search = LdapGroupSearch::new("ou=groups,dc=example", "(member={dn})", "cn");
     assert_eq!(search.size_limit, LdapGroupSearch::DEFAULT_SIZE_LIMIT);
     assert_eq!(LdapGroupSearch::DEFAULT_SIZE_LIMIT.get(), 1000);
+}
+
+/// Whether two spellings name one attribute, by RFC 4512 section 2.5: an
+/// attribute's short name is case-insensitive. The first is the setting, the
+/// second what a directory answers with, which is often the spelling of its
+/// schema and not the one it was asked with.
+const SPELLINGS: [(&str, &str, bool); 7] = [
+    ("cn", "cn", true),
+    ("cn", "CN", true),
+    ("CN", "cn", true),
+    ("samaccountname", "sAMAccountName", true),
+    ("sAMAccountName", "samaccountname", true),
+    ("cn", "sn", false),
+    ("cn", "cnx", false),
+];
+
+/// The groups may feed a deny decision, so a group read under another
+/// spelling must not go missing.
+#[tokio::test]
+async fn a_group_is_read_however_its_attribute_is_spelt() {
+    let mut wrong = Vec::new();
+    for (setting, answered, same) in SPELLINGS {
+        let entry = move |id, group: &&str| search_entry_with(id, answered, group);
+        let (url, directory) = directory_with_entries(vec!["blocked"], entry, 0, b"").await;
+        let search = LdapGroupSearch::new("ou=groups,dc=example", "(member={dn})", setting);
+        let bound = LdapProviderConfig::new(url, "uid={user},dc=example")
+            .with_group_search(search)
+            .verify_bind("alice", "uid=alice,dc=example", "secret")
+            .await
+            .expect("the bind and the search pass");
+        directory.await.expect("the directory ran");
+        if (bound.groups == ["blocked"]) != same {
+            wrong.push((setting, answered, bound.groups));
+        }
+    }
+    assert!(wrong.is_empty(), "RFC 4512 says otherwise: {wrong:?}");
 }

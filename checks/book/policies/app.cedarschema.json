@@ -1,0 +1,46 @@
+{
+  "MyApp": {
+    "commonTypes": {
+      "Request": {
+        "type": "Record",
+        "attributes": {
+          "mfa_verified": { "type": "Boolean" },
+          "ip_address": { "type": "String", "required": false }
+        }
+      }
+    },
+    "entityTypes": {
+      "Role": {},
+      "User": { "memberOfTypes": ["Role"] },
+      "Document": {
+        "shape": {
+          "type": "Record",
+          "attributes": { "owner": { "type": "Entity", "name": "User" } }
+        }
+      }
+    },
+    "actions": {
+      "View": {
+        "appliesTo": {
+          "principalTypes": ["User"],
+          "resourceTypes": ["Document"],
+          "context": { "type": "Request" }
+        }
+      },
+      "Edit": {
+        "appliesTo": {
+          "principalTypes": ["User"],
+          "resourceTypes": ["Document"],
+          "context": { "type": "Request" }
+        }
+      },
+      "Delete": {
+        "appliesTo": {
+          "principalTypes": ["User"],
+          "resourceTypes": ["Document"],
+          "context": { "type": "Request" }
+        }
+      }
+    }
+  }
+}

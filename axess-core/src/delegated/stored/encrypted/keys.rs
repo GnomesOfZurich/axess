@@ -65,9 +65,14 @@ impl core::fmt::Debug for EncryptionKey {
 ///   prior key.
 ///
 /// Lazy rotation: rows re-encrypt under the new current key whenever
-/// they're saved. To force rotation across the whole dataset,
-/// adopters can run a maintenance pass that loads then saves each
-/// row.
+/// they're saved, and a load re-seals the row it finds under a retired
+/// key. To force rotation across the whole dataset, adopters can run a
+/// maintenance pass that loads each row; one that saves it as well could
+/// put back a credential revoked in between.
+///
+/// Give every instance a new key as a historical one before any instance
+/// makes it the current one: an instance that does not know the key cannot
+/// read the rows the others seal under it.
 ///
 /// Implementors must keep historical keys available for as long as
 /// any envelope encrypted under them is still in the store.

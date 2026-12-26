@@ -31,7 +31,6 @@ pub(crate) fn hotp_value(
     algorithm: HotpAlgorithm,
 ) -> u64 {
     use hmac::{Hmac, KeyInit, Mac};
-    use zeroize::Zeroize;
 
     // Compute HMAC with the selected algorithm and extract truncated code.
     // Each branch performs: HMAC → dynamic truncation → zeroize digest.
@@ -41,42 +40,21 @@ pub(crate) fn hotp_value(
                 Hmac::<sha1::Sha1>::new_from_slice(secret).expect("HMAC accepts any key length");
             mac.update(&counter.to_be_bytes());
             let mut result = mac.finalize().into_bytes();
-            let len = result.len();
-            let offset = (result[len - 1] & 0x0f) as usize;
-            let value = ((result[offset] & 0x7f) as u32) << 24
-                | (result[offset + 1] as u32) << 16
-                | (result[offset + 2] as u32) << 8
-                | (result[offset + 3] as u32);
-            result.as_mut_slice().zeroize();
-            value
+            truncate_and_wipe(result.as_mut_slice())
         }
         HotpAlgorithm::Sha256 => {
             let mut mac =
                 Hmac::<sha2::Sha256>::new_from_slice(secret).expect("HMAC accepts any key length");
             mac.update(&counter.to_be_bytes());
             let mut result = mac.finalize().into_bytes();
-            let len = result.len();
-            let offset = (result[len - 1] & 0x0f) as usize;
-            let value = ((result[offset] & 0x7f) as u32) << 24
-                | (result[offset + 1] as u32) << 16
-                | (result[offset + 2] as u32) << 8
-                | (result[offset + 3] as u32);
-            result.as_mut_slice().zeroize();
-            value
+            truncate_and_wipe(result.as_mut_slice())
         }
         HotpAlgorithm::Sha512 => {
             let mut mac =
                 Hmac::<sha2::Sha512>::new_from_slice(secret).expect("HMAC accepts any key length");
             mac.update(&counter.to_be_bytes());
             let mut result = mac.finalize().into_bytes();
-            let len = result.len();
-            let offset = (result[len - 1] & 0x0f) as usize;
-            let value = ((result[offset] & 0x7f) as u32) << 24
-                | (result[offset + 1] as u32) << 16
-                | (result[offset + 2] as u32) << 8
-                | (result[offset + 3] as u32);
-            result.as_mut_slice().zeroize();
-            value
+            truncate_and_wipe(result.as_mut_slice())
         }
     };
 
@@ -87,4 +65,21 @@ pub(crate) fn hotp_value(
     // works without panicking on the boundary.
     let modulus: u64 = 10u64.pow(digits as u32);
     u64::from(binary) % modulus
+}
+
+/// The dynamic truncation of RFC 4226 section 5.3: the four bytes at the
+/// offset the digest's last four bits name, big-endian, without the top
+/// bit. The digest is wiped once it is read.
+fn truncate_and_wipe(digest: &mut [u8]) -> u32 {
+    use zeroize::Zeroize;
+
+    let offset = usize::from(digest[digest.len() - 1] & 0x0f);
+    let value = u32::from_be_bytes([
+        digest[offset] & 0x7f,
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]);
+    digest.zeroize();
+    value
 }

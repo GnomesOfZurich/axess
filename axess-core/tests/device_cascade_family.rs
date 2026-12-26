@@ -36,6 +36,7 @@ async fn compromise_of_one_family_ends_the_devices_other_families() {
                     tenant_id: &tenant,
                     device_info: None,
                     device_id: Some(device_id),
+                    tenant_provider: None,
                 },
                 &config,
                 &tokens,
@@ -88,6 +89,50 @@ async fn compromise_of_one_family_ends_the_devices_other_families() {
     assert!(
         matches!(outcome, Err(RefreshError::Revoked)),
         "the device's other family still refreshes: {outcome:?}"
+    );
+}
+
+/// The library records no family on a device: a token names the device it was
+/// issued to, and the lookup by family finds only a device the application
+/// recorded the family on. An answer of no device then says so in the log.
+#[tokio::test]
+async fn a_family_recorded_on_no_device_is_named_in_the_log() {
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
+    let (tenant, user) = (testing::tenant("t1"), testing::user("u1"));
+    let device_id = testing::device("dev-1");
+    let now = common::start();
+    let tokens = MemoryRefreshTokenStore::new().with_clock(Arc::new(common::test_clock()));
+    let (_, token) = issue_refresh_token(
+        IssueRequest {
+            user_id: &user,
+            tenant_id: &tenant,
+            device_info: None,
+            device_id: Some(device_id),
+            tenant_provider: None,
+        },
+        &RefreshTokenConfig::default(),
+        &tokens,
+        &MockRng::new(4),
+        now,
+    )
+    .await
+    .unwrap();
+    let family = token.family_id.expect("a family").to_string();
+    let devices = MemoryDeviceStore::new();
+
+    let revoked =
+        cascade_revoke_by_refresh_family_and_tokens(&devices, &tokens, &tenant, &family, now)
+            .await
+            .unwrap();
+
+    assert_eq!(revoked, 0);
+    assert!(
+        capture
+            .events()
+            .iter()
+            .any(|e| e.level == tracing::Level::WARN && e.message.contains("no device")),
+        "{:?}",
+        capture.events()
     );
 }
 

@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axess::authz::{AuthzError, RequestEntityProvider};
+use axess::authz::{ProviderError, RequestEntityProvider};
 use axess::AuthSession;
 use cedar_policy::{Entities, EntityUid};
 
@@ -19,7 +19,7 @@ impl RequestEntityProvider for WritesForItsEntities {
         _: &'a EntityUid,
         _: &'a EntityUid,
         _: &'a EntityUid,
-    ) -> Pin<Box<dyn Future<Output = Result<Entities, AuthzError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
             session.clear().await;
             Ok(Entities::empty())
@@ -36,7 +36,7 @@ impl RequestEntityProvider for WritesForItsDiscriminator {
         _: &'a EntityUid,
         _: &'a EntityUid,
         _: &'a EntityUid,
-    ) -> Pin<Box<dyn Future<Output = Result<Entities, AuthzError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
         Box::pin(async { Ok(Entities::empty()) })
     }
 
@@ -60,7 +60,7 @@ impl RequestEntityProvider for WritesForItsSharedEntities {
         _: &'a EntityUid,
         _: &'a EntityUid,
         _: &'a EntityUid,
-    ) -> Pin<Box<dyn Future<Output = Result<Entities, AuthzError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
         Box::pin(async { Ok(Entities::empty()) })
     }
 
@@ -70,7 +70,7 @@ impl RequestEntityProvider for WritesForItsSharedEntities {
         _: &'a EntityUid,
         _: &'a EntityUid,
         _: &'a EntityUid,
-    ) -> Pin<Box<dyn Future<Output = Result<Arc<Entities>, AuthzError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Arc<Entities>, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
             session.clear().await;
             Ok(Arc::new(Entities::empty()))

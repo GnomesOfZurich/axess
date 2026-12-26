@@ -196,7 +196,7 @@ impl StepUpPolicyBuilder {
     }
     /// Override the factor list for `Trusted` devices. The default asks for
     /// a factor; an empty list lets a trusted device skip step-up, which
-    /// trusts the device match (a hint that the client controls) to be
+    /// trusts the device match (a secret in a cookie, which can be copied) to be
     /// unforgeable. Do that only with a second signal the client cannot
     /// copy.
     pub fn trusted(mut self, factors: Vec<FactorKind>) -> Self {
@@ -427,15 +427,27 @@ mod tests {
         assert_eq!(built, StepUpPolicy::default());
     }
 
+    /// A `Revoked` device is judged with the list set for it, and with the
+    /// `Unknown` list only when that one is empty.
+    #[test]
+    fn a_revoked_device_is_judged_by_its_own_list_unless_that_is_empty() {
+        let own = StepUpPolicy::builder().revoked(vec![FactorKind::Fido2]);
+        let judged = own.build().for_level(DeviceTrustLevel::Revoked).to_vec();
+        assert_eq!(judged, [FactorKind::Fido2]);
+        let none = StepUpPolicy::builder().revoked(Vec::new());
+        let judged = none.build().for_level(DeviceTrustLevel::Revoked).to_vec();
+        assert_eq!(judged, [FactorKind::Totp]);
+    }
+
     /// `StepUpPolicyBuilder::revoked` sets the action for a revoked
-    /// device: the built policy carries the value given, not the
+    /// device: the built policy carries the value given, which is not the
     /// default, so a setter that did nothing would fail here.
     #[test]
     fn revoked_builder_setter_threads_through_to_build() {
         let p = StepUpPolicy::builder()
-            .revoked(vec![FactorKind::Totp])
+            .revoked(vec![FactorKind::EmailOtp])
             .build();
-        assert_eq!(p.revoked, vec![FactorKind::Totp]);
+        assert_eq!(p.revoked, vec![FactorKind::EmailOtp]);
         // And confirm the rest of the policy stayed at defaults; a
         // mutated `revoked` setter that smashed sibling fields would
         // change those too.

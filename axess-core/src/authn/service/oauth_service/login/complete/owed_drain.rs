@@ -2,7 +2,7 @@
 //! OAuth logins still owe, so a graceful shutdown that calls it leaves none
 //! undone.
 
-use super::super::helpers::compute_claim_lock;
+use super::claim_lock::leave_finished;
 use crate::authn::service::AuthnService;
 use crate::federation::sid_store::SidStore;
 use crate::session::id::SessionKey;
@@ -13,7 +13,7 @@ use crate::testing::{
     tenant_record_at, test_session, user_record_at,
 };
 use axess_clock::testing::MockClock;
-use axess_factors::oauth::{OAuthClaims, types::keys as oauth_keys};
+use axess_factors::oauth::OAuthClaims;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -45,10 +45,7 @@ async fn login(svc: &Service, sid: &str) -> SessionKey {
         dpop_key: None,
     };
     let session = test_session();
-    let lock = compute_claim_lock("test", &claims.subject, &session).await;
-    session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(svc, &session, "test", &claims.subject, None, None).await;
     svc.with_audit_context(crate::authn::RequestAudit::for_test(
         crate::authn::event::AuditContext::default(),
     ))

@@ -86,20 +86,24 @@ impl Routes {
     }
 
     fn mismatch_rows(&self) -> usize {
+        self.failure_rows("provider_mismatch")
+    }
+
+    /// The failed login attempts recorded for `reason`.
+    fn failure_rows(&self, reason: &str) -> usize {
         self.identity
             .events()
             .iter()
             .filter(|e| {
                 e.event_type == AuthEventType::LoginAttempt
                     && e.event_status == AuthEventStatus::Failure
-                    && e.error.as_ref().map(|r| r.as_str()) == Some("provider_mismatch")
+                    && e.error.as_ref().map(|r| r.as_str()) == Some(reason)
             })
             .count()
     }
 }
 
 async fn routes() -> Routes {
-    axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = frozen_clock();
     let acme = Idp::start("acme", "client-acme").await;
     let beta = Idp::start("beta", "client-beta").await;
@@ -312,19 +316,35 @@ async fn a_callback_on_the_route_the_login_began_with_finishes() {
 
 /// A tenant binding that does not read is never taken for no binding: the
 /// callback is refused on the global route and on the tenant's alike, with
-/// no code exchanged and the ceremony cleared.
+/// no code exchanged and the ceremony cleared, and its row says why, which
+/// is no outage of the provider. A binding that is gone, and one of another
+/// login, are the same.
 #[tokio::test]
 async fn a_tenant_binding_that_does_not_read_is_refused_on_every_route() {
     let w = routes().await;
     let acme = tenant("acme");
-    for route in [
-        OAuthCallbackRoute::global("sso"),
-        OAuthCallbackRoute::of_tenant(&acme, "sso"),
+    let anothers = serde_json::json!({
+        "tenant": acme.to_string(), "provider_from_tenant": true, "state": "another-state",
+    });
+    for (route, stored) in [
+        (OAuthCallbackRoute::global("sso"), serde_json::json!(7)),
+        (
+            OAuthCallbackRoute::of_tenant(&acme, "sso"),
+            serde_json::json!(7),
+        ),
+        (
+            OAuthCallbackRoute::of_tenant(&acme, "sso"),
+            serde_json::Value::Null,
+        ),
+        (OAuthCallbackRoute::of_tenant(&acme, "sso"), anothers),
     ] {
         let (session, csrf) = begin(&w, Begun::TenantsOwn("acme")).await;
-        session
-            .set_custom("axess.oauth.expected_tenant", serde_json::json!(7))
-            .await;
+        assert!(
+            session
+                .set_custom("axess.oauth.expected_tenant", stored)
+                .await
+        );
+        let before = w.failure_rows("ceremony_tenant_unknown");
 
         let refused = w
             .authn
@@ -340,6 +360,12 @@ async fn a_tenant_binding_that_does_not_read_is_refused_on_every_route() {
             session.get_custom("axess.oauth.csrf_state").await.is_none(),
             "{route:?}: the ceremony stays"
         );
+        assert_eq!(
+            w.failure_rows("ceremony_tenant_unknown") - before,
+            1,
+            "{route:?}"
+        );
+        assert_eq!(w.failure_rows("provider_unavailable"), 0, "{route:?}");
     }
 }
 
@@ -396,6 +422,57 @@ async fn userinfo_is_asked_of_the_scopes_own_registration_and_no_other() {
     }
 }
 
+/// A tenant with no provider of the name has none: the global registration
+/// of that name does not stand in for it, so a tenant's token is sent to no
+/// identity provider. The same calls under the global scope reach the
+/// global registration's.
+#[tokio::test]
+async fn a_tenant_with_no_provider_of_the_name_does_not_reach_the_global_one() {
+    let w = routes().await;
+    let subject = w.global.subject();
+    let gamma = w.authn.oauth_in_tenant(&tenant("gamma"));
+    let refusals = [
+        gamma
+            .revoke_oauth_token("sso", "the-refresh-token", None, None)
+            .await
+            .err(),
+        gamma
+            .refresh_oauth_token("sso", "the-refresh-token", &subject, None, None)
+            .await
+            .err(),
+        gamma
+            .fetch_userinfo("sso", "the-access-token", &subject, None)
+            .await
+            .err(),
+    ];
+    for (call, refused) in ["revoke", "refresh", "userinfo"].into_iter().zip(refusals) {
+        assert!(
+            matches!(refused, Some(OAuthError::UnknownProvider(_))),
+            "{call}: {refused:?}"
+        );
+    }
+    for endpoint in ["/revoke", "/token", "/userinfo"] {
+        assert_eq!(w.seen(endpoint).await, [0, 0, 0], "{endpoint}");
+    }
+
+    let global = w.authn.oauth_global();
+    global
+        .revoke_oauth_token("sso", "the-refresh-token", None, None)
+        .await
+        .expect("the global registration revokes");
+    global
+        .refresh_oauth_token("sso", "the-refresh-token", &subject, None, None)
+        .await
+        .expect("the global registration refreshes");
+    global
+        .fetch_userinfo("sso", "the-access-token", &subject, None)
+        .await
+        .expect("the global registration answers userinfo");
+    for endpoint in ["/revoke", "/token", "/userinfo"] {
+        assert_eq!(w.seen(endpoint).await, [0, 0, 1], "{endpoint}");
+    }
+}
+
 /// The logout URL is the end-session endpoint of the scope's own
 /// registration, so the browser, with the ID token as a hint, is sent to
 /// the identity provider that issued it.
@@ -426,7 +503,7 @@ async fn the_logout_url_is_the_scopes_own_registrations() {
 #[tokio::test]
 async fn a_dpop_proof_is_signed_for_the_scopes_own_registration_or_refused() {
     let w = routes().await;
-    let key = axess_factors::oauth::DpopKey::from_seed([1; 32]);
+    let key = axess_factors::oauth::DpopKey::generate(&axess_rng::testing::MockRng::new(1));
     for (own, scope) in w.scopes().iter().enumerate() {
         scope
             .generate_dpop_proof("sso", &key, "GET", "https://rs.example/x", None)

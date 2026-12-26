@@ -3,7 +3,7 @@
 //! calls bound to the same key, JARM, the ID-token algorithm allow-list, and
 //! client authentication by `private_key_jwt` or mTLS, never a client secret.
 //!
-//! Run with: `cargo test -p axess-core --features testing,oauth --test oauth_fapi_wiremock`
+//! Run with: `cargo test -p axess-core --features testing,oauth,jwt-aws-lc --test oauth_fapi_wiremock`
 
 #![cfg(all(feature = "testing", feature = "oauth"))]
 
@@ -96,6 +96,8 @@ struct Idp {
     server: MockServer,
     issuer: String,
     private_der: Vec<u8>,
+    /// The key set's one key.
+    jwk: Value,
     kid: String,
     seen: Arc<Mutex<Vec<Seen>>>,
     /// The client's `private_key_jwt` key: a P-256 key in PKCS#8 DER and
@@ -114,6 +116,17 @@ impl Idp {
                 .set_body_json(json!({ "request_uri": "urn:par:1", "expires_in": 60 }))
         })
         .await
+    }
+
+    /// Publishes the signing key as `publish` changes it.
+    async fn republish_key(&self, publish: impl Fn(Value) -> Value) {
+        let set = json!({ "keys": [publish(self.jwk.clone())] });
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(set))
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
     }
 
     /// [`start`](Self::start) with the PAR endpoint answering as `par` says.
@@ -149,6 +162,7 @@ impl Idp {
             server,
             issuer,
             private_der,
+            jwk,
             kid,
             seen: Arc::default(),
             client_der: client_key.serialize_der(),
@@ -896,6 +910,7 @@ async fn the_mtls_aliases_win_over_a_named_endpoint_in_either_order() {
         "token_endpoint": "{issuer}/mtls/token",
         "pushed_authorization_request_endpoint": "{issuer}/mtls/par",
         "revocation_endpoint": "{issuer}/mtls/revoke",
+        "device_authorization_endpoint": "{issuer}/mtls/device",
     }}))
     .await;
     idp.mount("POST", "/mtls/par", |_, _| {
@@ -905,6 +920,15 @@ async fn the_mtls_aliases_win_over_a_named_endpoint_in_either_order() {
     .await;
     idp.mount("POST", "/mtls/revoke", |_, _| ResponseTemplate::new(200))
         .await;
+    idp.mount("POST", "/mtls/device", |_, _| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dc",
+            "user_code": "WDJB-MJHT",
+            "verification_uri": "https://idp.example/device",
+            "expires_in": 600,
+        }))
+    })
+    .await;
     let cert = ClientCert::new("aliases");
     let mtls: Setting = Box::new(|b| {
         b.with_fapi(FapiConfig {
@@ -915,6 +939,7 @@ async fn the_mtls_aliases_win_over_a_named_endpoint_in_either_order() {
     let named: Setting = Box::new(|b| {
         b.with_par_endpoint(format!("{}/par", idp.issuer))
             .with_revocation_endpoint(format!("{}/revoke", idp.issuer))
+            .with_device_authorization_endpoint(format!("{}/device", idp.issuer))
     });
     for provider in both_orders(|| idp.provider(&clock), &named, &mtls).await {
         let provider = provider.expect("build");
@@ -927,14 +952,20 @@ async fn the_mtls_aliases_win_over_a_named_endpoint_in_either_order() {
             .revoke_token("rt", Some("refresh_token"), None)
             .await
             .expect("revocation");
+        provider
+            .request_device_code(&["openid"])
+            .await
+            .expect("a device code");
     }
     assert_eq!(idp.requests_to("/mtls/par").len(), 2);
     assert_eq!(idp.requests_to("/mtls/revoke").len(), 2);
+    assert_eq!(idp.requests_to("/mtls/device").len(), 2);
     assert!(
         idp.requests_to("/par").is_empty(),
         "the named PAR endpoint is not used"
     );
     assert!(idp.requests_to("/revoke").is_empty());
+    assert!(idp.requests_to("/device").is_empty());
 }
 
 /// A pin narrows the profile and never widens it, whichever comes first:
@@ -1698,6 +1729,49 @@ impl Drop for ClientCert {
     }
 }
 
+/// A certificate-bound token is a `Bearer` token (RFC 8705 section 3). A
+/// response that names another type is one this client cannot use as it was
+/// issued, and is refused (RFC 6749 section 7.1).
+#[tokio::test]
+async fn an_mtls_login_refuses_a_token_of_a_type_it_does_not_use() {
+    let clock = common::test_clock();
+    let idp = Idp::start(json!({})).await;
+    let cert = ClientCert::new("token-type");
+    let provider = idp
+        .provider(&clock)
+        .await
+        .with_fapi(FapiConfig {
+            sender_constraint: cert.constraint(),
+            ..Default::default()
+        })
+        .build()
+        .expect("with_fapi");
+    let authn = service(&clock, provider);
+    let session = test_session();
+    let (nonce, csrf) = begin(&authn, &session).await;
+    let id = idp.id_token(Algorithm::PS256, &nonce, json!({}));
+    idp.mount("POST", "/mtls/token", move |_, _| {
+        ResponseTemplate::new(200).set_body_json(token_json("DPoP", Some(id.clone())))
+    })
+    .await;
+
+    let refused = authn
+        .finish_oauth_login(
+            OAuthCallbackRoute::global("test"),
+            "code",
+            &csrf,
+            None,
+            &session,
+        )
+        .await;
+
+    assert!(
+        matches!(refused, Err(OAuthError::TokenExchange(_))),
+        "{:?}",
+        refused.map(|_| ())
+    );
+}
+
 #[tokio::test]
 async fn mtls_uses_the_advertised_alias_and_authenticates_with_the_certificate() {
     let clock = common::test_clock();
@@ -1908,7 +1982,8 @@ async fn the_device_grant_with_a_key_carries_a_proof_and_returns_the_key() {
     use axess_factors::oauth::{DpopSigner, OAuthProvider as _};
     let clock = common::test_clock();
     let idp = Idp::start(json!({})).await;
-    let id = idp.id_token(Algorithm::PS256, "", json!({}));
+    // No nonce was sent with the device request, so the ID token has none.
+    let id = idp.id_token(Algorithm::PS256, "", json!({ "nonce": null }));
     idp.mount("POST", "/token", move |_, _| {
         ResponseTemplate::new(200).set_body_json(token_json("DPoP", Some(id.clone())))
     })
@@ -2720,4 +2795,83 @@ async fn a_fapi_provider_refuses_id_tokens_keyed_by_the_client_secret() {
             other.map(|_| ())
         ),
     }
+}
+
+/// What the device grant answers when the IdP signs an ID token with the
+/// claim `nonce`, or without one, and the application sent `sent`.
+async fn device_grant(idp: &Idp, sent: Option<&str>, nonce: Option<&str>) -> bool {
+    use axess_factors::oauth::{DeviceTokenOutcome, OAuthProvider as _};
+    let clock = common::test_clock();
+    let now = common::start().unix_seconds();
+    let mut claims = json!({
+        "iss": idp.issuer,
+        "sub": "alice-subject",
+        "aud": CLIENT_ID,
+        "exp": now + 120,
+        "iat": now,
+    });
+    if let Some(nonce) = nonce {
+        claims["nonce"] = json!(nonce);
+    }
+    let id_token = idp.sign(Algorithm::PS256, &claims);
+    let answer = token_json("Bearer", Some(id_token));
+    idp.mount("POST", "/token", move |_, _| {
+        ResponseTemplate::new(200).set_body_json(answer.clone())
+    })
+    .await;
+    let provider = idp.provider(&clock).await.build().expect("build");
+    match provider.poll_device_token("d", 5, sent, None).await {
+        Ok(DeviceTokenOutcome::Authorized(_)) => true,
+        Err(OAuthError::IdTokenValidation(_)) => false,
+        other => panic!("neither signed in nor a refused ID token: {other:?}"),
+    }
+}
+
+/// The nonce an application sent, the one in the ID token, and whether the
+/// token may be accepted. OpenID Connect Core 1.0 (sections 2 and 3.1.3.7)
+/// states the rule for an Authentication Request, and the device grant is
+/// held to the same one: a nonce that was sent must come back; one in the
+/// token, an empty one too, must equal the one sent, so none is right when
+/// nothing was sent; and with neither there is nothing to check.
+const NONCES: [(Option<&str>, Option<&str>, bool); 8] = [
+    (None, None, true),
+    (None, Some("n1"), false),
+    (None, Some(""), false),
+    (Some("n1"), Some("n1"), true),
+    (Some("n1"), None, false),
+    (Some("n1"), Some("n2"), false),
+    (Some("n1"), Some("N1"), false),
+    (Some("n1"), Some(""), false),
+];
+
+/// The device grant sends no nonce of its own (RFC 8628 has none), so an
+/// identity provider that keeps to the standard returns none.
+#[tokio::test]
+async fn the_device_grant_checks_the_nonce_as_the_standard_says() {
+    let mut wrong = Vec::new();
+    for (sent, returned, accepted) in NONCES {
+        let idp = Idp::start(json!({})).await;
+        if device_grant(&idp, sent, returned).await != accepted {
+            wrong.push((sent, returned));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "decided against the standard for (sent, returned): {wrong:?}"
+    );
+}
+
+/// The ID token path is held to the same table as the JWT verifier: the
+/// IdP's key verifies a token exactly when its `use` and `key_ops` say so.
+#[tokio::test]
+async fn an_id_token_is_verified_only_with_a_key_published_for_it() {
+    let mut wrong = Vec::new();
+    for case in axess_testing::jwk_uses::jwk_uses() {
+        let idp = Idp::start(json!({})).await;
+        idp.republish_key(|jwk| case.on(jwk)).await;
+        if device_grant(&idp, Some("n1"), Some("n1")).await != case.verifies {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "RFC 7517 says otherwise: {wrong:#?}");
 }

@@ -33,15 +33,25 @@ two sources:
   `f` receives the request's headers and its peer, and parses the header
   the terminator writes: nginx's `X-SSL-Client-Cert` (the exact header is
   the deployment's choice), HAProxy's `X-Client-Cert` or similar, an AWS
-  ALB's `X-Amzn-Mtls-Clientcert`. For AWS NLB with TLS passthrough,
+  ALB's `X-Amzn-Mtls-Clientcert-Leaf`. That is the header of the ALB's
+  verify mode. In its passthrough mode, the default, the ALB checks nothing
+  and sends `X-Amzn-Mtls-Clientcert`: never read that one here, since any
+  self-made certificate arrives in it. For AWS NLB with TLS passthrough,
   rustls handles the validation in process.
 
-```rust,ignore
+```rust
 use axess::client_address::TrustedProxies;
 use axess::federation::mtls::CertificateDer;
 use axess::{AuthStack, Edge};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
+use percent_encoding::percent_decode;
+use rustls_pki_types::pem::PemObject;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+# use axess::federation::mtls::PeerCertificates;
+# use axess::{Sessionless, Stacked};
+# use axess_check_book::setup::production::{issued_by, status};
+# use axum::{Router, routing::get};
+# use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 const TERMINATOR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
 
@@ -54,9 +64,32 @@ fn from_terminator(headers: &HeaderMap, peer: &SocketAddr) -> Option<Vec<Certifi
     parse_terminator_header(headers.get("x-ssl-client-cert")?)
 }
 
+/// What nginx writes as `$ssl_client_escaped_cert`: PEM, percent-encoded.
+fn parse_terminator_header(value: &HeaderValue) -> Option<Vec<CertificateDer<'static>>> {
+    let pem: Vec<u8> = percent_decode(value.as_bytes()).collect();
+    CertificateDer::pem_slice_iter(&pem).collect::<Result<_, _>>().ok()
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let app_state = ();
 let proxies = TrustedProxies::new([TERMINATOR]);
 let edge = Edge::new(proxies).supplied_certificates(from_terminator);
 let stack = AuthStack::new(app_state, edge);
+# let routes: Router<Stacked<Sessionless, (), _>> = Router::new()
+#     .route("/", get(async |leaf: PeerCertificates| leaf.chain().len().to_string()));
+# let served = stack.edge(routes).serve();
+# let escaped = utf8_percent_encode(&issued_by("Example CA")?, NON_ALPHANUMERIC).to_string();
+# let (behind, direct) = (SocketAddr::from((TERMINATOR, 443)), SocketAddr::from(([10, 0, 0, 9], 443)));
+# let behind = served.into_test_router(behind);
+# assert_eq!(status(&behind, "/", &[("x-ssl-client-cert", &escaped)]).await?, 200);
+# assert_eq!(status(&behind, "/", &[]).await?, 401);
+# assert_eq!(status(&behind, "/", &[("x-ssl-client-cert", "no certificate")]).await?, 401);
+# assert!(from_terminator(&HeaderMap::from_iter([(
+#     axum::http::HeaderName::from_static("x-ssl-client-cert"), escaped.parse()?,
+# )]), &direct).is_none(), "a caller that goes around the terminator");
+# Ok(())
+# }
 ```
 
 **Security:** `f` must accept the header only from the terminator's
@@ -143,10 +176,19 @@ presented, and decides whether the certificate may reach the login
 routes. This one answers the same 403 with no certificate as with a
 refused one:
 
-```rust,ignore
-use axess::federation::mtls::PeerCertificates;
+```rust
+use axess::federation::mtls::{CertificateDer, PeerCertificates};
 use axess::gate_fn;
 use axess::prelude::*;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+# use axess::{AuthStack, Sessionless, Stacked, testing::test_edge};
+# use axess_check_book::setup::production::{issued_by, status};
+# use axum::{Router, routing::get};
+# use base64::{Engine, prelude::BASE64_STANDARD};
+# use rustls_pki_types::pem::PemObject;
 
 async fn require_org_certificate(
     certificates: Option<PeerCertificates>,
@@ -156,15 +198,43 @@ async fn require_org_certificate(
     let Some(certificates) = certificates else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let chain = certificates.chain();
-    // Your policy: which CA, which CN or SAN, which expiry window.
-    if !issued_by_org_ca(&chain[0]) {
+    if !issued_by_org_ca(&certificates.chain()[0]) {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await
 }
 
+/// Your policy: which CA, which CN or SAN, which expiry window. The
+/// issuer's name is enough only where the terminator verified the chain and
+/// none of the CAs it trusts would issue another CA of this name; otherwise
+/// compare the issuing certificate itself.
+fn issued_by_org_ca(leaf: &CertificateDer<'_>) -> bool {
+    let Ok((_, leaf)) = x509_parser::parse_x509_certificate(leaf) else {
+        return false;
+    };
+    let mut issuer = leaf.issuer().iter_common_name();
+    issuer.next().is_some_and(|name| name.as_str() == Ok("Example Org Kiosk CA"))
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let edge = test_edge().supplied_certificates(|headers, _| {
+#     Some(vec![BASE64_STANDARD.decode(headers.get("x-certificate")?).ok()?.into()])
+# });
+# let login_routes: Router<Stacked<Sessionless, (), _>> =
+#     Router::new().route("/login", get(async || "the login form"));
 let login_routes = login_routes.gate(gate_fn(require_org_certificate));
+# let app = AuthStack::new((), edge).edge(login_routes).serve();
+# let app = app.into_test_router(([127, 0, 0, 1], 40_000).into());
+# let from = |authority: &str| -> Result<String, Box<dyn std::error::Error>> {
+#     Ok(BASE64_STANDARD.encode(CertificateDer::from_pem_slice(issued_by(authority)?.as_bytes())?))
+# };
+# let (ours, theirs) = (from("Example Org Kiosk CA")?, from("Another CA")?);
+# assert_eq!(status(&app, "/login", &[("x-certificate", &ours)]).await?, 200);
+# assert_eq!(status(&app, "/login", &[("x-certificate", &theirs)]).await?, 403);
+# assert_eq!(status(&app, "/login", &[]).await?, 403);
+# Ok(())
+# }
 ```
 
 A reader of the chain compiles only under an edge with a certificate

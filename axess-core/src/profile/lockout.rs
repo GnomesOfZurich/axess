@@ -180,3 +180,6 @@ impl LockoutFloor {
         (policy, short)
     }
 }
+
+#[cfg(test)]
+mod tests;

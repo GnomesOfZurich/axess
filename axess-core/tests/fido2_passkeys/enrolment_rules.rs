@@ -8,9 +8,13 @@ use super::fixture::*;
 use axess_core::Clock;
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
-use axess_core::authn::factor::{FactorConfig, FactorKind, Fido2Config, Fido2Credential};
+use axess_core::authn::event::AuthFailureReason;
+use axess_core::authn::factor::{
+    FactorConfig, FactorKind, Fido2Config, Fido2Credential, Fido2Options,
+};
 use axess_core::authn::store::FactorStore;
-use axess_core::authn::types::AuthnScope;
+use axess_core::authn::types::{AuthnScope, User};
+use axess_core::session::extractor::AuthSession;
 use axess_core::{authn::service::AuthnService, testing::test_session};
 use axess_factors::fido2::DefaultFido2Provider;
 use common::{session_for, test_user};
@@ -18,6 +22,54 @@ use url::Url;
 use webauthn_rs::prelude::*;
 
 // ── Who may enrol and delete ─────────────────────────────────────────────────
+
+/// `session` is refused when it finishes the live registration `owner` began
+/// for `user`, for `reason` and with nothing stored; the same registration
+/// then finishes on `owner`. The refused session holds the ceremony too, so
+/// it is not refused for want of one.
+async fn only_the_owner_finishes(
+    f: &Fixture,
+    user: &User,
+    owner: &AuthSession,
+    session: &AuthSession,
+    reason: AuthFailureReason,
+) {
+    use axess_core::authn::error::AuthnError;
+    use axess_core::authn::event::{AuthEventStatus, AuthEventType};
+    f.service
+        .begin_fido2_registration(user, owner)
+        .await
+        .unwrap();
+    for key in ["axess.fido2.reg_state", "axess.fido2.reg_started"] {
+        let value = owner.get_custom(key).await.expect("a live ceremony");
+        assert!(session.set_custom(key, value).await);
+    }
+    let before = stored_count(f).await;
+
+    let refused = f
+        .service
+        .finish_fido2_registration(user, &dummy_response(), "refused", session)
+        .await;
+
+    assert!(matches!(refused, Err(AuthnError::NoFlow)), "{refused:?}");
+    assert_eq!(stored_count(f).await, before, "nothing was added");
+    let reasons: Vec<_> = f
+        .identity
+        .events()
+        .into_iter()
+        .filter(|e| {
+            e.event_type == AuthEventType::FactorSetup && e.event_status == AuthEventStatus::Failure
+        })
+        .map(|e| e.error)
+        .collect();
+    assert_eq!(reasons, [Some(reason)]);
+
+    f.service
+        .finish_fido2_registration(user, &dummy_response(), "owned", owner)
+        .await
+        .expect("the session that began the registration finishes it");
+    assert_eq!(stored_count(f).await, before + 1);
+}
 
 #[tokio::test]
 async fn a_guest_session_cannot_begin_a_registration() {
@@ -47,17 +99,14 @@ async fn another_users_session_cannot_begin_finish_or_delete() {
     assert!(matches!(err, AuthnError::NoFlow), "begin: {err:?}");
     let err = f
         .service
-        .finish_fido2_registration(&alice, &dummy_response(), "evil", &session)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, AuthnError::NoFlow), "finish: {err:?}");
-    let err = f
-        .service
         .delete_fido2_credential(&alice, &session, &cred_id(AAAA), 0)
         .await
         .unwrap_err();
     assert!(matches!(err, AuthnError::NoFlow), "delete: {err:?}");
     assert_eq!(stored_count(&f).await, 1, "nothing was added or removed");
+    let owner = session_for(&alice).await;
+    let reason = AuthFailureReason::EnrolmentContext;
+    only_the_owner_finishes(&f, &alice, &owner, &session, reason).await;
 }
 
 #[tokio::test]
@@ -91,13 +140,10 @@ async fn a_signup_session_cannot_enrol_a_passkey() {
         .await
         .unwrap_err();
     assert!(matches!(err, AuthnError::NoFlow), "begin: {err:?}");
-    let err = f
-        .service
-        .finish_fido2_registration(&alice, &dummy_response(), "first", &session)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, AuthnError::NoFlow), "finish: {err:?}");
     assert_eq!(stored_count(&f).await, 1, "nothing was added");
+    let owner = session_for(&alice).await;
+    let reason = AuthFailureReason::EnrolmentContext;
+    only_the_owner_finishes(&f, &alice, &owner, &session, reason).await;
 }
 
 #[tokio::test]
@@ -140,17 +186,57 @@ async fn a_session_authenticated_too_long_ago_cannot_change_credentials() {
     assert!(matches!(err, AuthnError::NoFlow), "begin: {err:?}");
     let err = f
         .service
-        .finish_fido2_registration(&alice, &dummy_response(), "late", &stale)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, AuthnError::NoFlow), "finish: {err:?}");
-    let err = f
-        .service
         .delete_fido2_credential(&alice, &stale, &cred_id(AAAA), 0)
         .await
         .unwrap_err();
     assert!(matches!(err, AuthnError::NoFlow), "delete: {err:?}");
     assert_eq!(stored_count(&f).await, 1, "nothing was added or removed");
+    let reason = AuthFailureReason::AuthnTooOld;
+    only_the_owner_finishes(&f, &alice, &fresh, &stale, reason).await;
+}
+
+/// Five minutes is still recent enough; a second more is not.
+#[tokio::test]
+async fn the_recency_a_credential_change_needs_ends_right_after_its_limit() {
+    let f = fixture();
+    let alice = test_user("u1", "alice");
+    for (age, admitted) in [(300, true), (301, false)] {
+        let session = session_aged(&alice, axess_clock::SignedDuration::seconds(age)).await;
+        let res = f.service.begin_fido2_registration(&alice, &session).await;
+        assert_eq!(res.is_ok(), admitted, "{age} seconds: {res:?}");
+    }
+}
+
+/// An authentication that reads as later than now is not a recent one: the
+/// clock was set back since, and the limit would otherwise not apply until
+/// it had caught up.
+#[tokio::test]
+async fn an_authentication_in_the_future_changes_no_credentials() {
+    use axess_core::authn::error::AuthnError;
+    let f = fixture();
+    let alice = test_user("u1", "alice");
+    let ahead = session_aged(&alice, axess_clock::SignedDuration::hours(-1)).await;
+
+    let begun = f.service.begin_fido2_registration(&alice, &ahead).await;
+
+    assert!(
+        matches!(begun, Err(AuthnError::NoFlow)),
+        "{:?}",
+        begun.map(|_| ())
+    );
+}
+
+/// The clocks of two instances differ by a little: a login on the one that is
+/// ahead is recent on the other, up to a minute.
+#[tokio::test]
+async fn an_authentication_a_moment_ahead_changes_credentials() {
+    let f = fixture();
+    let alice = test_user("u1", "alice");
+    for (ahead, accepted) in [(1, true), (60, true), (61, false)] {
+        let session = session_aged(&alice, axess_clock::SignedDuration::seconds(-ahead)).await;
+        let begun = f.service.begin_fido2_registration(&alice, &session).await;
+        assert_eq!(begun.is_ok(), accepted, "{ahead} s ahead");
+    }
 }
 
 /// `max_authn_age: None`, written out, is the opt-out: a session of any age
@@ -380,23 +466,32 @@ async fn an_inactive_account_refused_at_finish_is_recorded_as_a_setup() {
     assert_eq!(rows[0].session_key, Some(session.session_key().await));
 }
 
+/// The larger pad leaves room for the ceremony's start time and not for its
+/// state, so the refusal is the state's own. With more room the same
+/// registration begins.
 #[tokio::test]
 async fn beginning_registration_fails_when_the_ceremony_state_cannot_be_stored() {
     let f = fixture();
     let user = test_user("u1", "alice");
-    let session = session_for(&user).await;
-    assert!(
-        session
-            .set_custom("pad", serde_json::json!("x".repeat(65_500)))
-            .await
-    );
+    for (pad, begins) in [(65_400, false), (60_000, true)] {
+        let session = session_for(&user).await;
+        assert!(
+            session
+                .set_custom("pad", serde_json::json!("x".repeat(pad)))
+                .await
+        );
 
-    let result = f.service.begin_fido2_registration(&user, &session).await;
+        let result = f.service.begin_fido2_registration(&user, &session).await;
 
-    assert!(
-        matches!(result, Err(axess_core::authn::error::AuthnError::NoFlow)),
-        "a challenge whose state was not stored can never be finished: {result:?}"
-    );
+        if begins {
+            assert!(result.is_ok(), "a pad of {pad} bytes: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(axess_core::authn::error::AuthnError::NoFlow)),
+                "a challenge whose state was not stored can never be finished: {result:?}"
+            );
+        }
+    }
 }
 
 /// A registration the authenticator's answer fails to verify is audited, and
@@ -504,4 +599,40 @@ async fn a_credential_id_held_in_another_tenant_is_not_a_conflict() {
         .finish_fido2_registration(&user, &dummy_response(), "mine", &session)
         .await
         .unwrap();
+}
+
+/// The session is ended while the request that finishes the ceremony runs: no
+/// passkey is stored, which would sign in without it. A session the registry
+/// holds enrols.
+#[tokio::test]
+async fn a_session_ended_since_the_request_came_in_enrols_no_passkey() {
+    use axess_core::session::store::SessionRegistry;
+    for ended in [false, true] {
+        let clock = common::test_clock();
+        let registry =
+            axess_core::MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone()));
+        let f = fixture_under(Fido2Options::default(), clock, Some(registry.clone()));
+        let user = test_user("u1", "alice");
+        let session = session_for(&user).await;
+        let key = session.registered_key().await;
+        registry
+            .register(&user.id, &key, axess_core::Admission::immediate())
+            .await
+            .unwrap();
+        f.service
+            .begin_fido2_registration(&user, &session)
+            .await
+            .unwrap();
+        if ended {
+            registry.invalidate_user(&user.id).await.unwrap();
+        }
+
+        let finished = f
+            .service
+            .finish_fido2_registration(&user, &dummy_response(), "second", &session)
+            .await;
+
+        assert_eq!(finished.is_ok(), !ended, "{finished:?}");
+        assert_eq!(stored_count(&f).await, if ended { 1 } else { 2 });
+    }
 }

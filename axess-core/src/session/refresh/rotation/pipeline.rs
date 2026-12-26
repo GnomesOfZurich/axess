@@ -103,22 +103,59 @@ pub(in crate::session::refresh) enum DeviceRefusal {
 /// that really serves every tenant builds it with
 /// [`any_tenant`](Self::any_tenant) instead, which says so:
 ///
-/// ```ignore
+#[cfg_attr(
+    all(feature = "testing", feature = "memory", feature = "device"),
+    doc = "```"
+)]
+#[cfg_attr(
+    not(all(feature = "testing", feature = "memory", feature = "device")),
+    doc = "```ignore"
+)]
+/// use axess_core::authn::IdentityLookup;
 /// use axess_core::session::refresh::Refresh;
+/// # use axess_core::device::MemoryDeviceStore;
+/// # use axess_core::session::refresh::{IssueRequest, RefreshTokenConfig, issue_refresh_token};
+/// # use axess_core::testing::{
+/// #     MemoryRefreshTokenStore, MockClock, MockIdentityStore, MockRng, user_record_at,
+/// # };
+/// # use std::sync::Arc;
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let (now, rng) = (MockClock::reference_time(), MockRng::new(7));
+/// # let alice = user_record_at("alice", "acme", now);
+/// # let identity = MockIdentityStore::new().with_user(alice.clone());
+/// # let clock = Arc::new(MockClock::at_reference());
+/// # let refresh_store = MemoryRefreshTokenStore::new().with_clock(clock);
+/// # let devices = MemoryDeviceStore::new();
+/// # let config = RefreshTokenConfig { hash_pepper: Some(vec![7; 32].into()), ..Default::default() };
+/// # let (tenant, fingerprint) = (alice.tenant_id, "laptop");
+/// # let request = IssueRequest {
+/// #     user_id: &alice.id, tenant_id: &alice.tenant_id, device_info: Some(fingerprint.into()), device_id: None,
+/// #     tenant_provider: None,
+/// # };
+/// # let (plaintext, _) = issue_refresh_token(request, &config, &refresh_store, &rng, now).await?;
 ///
-/// let (session, rotated) = Refresh::new(&plaintext, &tenant, |user_id| async move {
-///         // `identity` is the application's IdentityStore.
-///         identity
-///             .account_status(user_id)
-///             .await
-///             // `effective_at` ends a timed suspension whose `until` has passed.
-///             .map(|status| status.effective_at(now).allows_login())
-///             .unwrap_or(false) // fail closed on store errors
+/// // `identity` is the application's IdentityStore.
+/// let identity = &identity;
+/// let (session, rotated) = Refresh::new(&plaintext, &tenant, |user_id| {
+///         let user_id = *user_id;
+///         async move {
+///             identity
+///                 .account_status(&user_id)
+///                 .await
+///                 // `effective_at` ends a timed suspension whose `until` has passed.
+///                 .map(|status| status.effective_at(now).allows_login())
+///                 .unwrap_or(false) // fail closed on store errors
+///         }
 ///     })
 ///     .device_info(Some(fingerprint))
 ///     .device_store(&devices)
 ///     .run(&refresh_store, &config, &rng, now)
 ///     .await?;
+/// assert!(session.auth_state.is_authenticated());
+/// assert!(rotated.is_some(), "the client's next token");
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// # Order of the checks
@@ -295,6 +332,55 @@ impl<'a, F> Refresh<'a, F> {
     /// terminated) from the application's identity store and fails closed
     /// on its errors. A caller that really has nothing to consult (its
     /// route is gated upstream) passes `|_| async { true }` and says so.
+    ///
+    /// # Example
+    ///
+    /// A token of tenant `acme`, presented to another tenant and then to
+    /// its own:
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::session::refresh::{Refresh, RefreshError};
+    /// # use axess_core::session::refresh::{IssueRequest, RefreshTokenConfig, issue_refresh_token};
+    /// # use axess_core::testing::{MemoryRefreshTokenStore, MockClock, MockRng, user_record_at};
+    /// # use std::sync::Arc;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let (now, rng) = (MockClock::reference_time(), MockRng::new(7));
+    /// # let alice = user_record_at("alice", "acme", now);
+    /// # let other_tenant = axess_identity::testing::tenant("example");
+    /// # let clock = Arc::new(MockClock::at_reference());
+    /// # let refresh_store = MemoryRefreshTokenStore::new().with_clock(clock);
+    /// # let config = RefreshTokenConfig { hash_pepper: Some(vec![7; 32].into()), ..Default::default() };
+    /// # let request = IssueRequest {
+    /// #     user_id: &alice.id, tenant_id: &alice.tenant_id, device_info: None, device_id: None,
+    /// #     tenant_provider: None,
+    /// # };
+    /// # let (plaintext, _) = issue_refresh_token(request, &config, &refresh_store, &rng, now).await?;
+    ///
+    /// let refused = Refresh::new(&plaintext, &other_tenant, |_| async { true })
+    ///     .without_device_check()
+    ///     .run(&refresh_store, &config, &rng, now)
+    ///     .await;
+    /// assert!(matches!(refused, Err(RefreshError::NotFound)));
+    ///
+    /// let (session, rotated) = Refresh::new(&plaintext, &alice.tenant_id, |_| async { true })
+    ///     .without_device_check()
+    ///     .run(&refresh_store, &config, &rng, now)
+    ///     .await?;
+    /// assert!(session.auth_state.is_authenticated());
+    /// let (next_plaintext, _) = rotated.ok_or("rotation is on")?;
+    /// assert_ne!(next_plaintext, plaintext);
+    ///
+    /// // A token refreshes once.
+    /// let again = Refresh::new(&plaintext, &alice.tenant_id, |_| async { true })
+    ///     .without_device_check()
+    ///     .run(&refresh_store, &config, &rng, now)
+    ///     .await;
+    /// assert!(matches!(again, Err(RefreshError::Revoked)));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new<Fut>(plaintext: &'a str, tenant: &'a TenantId, status_check: F) -> Self
     where
         F: FnOnce(&UserId) -> Fut,
@@ -478,7 +564,7 @@ fn bound_to(
 /// are typed at the trait surface; the RefreshTokenStore trait promises
 /// validated values come back.
 fn session_for(record: &RefreshToken) -> SessionData {
-    SessionData {
+    let session = SessionData {
         version: crate::session::data::SESSION_DATA_VERSION,
         auth_state: AuthState::Authenticated {
             user_id: record.user_id,
@@ -512,7 +598,26 @@ fn session_for(record: &RefreshToken) -> SessionData {
         revision: 0,
         touched_at: None,
         ending: None,
+    };
+    #[cfg(feature = "oauth")]
+    let session = with_login_tenant(session, record);
+    session
+}
+
+/// `session` with the login's tenant provider, as the login's session
+/// recorded it: the helpers of `oauth_for_session` then read that provider
+/// and no other. An empty name writes a record that does not read, which
+/// refuses them all, never a quiet fallback to a global provider of the same
+/// name.
+#[cfg(feature = "oauth")]
+fn with_login_tenant(mut session: SessionData, record: &RefreshToken) -> SessionData {
+    if let Some(provider) = &record.tenant_provider {
+        crate::session::data::set_login_tenant(
+            &mut session.custom,
+            crate::session::data::login_tenant_record(provider, &record.tenant_id),
+        );
     }
+    session
 }
 
 /// The record the client holds from here on. With rotation, a fresh
@@ -620,6 +725,7 @@ fn child_of(record: &RefreshToken, device_info: Option<String>) -> Minting<'_> {
             tenant_id: &record.tenant_id,
             device_info,
             device_id: record.device_id,
+            tenant_provider: record.tenant_provider.clone(),
         },
         family: Some(family_of(record)),
     }

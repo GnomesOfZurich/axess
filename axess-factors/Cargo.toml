@@ -236,7 +236,7 @@ http-body = ["dep:reqwest"]
 # (`axess_factors::egress`): the screen every outbound client of this crate
 # builds its HTTP client through. Its clients believe the operating system's
 # trust store unless the policy names other trust anchors.
-egress = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:url", "dep:tokio", "dep:thiserror"]
+egress = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:url", "dep:tokio", "dep:thiserror", "dep:tracing"]
 
 # The bundled web roots as a choice of trust anchors for the egress clients
 # (`egress::TrustAnchors::bundled`), for a host or container with no usable

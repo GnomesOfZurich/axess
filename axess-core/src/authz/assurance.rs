@@ -19,6 +19,7 @@ use cedar_policy::{Context, EvalResult, RestrictedExpression};
 
 use super::context::{ContextRequest, RequestContextProvider};
 use super::error::AuthzError;
+use super::undecided::{AuthzUndecided, ProviderError};
 use crate::authn::assurance::{CredentialBinding, FactorAssurance, StepUp};
 use crate::authn::factor::FactorKind;
 
@@ -334,24 +335,28 @@ impl RequestContextProvider for AssuranceContextProvider {
     fn context_for<'a>(
         &'a self,
         request: &'a ContextRequest<'_>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Context, ProviderError>> + Send + 'a>,
+    > {
         Box::pin(async move {
             AssuranceContext::from_session(&request.session().assurance().await, self.clock.now())
                 .to_context()
+                .map_err(ProviderError::undecided)
         })
     }
 }
 
 // ── AuthzRefusal ─────────────────────────────────────────────────────────────
 
-/// Why an authorization check refused: a denial, or a shortfall a step-up
-/// would cure.
+/// Why an authorization check did not let a request through: a denial, a
+/// shortfall a step-up would cure, or a check that could not be made.
 ///
-/// Converts to a 403 response: `{"error": "Access denied"}` for
-/// [`Denied`](Self::Denied), `{"error": "step_up_required", "step_up":
-/// "<name>"}` for [`StepUpRequired`](Self::StepUpRequired). The body names
-/// the step-up and nothing of the policy.
+/// Converts to a 403 response for the first two: `{"error": "Access
+/// denied"}` for [`Denied`](Self::Denied), `{"error": "step_up_required",
+/// "step_up": "<name>"}` for [`StepUpRequired`](Self::StepUpRequired). The
+/// body names the step-up and nothing of the policy.
+/// [`Undecided`](Self::Undecided) is 503 with a `Retry-After`: a page that
+/// words a refusal for a person does not call it one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthzRefusal {
     /// The policies deny, and no step-up the policy set names would permit.
@@ -359,6 +364,21 @@ pub enum AuthzRefusal {
     /// The policies would permit after this step-up: begin it with
     /// `RequestAuthnService::begin_step_up_for` and ask again.
     StepUpRequired(StepUp),
+    /// The check could not be made: what it had to ask did not answer.
+    /// Nothing said no, and the same request may pass when asked again.
+    Undecided(AuthzUndecided),
+}
+
+impl From<super::error::AuthzDenied> for AuthzRefusal {
+    fn from(_: super::error::AuthzDenied) -> Self {
+        Self::Denied
+    }
+}
+
+impl From<AuthzUndecided> for AuthzRefusal {
+    fn from(undecided: AuthzUndecided) -> Self {
+        Self::Undecided(undecided)
+    }
 }
 
 impl IntoResponse for AuthzRefusal {
@@ -373,6 +393,7 @@ impl IntoResponse for AuthzRefusal {
                 })),
             )
                 .into_response(),
+            Self::Undecided(undecided) => undecided.into_response(),
         }
     }
 }

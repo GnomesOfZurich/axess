@@ -65,7 +65,7 @@ async fn load_typed(row: &SessionData, id: SessionId) -> (LoadOutcome, u64, usiz
         Fingerprints::default(),
         &MockRng::new(1),
         &LoadPolicy {
-            registry: Some(registry.as_ref()),
+            registry: Some(&registry),
             unknown: UnknownLiveness::Reject,
             clock: &clock,
             metrics: Some(&metrics),
@@ -224,6 +224,7 @@ async fn a_release_does_not_write_a_row_below_the_version() {
     let ending = StoredEnding {
         store: memory.clone(),
         audit: sink.clone(),
+        registry: None,
         what: Ending {
             row: row.clone(),
             ended: ended_record(&row, SessionKey::of(&id), SessionEndReason::AgeCap)

@@ -19,31 +19,47 @@
 //! A connection that has died is not reused. Losing a connection, whether the
 //! dispatcher saw it close or a join found it dead, tells every waiting
 //! watcher at once and records that publications may have been missed. The
-//! next join that subscribes a new connection flags the waiting watchers for
-//! a recheck and clears the record, so a loss is never forgotten between the
-//! dispatcher noticing it and a successful reconnect.
+//! next connection that is heard to be subscribed, the client's own again or
+//! a new one, flags the waiting watchers for a recheck and clears the record,
+//! so a loss is never forgotten between the dispatcher noticing it and a
+//! successful reconnect. A new connection is opened by the next join or, with
+//! no new watcher, by one of those that wait
+//! ([`keep_open`](SharedSubscriber::keep_open)).
 //!
 //! The connection carries a name on the server: `axess-revocations:` and the
 //! registry's prefix (`connection_name`). It is set before the connection
 //! subscribes and again after the client reconnects by itself, so an
 //! operator reading `CLIENT LIST` sees which registry each pub/sub
 //! connection belongs to.
+//!
+//! A connection counts as subscribed once it has heard a probe the registry
+//! published to it (`subscribe_and_probe`): the client does not report a
+//! subscription the server refused.
 
 use fred::prelude::*;
 use fred::types::{ClusterHash, CustomCommand, Message};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::internal::revocation_session_channel;
+use reopen::Backoff;
+
+mod reopen;
+
 /// Quit `client` on the current runtime, if there is one. Used from `Drop`,
 /// where nothing can be awaited; with no runtime the client's tasks are gone
 /// with it.
-fn quit_in_background(client: Client) {
+///
+/// The server gets [`SETUP_TIMEOUT`] to answer. A client that never connected
+/// keeps the command without an answer, and the wait for one would hold the
+/// client for as long as the process runs.
+pub(crate) fn quit_in_background<C: ClientLike + 'static>(client: C) {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move {
-            let _ = client.quit().await;
+            let _ = tokio::time::timeout(SETUP_TIMEOUT, client.quit()).await;
         });
     }
 }
@@ -123,7 +139,7 @@ struct Connection {
     generation: u64,
 }
 
-/// How long opening and subscribing a connection may each take.
+/// How long opening, subscribing and quitting a connection may each take.
 const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The digits a byte of the prefix is written with after `%`.
@@ -166,34 +182,67 @@ async fn name_connection(client: &Client, name: &str) {
     }
 }
 
-/// Spacing of reconnection attempts after failures: it doubles from the
-/// first interval up to the last.
-const BACKOFF_FIRST_SECS: u64 = 1;
-const BACKOFF_MAX_SECS: u64 = 30;
+/// How long to wait for a probe before publishing another. The subscription
+/// and the probe travel on two connections, so the first probe can overtake
+/// the subscription it is meant for.
+const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Failure backoff, measured on the monotonic clock: the spacing is an
-/// amount of time to wait, and the wall clock (the registry's injected
-/// clock) can be stepped or frozen without the next attempt ever being due.
-#[derive(Default, Debug, Clone, Copy)]
-struct Backoff {
-    failures: u32,
-    retry_at: Option<tokio::time::Instant>,
+/// The two patterns the revocation channels under `prefix` match.
+fn revocation_patterns(prefix: &str) -> Vec<String> {
+    let escaped = escape_glob(prefix);
+    vec![
+        format!("{escaped}:revoked-session:*"),
+        format!("{escaped}:revoked-user:*"),
+    ]
 }
 
-impl Backoff {
-    /// Record a failed attempt now and set the earliest next attempt.
-    fn failed(&mut self) {
-        self.failures = self.failures.saturating_add(1);
-        let shift = self.failures.saturating_sub(1).min(16);
-        let secs = (BACKOFF_FIRST_SECS << shift).min(BACKOFF_MAX_SECS);
-        self.retry_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(secs));
+/// Subscribe `client` to the revocation channels under `prefix`, and answer
+/// whether it hears them, within [`SETUP_TIMEOUT`].
+///
+/// The client answers a subscription when it has written it, and drops what
+/// the server says to it. A server that refuses it (a Valkey user without
+/// access to the channels, which is what a user made without a channel rule
+/// has) would leave the watchers waiting for notices that cannot come. So
+/// `publisher` publishes to a channel of this connection's own under the
+/// prefix until the message is heard. The channel names no session, so the
+/// other nodes, which hear it too, have no watcher for it.
+///
+/// `false` also when the user may subscribe and not publish: nothing shows
+/// then that the subscription stands, and a watcher that polls learns of a
+/// revocation in seconds where one that waits in vain never does.
+async fn subscribe_and_probe(client: &Client, publisher: &Client, prefix: &str) -> bool {
+    let probe = revocation_session_channel(prefix, &format!("probe:{}", client.id()));
+    let mut messages = client.message_rx();
+    let heard = async {
+        client.psubscribe(revocation_patterns(prefix)).await?;
+        loop {
+            let _: i64 = publisher.publish(probe.as_str(), "").await?;
+            let arrived = async {
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    match messages.recv().await {
+                        Ok(message) if message.channel == probe.as_str() => return true,
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => return false,
+                    }
+                }
+            };
+            if let Ok(heard) = tokio::time::timeout(PROBE_INTERVAL, arrived).await {
+                return Ok::<bool, Error>(heard);
+            }
+        }
+    };
+    let heard = matches!(
+        tokio::time::timeout(SETUP_TIMEOUT, heard).await,
+        Ok(Ok(true))
+    );
+    if !heard {
+        tracing::warn!(
+            target: "axess::session::valkey",
+            "the revocation channels are not heard; the Valkey user needs to subscribe and publish to them"
+        );
     }
-
-    /// Whether an attempt may be made now.
-    fn ready(&self) -> bool {
-        self.retry_at
-            .is_none_or(|until| tokio::time::Instant::now() >= until)
-    }
+    heard
 }
 
 /// How long a subscriber connection gets to answer a `PING` before it is
@@ -229,9 +278,12 @@ struct State {
     /// Every watcher's slot, under the user and session channel it watches.
     routes: HashMap<String, Vec<Arc<Slot>>>,
     /// Publications may have been missed since the last connection ended:
-    /// set when a connection is lost, cleared when a new one is subscribed
-    /// and the waiting watchers have been flagged for a recheck.
+    /// set when a connection is lost, cleared when one is heard to be
+    /// subscribed and the waiting watchers have been flagged for a recheck.
     lost: bool,
+    /// Losses recorded so far, by which one that falls while a connection is
+    /// being subscribed is told from those before it.
+    losses: u64,
     /// Generation of the current connection.
     generation: u64,
     /// Holds off reconnection after failures.
@@ -244,6 +296,11 @@ pub(super) struct SharedSubscriber {
     /// Serialises connection setup so concurrent first watchers open one
     /// connection.
     connecting: tokio::sync::Mutex<()>,
+    /// Told each time a loss is recorded.
+    went_down: Notify,
+    /// Connections this subscriber set out to open (tests only).
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicUsize,
 }
 
 /// A watcher's hold on the shared connection, and its wake-up slot. Dropping
@@ -303,7 +360,20 @@ impl SharedSubscriber {
         Arc::new(Self {
             state: Mutex::new(State::default()),
             connecting: tokio::sync::Mutex::new(()),
+            went_down: Notify::new(),
+            #[cfg(test)]
+            attempts: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Hold the next attempts to connect off for sixteen seconds, as after
+    /// five failures.
+    #[cfg(test)]
+    pub(super) fn hold_off_attempts(&self) {
+        let mut state = self.lock();
+        for _ in 0..5 {
+            state.backoff.failed();
+        }
     }
 
     /// Number of watchers holding the connection.
@@ -318,8 +388,9 @@ impl SharedSubscriber {
 
     /// Add a watcher for `channels` and return its hold, without touching
     /// the connection. The hold exists before anything is awaited, so an
-    /// abort during setup releases it.
-    fn register(self: &Arc<Self>, channels: [String; 2]) -> Hold {
+    /// abort during setup releases it, and one whose connection cannot be set
+    /// up is told when there is one.
+    pub(super) fn register(self: &Arc<Self>, channels: [String; 2]) -> Hold {
         let slot = Arc::new(Slot::default());
         let mut state = self.lock();
         state.watchers += 1;
@@ -358,24 +429,22 @@ impl SharedSubscriber {
     }
 
     /// The connection of `generation` was lost, unless a newer one has been
-    /// subscribed since: then nothing is done and the answer is `false`, for
+    /// subscribed since: then nothing is done and the answer is `None`, for
     /// a dispatcher or reconnector of an older connection that reports late
     /// must leave the newer connection and its watchers alone. Otherwise the
-    /// loss is recorded and every watcher is told, and the answer is `true`.
+    /// loss is recorded and every watcher is told, and the answer is the
+    /// number of losses with this one.
     ///
     /// The check, the record and the wake are one hold of the lock: a join
     /// that installs a newer connection lands before them, and is seen, or
-    /// after them, and finishes its reconnect over the loss recorded here.
-    fn lose_if_current(&self, generation: u64) -> bool {
+    /// after them, and the loss recorded here stays until the connection is
+    /// heard to be subscribed.
+    fn lose_if_current(&self, generation: u64) -> Option<u64> {
         let mut state = self.lock();
         if state.generation > generation {
-            return false;
+            return None;
         }
-        state.lost = true;
-        for slot in each_slot_once(&state) {
-            slot.wake(&slot.closed);
-        }
-        true
+        Some(self.record_loss(&mut state))
     }
 
     /// The connection of `generation` ended: tell every watcher, and forget
@@ -392,10 +461,7 @@ impl SharedSubscriber {
                 return;
             }
             let dead = state.connection.take();
-            state.lost = true;
-            for slot in each_slot_once(&state) {
-                slot.wake(&slot.closed);
-            }
+            self.record_loss(&mut state);
             dead
         };
         if let Some(connection) = dead {
@@ -405,39 +471,34 @@ impl SharedSubscriber {
         }
     }
 
-    /// Join the shared connection, opening and subscribing it first if no
-    /// watcher has or if the one that exists no longer answers. `base`
-    /// is the registry's client, cloned for the new connection; `prefix` is
-    /// the registry prefix whose `revoked-session:` and `revoked-user:`
-    /// channels are subscribed; `channels` are this watcher's user and
-    /// session channels.
+    /// Have the shared connection serve the registered watchers, opening and
+    /// subscribing it first if no watcher has or if the one that exists no
+    /// longer answers. `base` is the registry's client, cloned for the new
+    /// connection; `prefix` is the registry prefix whose `revoked-session:`
+    /// and `revoked-user:` channels are subscribed. A connection that answers
+    /// and was lost since it was last heard to be subscribed serves nobody
+    /// yet: the answer is `false`.
     ///
     /// The health probe of an existing connection runs outside the setup
-    /// mutex, so joins onto a healthy connection do not queue behind each
-    /// other. `None` when the connection cannot be opened or subscribed (each
-    /// step is bounded by [`SETUP_TIMEOUT`], and a failure holds off the next
-    /// attempt for a growing interval); the waiting watchers have then been
-    /// told the connection is gone, and the caller falls back to polling the
-    /// registry.
-    pub(super) async fn join(
-        self: &Arc<Self>,
-        base: &Client,
-        prefix: &str,
-        channels: [String; 2],
-    ) -> Option<Hold> {
-        let hold = self.register(channels);
-
+    /// mutex, so watchers that join a healthy connection do not queue behind
+    /// each other. `false` when the connection cannot be opened or subscribed
+    /// (each step is bounded by [`SETUP_TIMEOUT`], and a failure holds off the
+    /// next attempt for a growing interval); the waiting watchers have then
+    /// been told the connection is gone, and the caller polls the registry
+    /// until [`keep_open`](Self::keep_open) has opened one.
+    pub(super) async fn connect(self: &Arc<Self>, base: &Client, prefix: &str) -> bool {
         // The existing connection is reused only if its dispatcher still runs
-        // and the connection answers.
+        // and the connection answers. Whether it is subscribed again after a
+        // loss is for `keep_open` to find out, which flags this watcher then.
         let existing = self.current_connection();
         if let Some((client, _)) = &existing
             && answers_ping(client).await
         {
-            return Some(hold);
+            return self.is_subscribed();
         }
 
         let connecting = self.connecting.lock().await;
-        // Another joiner may have replaced the connection while this one was
+        // Another watcher may have replaced the connection while this one was
         // probing or waiting; trust a connection that is not the one that
         // failed the probe.
         if let Some((_, generation)) = self.current_connection()
@@ -445,44 +506,63 @@ impl SharedSubscriber {
                 .as_ref()
                 .is_none_or(|(_, seen)| *seen != generation)
         {
-            return Some(hold);
+            return self.is_subscribed();
         }
         if !self.lock().backoff.ready() {
-            return None;
+            return false;
         }
+        let connected = self.replace(base, prefix).await;
+        // Setup ends once the new connection is in place and the waiting
+        // watchers are told, or the failure is recorded.
+        drop(connecting);
+        connected
+    }
 
+    /// Open a connection in place of the one held, if any, and tell the
+    /// waiting watchers; `false` when it failed, which holds off the next
+    /// attempt. The caller holds `connecting`.
+    async fn replace(self: &Arc<Self>, base: &Client, prefix: &str) -> bool {
+        #[cfg(test)]
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         let replaced = self.lock().connection.take();
         if let Some(dead) = replaced {
             dead.shut_down();
             self.connection_lost();
         }
 
-        // Setup is serialised by `connecting`, so no other join takes this
+        // Setup is serialised by `connecting`, so no other attempt takes this
         // number meanwhile.
-        let generation = self.lock().generation + 1;
-        let joined = match self.open(base, prefix, generation).await {
-            Some(connection) => {
-                {
-                    let mut state = self.lock();
-                    state.generation = generation;
-                    state.backoff = Backoff::default();
-                    state.connection = Some(connection);
-                }
-                self.finish_reconnect();
-                Some(hold)
-            }
-            None => {
-                self.lock().backoff.failed();
-                // Whatever was published while there is no connection is
-                // missed, so the next successful connection rechecks.
-                self.connection_lost();
-                None
-            }
+        let (generation, losses) = {
+            let state = self.lock();
+            (state.generation + 1, state.losses)
         };
-        // Setup ends once the new connection is in place and the waiting
-        // watchers are told, or the failure is recorded.
-        drop(connecting);
-        joined
+        let Some(connection) = self.open(base, prefix, generation).await else {
+            self.lock().backoff.failed();
+            // Whatever was published while there is no connection is missed,
+            // so the next successful connection rechecks.
+            self.connection_lost();
+            return false;
+        };
+        {
+            let mut state = self.lock();
+            state.generation = generation;
+            state.backoff = Backoff::default();
+            state.connection = Some(connection);
+        }
+        self.finish_reconnect(losses);
+        self.is_subscribed()
+    }
+
+    /// Whether a connection is in place that hears the revocation channels:
+    /// one whose dispatcher runs, with no loss recorded since it was last
+    /// heard to be subscribed.
+    pub(super) fn is_subscribed(&self) -> bool {
+        let state = self.lock();
+        !state.lost
+            && state
+                .connection
+                .as_ref()
+                .is_some_and(|c| !c.dispatcher.is_finished())
     }
 
     /// The live connection's client and generation, if its dispatcher runs.
@@ -507,25 +587,19 @@ impl SharedSubscriber {
             .await
             .ok()?
             .ok()?;
-        let name = connection_name(prefix);
-        name_connection(&subscriber, &name).await;
+        name_connection(&subscriber, &connection_name(prefix)).await;
         let messages = subscriber.message_rx();
+        let errors = subscriber.error_rx();
         let reconnects = subscriber.reconnect_rx();
-        let escaped = escape_glob(prefix);
-        let patterns = vec![
-            format!("{escaped}:revoked-session:*"),
-            format!("{escaped}:revoked-user:*"),
-        ];
-        tokio::time::timeout(SETUP_TIMEOUT, subscriber.psubscribe(patterns.clone()))
-            .await
-            .ok()?
-            .ok()?;
-        let dispatcher = tokio::spawn(dispatch(messages, Arc::downgrade(self), generation));
+        if !subscribe_and_probe(&subscriber, base, prefix).await {
+            return None;
+        }
+        let dispatcher = tokio::spawn(dispatch(messages, errors, Arc::downgrade(self), generation));
         let reconnector = tokio::spawn(resubscribe_on_reconnect(
             reconnects,
             subscriber.clone(),
-            name,
-            patterns,
+            base.clone(),
+            prefix.to_owned(),
             Arc::downgrade(self),
             generation,
         ));
@@ -542,17 +616,31 @@ impl SharedSubscriber {
     /// that publications were missed, and tell every watcher now so none
     /// stays blocked on a connection that will not come back.
     fn connection_lost(&self) {
-        self.lock().lost = true;
-        for slot in self.all_slots() {
-            slot.wake(&slot.closed);
-        }
+        self.record_loss(&mut self.lock());
     }
 
-    /// A connection is subscribed again. If publications were missed while
-    /// there was none, every waiting watcher is flagged for a recheck, once.
-    fn finish_reconnect(&self) {
-        let lost = std::mem::take(&mut self.lock().lost);
-        if lost {
+    /// Record in `state` that publications may be missed from here on, and
+    /// tell every watcher. Answers the number of losses with this one.
+    fn record_loss(&self, state: &mut State) -> u64 {
+        state.lost = true;
+        state.losses += 1;
+        for slot in each_slot_once(state) {
+            slot.wake(&slot.closed);
+        }
+        self.went_down.notify_waiters();
+        state.losses
+    }
+
+    /// The connection was heard to be subscribed after the first `losses`
+    /// losses. If publications were missed while there was none, every
+    /// waiting watcher is flagged for a recheck, once. A loss recorded since
+    /// stands: the connection may have ended after it was heard.
+    fn finish_reconnect(&self, losses: u64) {
+        let over = {
+            let mut state = self.lock();
+            state.losses == losses && std::mem::take(&mut state.lost)
+        };
+        if over {
             self.dispatch_lag();
         }
     }
@@ -560,25 +648,51 @@ impl SharedSubscriber {
 
 /// Every slot under `state`'s routes, once: a slot sits under two channels.
 fn each_slot_once(state: &State) -> Vec<Arc<Slot>> {
-    let mut slots: Vec<Arc<Slot>> = Vec::new();
-    for slot in state.routes.values().flatten() {
-        if !slots.iter().any(|s| Arc::ptr_eq(s, slot)) {
-            slots.push(slot.clone());
-        }
-    }
-    slots
+    let mut seen = HashSet::new();
+    state
+        .routes
+        .values()
+        .flatten()
+        .filter(|slot| seen.insert(Arc::as_ptr(slot)))
+        .cloned()
+        .collect()
 }
 
 /// Route the messages of the connection of `generation` until it ends or the
 /// subscriber is gone.
+///
+/// The client announces a lost connection on its error channel alone: the
+/// message channel stays open, also when the client will not reconnect. So
+/// each error counts as a loss, and the watchers ask the registry from then
+/// on, until a reconnect or a replacement has them wait again. The connection
+/// is left in place for the client to reopen; a watcher that waits asks for
+/// its channels again, or replaces it.
 async fn dispatch(
     mut messages: tokio::sync::broadcast::Receiver<Message>,
+    mut errors: tokio::sync::broadcast::Receiver<(Error, Option<Server>)>,
     shared: Weak<SharedSubscriber>,
     generation: u64,
 ) {
     use tokio::sync::broadcast::error::RecvError;
     loop {
-        let received = messages.recv().await;
+        let received = tokio::select! {
+            received = messages.recv() => received,
+            failed = errors.recv() => {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                match failed {
+                    Ok(_) | Err(RecvError::Lagged(_)) => {
+                        shared.lose_if_current(generation);
+                        continue;
+                    }
+                    Err(RecvError::Closed) => {
+                        shared.dispatch_closed(generation);
+                        return;
+                    }
+                }
+            }
+        };
         let Some(shared) = shared.upgrade() else {
             return;
         };
@@ -599,15 +713,15 @@ async fn dispatch(
 /// treated as a loss: the watchers are told, the connection is named and the
 /// patterns are subscribed again (a new connection has neither), and the
 /// watchers recheck the registry.
-/// When the patterns cannot be subscribed the connection is given up, so the
-/// next join opens a replacement. It acts for the connection of `generation`
-/// only: once that has been replaced, a reconnect it reports is not news to
-/// the watchers of the newer connection.
+/// When the patterns cannot be subscribed, or are not heard, the connection
+/// is given up, so a watcher opens a replacement. It acts for the
+/// connection of `generation` only: once that has been replaced, a reconnect
+/// it reports is not news to the watchers of the newer connection.
 async fn resubscribe_on_reconnect(
     mut reconnects: tokio::sync::broadcast::Receiver<Server>,
     client: Client,
-    name: String,
-    patterns: Vec<String>,
+    publisher: Client,
+    prefix: String,
     shared: Weak<SharedSubscriber>,
     generation: u64,
 ) {
@@ -620,14 +734,12 @@ async fn resubscribe_on_reconnect(
         let Some(shared) = shared.upgrade() else {
             return;
         };
-        if !on_reconnect(&shared, generation) {
+        let Some(losses) = on_reconnect(&shared, generation) else {
             return;
-        }
-        name_connection(&client, &name).await;
-        let subscribed =
-            tokio::time::timeout(SETUP_TIMEOUT, client.psubscribe(patterns.clone())).await;
-        if matches!(subscribed, Ok(Ok(()))) {
-            shared.finish_reconnect();
+        };
+        name_connection(&client, &connection_name(&prefix)).await;
+        if subscribe_and_probe(&client, &publisher, &prefix).await {
+            shared.finish_reconnect(losses);
         } else {
             shared.dispatch_closed(generation);
             return;
@@ -638,10 +750,11 @@ async fn resubscribe_on_reconnect(
 /// One reconnect reported for the connection of `generation`, up to the
 /// point where the patterns are subscribed again. A reconnect of a
 /// connection that has since been replaced is not news to the watchers of
-/// the newer one: nothing is done and `false` says the reconnector is done.
+/// the newer one: nothing is done and `None` says the reconnector is done.
 /// For the current connection the watchers are told the connection was
-/// lost, and `true` says the patterns are to be subscribed again.
-fn on_reconnect(shared: &SharedSubscriber, generation: u64) -> bool {
+/// lost, and the number of losses with this one says the patterns are to be
+/// subscribed again.
+fn on_reconnect(shared: &SharedSubscriber, generation: u64) -> Option<u64> {
     shared.lose_if_current(generation)
 }
 

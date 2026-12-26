@@ -10,7 +10,7 @@ note: found an item that was configured out
   | #[cfg(feature = "testing")]
   |       ------------------- the item is gated behind the `testing` feature
   | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
-  | pub mod testing {
+  | pub mod testing;
   |         ^^^^^^^
 
 error[E0433]: cannot find `testing` in `axess`
@@ -25,7 +25,7 @@ note: found an item that was configured out
   | #[cfg(feature = "testing")]
   |       ------------------- the item is gated behind the `testing` feature
   | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
-  | pub mod testing {
+  | pub mod testing;
   |         ^^^^^^^
 
 error[E0433]: cannot find `testing` in `axess`
@@ -40,7 +40,7 @@ note: found an item that was configured out
    | #[cfg(feature = "testing")]
    |       ------------------- the item is gated behind the `testing` feature
    | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
-   | pub mod testing {
+   | pub mod testing;
    |         ^^^^^^^
 
 error[E0433]: cannot find `testing` in `axess`
@@ -55,7 +55,7 @@ note: found an item that was configured out
    | #[cfg(feature = "testing")]
    |       ------------------- the item is gated behind the `testing` feature
    | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
-   | pub mod testing {
+   | pub mod testing;
    |         ^^^^^^^
 
 error[E0433]: cannot find `testing` in `axess`
@@ -70,7 +70,7 @@ note: found an item that was configured out
    | #[cfg(feature = "testing")]
    |       ------------------- the item is gated behind the `testing` feature
    | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
-   | pub mod testing {
+   | pub mod testing;
    |         ^^^^^^^
 
 error[E0433]: cannot find `testing` in `axess`
@@ -85,7 +85,7 @@ note: found an item that was configured out
    | #[cfg(feature = "testing")]
    |       ------------------- the item is gated behind the `testing` feature
    | #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
-   | pub mod testing {
+   | pub mod testing;
    |         ^^^^^^^
 
 error[E0599]: no associated function or constant named `for_test` found for struct `RequestAudit` in the current scope

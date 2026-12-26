@@ -649,3 +649,13 @@ fn an_app_proof_names_its_url_in_any_spelling_of_the_same_uri() {
         );
     }
 }
+
+/// A software key's rendering names the type and no part of the key, which
+/// a failed assertion would otherwise print.
+#[test]
+fn a_software_key_renders_without_its_secret() {
+    assert_eq!(
+        format!("{:?}", SoftwareKey::from_seed([7; 32])),
+        "SoftwareKey(***)"
+    );
+}

@@ -73,7 +73,7 @@ pub(super) enum AccountStatusEnforcement {
     },
     /// Account is in some other non-login-allowing state
     /// (`Pending`, `Terminated`, `Archived`, `Candidate`, `Guest`).
-    /// No audit row was emitted; only `Suspended` triggers the audit.
+    /// Audit row already emitted.
     NotActive(EntityState),
     /// Consecutive wrong guesses under this request's key have earned a
     /// delay that has not run (see [`Throttle`](crate::authn::types::Throttle)).
@@ -103,6 +103,22 @@ pub(super) fn shown_suspension_end(status: &EntityState) -> Option<axess_clock::
             detail.until
         }
         _ => None,
+    }
+}
+
+/// The row of an attempt against a locked account, at `kind` when it is known.
+fn locked_attempt_row(
+    user_id: &UserId,
+    tenant_id: &TenantId,
+    kind: Option<FactorKind>,
+    session: crate::session::id::SessionKey,
+) -> AuthEventBuilder {
+    let row = AuthEventBuilder::locked(AuthEventType::FactorVerified)
+        .attributed_to(user_id, tenant_id)
+        .with_session(session);
+    match kind {
+        Some(kind) => row.with_factor(kind),
+        None => row,
     }
 }
 
@@ -312,13 +328,8 @@ where
         next_kind: Option<FactorKind>,
         session: crate::session::id::SessionKey,
     ) -> Result<(), AuthnError<I::Error>> {
-        let mut builder = AuthEventBuilder::locked(AuthEventType::FactorVerified)
-            .attributed_to(user_id, tenant_id)
-            .with_session(session);
-        if let Some(k) = next_kind {
-            builder = builder.with_factor(k);
-        }
-        self.emit_audit(builder).await
+        self.emit_audit(locked_attempt_row(user_id, tenant_id, next_kind, session))
+            .await
     }
 
     /// Write the `FactorVerified Failure` row naming `not_active` for an
@@ -380,8 +391,9 @@ where
     /// Record a factor-verification failure: counter increment, audit emit,
     /// lockout-policy verdict.
     ///
-    /// Returns the [`FactorOutcome`] to bubble up: `Locked { until: None }`
-    /// once the lockout threshold is reached, otherwise `InvalidCredential`.
+    /// Returns the [`FactorOutcome`] to bubble up: `Locked` once the lockout
+    /// threshold is reached, with the end of the lockout where the policy
+    /// gives it one, otherwise `InvalidCredential`.
     ///
     /// The counter moves BEFORE the audit row is written. The audit write
     /// is an await, and a request cancelled there (a client disconnect, a
@@ -396,8 +408,10 @@ where
     /// response is measurably different from a normal
     /// `InvalidCredential`), letting them tell good usernames apart
     /// from bad ones AND letting them brute-force without ever
-    /// incrementing the lockout counter. Instead we log + return
-    /// `InvalidCredential`. Persistent counter outages should be
+    /// incrementing the lockout counter. Instead we log and return
+    /// `InvalidCredential`, or `Locked` under
+    /// [`CounterUnavailable::Lock`](crate::authn::types::CounterUnavailable::Lock).
+    /// Persistent counter outages should be
     /// monitored externally (metrics hook + log levels) and a
     /// circuit-breaker added at the application layer if needed.
     #[cfg(any(test, feature = "fido2"))]

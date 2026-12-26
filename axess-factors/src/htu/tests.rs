@@ -87,3 +87,66 @@ fn the_cut_comes_first() {
         KEY_PATH
     ));
 }
+
+/// A side that holds a control byte or a space is no URI, so no other
+/// spelling of it is held either.
+#[test]
+fn a_space_or_a_control_byte_leaves_only_the_exact_repetition() {
+    for byte in ['\0', '\t', '\n', '\u{1f}', ' ', '\u{7f}'] {
+        let (claim, url) = (
+            format!("https://ACME.example/a{byte}b"),
+            format!("https://acme.example/a{byte}b"),
+        );
+        assert!(!htu_names(&claim, &url), "{claim:?}");
+        assert!(htu_names(&url, &url), "{url:?}");
+    }
+    assert!(htu_names(
+        "https://ACME.example/a!~",
+        "https://acme.example/a!~"
+    ));
+}
+
+/// The highest port is a port, and one past it is none, however many digits
+/// it is written with: a number that would wrap to 443 is not 443.
+#[test]
+fn a_port_is_read_up_to_65535_and_never_wraps() {
+    assert!(htu_names(
+        "https://acme.example:065535/x",
+        "https://acme.example:65535/x"
+    ));
+    for port in [
+        "65536",
+        "065536",
+        "65979",
+        "4294967739",
+        "18446744073709552059",
+    ] {
+        let claim = format!("https://acme.example:{port}/x");
+        assert!(!htu_names(&claim, "https://acme.example/x"), "{port}");
+        let zeroed = format!("https://acme.example:0{port}/x");
+        assert!(!htu_names(&zeroed, &claim), "{port} with a leading zero");
+    }
+}
+
+/// Only the two hex digits of an escape are read in either case. A `%`
+/// that begins no escape is a byte like any other, and what follows it
+/// keeps its case.
+#[test]
+fn a_percent_sign_without_two_hex_digits_is_compared_as_written() {
+    for (one, other) in [("%zz", "%ZZ"), ("%az", "%Az"), ("%za", "%zA"), ("%a", "%A")] {
+        let (one, other) = (
+            format!("https://ACME.example/{one}"),
+            format!("https://acme.example/{other}"),
+        );
+        assert!(!htu_names(&one, &other), "{one} and {other}");
+        assert!(htu_names(&one, &one.replace("ACME", "acme")));
+    }
+    assert!(htu_names(
+        "https://ACME.example/%é",
+        "https://acme.example/%é"
+    ));
+    assert!(htu_names(
+        "https://a.example/%C3%a9",
+        "https://a.example/%c3%A9"
+    ));
+}

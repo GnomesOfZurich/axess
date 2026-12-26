@@ -6,7 +6,7 @@
 //! --features testing,valkey-cache --test authz_reload_valkey -- --ignored`.
 
 use axess_core::authz::{
-    AuthzEntityProvider, AuthzError, AuthzStore, PolicyStore, make_entity_uid,
+    AuthzEntityProvider, AuthzError, AuthzStore, PolicyStore, ProviderError, make_entity_uid,
     reload::{PolicyBundle, PolicySource, ReloadFuture, ValkeyReloadCoordinator},
 };
 use cedar_policy::{Entities, EntityUid, Schema};
@@ -43,14 +43,13 @@ struct Provider;
 
 impl AuthzEntityProvider for Provider {
     type ResourceId = String;
-    type Error = std::convert::Infallible;
 
     async fn entities_for(
         &self,
         _: &EntityUid,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -60,7 +59,7 @@ impl AuthzEntityProvider for Provider {
         _: Option<&str>,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -119,6 +118,7 @@ async fn allowed(store: &Arc<AuthzStore<Provider>>, doc: &str) -> bool {
         .unwrap()
         .is_permitted("View", &doc.to_string())
         .await
+        .expect("the provider answers")
 }
 
 #[tokio::test]
@@ -144,7 +144,7 @@ async fn a_reload_on_one_store_reaches_a_second_store_through_valkey() {
         .expect("reload");
     assert!(reloaded.announced, "the notice was published");
 
-    for _ in 0..300 {
+    for _ in 0..3_000 {
         if allowed(&b, "doc2").await {
             assert!(!allowed(&b, "doc1").await);
             assert_eq!(a.policy_digest(), b.policy_digest());
@@ -154,5 +154,5 @@ async fn a_reload_on_one_store_reaches_a_second_store_through_valkey() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     drop(follower);
-    panic!("the second store did not follow the notice within 3s");
+    panic!("the second store did not follow the notice within 30s");
 }

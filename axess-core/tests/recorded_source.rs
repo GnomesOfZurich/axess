@@ -214,3 +214,16 @@ fn a_context_with_no_request_attributes_no_client() {
     assert_eq!(context.ip_source, IpSource::Unknown);
     assert!(context.ip_address.is_none());
 }
+
+/// A line written before the source was recorded has no `ip_source` and reads
+/// as `unknown`, the value of a row that says nothing of its address.
+#[test]
+fn a_line_without_a_source_reads_as_unknown() {
+    let line = LINES.lines().next().expect("a line");
+    let older = line
+        .replace("\"ip_source\":\"unknown\",", "")
+        .replace("\"trace_id\":null,", "");
+    assert!(!older.contains("ip_source"), "the case");
+    let event: AuthEvent = serde_json::from_str(&older).expect("an older line reads");
+    assert_eq!(event.ip_source, IpSource::Unknown);
+}

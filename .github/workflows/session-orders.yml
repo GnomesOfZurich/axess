@@ -1,0 +1,45 @@
+name: Session orders
+
+# Every order in which two or three requests of one browser can cross, walked
+# on the session layer (scripts/walk-session-orders.sh). The walks take many
+# minutes in an optimised build and hours in the unoptimised one the Test Suite
+# job makes, so that job leaves them out by name and this workflow runs them:
+# weekly on main, and on demand on a branch that changes the session layer's
+# finish or the login's claim.
+#
+# No pull request waits for it, and it is not a need of ci.yml's Release Gate.
+# The release preflight runs the same script before a tag.
+on:
+  schedule:
+    - cron: '47 2 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: session-orders-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+# The job stops after a time limit, so that a hung step fails by name instead
+# of holding its runner for GitHub's default of six hours. It restores no cache,
+# so the limit allows for a cold build.
+jobs:
+  walk:
+    name: Walk every order
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # libclang and the system SQLite header: every feature on switches
+      # `sqlite-unbundled` on, whose bindings bindgen generates.
+      - uses: ./.github/actions/build-prerequisites
+      - uses: ./.github/actions/toolchain
+      - name: Walk every order of two and three requests
+        run: ./scripts/walk-session-orders.sh

@@ -19,7 +19,7 @@ use axess_clock::{Clock, SystemClock};
 
 use super::generation::{Generation, Generations};
 
-use crate::authz::error::AuthzError;
+use crate::authz::ProviderError;
 use crate::authz::provider::RequestEntityProvider;
 use crate::session::ReadOnlySession;
 
@@ -77,16 +77,48 @@ struct CachedEntities {
 ///
 /// # Construction
 ///
-/// ```rust,ignore
+#[cfg_attr(feature = "testing", doc = "```")]
+#[cfg_attr(not(feature = "testing"), doc = "```ignore")]
 /// use axess_core::authz::cache::EntityCache;
 /// use std::sync::Arc;
 /// use std::time::Duration;
+/// # use axess_core::authz::{ProviderError, RequestEntityProvider, make_entity_uid};
+/// # use axess_core::testing::{MockClock, test_session};
+/// # use axess_core::{ReadOnlySession, SignedDuration};
+/// # use cedar_policy::{Entities, EntityUid};
+/// # use std::{pin::Pin, sync::atomic::{AtomicUsize, Ordering}};
+/// # struct MyEntityProvider(Arc<AtomicUsize>);
+/// # impl RequestEntityProvider for MyEntityProvider {
+/// #     fn entities_for<'a>(
+/// #         &'a self,
+/// #         _: &'a ReadOnlySession,
+/// #         _: &'a EntityUid,
+/// #         _: &'a EntityUid,
+/// #         _: &'a EntityUid,
+/// #     ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
+/// #         self.0.fetch_add(1, Ordering::SeqCst);
+/// #         Box::pin(async { Ok(Entities::empty()) })
+/// #     }
+/// # }
 ///
-/// let provider = MyEntityProvider::new(db);
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let (clock, loads) = (MockClock::at_reference(), Arc::new(AtomicUsize::new(0)));
+/// # let provider = MyEntityProvider(loads.clone());
 /// let cached = EntityCache::new(provider)
 ///     .with_capacity(10_000)
 ///     .with_ttl(Duration::from_secs(60));
-/// let provider: Arc<dyn axess_core::authz::RequestEntityProvider> = Arc::new(cached);
+/// # let cached = cached.with_clock(Arc::new(clock.clone()));
+/// let provider: Arc<dyn RequestEntityProvider> = Arc::new(cached);
+/// # let (session, uid) = (test_session(), make_entity_uid("MyApp", "User", "alice")?);
+/// # provider.entities_for(&session, &uid, &uid, &uid).await?;
+/// # provider.entities_for(&session, &uid, &uid, &uid).await?;
+/// # assert_eq!(loads.load(Ordering::SeqCst), 1);
+/// # clock.advance(SignedDuration::seconds(61));
+/// # provider.entities_for(&session, &uid, &uid, &uid).await?;
+/// # assert_eq!(loads.load(Ordering::SeqCst), 2);
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// # Caching contract
@@ -298,9 +330,9 @@ where
     }
 
     /// Forward the cumulative cache counters as `delta_*` events to an
-    /// [`AuthzCacheMetrics`](crate::metrics::AuthzCacheMetrics) sink, then reset
-    /// the internal counters to zero so the next call reports only
-    /// events accumulated since this one.
+    /// [`AuthzCacheMetrics`](crate::metrics::AuthzCacheMetrics) sink. Reading
+    /// the internal counters sets them back to zero, so the next call reports
+    /// the events counted since, those counted during this call included.
     ///
     /// Call this periodically (e.g. every 10 s from a background task)
     /// so the metrics backend sees up-to-date hit/miss rates without
@@ -310,20 +342,61 @@ where
     /// helper and read [`stats`](Self::stats) directly in their
     /// scrape handler.
     ///
-    /// ```rust,ignore
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::authz::cache::EntityCache;
+    /// use axess_core::metrics::MetricSinks;
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    /// # use axess_core::metrics::AuthzCacheMetrics;
+    /// # use axess_core::authz::{ProviderError, RequestEntityProvider, make_entity_uid};
+    /// # use axess_core::testing::{MockClock, test_session};
+    /// # use axess_core::{ReadOnlySession, SignedDuration};
+    /// # use cedar_policy::{Entities, EntityUid};
+    /// # use std::{pin::Pin, sync::atomic::{AtomicUsize, Ordering}};
+    /// # struct MyEntityProvider(Arc<AtomicUsize>);
+    /// # impl RequestEntityProvider for MyEntityProvider {
+    /// #     fn entities_for<'a>(
+    /// #         &'a self,
+    /// #         _: &'a ReadOnlySession,
+    /// #         _: &'a EntityUid,
+    /// #         _: &'a EntityUid,
+    /// #         _: &'a EntityUid,
+    /// #     ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
+    /// #         self.0.fetch_add(1, Ordering::SeqCst);
+    /// #         Box::pin(async { Ok(Entities::empty()) })
+    /// #     }
+    /// # }
+    /// # #[derive(Default)]
+    /// # struct Misses(AtomicUsize);
+    /// # impl AuthzCacheMetrics for Misses {
+    /// #     fn authz_cache_miss(&self) { self.0.fetch_add(1, Ordering::SeqCst); }
+    /// # }
+    /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let provider = MyEntityProvider(Arc::new(AtomicUsize::new(0)));
+    /// # let misses = Arc::new(Misses::default());
+    /// # let sinks = MetricSinks::noop().with_authz_cache(misses.clone());
     /// let cache = Arc::new(EntityCache::new(provider));
-    /// let sinks = MetricSinks::all(exporter);
-    /// let cache_clone = Arc::clone(&cache);
+    /// let flushed = Arc::clone(&cache);
     /// tokio::spawn(async move {
     ///     let mut tick = tokio::time::interval(Duration::from_secs(10));
     ///     loop {
     ///         tick.tick().await;
-    ///         cache_clone.flush_metrics(sinks.authz_cache());
+    ///         flushed.flush_metrics(sinks.authz_cache());
     ///     }
     /// });
+    /// # let (session, uid) = (test_session(), make_entity_uid("MyApp", "User", "alice")?);
+    /// # tokio::time::sleep(Duration::from_secs(1)).await;
+    /// # cache.entities_for(&session, &uid, &uid, &uid).await?;
+    /// # assert_eq!((misses.0.load(Ordering::SeqCst), cache.stats().misses), (0, 1));
+    /// # tokio::time::sleep(Duration::from_secs(10)).await;
+    /// # assert_eq!((misses.0.load(Ordering::SeqCst), cache.stats().misses), (1, 0));
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn flush_metrics(&self, metrics: &dyn crate::metrics::AuthzCacheMetrics) {
-        let snapshot = self.stats();
+        let snapshot = self.cache.take_stats();
         // One call per counter, carrying the window's total: a busy cache
         // accumulates millions of hits between flushes, and one virtual call
         // per hit would make the flush itself a cost.
@@ -331,7 +404,6 @@ where
         metrics.authz_cache_misses(snapshot.misses);
         metrics.authz_cache_evictions(snapshot.capacity_evictions);
         metrics.authz_cache_invalidations(snapshot.invalidations);
-        self.reset_stats();
     }
 }
 
@@ -380,7 +452,7 @@ where
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         Box::pin(async move {
             let shared = self
@@ -397,7 +469,7 @@ where
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Arc<Entities>, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Arc<Entities>, ProviderError>> + Send + 'a>,
     > {
         Box::pin(async move {
             let tenant = session.tenant_id().await.map(|t| t.to_string().to_string());
@@ -428,7 +500,7 @@ where
                         .entities_for(session, principal, resource, action)
                         .await?;
                     let uids = entities.iter().map(|e| e.uid()).collect();
-                    Ok::<CachedEntities, AuthzError>(CachedEntities {
+                    Ok::<CachedEntities, ProviderError>(CachedEntities {
                         entities: Arc::new(entities),
                         uids: Arc::new(uids),
                     })
@@ -439,5 +511,7 @@ where
     }
 }
 
+#[cfg(test)]
+mod invalidation_tests;
 #[cfg(test)]
 mod tests;

@@ -153,6 +153,34 @@ async fn an_edge_slot_gate_refuses_before_a_request_id_is_minted() {
     assert_eq!(inside.load(Ordering::SeqCst), 1);
 }
 
+/// A tower layer in the edge slot stands where a gate does: it runs for
+/// every request, the unrouted one included, before a request id is minted.
+#[tokio::test]
+async fn an_edge_slot_layer_runs_before_a_request_id_is_minted() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorder = {
+        let seen = seen.clone();
+        tower::util::MapRequestLayer::new(move |request: Request| {
+            let minted = request.headers().contains_key("x-request-id");
+            let entry = (request.uri().path().to_owned(), minted);
+            seen.lock().unwrap().push(entry);
+            request
+        })
+    };
+    let routes: Routes = Router::new().route("/", get(|| async { "ok" }));
+    let app = AuthStack::new((), edge())
+        .edge(routes)
+        .layer(recorder)
+        .serve()
+        .into_test_router(PEER.parse().unwrap());
+    assert_eq!(get_path(app.clone(), "/").await.status(), StatusCode::OK);
+    get_path(app, "/missing").await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("/".to_owned(), false), ("/missing".to_owned(), false)]
+    );
+}
+
 /// The address is resolved before the session layer runs: the audit
 /// context of a session route carries the peer the test router supplied,
 /// with its source.
@@ -310,4 +338,90 @@ async fn a_stacked_router_clones_nests_and_merges() {
     let app = serve(composed);
     assert_eq!(get_path(app.clone(), "/a").await.status(), StatusCode::OK);
     assert_eq!(get_path(app, "/b").await.status(), StatusCode::OK);
+}
+
+/// `gate_routes` on a method router stands in front of each method it
+/// holds, which answers whom the gate admits, and leaves the 405 fallback
+/// out: a method the path does not route is 405 for a caller the gate
+/// would refuse too.
+#[tokio::test]
+async fn gate_routes_on_a_method_router_wraps_its_methods_and_not_its_405() {
+    let allowed: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+    let routes: Routes = Router::new().route(
+        "/",
+        get(|| async { "get" })
+            .post(|| async { "post" })
+            .gate_routes(gate_fn_with_state(allowed, only_from)),
+    );
+    let app = serve(routes);
+    let status = |method: &str, peer: &str| {
+        let app = app.clone();
+        let mut req = Request::builder()
+            .method(method)
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        async move { app.oneshot(req).await.unwrap().status() }
+    };
+    let other = "198.51.100.7:1";
+    for method in ["GET", "POST"] {
+        assert_eq!(status(method, PEER).await, StatusCode::OK, "{method}");
+        assert_eq!(
+            status(method, other).await,
+            StatusCode::FORBIDDEN,
+            "{method}"
+        );
+    }
+    assert_eq!(
+        status("PUT", other).await,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "the 405 is outside the gate"
+    );
+}
+
+/// The fallback of a nested router is part of the outer router's, so
+/// `gate_routes` on the outer router leaves it open while the nested routes
+/// are guarded. A gate on the nested router covers both.
+#[tokio::test]
+async fn gate_routes_leaves_a_nested_router_s_fallback_open() {
+    let admin = || -> Routes {
+        Router::new()
+            .route("/", get(|| async { "admin" }))
+            .fallback(|| async { "admin fallback" })
+    };
+    let refused: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+
+    let outer: Routes = Router::new()
+        .nest("/admin", admin())
+        .gate_routes(gate_fn_with_state(refused, only_from));
+    let app = serve(outer);
+    assert_eq!(
+        get_path(app.clone(), "/admin").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_path(app, "/admin/reports").await.status(),
+        StatusCode::OK,
+        "the nested fallback is outside the gate"
+    );
+
+    let inner: Routes = Router::new().nest(
+        "/admin",
+        admin().gate(gate_fn_with_state(refused, only_from)),
+    );
+    assert_eq!(
+        get_path(serve(inner), "/admin/reports").await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// `gate_routes` on a router without routes panics where the router is
+/// built, as documented, so no router is taken for guarded that is not.
+#[test]
+#[should_panic(expected = "route_layer")]
+fn gate_routes_on_a_router_without_routes_panics() {
+    let empty: Routes = Router::new();
+    drop(empty.gate_routes(gate_fn(deny)));
 }

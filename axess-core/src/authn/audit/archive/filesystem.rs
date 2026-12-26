@@ -63,23 +63,32 @@
 //!
 //! The retention loop archives before it marks rows archived, so a
 //! failed mark makes the next tick send the same events again, under the
-//! same [`ArchiveBatchId`]. Next to each day file the archiver keeps
+//! same [`ArchiveBatchId`] when it selects exactly the same rows. Next to
+//! each day file the archiver keeps
 //! `audit-{YYYY-MM-DD}.jsonl.batches`, one applied batch per line (the batch
 //! id and a digest of the batch's events), written and `fsync`ed in the same
-//! all-or-nothing step as the events. A batch whose id and digest are already
-//! recorded for any of its days is skipped, so the retry does not duplicate
-//! it. Identical events in different batches have different ids and are both
-//! appended, and so are different events under a reused id (a source that
-//! recycles row ids): the digest tells them apart. The sidecars are read once
+//! all-or-nothing step as the events. A day for which the batch's id and
+//! digest are already recorded is skipped, so the retry does not duplicate
+//! it. When a day file is gone and its record is not, the record is removed
+//! first, and every batch sent again for that day is written again. Identical
+//! events in different batches have different ids and are both appended, and
+//! so are different events under a reused id (a source that recycles row
+//! ids): the digest tells them apart. The sidecars are read once
 //! and then answered from memory, revalidated against the file's length and
 //! modification time on every call. A line holding only an id, written before
 //! the digest existed, matches nothing: a batch retried across that upgrade is
 //! archived once more.
 //!
-//! The one remaining window is a crash after the event files are durable
-//! and before the marker is: the retry then appends the batch again, which
-//! is at-least-once delivery and never loss. Consumers should still
-//! tolerate a repeated line.
+//! Delivery is at least once: a row can be written again, and never is lost,
+//! where the retry is not the same batch or its marker is missing. That is so
+//! when more rows fell due before the retry, when the batch was written but
+//! its answer was lost and the loop then offers the rows one by one, when two
+//! loops select different rows, and after a crash between the first line
+//! written and the last marker: the retry then appends the days without one
+//! again. A day file that is still there and was shortened or replaced is not
+//! noticed, so do not rotate one in place, and a day file moved elsewhere is
+//! written again by a batch sent again. Consumers must tolerate a repeated
+//! line.
 //!
 //! # Not for production at scale
 //!
@@ -207,7 +216,8 @@ fn create_dir_all_tracked(dir: &std::path::Path) -> std::io::Result<Vec<PathBuf>
 /// directory from each written file's folder up to it (whether or not this
 /// call created it, because an earlier attempt that failed may have created
 /// it and never synced it), each directory this call created, and the parent
-/// of the outermost one (it gained an entry).
+/// of the outermost one (it gained an entry), which is the working directory
+/// for a relative root of one name.
 fn dirs_to_sync(
     root: &std::path::Path,
     created: &[PathBuf],
@@ -218,7 +228,11 @@ fn dirs_to_sync(
         dirs.insert(dir.clone());
     }
     if let Some(parent) = created.first().and_then(|top| top.parent()) {
-        dirs.insert(parent.to_path_buf());
+        dirs.insert(if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        });
     }
     for file in files {
         for ancestor in file.ancestors().skip(1) {
@@ -422,7 +436,7 @@ fn write_phase(
 /// already recorded, and write the rest all-or-nothing.
 fn archive_blocking(
     root: &std::path::Path,
-    by_day: std::collections::BTreeMap<axess_clock::UtcDate, Vec<String>>,
+    mut by_day: std::collections::BTreeMap<axess_clock::UtcDate, Vec<String>>,
     batch_line: &str,
     sidecars: &std::sync::Mutex<SidecarCache>,
     faults: &mut Faults<'_>,
@@ -437,13 +451,32 @@ fn archive_blocking(
     let batch_id = batch_line.trim_end();
     let marker = marker_line(batch_id, &content_digest(&by_day));
     let mut cache = sidecars.lock().unwrap_or_else(|e| e.into_inner());
-    // A batch is written to every day file or to none, and its marker is
-    // recorded in the same step, so a marker recorded for any of its days
-    // means all of its events are already there.
-    for day in by_day.keys() {
-        if cache.recorded(&batches_path(&day_path(*day)), &marker)? {
-            return Ok(());
+    // Each day answers for itself: its events are there when its own sidecar
+    // records the batch. The sidecar of a day file that is gone tells of
+    // events that went with the file, so it goes first, for every batch it
+    // records: whatever is written to that day from here on is not taken for
+    // what was lost.
+    let days: Vec<axess_clock::UtcDate> = by_day.keys().copied().collect();
+    for day in days {
+        let path = day_path(day);
+        let sidecar = batches_path(&path);
+        if !path.try_exists()? && sidecar.try_exists()? {
+            tracing::warn!(
+                %day,
+                "an audit archive day file is gone; its record of batches is dropped, and one \
+                 of them that is sent again is written again",
+            );
+            std::fs::remove_file(&sidecar)?;
+            if let Some(folder) = sidecar.parent() {
+                sync_dir(folder)?;
+            }
         }
+        if cache.recorded(&sidecar, &marker)? {
+            by_day.remove(&day);
+        }
+    }
+    if by_day.is_empty() {
+        return Ok(());
     }
     let data: Vec<(PathBuf, Vec<u8>)> = by_day
         .into_iter()

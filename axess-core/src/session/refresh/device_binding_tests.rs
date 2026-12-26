@@ -24,6 +24,7 @@ async fn issue(
             tenant_id: &fixture_tenant(),
             device_info: info.map(str::to_owned),
             device_id,
+            tenant_provider: None,
         },
         config,
         store,
@@ -160,6 +161,7 @@ fn row_with(info: Option<String>, device_id: Option<DeviceId>) -> RefreshToken {
         authn_time: None,
         revoked_reason: None,
         revoked_at: None,
+        tenant_provider: None,
     }
 }
 

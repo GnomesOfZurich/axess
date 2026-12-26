@@ -15,6 +15,7 @@
 //!     .build();
 //! ```
 
+use crate::session::data::CustomLimits;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60); // 24 hours
 const DEFAULT_MAX_AUTHENTICATED_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60); // 7 days
 const DEFAULT_MAX_IMPERSONATION_AGE: Duration = Duration::from_secs(60 * 60); // 1 hour
 /// Default maximum size of serialized custom session data (64 KiB).
-const DEFAULT_MAX_CUSTOM_BYTES: usize = 64 * 1024;
+pub(crate) const DEFAULT_MAX_CUSTOM_BYTES: usize = 64 * 1024;
 
 /// Session configuration controlling cookie attributes and session lifetime.
 ///
@@ -40,9 +41,9 @@ const DEFAULT_MAX_CUSTOM_BYTES: usize = 64 * 1024;
 /// [`SessionConfig::default()`] for production-safe defaults): fields
 /// are crate-private so struct-literal construction cannot bypass the
 /// validation `SessionConfigBuilder::build` performs (`__Host-` prefix
-/// requires `secure=true`, non-zero TTL, non-empty cookie name). The same
-/// checks run when the layer is built from a config, so the layer's
-/// own `with_*` setters cannot bypass them either.
+/// requires `secure=true`, a TTL of a second or more, non-empty cookie
+/// name). The same checks run when the layer is built from a config, so the
+/// layer's own `with_*` setters cannot bypass them either.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub(crate) ttl: Duration,
@@ -55,6 +56,9 @@ pub struct SessionConfig {
     pub(crate) http_only: bool,
     pub(crate) path: Arc<str>,
     pub(crate) max_custom_bytes: usize,
+    /// The custom data's limits under the store the sessions are built on:
+    /// `None` until an assembly has checked the cap against the store.
+    pub(crate) custom_limits: Option<CustomLimits>,
     pub(crate) max_authenticated_age: Option<Duration>,
     pub(crate) max_impersonation_age: Option<Duration>,
 }
@@ -110,7 +114,8 @@ impl SessionConfig {
     /// Maximum size (in bytes) of serialized custom session data
     /// (default: 64 KiB; `0` disables the limit). Prevents session-bloat
     /// DoS where an attacker inflates the custom JSON bag to exhaust
-    /// storage.
+    /// storage. The session store's row must hold it beside what the library
+    /// puts there, which the assembly's `sessions(..)` checks.
     pub fn max_custom_bytes(&self) -> usize {
         self.max_custom_bytes
     }
@@ -119,7 +124,9 @@ impl SessionConfig {
     /// from its login (default: 7 days; `None` means no cap, so the sliding
     /// [`ttl`](Self::ttl) is the only bound). A session whose login is older
     /// than this is ended on its next request, however recently it was used
-    /// and however recently it stepped up.
+    /// and however recently it stepped up. So is one whose login is dated
+    /// more than a minute ahead of the layer's clock, which was set back
+    /// since: how old it is cannot be told.
     pub fn max_authenticated_age(&self) -> Option<Duration> {
         self.max_authenticated_age
     }
@@ -144,6 +151,7 @@ impl Default for SessionConfig {
             http_only: true,
             path: "/".into(),
             max_custom_bytes: DEFAULT_MAX_CUSTOM_BYTES,
+            custom_limits: None,
             max_authenticated_age: Some(DEFAULT_MAX_AUTHENTICATED_AGE),
             max_impersonation_age: Some(DEFAULT_MAX_IMPERSONATION_AGE),
         }
@@ -151,6 +159,22 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
+    /// The limits custom data is held to: those an assembly settled with
+    /// the store ([`with_row_limit`](Self::with_row_limit)), else the cap.
+    pub(crate) fn custom_limits(&self) -> CustomLimits {
+        self.custom_limits
+            .unwrap_or(CustomLimits::cap(self.max_custom_bytes))
+    }
+
+    /// Settle the cap with a store whose largest sealed row is `row` bytes
+    /// (`None` states no largest), or refuse a cap the row cannot hold,
+    /// naming every number.
+    pub(crate) fn with_row_limit(mut self, row: Option<usize>) -> Result<Self, String> {
+        let limits = CustomLimits::within_row(self.max_custom_bytes, row)?;
+        self.custom_limits = Some(limits);
+        Ok(self)
+    }
+
     /// Create a [`SessionConfigBuilder`] with production-safe defaults.
     pub fn builder() -> SessionConfigBuilder {
         SessionConfigBuilder(SessionConfig::default())
@@ -174,12 +198,12 @@ impl SessionConfig {
     }
 
     /// [`finalize`](Self::finalize) without the panic: the resolved config,
-    /// or the refusal naming the setting. A refusal is a `ttl` of zero, a
-    /// cookie name that is empty or not a valid cookie token, a `__Host-` or
-    /// `__Secure-` name without `Secure`, a `__Host-` name with a `Path`
-    /// other than `/`, `SameSite=None` without `Secure` (browsers reject that
-    /// combination), a path that does not start with `/` or holds `;` or a
-    /// control character, or an age cap of zero.
+    /// or the refusal naming the setting. A refusal is a `ttl` below one
+    /// second, a cookie name that is empty or not a valid cookie token, a
+    /// `__Host-` or `__Secure-` name without `Secure`, a `__Host-` name with a
+    /// `Path` other than `/`, `SameSite=None` without `Secure` (browsers
+    /// reject that combination), a path that does not start with `/` or holds
+    /// `;` or a control character, or an age cap of zero.
     pub(crate) fn checked(mut self) -> Result<Self, String> {
         if !self.cookie_name_explicit {
             self.cookie_name = if self.secure && self.path.as_ref() == "/" {
@@ -195,9 +219,13 @@ impl SessionConfig {
     }
 
     fn refusal(&self) -> Option<String> {
-        if self.ttl.is_zero() {
+        // The cookie's `Max-Age` counts whole seconds: below one it is zero,
+        // which tells the browser to drop the cookie.
+        if self.ttl.as_secs() == 0 {
             return Some(
-                "SessionConfig: ttl must be > 0 (sessions would expire immediately)".to_owned(),
+                "SessionConfig: ttl must be > 0, one second at least (sessions would expire \
+                 immediately)"
+                    .to_owned(),
             );
         }
         let name: &str = &self.cookie_name;
@@ -266,7 +294,7 @@ pub(crate) fn is_valid_cookie_path(path: &str) -> bool {
 }
 
 /// RFC 6265 `token` characters: what a cookie name may contain.
-fn is_cookie_token_byte(b: u8) -> bool {
+pub(crate) fn is_cookie_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
@@ -403,7 +431,8 @@ impl SessionConfigBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if `ttl` is zero (sessions would expire immediately), if
+    /// Panics if `ttl` is below one second (the cookie's `Max-Age` counts whole
+    /// seconds, so sessions would expire immediately), if
     /// `cookie_name` is empty or not a valid cookie name, if a `__Host-` /
     /// `__Secure-` cookie name prefix is used without `Secure=true` (the
     /// prefix would be silently dropped by browsers and the security promise

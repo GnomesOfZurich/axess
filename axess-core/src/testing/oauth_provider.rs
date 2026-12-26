@@ -67,3 +67,45 @@ pub async fn oauth_setup_provider_on(issuer: &str, clock: Arc<dyn Clock>) -> OAu
         .build()
         .expect("a provider with no settings builds")
 }
+
+/// Whom a [`FinishedLogin`] was begun for, and whose provider it used.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BegunFor {
+    /// No tenant: a user of any tenant completes the login.
+    NoTenant,
+    /// This tenant, through a provider registered with the service.
+    Tenant(crate::authn::ids::TenantId),
+    /// This tenant, through the provider it configured itself.
+    TenantProvider(crate::authn::ids::TenantId),
+}
+
+/// A login whose callback is finished, for [`leave_finished_login`].
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Clone)]
+pub struct FinishedLogin<'a> {
+    /// The claims the callback brought; `complete_oauth_login` takes these
+    /// alone.
+    pub claims: &'a axess_factors::oauth::OAuthClaims,
+    /// When the callback arrived, on the clock of the service under test.
+    pub at: axess_clock::Timestamp,
+    /// The issuer the provider is configured with, if it has one: a logout
+    /// token finds the login under it.
+    pub issuer: Option<&'a str>,
+    /// The kind of the provider, which the session's assurance and the audit
+    /// row record.
+    pub kind: crate::authn::factor::FederatedProvider,
+    /// Whom the login was begun for.
+    pub begun_for: BegunFor,
+}
+
+/// Leave in `session` what `finish_oauth_login` leaves there for `login`: a
+/// `complete_oauth_login` with its claims then has a finished login to
+/// complete, for a test of the completion that drives no callback.
+#[cfg(any(test, feature = "testing"))]
+pub async fn leave_finished_login(
+    session: &crate::session::extractor::AuthSession,
+    login: FinishedLogin<'_>,
+) {
+    crate::authn::service::oauth_service::leave_finished_for(session, login).await;
+}

@@ -3,7 +3,7 @@
 // that takes `AuthSession` does not attach, `ReadOnlySession` has no
 // writes, and the validator's `enforce`, which ends a session, takes the
 // writable session.
-use axess::authn::SessionValidator;
+use axess::authn::{SessionUnverified, SessionValidator};
 use axess::client_address::TrustedProxies;
 use axess::csrf::CsrfConfig;
 use axess::{AuthSession, AuthStack, Edge, Guarded, ReadOnlySession, Stacked, gate_fn};
@@ -21,8 +21,8 @@ async fn clears(session: ReadOnlySession) {
     session.clear().await;
 }
 
-async fn enforces(validator: &SessionValidator, session: ReadOnlySession) -> bool {
-    validator.enforce(&session).await
+async fn enforces(v: &SessionValidator, s: ReadOnlySession) -> Result<bool, SessionUnverified> {
+    v.enforce(&s).await
 }
 
 fn main() {

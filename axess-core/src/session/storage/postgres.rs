@@ -64,9 +64,11 @@
 //! asked for and enabled on the cluster; a run it refuses runs again, up to
 //! ten times in all.
 
+use crate::session::storage::row_reseal::RowResealReport;
 use crate::session::storage::session_codec::{
     DEFAULT_MAX_PAYLOAD_BYTES, Decoded, SessionCodec, SqlStoreError, expires_at,
 };
+use crate::session::storage::sql_helpers::reseal::{reseal_all_rows, reseal_read_row};
 use crate::session::storage::sql_helpers::serialization::{
     POSTGRES_ATTEMPTS, READ_COMMITTED, execute_postgres, retry_serialization_failures,
 };
@@ -83,6 +85,8 @@ use axess_clock::{Clock, SystemClock};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod reseal;
 
 /// [`SqlStoreError`] under the name of this store.
 pub type PostgresStoreError = SqlStoreError;
@@ -105,14 +109,17 @@ pub type PostgresStoreError = SqlStoreError;
 /// For local development or testing where encryption is not needed, use
 /// [`plaintext_insecure`](PostgresSessionStore::plaintext_insecure) instead.
 ///
-/// ```rust,ignore
-/// use axess::session::SessionCrypto;
+/// ```rust,no_run
+/// use axess_core::PostgresSessionStore;
+/// use axess_core::session::SessionCrypto;
 ///
+/// # fn stores(pool: sqlx::PgPool, key: [u8; 32]) {
 /// // Production: encrypted (required).
-/// let store = PostgresSessionStore::new(pool, SessionCrypto::new(key));
+/// let store = PostgresSessionStore::new(pool.clone(), SessionCrypto::new(key));
 ///
 /// // Development only: plaintext (explicit opt-out).
 /// let store = PostgresSessionStore::plaintext_insecure(pool);
+/// # }
 /// ```
 #[derive(Clone)]
 pub struct PostgresSessionStore {
@@ -153,10 +160,17 @@ impl PostgresSessionStore {
     }
 
     /// Set the largest encoded session payload a write accepts, in bytes
-    /// (default 64 KiB, as for the Valkey store). `save`, `update`, `cycle`
+    /// (default 256 KiB, as for the Valkey store). `save`, `update`, `cycle`
     /// and the conditional updates return
     /// [`SqlStoreError::PayloadTooLarge`] over it, so session data an
     /// attacker can grow does not grow the row without bound.
+    ///
+    /// Leave room for the custom-data cap
+    /// ([`with_max_custom_bytes`](crate::session::Sessions::with_max_custom_bytes))
+    /// and for what the library itself puts into a row: an assembly refuses
+    /// sessions whose cap does not fit, naming every number
+    /// ([`SessionStore::max_row_bytes`]). Rows stored under a higher limit are
+    /// still read, and cannot be written again until they are shorter.
     pub fn with_max_payload(mut self, max_bytes: usize) -> Self {
         self.max_payload_bytes = max_bytes;
         self
@@ -197,38 +211,34 @@ impl PostgresSessionStore {
         Ok(())
     }
 
+    /// Re-seal, in the current form and under the current key, every session
+    /// that is not at rest there yet: one an earlier release sealed, or one
+    /// sealed under the previous key. For an upgrade or a key rotation,
+    /// where a load re-seals only the rows it meets.
+    ///
+    /// The rows are read a page at a time and each is written on the
+    /// condition that it still holds what was read, so the sweep can run
+    /// beside serving nodes, never overwrites a save and keeps every expiry.
+    /// It can be stopped at any row and run again: a row already moved is
+    /// left alone. An expired session is passed over. A row that cannot be
+    /// read is named in a warning, counted as
+    /// [`refused`](RowResealReport::refused) and left as it is, and so is
+    /// one whose id is no session key, counted as
+    /// [`skipped`](RowResealReport::skipped). A plaintext store seals nothing
+    /// and reports zeroes.
+    ///
+    /// # Errors
+    ///
+    /// [`SqlStoreError::Db`] when the database refuses a read or a write. What was moved before it stays moved.
+    pub async fn reseal_earlier_rows(&self) -> Result<RowResealReport, SqlStoreError> {
+        reseal_all_rows(self, &self.codec, || self.clock.now().unix_seconds()).await
+    }
+
     /// Re-seal in the current form, under the current key, a row the codec
-    /// marked for a re-seal: one whose blob only the previous key opened, or
-    /// one sealed in the form the previous release wrote. Best effort: the
-    /// write is conditional on the row still
-    /// holding exactly the bytes that were read, so a save that landed
-    /// meanwhile is never overwritten, and the row keeps its expiry. A
-    /// failure is logged and the row is re-sealed by its next save.
+    /// marked for a re-seal: one whose blob only the previous key opened. See
+    /// [`reseal_read_row`].
     async fn reseal(&self, key: &SessionKey, data: &SessionData, old: &[u8], now: i64) {
-        let sealed = match self.codec.encode_bytes(key, data) {
-            Ok(sealed) => sealed,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not re-seal a stale session row");
-                return;
-            }
-        };
-        let key_text = key.to_string();
-        // One row, on the condition that it holds the bytes read: at READ
-        // COMMITTED a save that landed meanwhile makes it match nothing.
-        let result = execute_postgres(&self.pool, || {
-            sqlx::query(
-                "UPDATE sessions SET data = '', data_bin = $1 \
-                 WHERE id = $2 AND expires_at > $3 AND data_bin = $4",
-            )
-            .bind(&sealed)
-            .bind(&key_text)
-            .bind(now)
-            .bind(old)
-        })
-        .await;
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "could not re-seal a stale session row");
-        }
+        reseal_read_row(self, &self.codec, key, data, old, now).await;
     }
 
     /// Delete all sessions whose `expires_at` is now or in the past: the
@@ -322,18 +332,12 @@ impl PostgresSessionStore {
             }
         }
 
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (id, data, data_bin, expires_at)
-            VALUES ($1, '', $2, $3)
-            ON CONFLICT (id) DO UPDATE SET data = '', data_bin = EXCLUDED.data_bin, expires_at = EXCLUDED.expires_at
-            "#,
-        )
-        .bind(r.new)
-        .bind(r.sealed)
-        .bind(r.expires_at)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query(UPSERT)
+            .bind(r.new)
+            .bind(r.sealed)
+            .bind(r.expires_at)
+            .execute(&mut *tx)
+            .await?;
 
         tx.commit().await?;
         Ok(CycleOutcome::Rotated)
@@ -358,10 +362,16 @@ impl PostgresSessionStore {
     /// the loop keeps running so a single transient DB blip does not
     /// silently halt cleanup forever.
     ///
-    /// ```rust,ignore
+    /// ```rust,no_run
+    /// # use axess_core::{PostgresSessionStore, session::SessionCrypto};
+    /// # async fn start(pool: sqlx::PgPool, crypto: SessionCrypto) -> Result<(), Box<dyn std::error::Error>> {
     /// let store = PostgresSessionStore::new(pool, crypto);
     /// store.init_schema().await?;
     /// let cleanup = store.spawn_cleanup_task(std::time::Duration::from_secs(3600));
+    /// // ... serve, and at shutdown:
+    /// cleanup.abort();
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn spawn_cleanup_task(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         require_cleanup_interval("postgres", interval);
@@ -393,7 +403,17 @@ struct Rotation<'a> {
     require_old: bool,
 }
 
+/// The row under a key, whether or not one is there: key, sealed blob, expiry.
+const UPSERT: &str = "INSERT INTO sessions (id, data, data_bin, expires_at) VALUES ($1, '', $2, $3) \
+     ON CONFLICT (id) DO UPDATE SET data = '', data_bin = EXCLUDED.data_bin, \
+     expires_at = EXCLUDED.expires_at";
+
 impl SessionStore for PostgresSessionStore {
+    /// The limit set with [`with_max_payload`](Self::with_max_payload).
+    fn max_row_bytes(&self) -> Option<usize> {
+        Some(self.max_payload_bytes)
+    }
+
     /// SQL rows hold the session as one sealed blob with no user column, so
     /// they cannot be listed by user.
     async fn find_sessions_for_user(
@@ -405,6 +425,10 @@ impl SessionStore for PostgresSessionStore {
     }
 
     type Error = SqlStoreError;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        error.is_of_one_row()
+    }
 
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
         let key_text = key.to_string();
@@ -455,16 +479,7 @@ impl SessionStore for PostgresSessionStore {
         // An upsert by key: at READ COMMITTED it lands over whatever a
         // concurrent write left in the row, as the last save wins.
         execute_postgres(&self.pool, || {
-            sqlx::query(
-                r#"
-                INSERT INTO sessions (id, data, data_bin, expires_at)
-                VALUES ($1, '', $2, $3)
-                ON CONFLICT (id) DO UPDATE SET data = '', data_bin = EXCLUDED.data_bin, expires_at = EXCLUDED.expires_at
-                "#,
-            )
-            .bind(&key_text)
-            .bind(&encoded)
-            .bind(exp)
+            sqlx::query(UPSERT).bind(&key_text).bind(&encoded).bind(exp)
         })
         .await?;
 
@@ -667,6 +682,45 @@ impl CasRow for PostgresSessionStore {
         } else {
             CasWrite::Missed
         })
+    }
+
+    /// One transaction, so a new row that cannot be written leaves the old
+    /// one; at READ COMMITTED, as in `delete_if`.
+    async fn move_if(
+        &self,
+        old: &SessionKey,
+        blob: &Self::Seen,
+        new: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<CasWrite, Self::Error> {
+        let encoded = self
+            .codec
+            .encode_bytes_within(new, data, self.max_payload_bytes)?;
+        let (old, new) = (old.to_string(), new.to_string());
+        let exp = expires_at(&*self.clock, ttl);
+        let moved: Result<CasWrite, sqlx::Error> =
+            retry_serialization_failures(POSTGRES_ATTEMPTS, || async {
+                let mut tx = self.pool.begin_with(READ_COMMITTED).await?;
+                let removed = sqlx::query("DELETE FROM sessions WHERE id = $1 AND data_bin = $2")
+                    .bind(&old)
+                    .bind(blob)
+                    .execute(&mut *tx)
+                    .await?;
+                if removed.rows_affected() == 0 {
+                    return Ok(CasWrite::Missed);
+                }
+                sqlx::query(UPSERT)
+                    .bind(&new)
+                    .bind(&encoded)
+                    .bind(exp)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(CasWrite::Done)
+            })
+            .await;
+        Ok(moved?)
     }
 }
 
@@ -890,3 +944,6 @@ mod postgres_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod reseal_tests;

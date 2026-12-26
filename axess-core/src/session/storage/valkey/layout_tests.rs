@@ -42,7 +42,7 @@ fn slots(prefix: &str, user: &UserId) -> [u16; 2] {
 }
 
 /// Every key name under `prefix` on the node `client` talks to, by `SCAN`,
-/// in byte order. The pattern's braces are plain characters of a glob.
+/// once each and in byte order. The pattern's braces are plain characters of a glob.
 pub(super) async fn names_under(client: &Client, prefix: &str) -> Vec<String> {
     let pattern = format!("{prefix}:*");
     let mut cursor = "0".to_string();
@@ -62,6 +62,7 @@ pub(super) async fn names_under(client: &Client, prefix: &str) -> Vec<String> {
         cursor = next;
     }
     found.sort();
+    found.dedup();
     found
 }
 
@@ -349,6 +350,7 @@ async fn valkey_what_the_earlier_release_left_is_neither_read_nor_written() {
         earlier[1].clone(),
         braced.registry,
         braced.registered_at,
+        braced.ended_at,
     ];
     expected.sort();
     let names = names_under(&admin, &prefix).await;

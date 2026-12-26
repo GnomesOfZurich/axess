@@ -172,7 +172,7 @@ impl<'a> ResolveContext<'a> {
     }
 
     /// The `Set-Cookie` value a resolver left, taken out of the slot.
-    pub(crate) fn take_device_cookie(&self) -> Option<HeaderValue> {
+    pub(crate) fn take_device_cookie(&mut self) -> Option<HeaderValue> {
         self.cookie.take()
     }
 }

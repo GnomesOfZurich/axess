@@ -7,14 +7,24 @@ contract and the same place in the audit trail.
 
 ## The type
 
-`Principal` lives in `axess-identity`:
+`Principal`, its two variants and their extractors are in
+`axess::principal`:
 
-```rust,ignore
+```rust
+# use axess::principal::{HumanPrincipal, WorkloadPrincipal};
 pub enum Principal {
     Human(HumanPrincipal),
     Workload(WorkloadPrincipal),
 }
+# axess_check_book::same_enum!(axess::principal::Principal => Principal {
+#     Human(human), Workload(workload),
+# });
+```
 
+```rust
+# use axess::{authn::{TenantId, UserId}, principal::{Issuer, TrustDomain, WorkloadId}};
+# use axess::SessionKey;
+# use std::collections::BTreeMap;
 pub struct HumanPrincipal {
     pub user_id: UserId,
     pub tenant_id: TenantId,
@@ -32,6 +42,12 @@ pub struct WorkloadPrincipal {
     pub service_name: String,
     pub attributes: BTreeMap<String, serde_json::Value>,
 }
+# axess_check_book::same_struct!(axess::principal::HumanPrincipal => HumanPrincipal {
+#     user_id, tenant_id, session_key, impersonator, attributes,
+# });
+# axess_check_book::same_struct!(axess::principal::WorkloadPrincipal => WorkloadPrincipal {
+#     workload_id, trust_domain, issuer, tenant_id, tenant_slug, service_name, attributes,
+# });
 ```
 
 Each variant carries what its kind of caller has:
@@ -54,7 +70,8 @@ answers a `Principal` or an `IdentityError`.
 answers `Err(IdentityError::NotAuthenticated)` unless the state is
 `Authenticated`, and otherwise reads the user, tenant, impersonating
 administrator and session key, with no store lookup. The attributes map is
-empty.
+empty. For a session the layer could not check it answers
+`IdentityError::Unavailable`.
 
 The principal names the session by the 64 hexadecimal characters of its
 key, never by the id its cookie carries. The field is `session_key`,
@@ -81,21 +98,51 @@ The extractors `AuthPrincipal`, `AuthHumanPrincipal` and
 `AuthWorkloadPrincipal` resolve through the `SessionPrincipals` given to
 the assembly's `sessions(..)`:
 
-```rust,ignore
+```rust
+use axess::jwt::svid::JwtSvidResolver;
+use axess::principal::{AuthPrincipal, Principal};
 use axess::{Presented, SessionPrincipals, WorkloadSteps};
+# use axess::{AuthStack, MemorySessionStore, testing::{test_csrf, test_edge, test_sessions}};
+# use axess_check_book::setup::authentication::{SvidIssuer, svid_issuer};
+# use axum::{Router, body::Body, http::{HeaderMap, Request}, routing::get};
+# use tower::ServiceExt;
+
+async fn reports(caller: AuthPrincipal) -> String {
+    match &*caller {
+        Principal::Human(human) => format!("user {}", human.user_id),
+        Principal::Workload(workload) => format!("service {}", workload.service_name),
+    }
+}
+# fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+#     headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
+# }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let SvidIssuer { verifier, trust_domain, lookup, token } = svid_issuer()?;
+# let (stack, csrf_config) = (AuthStack::new((), test_edge()), test_csrf());
+# let sessions = test_sessions(MemorySessionStore::new());
 
 let workloads = WorkloadSteps::new(move |presented: &Presented<'_>| {
     // `None` when the request presents no bearer token: the step passes.
     let token = bearer_token(presented.headers())?;
     Some(
         JwtSvidResolver::new(verifier.clone(), trust_domain.clone(), token)
-            .with_tenant_lookup(lookup.clone()),
+            .with_tenant_lookup(lookup),
     )
 });
 let routes = stack
     .guarded(Router::new().route("/reports", get(reports)))
     .csrf(csrf_config)
     .sessions(sessions, SessionPrincipals::session_and(workloads))?;
+# let app = stack.edge(routes).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+# let call = Request::get("/reports").header("authorization", format!("Bearer {token}"));
+# let answer = app.clone().oneshot(call.body(Body::empty())?).await?;
+# let body = axum::body::to_bytes(answer.into_body(), 1024).await?;
+# assert_eq!(&body[..], b"service billing");
+# let nobody = app.oneshot(Request::get("/reports").body(Body::empty())?).await?;
+# assert_eq!(nobody.status(), 401);
+# Ok(())
+# }
 ```
 
 - `SessionPrincipals::session()` is the session step alone;
@@ -113,7 +160,23 @@ How the steps decide:
   passes any other.
 - A workload step builds a resolver from what the request presents, or
   answers `None` and passes. Once a resolver runs, a credential it refuses
-  refuses the request (401), whatever another step resolved.
+  refuses the request (401), whatever another step resolved; one that
+  resolves to a human refuses it with 403. A resolver
+  whose registry, database or agent does not answer has refused no one: it
+  says so with `IdentityError::Unavailable`, and the request is answered 503
+  with a `Retry-After`. Of the resolvers axess ships:
+
+  | Resolver | Asks, at the request | `Unavailable` when |
+  |---|---|---|
+  | `SessionResolver` | nothing | the session layer could not check the session |
+  | `AgentJwtSvidResolver` | the SPIRE agent | the agent is not reached, does not answer in time or says that it cannot now |
+  | `JwtSvidResolver`, `WorkloadResolver` | the replay store, when the verifier has one | the store does not answer, or has no room for the issuer |
+  | `MtlsResolver`, `CliResolver` | nothing | never |
+
+  The key set is held, not asked for: a token under a key it does not hold is
+  refused with 401, also when the last refresh of the set failed. A tenant
+  lookup answers from memory, with a tenant or with none, which refuses the
+  token; one that can fail belongs in a resolver of your own.
 - Steps that resolve different principals (a session beside a workload
   credential, two workloads) refuse the request with 401
   (`PrincipalRejection::ConflictingCredentials`). Two credentials of one
@@ -131,7 +194,10 @@ What each extractor admits:
 - `AuthPrincipal`: any principal the request resolves to.
 - `AuthHumanPrincipal`, `AuthWorkloadPrincipal`: their own kind; the other
   answers 403 (`PrincipalRejection::WrongKind`).
-- All three answer 401 when nobody is resolved.
+- All three answer 401 when nobody is resolved, and 503 with a
+  `Retry-After` (`PrincipalRejection::Unavailable`) when that could not be
+  found out: a step's resolver was `Unavailable`, or the session could not
+  be checked (`ReadOnlySession::is_unverified`).
 - They compile only on routes inside the session and at the workload
   level; `AuthHumanPrincipal` only inside the session.
 
@@ -140,10 +206,39 @@ takes a `level::Workload` router and its `WorkloadSteps` and returns a
 sessionless router. Its handlers use `AuthWorkloadPrincipal` or
 `AuthPrincipal`; `AuthHumanPrincipal` does not compile there.
 
-```rust,ignore
+```rust
+use axess::principal::AuthWorkloadPrincipal;
+# use axess::{AuthStack, Presented, WorkloadSteps};
+# use axess::{jwt::svid::JwtSvidResolver, testing::test_edge};
+# use axess_check_book::setup::authentication::{SvidIssuer, svid_issuer};
+# use axum::{Router, body::Body, http::Request, routing::{get, post}};
+# use tower::ServiceExt;
+
+async fn append(caller: AuthWorkloadPrincipal) -> String {
+    format!("noted for {}", caller.service_name)
+}
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let SvidIssuer { verifier, trust_domain, lookup, token } = svid_issuer()?;
+# let stack = AuthStack::new((), test_edge());
+# let workloads = WorkloadSteps::new(move |presented: &Presented<'_>| {
+#     let token = presented.headers().get("authorization")?.to_str().ok()?;
+#     let token = token.strip_prefix("Bearer ")?;
+#     Some(JwtSvidResolver::new(verifier.clone(), trust_domain.clone(), token)
+#         .with_tenant_lookup(lookup))
+# });
+# let public_routes = Router::new().route("/health", get(|| async { "up" }));
+
 let services = Router::new().route("/ledger", post(append));
 let services = stack.workloads(workloads, services);
 let served = stack.edge(services.merge(public_routes)).serve();
+# let app = served.into_test_router(([127, 0, 0, 1], 40_000).into());
+# let call = Request::post("/ledger").header("authorization", format!("Bearer {token}"));
+# assert_eq!(app.clone().oneshot(call.body(Body::empty())?).await?.status(), 200);
+# let nobody = app.oneshot(Request::post("/ledger").body(Body::empty())?).await?;
+# assert_eq!(nobody.status(), 401);
+# Ok(())
+# }
 ```
 
 ## Why one type
@@ -239,8 +334,10 @@ permit (
 `principal in Group::"finance"` asks for the principal's own parents and
 is never satisfied in such a session. A membership the resolver already
 knows, such as a token's group claim, can go in
-`HumanPrincipal::attributes` and be read as
-`principal.groups.contains("finance")`.
+`HumanPrincipal::attributes` as one boolean per group and be read as
+`principal.in_finance`. An array attribute reaches Cedar as its JSON text,
+not as a set, so `contains` on it is a type error and the policy never
+applies.
 
 ## No principal
 
@@ -253,6 +350,9 @@ principal. There is no `Principal::None`.
   (`PrincipalRejection::NotAuthenticated`). An open endpoint takes no
   principal extractor.
 - `AuthzStore::for_session` refuses it with `AuthzError::NoPrincipal`.
+- A session that a store could not check is not such a request: it is
+  `IdentityError::Unavailable`, `PrincipalRejection::Unavailable` and
+  `AuthzError::SessionUnverified`, and never a 401.
 
 A resolver that returned a stub principal instead would let policies
 evaluate against it and widen what unauthenticated callers can do.
@@ -263,7 +363,7 @@ Without a principal, a request never reaches a policy.
 - [Workload identity overview](../workload-identity/README.md): the
   workload resolvers.
 - [Cedar policy fundamentals](../authorization/cedar-fundamentals.md):
-  `AuthzSession::require` (`Err(AuthzDenied)` on denial) and
-  `AuthzSession::is_permitted` (a `bool`).
+  `AuthzSession::require` (`Err(AuthzRefusal::Denied)` on a denial) and
+  `AuthzSession::is_permitted` (a `bool`, when the check could be made).
 - [Audit events](../production/audit-events.md): how decisions and
   principals are logged.

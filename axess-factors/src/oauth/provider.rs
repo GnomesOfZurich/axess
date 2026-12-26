@@ -107,10 +107,7 @@ pub struct OAuthProviderConfig {
     /// [`crate::oidc::jwks_cache`]) so concurrent unknown-`kid` tokens
     /// collapse into one outbound HTTPS GET per provider on rotation.
     pub(crate) jwks_cache: JwksCache,
-    /// Device authorization endpoint URL (RFC 8628), if configured.
-    ///
-    /// Not part of standard OIDC discovery; must be set via
-    /// [`with_device_authorization_endpoint`](OAuthProviderBuilder::with_device_authorization_endpoint).
+    /// Device authorization endpoint (RFC 8628), from discovery metadata.
     pub(crate) device_authorization_endpoint: Option<String>,
     /// OIDC RP-Initiated Logout endpoint, from discovery metadata.
     pub(crate) end_session_endpoint: Option<String>,
@@ -200,10 +197,12 @@ impl OAuthProviderConfig {
     ///
     /// Visible to sibling `provider::` submodules (device_flow, fapi_flow) so
     /// they can reuse the ID-token validation logic without duplicating it.
+    /// `nonce` is the one the request carried, `None` for a request without
+    /// one.
     pub(super) async fn extract_claims_from_response(
         &self,
         token_response: &openidconnect::core::CoreTokenResponse,
-        nonce: &str,
+        nonce: Option<&str>,
     ) -> Result<OAuthClaims, OAuthError> {
         self.with_fresh_keys(|client| self.claims_from_response_with(client, token_response, nonce))
             .await
@@ -226,18 +225,25 @@ impl OAuthProviderConfig {
 
     /// [`extract_claims_from_response`](Self::extract_claims_from_response)
     /// against the verifier of `client`: the ID token's nonce must be
-    /// `nonce`.
+    /// `nonce`. When the request carried none the ID token has to carry none
+    /// either: a nonce in it is of another request (OIDC Core 2 and 3.1.3.7
+    /// have it equal the one sent).
     fn claims_from_response_with(
         &self,
         client: &OidcClient,
         token_response: &openidconnect::core::CoreTokenResponse,
-        nonce: &str,
+        nonce: Option<&str>,
     ) -> Result<OAuthClaims, OAuthError> {
-        self.verified_id_token_claims(
-            client,
-            token_response,
-            &openidconnect::Nonce::new(nonce.to_string()),
-        )
+        use openidconnect::{Nonce, NonceVerifier as _};
+
+        let sent = nonce.map(|nonce| Nonce::new(nonce.to_string()));
+        self.verified_id_token_claims(client, token_response, |in_token: Option<&Nonce>| {
+            match (&sent, in_token) {
+                (Some(sent), in_token) => sent.verify(in_token),
+                (None, None) => Ok(()),
+                (None, Some(_)) => Err("a nonce no request sent".to_owned()),
+            }
+        })
     }
 
     /// Verify the ID token of a token response against `client`'s verifier
@@ -249,7 +255,8 @@ impl OAuthProviderConfig {
     /// `nonce_verifier` judges it, `at_hash` when the token carries one, and
     /// under the FAPI profile its lifetime cap and `nbf`. Only the nonce rule
     /// differs between them: a login's ID token must carry the ceremony's
-    /// nonce, and a refreshed one may leave it out (OIDC Core 12.2).
+    /// nonce, a device grant's the one the application names, if any, and a
+    /// refreshed one may leave it out (OIDC Core 12.2).
     fn verified_id_token_claims(
         &self,
         client: &OidcClient,
@@ -534,6 +541,11 @@ pub(crate) fn fapi_id_token_violation(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod at_hash_tests;
+#[cfg(test)]
+mod fapi_rules_tests;
 
 #[cfg(test)]
 mod fapi_id_token_tests {

@@ -1,14 +1,14 @@
 //! A login whose `Authenticated` audit row cannot be written leaves nothing
 //! reachable: no authenticated session, no registry entry, no `sid` mapping.
 
-use super::super::helpers::compute_claim_lock;
+use super::claim_lock::leave_finished;
 use crate::authn::service::AuthnService;
 use crate::session::{MemorySessionRegistry, store::SessionRegistry};
 use crate::testing::{
     mock_authn::{MockFactorStore, MockIdentityStore},
     tenant_record_at, test_session, user_record_at,
 };
-use axess_factors::oauth::{OAuthClaims, types::keys as oauth_keys};
+use axess_factors::oauth::OAuthClaims;
 
 fn claims() -> OAuthClaims {
     OAuthClaims {
@@ -53,10 +53,7 @@ async fn login(arm_failure: bool) -> (bool, usize, usize) {
     ));
     let session = test_session();
     let c = claims();
-    let lock = compute_claim_lock("test", &c.subject, &session).await;
-    session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(&svc, &session, "test", &c.subject, None, None).await;
 
     let res = req.complete_oauth_login(&user, &c, &session).await;
     assert_eq!(res.is_err(), arm_failure, "{res:?}");
@@ -117,10 +114,7 @@ async fn a_refused_login_does_not_end_the_session_it_would_have_displaced() {
 
     let c = claims();
     let first_session = test_session();
-    let lock = compute_claim_lock("test", &c.subject, &first_session).await;
-    first_session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(&svc, &first_session, "test", &c.subject, None, None).await;
     req.complete_oauth_login(&first, &c, &first_session)
         .await
         .expect("first login");
@@ -130,10 +124,7 @@ async fn a_refused_login_does_not_end_the_session_it_would_have_displaced() {
     // The second login reuses the sid, and its audit write fails.
     identity.arm_record_event_failure();
     let second_session = test_session();
-    let lock = compute_claim_lock("test", &c.subject, &second_session).await;
-    second_session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(&svc, &second_session, "test", &c.subject, None, None).await;
     let res = req.complete_oauth_login(&second, &c, &second_session).await;
     assert!(res.is_err(), "the second login is refused");
 
@@ -179,10 +170,7 @@ async fn a_successful_login_still_ends_the_session_it_displaces() {
     let mut ids = Vec::new();
     for user in [&first, &second] {
         let session = test_session();
-        let lock = compute_claim_lock("test", &c.subject, &session).await;
-        session
-            .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-            .await;
+        leave_finished(&svc, &session, "test", &c.subject, None, None).await;
         req.complete_oauth_login(user, &c, &session)
             .await
             .expect("login");
@@ -227,10 +215,7 @@ async fn a_refused_login_leaves_the_displaced_users_sid_mapping_in_place() {
 
     let c = claims();
     let first_session = test_session();
-    let lock = compute_claim_lock("test", &c.subject, &first_session).await;
-    first_session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(&svc, &first_session, "test", &c.subject, None, None).await;
     req.complete_oauth_login(&first, &c, &first_session)
         .await
         .expect("first login");
@@ -241,10 +226,7 @@ async fn a_refused_login_leaves_the_displaced_users_sid_mapping_in_place() {
 
     identity.arm_record_event_failure();
     let second_session = test_session();
-    let lock = compute_claim_lock("test", &c.subject, &second_session).await;
-    second_session
-        .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-        .await;
+    leave_finished(&svc, &second_session, "test", &c.subject, None, None).await;
     assert!(
         req.complete_oauth_login(&second, &c, &second_session)
             .await

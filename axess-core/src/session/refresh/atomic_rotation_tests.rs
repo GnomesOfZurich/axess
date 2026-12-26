@@ -197,6 +197,7 @@ async fn atomic_rotate_failure_keeps_parent_usable() {
             tenant_id: &fixture_tenant(),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &config,
         &store,
@@ -245,6 +246,7 @@ async fn rotate_token_on_memory_store_revokes_parent_and_stores_child() {
             tenant_id: &fixture_tenant(),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &config,
         &store,
@@ -286,6 +288,7 @@ async fn second_rotation_of_the_same_parent_is_refused() {
             tenant_id: &tenant,
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         };
         let (_, record) = issue_refresh_token(request, &config, &store, &rng, ts)
             .await
@@ -319,6 +322,7 @@ async fn second_refresh_with_one_token_is_refused_as_reuse() {
             tenant_id: &fixture_tenant(),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &config,
         &store,
@@ -371,6 +375,7 @@ async fn failed_family_revoke_on_reuse_still_runs_the_hook_and_answers_revoked()
                 tenant_id: &fixture_tenant(),
                 device_info: None,
                 device_id: None,
+                tenant_provider: None,
             },
             &config,
             &store,
@@ -408,8 +413,8 @@ async fn failed_family_revoke_on_reuse_still_runs_the_hook_and_answers_revoked()
         let logged = events.iter().position(|e| {
             e.level == tracing::Level::ERROR
                 && e.message.contains(
-                    "revoke_family failed after a refresh token reuse; running the compromise \
-                     hook anyway",
+                    "the family of a compromised refresh token could not be revoked; running the \
+                     compromise hook anyway",
                 )
         });
         let hook = events
@@ -445,6 +450,7 @@ async fn a_lost_rotation_without_a_revoked_re_read_is_not_a_compromise() {
                 tenant_id: &fixture_tenant(),
                 device_info: None,
                 device_id: None,
+                tenant_provider: None,
             },
             &config,
             &store,
@@ -485,4 +491,60 @@ async fn a_lost_rotation_without_a_revoked_re_read_is_not_a_compromise() {
             .expect("the row is in the underlying store");
         assert!(!after.revoked, "{how:?}: nothing was revoked");
     }
+}
+
+/// Two refreshes of one token at once, during a pepper change and without
+/// rotation: both store this very token under the new pepper, and the one
+/// that comes second finds it there and succeeds. It is not a reuse, so no
+/// family is revoked and no compromise is reported.
+#[tokio::test]
+async fn two_refreshes_moving_one_token_to_the_new_pepper_both_succeed() {
+    const OLD: &[u8] = b"the old pepper, thirty-two bytes";
+    const NEW: &[u8] = b"the new pepper, thirty-two bytes";
+    let store = AtomicRotateStore::new();
+    let rng = MockRng::new(124);
+    let before = RefreshTokenConfig {
+        rotation: false,
+        hash_pepper: Some(Zeroizing::new(OLD.to_vec())),
+        ..test_config()
+    };
+    let after = RefreshTokenConfig {
+        rotation: false,
+        hash_pepper: Some(Zeroizing::new(NEW.to_vec())),
+        previous_hash_pepper: Some(PreviousPepper::keyed(OLD)),
+        ..test_config()
+    };
+    let (plaintext, _) = issue_refresh_token(
+        IssueRequest {
+            user_id: &fixture_user(),
+            tenant_id: &fixture_tenant(),
+            device_info: None,
+            device_id: None,
+            tenant_provider: None,
+        },
+        &before,
+        &store,
+        &rng,
+        now(),
+    )
+    .await
+    .unwrap();
+
+    store.lose_race(LostRace::Rotated);
+    let (session, handed_out) = Refresh::any_tenant(&plaintext, |_| async { true })
+        .without_device_check()
+        .run(&store, &after, &rng, now())
+        .await
+        .expect("the parallel refresh stored the same token");
+    assert!(session.auth_state.is_authenticated());
+    assert!(handed_out.is_none(), "the client keeps the token it has");
+
+    let row = store
+        .inner
+        .find_token(&hash_token(&plaintext, Some(NEW)))
+        .await
+        .unwrap()
+        .expect("the token is stored under the new pepper");
+    assert!(!row.revoked, "the row that serves the client is live");
+    assert_eq!(store.compromise_calls.load(Ordering::SeqCst), 0);
 }

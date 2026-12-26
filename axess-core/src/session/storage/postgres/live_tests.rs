@@ -151,10 +151,9 @@ async fn an_unbound_row_is_refused_under_a_policy_that_reads_legacy_blobs() {
     let unbound = plant_unbound(&store, &id, expires).await;
     assert!(!BoundFormat::SESSION.marks(&unbound));
 
-    assert!(matches!(
-        store.load(&id).await,
-        Err(SqlStoreError::Crypto(_))
-    ));
+    let refused = store.load(&id).await.expect_err("an unbound row");
+    assert!(matches!(refused, SqlStoreError::Crypto(_)), "{refused:?}");
+    assert!(PostgresSessionStore::is_unreadable_row(&refused));
     assert_eq!(
         raw(&store, &id).await,
         unbound,
@@ -178,10 +177,9 @@ async fn a_text_column_row_is_not_read() {
     plant_text(&store, &id).await;
     let before = columns(&store, &id).await;
 
-    assert!(matches!(
-        store.load(&id).await,
-        Err(SqlStoreError::Decode(_))
-    ));
+    let refused = store.load(&id).await.expect_err("no binary column");
+    assert!(matches!(refused, SqlStoreError::Decode(_)), "{refused:?}");
+    assert!(PostgresSessionStore::is_unreadable_row(&refused));
     assert_eq!(columns(&store, &id).await, before, "left as it lies");
 }
 
@@ -330,6 +328,15 @@ async fn a_failed_insert_leaves_the_old_session_in_place() {
     assert!(store.cycle(&old, &new, &admin(), TTL, true).await.is_err());
     assert!(store.load(&old).await.unwrap().is_some());
     assert!(store.load(&new).await.unwrap().is_none());
+
+    // The rotation the session layer makes, on the revision it read.
+    let revision = store.load(&old).await.unwrap().unwrap().revision;
+    let refused = store
+        .cycle_if_revision(&old, &new, &admin(), TTL, true, revision)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(store.load(&old).await.unwrap().is_some());
+    assert!(store.load(&new).await.unwrap().is_none());
 }
 
 /// Two rotations of one session: one wins and the other finds it gone, so
@@ -447,7 +454,7 @@ async fn an_oversized_payload_is_refused_and_the_old_row_kept() {
     let id = new_id();
     store.save(&id, &admin(), TTL).await.unwrap();
     let big = SessionData {
-        custom: serde_json::json!({"blob": "x".repeat(100 * 1024)}),
+        custom: serde_json::json!({"blob": "x".repeat(300 * 1024)}),
         ..SessionData::default()
     };
     assert!(matches!(
@@ -677,6 +684,17 @@ async fn init_schema_finishes_a_schema_a_crash_left_partial() {
         &PostgresCatalog(&store.pool),
         &["sessions", "idx_sessions_expires_at"],
         || store.init_schema(),
+    )
+    .await;
+}
+
+/// What a session accepts as custom data, this store holds.
+#[tokio::test]
+#[ignore = "requires a running Postgres (POSTGRES_URL)"]
+async fn it_holds_what_a_session_accepts() {
+    crate::session::storage::storable_tests::assert_accepted_is_stored(
+        store().await,
+        Some(crate::session::storage::session_codec::DEFAULT_MAX_PAYLOAD_BYTES),
     )
     .await;
 }

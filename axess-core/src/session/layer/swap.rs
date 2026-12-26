@@ -19,7 +19,7 @@
 //! one that lost; past that the concurrent writers win and this request's changes
 //! are discarded.
 
-use crate::session::data::{SessionData, cap_custom, merge_concurrent};
+use crate::session::data::{CustomLimits, Merged, SessionData, merge_concurrent_within};
 use crate::session::id::SessionKey;
 use crate::session::store::{ConditionalUpdate, SessionStore};
 use std::future::Future;
@@ -80,7 +80,13 @@ pub(crate) enum Swapped {
     /// The row now holds this data: this request's changes on the row as it
     /// was stored, under the next revision. It is the base of any later
     /// write of the same request.
-    Written(Box<SessionData>),
+    Written {
+        /// What the row holds, and whether what this request set in the
+        /// custom data was lost to a concurrent request's.
+        merged: Box<Merged>,
+        /// The custom data was past the cap and was cleared.
+        cleared: bool,
+    },
     /// The row is gone (expired, logged out, revoked): nothing was written.
     Gone,
     /// Concurrent writes kept winning, or there was no base to merge from:
@@ -105,8 +111,8 @@ pub(crate) struct Swap<'a> {
     pub(crate) expected: u64,
     /// The lifetime given to the written row.
     pub(crate) ttl: Duration,
-    /// The custom-data cap applied to what is written (zero is no cap).
-    pub(crate) max_custom_bytes: usize,
+    /// The limits the custom data of what is written is held to.
+    pub(crate) limits: CustomLimits,
 }
 
 /// Write `swap.local` over the stored row while the row still carries
@@ -119,7 +125,9 @@ pub(crate) struct Swap<'a> {
 /// against `base`, never against a row an earlier attempt merged, so a value
 /// a concurrent request wrote and a third one removed between two attempts
 /// is not written back. The written row carries the next revision, the later
-/// of the two refresh stamps, and a custom bag within the cap.
+/// of the two refresh stamps, and a custom bag within its limits: when the
+/// two requests' custom data does not fit together, this request's is the
+/// one lost ([`merge_concurrent_within`]).
 ///
 /// A row read after a conflict may carry the layer's claim to end the
 /// session ([`SessionData::ending`]). The changes are merged onto it like
@@ -136,12 +144,23 @@ pub(crate) async fn swap_merging<St: SwapStore + ?Sized>(
     mut prepare: impl FnMut(&mut SessionData) -> bool,
 ) -> Result<Swapped, StoreError> {
     let mut expected = swap.expected;
-    let mut next = swap.local.clone();
+    let mut next = Merged {
+        data: swap.local.clone(),
+        custom_lost: false,
+    };
+    let mut cleared = swap.limits.clear_past_cap(&mut next.data.custom);
     for _ in 0..SWAP_ATTEMPTS {
-        next.revision = expected.wrapping_add(1);
-        cap_custom(&mut next.custom, swap.max_custom_bytes);
-        match store.swap_row(swap.row, expected, &next, swap.ttl).await? {
-            ConditionalUpdate::Written => return Ok(Swapped::Written(Box::new(next))),
+        next.data.revision = expected.wrapping_add(1);
+        match store
+            .swap_row(swap.row, expected, &next.data, swap.ttl)
+            .await?
+        {
+            ConditionalUpdate::Written => {
+                return Ok(Swapped::Written {
+                    merged: Box::new(next),
+                    cleared,
+                });
+            }
             ConditionalUpdate::Gone => return Ok(Swapped::Gone),
             ConditionalUpdate::Conflict => {
                 let Some(base) = swap.base else {
@@ -155,8 +174,9 @@ pub(crate) async fn swap_merging<St: SwapStore + ?Sized>(
                 }
                 expected = fresh.revision;
                 let touched_at = swap.local.touched_at.max(fresh.touched_at);
-                next = merge_concurrent(base, swap.local, &fresh);
-                next.touched_at = touched_at;
+                next = merge_concurrent_within(base, swap.local, &fresh, swap.limits);
+                next.data.touched_at = touched_at;
+                cleared = swap.limits.clear_past_cap(&mut next.data.custom);
             }
         }
     }

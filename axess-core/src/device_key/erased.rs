@@ -73,7 +73,7 @@ pub(crate) trait ErasedDeviceKeys: Send + Sync + 'static {
     fn takes_request_proofs(&self) -> bool;
     /// The key a proof riding on an ordinary request proves for `device` of
     /// `tenant`, `None` when the service takes no such proofs or the proof
-    /// does not stand.
+    /// does not stand, and [`ProofUnjudged`] when a store did not answer.
     fn request_proof<'a>(
         &'a self,
         tenant: &'a TenantId,
@@ -81,14 +81,27 @@ pub(crate) trait ErasedDeviceKeys: Send + Sync + 'static {
         sender: RequestProofSender,
         proof: RequestProof<'a>,
         now: Timestamp,
-    ) -> Pin<Box<dyn Future<Output = Option<ProvenKey>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ProvenKey>, ProofUnjudged>> + Send + 'a>>;
 }
 
-fn erase<E>(refusal: DeviceKeyError<E>) -> KeyRefusal
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
+/// The device store or the replay store did not answer, so whether a request
+/// proof stands is not known. The service has logged and counted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProofUnjudged;
+
+/// The refusal of an operation at the key paths. A device whose row does not
+/// read is over for its browser, as a device that is gone: every retry would
+/// meet the same row. The log names the row, for whoever mends the store.
+fn erase<S: DeviceStore>(
+    tenant: &TenantId,
+    device: &DeviceId,
+    refusal: DeviceKeyError<S::Error>,
+) -> KeyRefusal {
     match refusal {
+        DeviceKeyError::Store(e) if S::is_unreadable_row(&e) => {
+            tracing::warn!(tenant_id = %tenant, device_id = %device, error = %e, "the row of a device at the key paths cannot be read");
+            DeviceKeyError::Ended
+        }
         DeviceKeyError::Proof(e) => DeviceKeyError::Proof(e),
         DeviceKeyError::Registered => DeviceKeyError::Registered,
         DeviceKeyError::NotOwner => DeviceKeyError::NotOwner,
@@ -97,6 +110,7 @@ where
         DeviceKeyError::Stale { current } => DeviceKeyError::Stale { current },
         DeviceKeyError::Contended => DeviceKeyError::Contended,
         DeviceKeyError::Replayed => DeviceKeyError::Replayed,
+        DeviceKeyError::TooManyProofs => DeviceKeyError::TooManyProofs,
         DeviceKeyError::ReplayStore(m) => DeviceKeyError::ReplayStore(m),
         DeviceKeyError::RequestProofsOff => DeviceKeyError::RequestProofsOff,
         DeviceKeyError::Store(e) => DeviceKeyError::Store(StoreFault(e.to_string())),
@@ -116,7 +130,7 @@ impl<S: DeviceStore> ErasedDeviceKeys for DeviceKeyService<S> {
         Box::pin(async move {
             self.register_device_key(r.tenant, r.device, r.owner, r.proof, r.offer, r.now)
                 .await
-                .map_err(erase)
+                .map_err(|refusal| erase::<S>(r.tenant, r.device, refusal))
         })
     }
 
@@ -130,7 +144,7 @@ impl<S: DeviceStore> ErasedDeviceKeys for DeviceKeyService<S> {
         Box::pin(async move {
             self.prove_device_key(tenant, device, proof, now)
                 .await
-                .map_err(erase)
+                .map_err(|refusal| erase::<S>(tenant, device, refusal))
         })
     }
 
@@ -143,7 +157,7 @@ impl<S: DeviceStore> ErasedDeviceKeys for DeviceKeyService<S> {
         Box::pin(async move {
             self.key_and_challenge(tenant, device, now)
                 .await
-                .map_err(erase)
+                .map_err(|refusal| erase::<S>(tenant, device, refusal))
         })
     }
 
@@ -176,6 +190,7 @@ impl<S: DeviceStore> ErasedDeviceKeys for DeviceKeyService<S> {
                     | DeviceKeyError::Stale { .. }
                     | DeviceKeyError::Contended
                     | DeviceKeyError::Replayed
+                    | DeviceKeyError::TooManyProofs
                     | DeviceKeyError::ReplayStore(_)
                     | DeviceKeyError::RequestProofsOff,
                 ) => false,
@@ -194,13 +209,20 @@ impl<S: DeviceStore> ErasedDeviceKeys for DeviceKeyService<S> {
         sender: RequestProofSender,
         proof: RequestProof<'a>,
         now: Timestamp,
-    ) -> Pin<Box<dyn Future<Output = Option<ProvenKey>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ProvenKey>, ProofUnjudged>> + Send + 'a>> {
         Box::pin(async move {
             match self.prove_request(tenant, device, sender, proof, now).await {
-                Ok(proven) => Some(proven),
-                Err(DeviceKeyError::RequestProofsOff) => None,
+                Ok(proven) => Ok(Some(proven)),
+                Err(DeviceKeyError::RequestProofsOff) => Ok(None),
+                // The row is lost, and says so at every request: its session is
+                // refused, so that the person signs in again. The service has
+                // logged and counted it.
+                Err(DeviceKeyError::Store(error)) if S::is_unreadable_row(&error) => Ok(None),
+                Err(DeviceKeyError::ReplayStore(_) | DeviceKeyError::Store(_)) => {
+                    Err(ProofUnjudged)
+                }
                 // The proof proves nothing; the service has already counted
-                // it, and logged a store that did not answer.
+                // it.
                 Err(
                     refusal @ (DeviceKeyError::Proof(_)
                     | DeviceKeyError::Registered
@@ -210,11 +232,10 @@ impl<S: DeviceStore> ErasedDeviceKeys for DeviceKeyService<S> {
                     | DeviceKeyError::Stale { .. }
                     | DeviceKeyError::Contended
                     | DeviceKeyError::Replayed
-                    | DeviceKeyError::ReplayStore(_)
-                    | DeviceKeyError::Store(_)),
+                    | DeviceKeyError::TooManyProofs),
                 ) => {
                     tracing::debug!(error = %refusal, "a request proof did not stand");
-                    None
+                    Ok(None)
                 }
             }
         })

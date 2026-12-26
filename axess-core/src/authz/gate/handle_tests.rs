@@ -12,7 +12,8 @@ use super::AuthzGates;
 use crate::authn::SessionValidator;
 use crate::authn::service::AuthnService;
 use crate::authz::{
-    AuthzError, AuthzStore, PolicyStore, RequestContextProvider, RequestEntityProvider,
+    AuthzError, AuthzStore, PolicyStore, ProviderError, RequestContextProvider,
+    RequestEntityProvider,
 };
 use crate::session::ReadOnlySession;
 use crate::testing::mock_authn::{MockFactorStore, MockIdentityStore};
@@ -72,12 +73,12 @@ impl RequestEntityProvider for NoEntities {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         let (principal, resource) = (principal.clone(), resource.clone());
         Box::pin(async move {
             let build =
-                |e: Result<Entity, _>| e.map_err(|e| AuthzError::EntityBuild(format!("{e:?}")));
+                |e: Result<Entity, _>| e.map_err(|e| ProviderError::undecided(format!("{e:?}")));
             Entities::from_entities(
                 [
                     build(Entity::new(principal, HashMap::new(), HashSet::new()))?,
@@ -85,7 +86,7 @@ impl RequestEntityProvider for NoEntities {
                 ],
                 None,
             )
-            .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+            .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }
@@ -96,15 +97,16 @@ impl RequestContextProvider for Mfa {
     fn context_for<'a>(
         &'a self,
         _: &'a crate::authz::ContextRequest<'_>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Context, AuthzError>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Context, ProviderError>> + Send + 'a>,
+    > {
         let mfa = self.0;
         Box::pin(async move {
             Context::from_pairs([(
                 "mfa_verified".to_string(),
                 RestrictedExpression::new_bool(mfa),
             )])
-            .map_err(|e| AuthzError::Context(format!("{e:?}")))
+            .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }

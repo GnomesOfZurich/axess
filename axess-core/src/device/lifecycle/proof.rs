@@ -198,6 +198,28 @@ where
         Ok(())
     }
 
+    /// The device `id`, or `None` when there is none or its row cannot be
+    /// read ([`DeviceStore::is_unreadable_row`]): the latter is named in a
+    /// warning, and the first such error is kept in `unread`. Any other error
+    /// is the store's, and ends the lookup.
+    async fn load_or_note(
+        &self,
+        tenant: &TenantId,
+        id: &DeviceId,
+        unread: &mut Option<S::Error>,
+    ) -> Result<Option<Device>, S::Error> {
+        match self.store.load(tenant, id).await {
+            Err(error) if S::is_unreadable_row(&error) => {
+                tracing::warn!(tenant_id = %tenant, device_id = %id, %error, "a device of the request cannot be read and is passed over");
+                if unread.is_none() {
+                    *unread = Some(error);
+                }
+                Ok(None)
+            }
+            answer => answer,
+        }
+    }
+
     /// Resolve a request to the device it proves.
     ///
     /// As [`resolve_or_keep`](Self::resolve_or_keep), without the device a
@@ -267,6 +289,11 @@ where
     /// given a new `Unknown` device. A device without a key is proven by its
     /// token.
     ///
+    /// A device whose row cannot be read is passed over, named in a warning,
+    /// so it does not keep the request from another device it proves or its
+    /// session keeps. When there is no other, the answer is the error of that
+    /// row and no new device is created.
+    ///
     /// A device that matches the fingerprint but cannot prove itself is never
     /// returned, whoever it belongs to. A `Revoked` device is never
     /// returned either, including one revoked between the load and the
@@ -292,12 +319,15 @@ where
             // device: with several (a profile several accounts share)
             // nothing says which account is signing in.
             let mut for_guest: Vec<(DeviceId, crate::device_key::DeviceProof)> = Vec::new();
+            // The first presented device, or the session's, whose row cannot
+            // be read. Another device the request proves is its device all
+            // the same; when there is none, this is the answer.
+            let mut unread: Option<S::Error> = None;
             for entry in &presented {
-                let Some(device) = self.store.load(&tenant, &entry.id).await? else {
+                let Some(device) = self.load_or_note(&tenant, &entry.id, &mut unread).await? else {
                     continue;
                 };
-                if device.trust_level == DeviceTrustLevel::Revoked
-                    || !entry.token.is_listed_in(&device.bindings)
+                if !entry.token.is_listed_in(&device.bindings)
                     || !is_usable_by(&device, user.as_ref())
                 {
                     continue;
@@ -330,18 +360,19 @@ where
                 }
             }
             let Some(user) = user else {
-                return Ok(match for_guest.as_slice() {
-                    [(id, proof)] => Some(ResolvedOrKept::Proven(ResolvedDevice {
+                return match (for_guest.as_slice(), unread) {
+                    ([(id, proof)], _) => Ok(Some(ResolvedOrKept::Proven(ResolvedDevice {
                         id: *id,
                         issued: None,
                         proof: ProvenDevice::by(*id, *proof),
-                    })),
-                    _ => None,
-                });
+                    }))),
+                    ([], Some(error)) => Err(error),
+                    _ => Ok(None),
+                };
             };
 
             if let Some(id) = session_device
-                && let Some(device) = self.store.load(&tenant, &id).await?
+                && let Some(device) = self.load_or_note(&tenant, &id, &mut unread).await?
                 && device.trust_level != DeviceTrustLevel::Revoked
                 && device.user_id.as_ref() == Some(&user)
                 && self.note_sighting(&tenant, &device, now).await? != DeviceTrustLevel::Revoked
@@ -349,6 +380,12 @@ where
                 // No token was presented for it: the session keeps the
                 // device, and the answer does not say it was proven.
                 return Ok(Some(ResolvedOrKept::Kept(device.id)));
+            }
+
+            // No new device takes the place of one that is there and cannot
+            // be read.
+            if let Some(error) = unread {
+                return Err(error);
             }
 
             // The new row stores the fingerprint: without one there is none.

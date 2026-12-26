@@ -80,9 +80,10 @@ impl PolicyStore {
         let Ok(entities) = self.with_action_entities(request.entities) else {
             return false;
         };
+        let policies = self.policies.of(cedar_request.action());
         let response = self
             .authorizer
-            .is_authorized(&cedar_request, &self.policy_set, &entities);
+            .is_authorized(&cedar_request, policies, &entities);
         response.diagnostics().errors().next().is_none() && response.decision() == Decision::Allow
     }
 }

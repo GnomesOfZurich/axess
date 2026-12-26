@@ -230,3 +230,22 @@ fn the_basic_authorization_header_is_sensitive() {
     );
     assert!(header.is_sensitive(), "the header is marked sensitive");
 }
+
+/// Printed for a log, a method of authentication names itself and the
+/// client, and says that it holds a secret without showing it.
+#[test]
+fn a_printed_method_names_the_client_and_hides_the_secret() {
+    let post = ClientAuthMethod::ClientSecretPost {
+        client_id: "axess".into(),
+        client_secret: "shh".into(),
+    };
+    for (method, name) in [
+        (super::basic(), "ClientSecretBasic"),
+        (post, "ClientSecretPost"),
+    ] {
+        assert_eq!(
+            format!("{method:?}"),
+            format!("{name} {{ client_id: \"axess\", client_secret: \"<redacted>\" }}")
+        );
+    }
+}

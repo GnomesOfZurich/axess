@@ -31,8 +31,9 @@ token, the audience must match a configured value.
 
 The signature covers the JWT header and payload, under keys the
 trust domain's issuing authority publishes through a JWKS endpoint.
-A SPIRE server signs with ES256 unless its `jwt_key_type`, or failing
-that its `ca_key_type`, names another key type. The JWT-SVID standard
+A SPIRE server signs with ES384, or before 1.17 with ES256, unless its
+`jwt_key_type`, or failing that its `ca_key_type`, names another key
+type. The JWT-SVID standard
 (section 2.1) admits the RSA PKCS#1 v1.5, ECDSA and RSA-PSS families
 (RS256 to PS512) and ML-DSA-44, ML-DSA-65 and ML-DSA-87, and has a
 validator reject any other. The resolver accepts only the algorithms
@@ -48,13 +49,19 @@ tenant lookup or a named waiver of the tenant cross-check.
 
 For example:
 
-```rust,ignore
+```rust
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use axess_factors::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
-use axess_identity::TrustDomain;
+use axess::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
+use axess::workload::{PrincipalResolver, TrustDomain};
 
+# use axess_check_book::setup::workload::{billing_svid, tenants};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (issuer, token) = billing_svid();
+# let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_str(&issuer.jwks_json())?;
+# let tenants = tenants("acme");
 let verifier = Arc::new(
     JwtVerifier::new(Arc::new(RwLock::new(jwks)))
         .with_issuer("https://spire.prod.example.com")
@@ -66,10 +73,16 @@ let resolver = JwtSvidResolver::new(
     TrustDomain::new("prod.example.com")?,
     token,
 )
-// Maps the SPIFFE tenant slug to the tenant you registered for it.
-.with_tenant_lookup(|slug| tenants.id_of(slug));
+// Maps the SPIFFE tenant slug to the `TenantId` you registered for it.
+.with_tenant_lookup(move |slug| tenants.get(slug).copied());
 let principal = resolver.resolve().await?;
+# assert_eq!(principal.tenant_id(), &axess::testing::tenant("acme"));
+# Ok(())
+# }
 ```
+
+`jwks` is a `jsonwebtoken::jwk::JwkSet`, and `tenants` stands for your
+registry of tenants, here a map from the slug to the `TenantId`.
 
 Everything about *how* a token is validated (issuer, audience,
 clock skew, which algorithms, whether a `jti` may be replayed)
@@ -87,7 +100,7 @@ is rejected.
 
 `expected_audiences` and the clock skew are configured on the verifier
 with `with_audience` and `with_clock_skew`, not here. The skew is at most
-`axess_factors::jwt::validation::MAX_LEEWAY`, 300 s, in whole seconds; above
+`axess::jwt::validation::MAX_LEEWAY`, 300 s, in whole seconds; above
 that, or with a fraction of a second, the verifier refuses every token by
 name. The verifier rejects a token whose
 `aud` does not match before the resolver sees it.
@@ -100,41 +113,123 @@ yourself after `verify`.
 ### Wiring the resolver
 
 Axess ships no Tower middleware for SVIDs: the resolver is a plain call,
-so a daemon with no Axum router can use it too:
+so a daemon with no Axum router can use it too. It is built for one token;
+the verifier, the trust domain and the registry are kept between calls:
 
-```rust,ignore
-use axess_identity::PrincipalResolver;
+```rust
+use std::{collections::HashMap, sync::Arc};
 
-// `bearer_from` and its error are yours; axess has no opinion on how a
-// request without a credential is refused.
-let token = bearer_from(&headers).ok_or(MyError::NoCredential)?;
-let resolver = JwtSvidResolver::new(verifier.clone(), trust_domain.clone(), token)
-    .with_tenant_lookup(|slug| tenants.id_of(slug));
-let principal = resolver.resolve().await?;   // Principal::Workload
+use axess::authn::TenantId;
+use axess::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
+use axess::principal::Principal;
+use axess::workload::{IdentityError, PrincipalResolver, TrustDomain};
+
+struct Callers {
+    verifier: Arc<JwtVerifier>,
+    trust_domain: TrustDomain,
+    tenants: Arc<HashMap<String, TenantId>>,
+}
+
+impl Callers {
+    /// The workload that `token` names.
+    async fn authenticate(&self, token: &str) -> Result<Principal, IdentityError> {
+        let tenants = self.tenants.clone();
+        JwtSvidResolver::new(self.verifier.clone(), self.trust_domain.clone(), token)
+            .with_tenant_lookup(move |slug| tenants.get(slug).copied())
+            .resolve()
+            .await
+    }
+}
+# use axess_check_book::setup::workload::{billing_svid, tenants};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (issuer, token) = billing_svid();
+# let verifier = JwtVerifier::new(issuer.jwks_handle())
+#     .with_issuer("https://spire.prod.example.com")
+#     .with_audience("https://api.example.com");
+# let callers = Callers {
+#     verifier: Arc::new(verifier),
+#     trust_domain: TrustDomain::new("prod.example.com")?,
+#     tenants: Arc::new(tenants("acme")),
+# };
+
+let caller = callers.authenticate(&token).await?;
+assert!(matches!(caller, Principal::Workload(billing) if billing.service_name == "billing"));
+
+// Any other token is refused, and the error does not say why.
+let refused = callers.authenticate("not a token").await;
+assert!(matches!(refused, Err(IdentityError::NotAuthenticated)));
+# Ok(())
+# }
 ```
 
 In an Axum application the resolver is a workload step, and the routes
 that only workloads call stand under the stack's workload check, which runs
 the steps and gives back a sessionless router:
 
-```rust,ignore
+```rust
+use std::sync::Arc;
+
+use axess::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
+use axess::workload::{AuthWorkloadPrincipal, TrustDomain};
 use axess::{AuthStack, Presented, Stacked, WorkloadSteps, level};
-use axess_core::principal::AuthWorkloadPrincipal;
+use axum::{Router, http::HeaderMap, routing::get};
 
 async fn report(workload: AuthWorkloadPrincipal) -> String {
     format!("hello, {}", workload.workload_id)
 }
 
+/// The token of an `Authorization: Bearer` header.
+fn bearer_from(headers: &HeaderMap) -> Option<&str> {
+    headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+# use axess_check_book::setup::workload::{answer, billing_svid, tenants};
+# use axum::{body::Body, http::Request};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (issuer, token) = billing_svid();
+# let tenants = Arc::new(tenants("acme"));
+# let stack = AuthStack::new((), axess::testing::test_edge());
+# let issuer_keys = issuer.jwks_handle();
+// `issuer_keys` is the SPIRE server's key set, as in the example above.
+let verifier = Arc::new(
+    JwtVerifier::new(issuer_keys)
+        .with_issuer("https://spire.prod.example.com")
+        .with_audience("https://api.example.com"),
+);
+let trust_domain = TrustDomain::new("prod.example.com")?;
+
 let svid = WorkloadSteps::new(move |presented: &Presented<'_>| {
     let token = bearer_from(presented.headers())?;
+    let tenants = tenants.clone();
     Some(
         JwtSvidResolver::new(verifier.clone(), trust_domain.clone(), token)
-            .with_tenant_lookup(|slug| tenants.id_of(slug)),
+            .with_tenant_lookup(move |slug| tenants.get(slug).copied()),
     )
 });
 let services: Router<Stacked<level::Workload>> = Router::new().route("/report", get(report));
 let services = stack.workloads(svid, services);
+
+# let app = stack.edge(services).serve().into_test_router(([127, 0, 0, 1], 40_000).into());
+let presenting = |token: &str| {
+    Request::get("/report")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+};
+let (status, body) = answer(&app, presenting(&token)?).await?;
+assert_eq!((status, body.as_str()), (200, "hello, spiffe://prod.example.com/billing/acme"));
+
+// A token of another issuer, and no token at all.
+let (_, forged) = billing_svid();
+assert_eq!(answer(&app, presenting(&forged)?).await?.0, 401);
+assert_eq!(answer(&app, Request::get("/report").body(Body::empty())?).await?.0, 401);
+# Ok(())
+# }
 ```
+
+`stack` is the application's `AuthStack`, `app` the router it serves, and
+`answer` sends a request to it.
 
 A handler reads the workload with `AuthWorkloadPrincipal`, or with
 `AuthPrincipal`; under any other level neither compiles without steps to
@@ -164,7 +259,9 @@ signature verifies.
 that is what `PrincipalResolver` returns. A `sub` that is not a valid SPIFFE
 ID, one whose path is not `<service>/<tenant_slug>`, and a trust-domain
 mismatch surface as `IdentityError::InvalidSpiffeId` with a message naming
-the problem; everything else collapses to
+the problem. A replay store that did not answer, or has no room for the
+issuer, is `IdentityError::Unavailable` (503: the caller tries again).
+Everything else collapses to
 `IdentityError::NotAuthenticated`, with the underlying JWT error logged at
 `debug` for operators, so a caller presenting a bad token learns only that
 it was refused.
@@ -211,9 +308,10 @@ the same tolerance `exp` gets.
 The sixth check is the duplicate-`jti` check, when configured.
 SPIFFE recommends a `jti` on each token so a receiver can detect
 replay; a deployment that wants it hands a `JtiReplayStore` to the
-verifier with `with_replay_store`. Two ship in `axess_core::replay`:
-`MemoryJtiReplayStore` for one process, and `ValkeyJtiReplayStore`
-(with `valkey`) for a fleet, where a `jti` recorded by one node is
+verifier with `with_replay_store`. Two ship:
+`MemoryJtiReplayStore` (`axess::backends::memory::JtiReplayStore`) for one
+process, and `ValkeyJtiReplayStore` (`axess::backends::valkey::JtiReplayStore`,
+with `valkey`) for a fleet, where a `jti` recorded by one node is
 refused by every other; `NoReplay`, the default, records nothing.
 `MemoryJtiCache`, the DPoP verifier's cache (with the `oauth` feature),
 implements the trait too. The in-process stores are bounded: a full
@@ -247,16 +345,41 @@ the tenant claim* below describes.
 
 A successful validation produces a `Principal::Workload`:
 
-```rust,ignore
-Principal::Workload(WorkloadPrincipal {
-    workload_id: WorkloadId::parse("spiffe://prod.example.com/billing/acme")?,
-    trust_domain: TrustDomain::new("prod.example.com")?,
-    issuer: Issuer::JwtSvid,
-    tenant_id: tid,                      // the token's `tid` claim
-    tenant_slug: "acme".to_string(),
-    service_name: "billing".to_string(),
-    attributes: BTreeMap::new(),
-})
+```rust
+use std::collections::BTreeMap;
+
+use axess::principal::Principal;
+use axess::workload::{Issuer, TrustDomain, WorkloadId, WorkloadPrincipal};
+
+# use axess::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
+# use axess::workload::PrincipalResolver;
+# use axess_check_book::setup::workload::{billing_svid, tenants};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (issuer, token) = billing_svid();
+# let verifier = JwtVerifier::new(issuer.jwks_handle())
+#     .with_issuer("https://spire.prod.example.com")
+#     .with_audience("https://api.example.com");
+# let (trust_domain, tenants) = (TrustDomain::new("prod.example.com")?, tenants("acme"));
+# let tid = axess::testing::tenant("acme");
+# let principal = JwtSvidResolver::new(verifier.into(), trust_domain, token)
+#     .with_tenant_lookup(move |slug| tenants.get(slug).copied())
+#     .resolve()
+#     .await?;
+assert_eq!(
+    principal,
+    Principal::Workload(WorkloadPrincipal {
+        workload_id: WorkloadId::parse("spiffe://prod.example.com/billing/acme")?,
+        trust_domain: TrustDomain::new("prod.example.com")?,
+        issuer: Issuer::JwtSvid,
+        tenant_id: tid,                  // the token's `tid` claim
+        tenant_slug: "acme".to_string(),
+        service_name: "billing".to_string(),
+        attributes: BTreeMap::new(),
+    })
+);
+# Ok(())
+# }
 ```
 
 The `workload_id` is the parsed SPIFFE URI. The `trust_domain`
@@ -304,11 +427,11 @@ on a schedule.
 wrong audience, an expired token, a replayed `jti`, a missing `sub` and a
 `tid` that does not match the slug alike, as the login surface does for
 users: a caller learns that it was refused, not what to change. Do not
-branch on the variant. The one exception is the
-SPIFFE ID itself: a `sub` that is not a valid SPIFFE ID, whose path is
-not `<service>/<tenant_slug>`, or that names another trust domain
-returns `IdentityError::InvalidSpiffeId` with a message naming the
-problem.
+branch on the variant. There are two exceptions. `IdentityError::Unavailable`
+(503) says that the replay store did not record the `jti`, and nothing against
+the token. And the SPIFFE ID itself: a `sub` that is not a valid SPIFFE ID,
+whose path is not `<service>/<tenant_slug>`, or that names another trust domain
+returns `IdentityError::InvalidSpiffeId` with a message naming the problem.
 
 The cause goes to the log instead, at `debug` on the
 `axess_factors::jwt` target. Turn that on and the rejected
@@ -343,7 +466,14 @@ The `spire` feature meets this chapter in three places.
 agent's JWT signing keys for a trust domain as the shared key set a
 `JwtVerifier` is built on, rewritten whenever the agent rotates them:
 
-```rust,ignore
+```rust
+# use std::{sync::Arc, time::Duration};
+# use axess::{jwt::verifier::JwtVerifier, workload::TrustDomain};
+# use axess_check_book::setup::workload::{billing_svid, spire::Node};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let (client, trust_domain) = (&node.client, TrustDomain::new("prod.example.com")?);
 let bundles = client.watch_jwt_bundles()?;
 bundles.ready_within(Duration::from_secs(30)).await?;
 
@@ -352,6 +482,10 @@ let verifier = Arc::new(
         .with_issuer("https://spire.prod.example.com")
         .with_audience("https://api.example.com"),
 );
+# assert!(verifier.verify::<serde_json::Value>(&node.token).await.is_ok());
+# assert!(verifier.verify::<serde_json::Value>(&billing_svid().1).await.is_err());
+# Ok(())
+# }
 ```
 
 The resolver above is then built on that verifier, unchanged. The
@@ -362,6 +496,8 @@ the issuing server sets none. The key
 set is emptied when the agent has not confirmed its keys within the
 client's maximum bundle age, so a verifier that has lost its agent
 refuses tokens instead of trusting keys that may have been withdrawn.
+It is emptied as well once the last clone of `bundles` is dropped, so
+keep one beside the verifier.
 
 **Validation by the agent.** `AgentJwtSvidResolver` has the agent
 validate the token through the Workload API and resolves the same
@@ -372,10 +508,20 @@ needed in the token.
 takes it from a `JwtSvidSource`, which fetches one for an audience and
 replaces it before it expires:
 
-```rust,ignore
+```rust
+# use std::time::Duration;
+# use axess_check_book::setup::workload::spire::Node;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let node = Node::start()?;
+# let client = &node.client;
 let partner = client.watch_jwt_svid(["https://api.partner.example"])?;
 partner.ready_within(Duration::from_secs(30)).await?;
 let token = partner.token()?;          // current, never expired
+# assert_eq!(token.as_str(), partner.svid()?.token());
+# assert_eq!(partner.svid()?.audience(), ["https://api.partner.example"]);
+# Ok(())
+# }
 ```
 
 ## Cross-checking the tenant claim

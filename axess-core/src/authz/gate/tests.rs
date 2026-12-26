@@ -25,16 +25,16 @@ impl RequestEntityProvider for NoEntities {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         let build = |uid: &EntityUid| {
             Entity::new(uid.clone(), HashMap::new(), HashSet::new())
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         };
         let entities = build(principal).and_then(|p| {
             let r = build(resource)?;
             Entities::from_entities([p, r], None)
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         });
         Box::pin(async move { entities })
     }
@@ -248,6 +248,8 @@ fn resource_templates_pass_the_check() {
     ] {
         assert_eq!(resource_template_fault(template), None, "{template}");
     }
+    let checked = ResourceTemplate::<true>::checked("Sub::Doc:{id}");
+    assert_eq!(checked.as_str(), "Sub::Doc:{id}");
 }
 
 /// Every template that joins values into an id, takes one from the session
@@ -268,6 +270,8 @@ fn every_template_that_is_not_one_names_its_fault_and_the_migration() {
         ("Doc:{id", "unclosed, unopened or empty brace"),
         ("Doc:{}", "unclosed, unopened or empty brace"),
         ("Doc:id}", "unclosed, unopened or empty brace"),
+        ("Doc:a{", "unclosed, unopened or empty brace"),
+        ("Doc:}{", "unclosed, unopened or empty brace"),
         ("Doc:", "empty id"),
         ("Doc", "no `:`"),
         ("Doc::{id}", "no `:`"),
@@ -281,6 +285,9 @@ fn every_template_that_is_not_one_names_its_fault_and_the_migration() {
         ("A:::B:x", "not a Cedar name"),
         ("9Doc:x", "not a Cedar name"),
         (":x", "not a Cedar name"),
+        ("::Doc:x", "not a Cedar name"),
+        ("if::Doc:x", "not a Cedar name"),
+        ("1::Doc:x", "not a Cedar name"),
     ] {
         let refusal = resource_template_fault(template)
             .unwrap_or_else(|| panic!("{template} passed the check"));

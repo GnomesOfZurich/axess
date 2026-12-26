@@ -22,6 +22,10 @@ compile_error!(
      two crypto libraries can keep to it."
 );
 
+/// The JOSE signature algorithm that a [`policy::JwsPolicy`], a signer or a
+/// signing key is given, as `jsonwebtoken` defines it.
+pub use jsonwebtoken::Algorithm;
+
 /// Make sure `jsonwebtoken` has a crypto provider before anything signs or
 /// verifies.
 ///

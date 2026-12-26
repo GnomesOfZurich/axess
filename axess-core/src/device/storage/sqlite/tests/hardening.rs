@@ -237,14 +237,22 @@ async fn writes_to_a_missing_device_are_not_found_errors() {
         "{err:?}"
     );
 
-    // A device in another tenant is missing too.
+    // A device in another tenant is missing too, and its row stays as it was.
     let (_, d) = saved(&store, DeviceTrustLevel::Seen).await;
     let other = crate::authn::ids::testing::tenant("tenant-other");
+    let err = store
+        .record_sighting(&other, &d, now_at(11, 0))
+        .await
+        .unwrap_err();
     assert!(
-        store
-            .record_sighting(&other, &d, now_at(11, 0))
-            .await
-            .is_err()
+        matches!(err, SqlDeviceStoreError::NotFound { .. }),
+        "{err:?}"
+    );
+    let row = store.load(&t, &d).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_seen_at,
+        now_at(10, 0),
+        "a sighting under another tenant moved the row"
     );
 
     // The same second twice is a match, not a miss.
@@ -252,6 +260,14 @@ async fn writes_to_a_missing_device_are_not_found_errors() {
         .record_sighting(&t, &d, now_at(10, 0))
         .await
         .expect("unchanged value");
+
+    // Under its own tenant the refused sighting is recorded.
+    store
+        .record_sighting(&t, &d, now_at(11, 0))
+        .await
+        .expect("the device's own tenant");
+    let row = store.load(&t, &d).await.unwrap().unwrap();
+    assert_eq!(row.last_seen_at, now_at(11, 0));
 }
 
 #[tokio::test]

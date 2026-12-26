@@ -4,7 +4,9 @@
 use std::future::Future;
 use std::time::Duration;
 
+use crate::valkey_once::call_mark;
 use axess_factors::jwt::verifier::{JtiReplayError, JtiReplayStore};
+use axess_rng::SystemRng;
 use fred::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -14,7 +16,8 @@ pub const DEFAULT_JTI_PREFIX: &str = "axess:jti";
 /// A [`JtiReplayStore`] on Valkey (or Redis).
 ///
 /// A record is one key, `<prefix>:<hex of SHA-256 of the sender and the jti
-/// joined>`, written with `SET NX PX`: the write is the check, so of two
+/// joined>`, written with `SET NX PX` and a value of the call's own: the
+/// write is the check, so of two
 /// nodes recording one `jti` at once exactly one succeeds, and the key
 /// expires with the `ttl` the verifier asks for. The `jti` is hashed because
 /// the sender chose it: the key has one length whatever it sent, and nothing
@@ -39,8 +42,13 @@ pub const DEFAULT_JTI_PREFIX: &str = "axess:jti";
 /// nothing, for a managed server that does not answer `CONFIG GET`, where
 /// the policy is the operator's to confirm.
 ///
-/// `C` is what the store's one command goes through ([`SetOnce`]): a
-/// [`Client`] outside tests.
+/// **What the server's user needs.** `SET` and `GET` on `<prefix>:*`: a
+/// record that is there already is read, to tell a replay from this call's
+/// own write sent twice. [`new`](ValkeyJtiReplayStore::new) needs
+/// `CONFIG GET` as well.
+///
+/// `C` is what the store's commands go through ([`SetOnce`]): a [`Client`]
+/// outside tests.
 #[derive(Clone)]
 pub struct ValkeyJtiReplayStore<C = Client> {
     client: C,
@@ -57,12 +65,6 @@ impl<C: SetOnce> ValkeyJtiReplayStore<C> {
         let store = Self::over(client);
         store.check_eviction_policy().await?;
         Ok(store)
-    }
-
-    /// Deprecated alias of [`new`](Self::new).
-    #[deprecated(note = "renamed to `new`")]
-    pub async fn checked(client: C) -> Result<Self, EvictionPolicyError> {
-        Self::new(client).await
     }
 
     /// A store on `client` that asks the server nothing, for a managed
@@ -92,7 +94,7 @@ pub enum EvictionPolicyError {
 }
 
 impl<C> ValkeyJtiReplayStore<C> {
-    /// A store that sends its one command through `client`.
+    /// A store that sends its commands through `client`.
     fn over(client: C) -> Self {
         Self {
             client,
@@ -148,7 +150,9 @@ fn expiry_millis(ttl: Duration) -> i64 {
     i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX).max(1)
 }
 
-/// The one command the store sends, `SET <key> 1 NX PX <expiry_ms>`. The
+/// The write the store sends, `SET <key> <mark> NX PX <expiry_ms>`, and the
+/// read of a record that was there, which tells a replay from the call's own
+/// write sent twice over a lost connection. The
 /// store is written over it, so how the command's answer is read is tested
 /// without a server; [`Client`] is the one implementation outside tests.
 pub trait SetOnce: sealed::Sealed + Send + Sync {
@@ -174,16 +178,23 @@ mod sealed {
 
 impl SetOnce for Client {
     async fn set_once(&self, key: &str, expiry_ms: i64) -> Result<bool, Error> {
+        let mark = call_mark(&SystemRng);
         let written: Option<String> = self
             .set(
                 key,
-                "1",
+                mark.as_str(),
                 Some(Expiration::PX(expiry_ms)),
                 Some(SetOptions::NX),
                 false,
             )
             .await?;
-        Ok(written.is_some())
+        if written.is_some() {
+            return Ok(true);
+        }
+        // The client may have sent the write twice: a record with this call's
+        // own mark is the one its first run made.
+        let held: Option<String> = self.get(key).await?;
+        Ok(held.as_deref() == Some(mark.as_str()))
     }
 
     async fn eviction_policy(&self) -> Result<String, Error> {

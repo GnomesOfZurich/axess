@@ -12,7 +12,7 @@
 
 use axess_core::authz::{
     AuthzDecision, AuthzEntityProvider, AuthzError, AuthzStore, PolicyEvaluator, PolicyStore,
-    make_entity_uid,
+    ProviderError, make_entity_uid,
 };
 use axess_core::metrics::{AuthzCacheMetrics, MetricSinks};
 use axess_testing::mock_tracing::PrintedLines;
@@ -280,14 +280,13 @@ struct NoEntities;
 
 impl AuthzEntityProvider for NoEntities {
     type ResourceId = String;
-    type Error = std::convert::Infallible;
 
     async fn entities_for(
         &self,
         _: &EntityUid,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -297,7 +296,7 @@ impl AuthzEntityProvider for NoEntities {
         _: Option<&str>,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -360,8 +359,9 @@ fn a_reload_with_text_nested_too_deep_is_refused_and_the_set_in_force_holds() {
                 }
 
                 let viewer = store.for_user_id("alice").expect("session");
-                assert!(
+                assert_eq!(
                     viewer.is_permitted("View", &"doc1".to_string()).await,
+                    Ok(true),
                     "the set in force still decides"
                 );
                 assert_eq!(store.policy_digest(), before);

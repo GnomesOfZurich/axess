@@ -21,6 +21,10 @@ use crate::cookies::MAX_COOKIE_VALUE_BYTES;
 use crate::session::config::SessionConfig;
 use crate::session::data::SessionData;
 use crate::session::layer::audit::{SessionEndAudit, SessionEndReason};
+#[cfg(doc)]
+use crate::session::layer::entries::EntryLedger;
+use crate::session::layer::entries::{RowFate, SessionLimit};
+use crate::session::layer::held::HeldData;
 use crate::session::layer::signing::{CookieSession, SigningKeyRing};
 use crate::session::store::{SessionLiveness, SessionRegistryHandle, SessionStore};
 use axess_clock::Clock;
@@ -44,7 +48,7 @@ pub(crate) struct Fingerprints<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct LoadPolicy<'a> {
     /// Registry consulted for every authenticated record, when configured.
-    pub(crate) registry: Option<&'a dyn SessionRegistryHandle>,
+    pub(crate) registry: Option<&'a std::sync::Arc<dyn SessionRegistryHandle>>,
     /// What to do when the registry cannot answer.
     pub(crate) unknown: crate::session::layer::UnknownLiveness,
     /// Source of "now" for the absolute-age check.
@@ -124,7 +128,7 @@ impl LoadPolicy<'static> {
 /// fingerprint is written back.
 pub(crate) struct LoadOutcome {
     pub(crate) session: CookieSession,
-    pub(crate) data: SessionData,
+    pub(crate) data: HeldData,
     pub(crate) stored: bool,
     pub(crate) binding_invalidated: bool,
     pub(crate) rotation_fallback_used: bool,
@@ -140,7 +144,14 @@ pub(crate) struct LoadOutcome {
     /// exactly when `stored`): before re-binding. It
     /// is the base against which this request's changes are merged when a
     /// write finds the row changed by a concurrent request.
-    pub(crate) loaded_row: Option<SessionData>,
+    pub(crate) loaded_row: Option<HeldData>,
+    /// The session the cookie names, when the request runs as a
+    /// guest's because a store or the registry did not answer, so whether it
+    /// is signed in is not known.
+    pub(crate) unverified: Option<crate::session::UncheckedSession>,
+    /// Set when this is the guest served in place of a session bound to a
+    /// device key whose proof the request did not carry.
+    pub(crate) missing_key_proof: Option<crate::device_key::MissingKeyProof>,
 }
 
 impl LoadOutcome {
@@ -149,13 +160,68 @@ impl LoadOutcome {
     pub(crate) fn guest(rng: &dyn axess_rng::SecureRng, session_ended: bool) -> Self {
         Self {
             session: CookieSession::mint(rng),
-            data: SessionData::default(),
+            data: HeldData::default(),
             stored: false,
             binding_invalidated: false,
             rotation_fallback_used: false,
             session_ended,
             loaded_row: None,
+            unverified: None,
+            missing_key_proof: None,
         }
+    }
+
+    /// [`guest`](Self::guest) in place of this session, which may be this
+    /// request's: the store that judges its device key's proof did not
+    /// answer.
+    #[cfg(feature = "device-keys")]
+    pub(crate) fn into_unverified_guest(self, rng: &dyn axess_rng::SecureRng) -> Self {
+        Self {
+            unverified: Some(unchecked(self.session.key(), &self.data)),
+            ..Self::guest(rng, false)
+        }
+    }
+
+    /// Keep whether this request proved the key the session is bound to.
+    #[cfg(feature = "device-keys")]
+    pub(crate) fn set_key_proven(&mut self, proven: bool) {
+        if self.data.key_proven != proven {
+            self.answer(|data| data.key_proven = proven);
+        }
+    }
+
+    /// Keep whether this request proved its device, and by which key.
+    #[cfg(feature = "device")]
+    pub(crate) fn set_device_proof(
+        &mut self,
+        proven: bool,
+        key: Option<crate::device_key::ProvenKey>,
+    ) {
+        if self.data.device_proven != proven || self.data.device_key != key {
+            self.answer(|data| {
+                data.device_proven = proven;
+                data.device_key = key;
+            });
+        }
+    }
+
+    /// Write one of the request's own answers, which no store keeps and no
+    /// merge reads from its base: the row and the data stay one value, so
+    /// an answer copies nothing. Whatever is stored is changed through
+    /// `data` alone.
+    #[cfg(feature = "device")]
+    fn answer(&mut self, write: impl FnOnce(&mut SessionData)) {
+        let row = self.loaded_row.take();
+        let shared = row.as_ref().is_some_and(|row| row.shares_with(&self.data));
+        // Let go before the write when the two are one value: a value with
+        // one holder is written in place.
+        let apart = row.filter(|_| !shared);
+        write(&mut self.data);
+        self.loaded_row = if shared {
+            Some(self.data.clone())
+        } else {
+            apart
+        };
     }
 
     /// Fail closed on a row bound to a device key that this layer cannot
@@ -188,6 +254,17 @@ impl LoadOutcome {
     }
 }
 
+/// The session stored under `key` as `data`, which could not be checked.
+fn unchecked(
+    key: &crate::session::id::SessionKey,
+    data: &SessionData,
+) -> crate::session::UncheckedSession {
+    crate::session::UncheckedSession {
+        key: *key,
+        user: data.auth_state.signed_in().map(|by| *by.user_id),
+    }
+}
+
 /// What a layer does with a row bound to a device key when it cannot check
 /// the key.
 pub(crate) struct UncheckedBinding {
@@ -213,8 +290,8 @@ impl UncheckedBinding {
 /// `session_changed` says whether the response sets the session cookie: the
 /// session was created or changed and its row was written. A write that
 /// failed, found the row gone, or lost to concurrent writes sets no cookie;
-/// the one exception is a failed rotation, whose cookie replaces the retired
-/// id in the client's jar with one no row backs.
+/// the one exception is a failed rotation that retired the row, whose cookie
+/// replaces the retired id in the client's jar with one no row backs.
 pub(crate) struct FinalizeOutcome {
     pub(crate) session: CookieSession,
     pub(crate) session_changed: bool,
@@ -222,10 +299,9 @@ pub(crate) struct FinalizeOutcome {
     /// the registry still holds the session under the key the request knows
     /// of, and the layer (when it has a registry) moves the entry.
     pub(crate) rotation: Option<Rotation>,
-    /// The registry entries of a stored session this finish ended (a failed
-    /// rotation, an ending a handler asked for): the layer removes them
-    /// once the response is settled.
-    pub(crate) released: Vec<Entry>,
+    /// What became of the row the request ran under, which decides what
+    /// becomes of its registry entries ([`EntryLedger::settle`]).
+    pub(crate) row: RowFate,
 }
 
 /// A signed-in session (authenticated, or in a step-up of that session)
@@ -245,9 +321,29 @@ pub(crate) struct Rotation {
     /// The key the registry holds the session under, when this request
     /// knows one for the user the response names.
     pub(crate) held: Option<crate::session::id::SessionKey>,
-    /// The entry an impersonation stands on under its administrator, which
-    /// goes when the settlement ends the session.
-    pub(crate) anchor: Option<Entry>,
+    /// The entries this request registered, pending until now, under the keys
+    /// they are to stand under ([`EntryLedger::to_stand`]).
+    ///
+    /// [`EntryLedger::to_stand`]: crate::session::layer::entries::EntryLedger::to_stand
+    pub(crate) pending: Vec<Entry>,
+    /// The limit the login of this request is held to, now that its row
+    /// stands.
+    pub(crate) limit: Option<std::sync::Arc<SessionLimit>>,
+    /// What an impersonation stands on; boxed, so that any other session
+    /// carries no room for it.
+    pub(crate) anchor: Option<Box<Anchor>>,
+}
+
+/// What an impersonation stands on under its administrator.
+pub(crate) struct Anchor {
+    /// The entry, which goes when the settlement ends the session.
+    pub(crate) entry: Entry,
+    /// The key of the administrator's own entry, which is to be moved to that
+    /// of `entry`, when this request began the impersonation
+    /// ([`EntryLedger::began_on`]).
+    ///
+    /// [`EntryLedger::began_on`]: crate::session::layer::entries::EntryLedger::began_on
+    pub(crate) began_on: Option<crate::session::id::SessionKey>,
 }
 
 /// Extract + verify the session cookie, load the stored session (a row
@@ -301,6 +397,7 @@ where
         data: mut session_data,
         loaded_row,
         session_ended,
+        unverified,
     } = match verified {
         Some(verified) => load_stored_session(store, verified.session.key(), config, policy).await,
         None => StoredSession::fresh(),
@@ -336,6 +433,8 @@ where
         session_ended,
         // A binding mismatch distrusts the row after it loaded.
         loaded_row: loaded_row.filter(|_| stored),
+        unverified,
+        missing_key_proof: None,
     }
 }
 
@@ -359,7 +458,7 @@ struct BindingCheck {
 /// for persistence via the `fingerprint_rewritten` signal read at the
 /// finalize and response-cookie stages.
 fn check_binding(
-    session_data: &mut SessionData,
+    session_data: &mut HeldData,
     fingerprints: Fingerprints<'_>,
     policy: &LoadPolicy<'_>,
 ) -> BindingCheck {
@@ -402,7 +501,7 @@ fn check_binding(
             if let Some(m) = policy.metrics {
                 m.session.session_binding_mismatch();
             }
-            *session_data = SessionData::default();
+            *session_data = HeldData::default();
             check.invalidated = true;
         }
     } else if !session_data.auth_state.is_guest()
@@ -441,7 +540,9 @@ enum SessionVerdict {
 /// signed-in session it began from and is checked as that session (the
 /// registry entry of its user, its login's time, its impersonation). The
 /// absolute cap counts from the login that created the session
-/// (`signed_in_at`), which a step-up does not move.
+/// (`signed_in_at`), which a step-up does not move. A login or an
+/// impersonation dated further ahead of the clock than the clocks of two
+/// instances may differ has no age to hold against its cap and is past it.
 /// A guest, a login in progress and a pending workflow are not checked: no
 /// registry holds them yet.
 async fn authenticated_session_verdict(
@@ -460,8 +561,7 @@ async fn authenticated_session_verdict(
         return SessionVerdict::Keep;
     };
     let outlived = |cap: Option<std::time::Duration>, since: &axess_clock::Timestamp| {
-        cap.and_then(|cap| axess_clock::SignedDuration::try_from(cap).ok())
-            .is_some_and(|cap| policy.clock.now().since(*since) > cap)
+        cap.is_some_and(|cap| !crate::session::age::is_within(*since, policy.clock.now(), cap))
     };
     if outlived(config.max_authenticated_age, signed_in_at) {
         tracing::info!("authenticated session outlived its absolute age cap; ending it");
@@ -484,9 +584,9 @@ async fn authenticated_session_verdict(
     let (SessionVerdict::Keep, Some(imp)) = (&own, impersonator) else {
         return own;
     };
-    // An impersonation also stands on the administrator: the entry
-    // `begin_impersonation` registered under them goes when their sessions
-    // do (a suspension, a deletion, a forced logout).
+    // An impersonation also stands on the administrator: the entry of the
+    // session it was begun on goes when that session is ended or all of theirs
+    // are (a logout at their provider, a suspension, a forced logout).
     let anchor = imp.registry_anchor(user_id);
     let held = registry_verdict(
         registry.liveness(&imp.admin, &anchor).await,
@@ -522,30 +622,34 @@ fn registry_verdict(
 pub(super) mod ending;
 mod finalize;
 mod load;
-pub(crate) use ending::{Entry, ended_record, release_entries};
+pub(crate) use ending::{
+    Entry, RowEntries, anchor_of, ended_record, entries_left, release_entries,
+};
 pub(crate) use load::load_current;
 mod registry;
+mod unverified;
 
 use load::{StoredSession, load_stored_session};
 
-pub(crate) use finalize::finalize_session;
-pub(crate) use registry::settle_registry;
+pub(crate) use finalize::{end_signed_out_rows, finalize_session, record_ending};
+pub(crate) use registry::{RoomBegun, Settled, begin_room, settle_registry};
 
 /// Keep a response that sets a session or CSRF cookie out of shared caches.
 ///
 /// Sets `Cache-Control: no-store` unless the handler's own policy already
-/// keeps the response out of shared caches (it names `no-store` or
-/// `private`); any other policy, `public, max-age=600` included, is replaced,
-/// since a shared cache that stored it would serve one client's cookie to
-/// another. It also names `Cookie` in `Vary` unless it is already there, for a
+/// keeps the response out of shared caches (it names `no-store`, or `private`
+/// without field names, which would keep only those fields out: RFC 9111
+/// section 5.2.2.7); any other policy, `public, max-age=600` included, is
+/// replaced, since a shared cache that stored it would serve one client's
+/// cookie to another. It also names `Cookie` in `Vary` unless it is already there, for a
 /// cache that stores the response anyway.
 pub(crate) fn mark_cookie_response(headers: &mut axum::http::HeaderMap) {
     use axum::http::{HeaderValue, header};
     let refused = headers.get_all(header::CACHE_CONTROL).iter().any(|v| {
         v.to_str().is_ok_and(|v| {
-            v.split(',').map(str::trim).any(|directive| {
-                let name = directive.split('=').next().unwrap_or_default().trim();
-                name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("private")
+            cache_directives(v).any(|directive| {
+                directive.eq_ignore_ascii_case("no-store")
+                    || directive.eq_ignore_ascii_case("private")
             })
         })
     });
@@ -564,21 +668,43 @@ pub(crate) fn mark_cookie_response(headers: &mut axum::http::HeaderMap) {
     }
 }
 
+/// The directives of a `Cache-Control` value, each with its argument. A comma
+/// inside a quoted argument separates nothing.
+fn cache_directives(value: &str) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped) = (false, false);
+    value
+        .split(move |c: char| {
+            let literal = std::mem::take(&mut escaped);
+            match c {
+                '"' if !literal => quoted = !quoted,
+                '\\' if quoted && !literal => escaped = true,
+                _ => {}
+            }
+            c == ',' && !quoted
+        })
+        .map(str::trim)
+}
+
 /// Set the session cookie on the response, only when the session was created
 /// or changed (and was not ended while its request ran): omitting
 /// `Set-Cookie` on unmodified responses reduces header bloat and prevents
-/// spurious cache invalidation on CDN and reverse proxies.
+/// spurious cache invalidation on CDN and reverse proxies. A handler that
+/// gave up a session nobody could check has the cookie removed.
 pub(crate) fn apply_session_cookie(
     signing_keys: &SigningKeyRing,
     config: &SessionConfig,
     outcome: &FinalizeOutcome,
-    registered: bool,
+    (registered, dropped): (bool, bool),
     headers: &mut axum::http::HeaderMap,
 ) {
-    if outcome.session_changed
-        && registered
-        && let Some(hv) = build_set_cookie(signing_keys, config, &outcome.session)
-    {
+    let cookie = if outcome.session_changed && registered {
+        build_set_cookie(signing_keys, config, &outcome.session)
+    } else if dropped {
+        set_cookie_header(config, String::new(), 0)
+    } else {
+        None
+    };
+    if let Some(hv) = cookie {
         headers.append(axum::http::header::SET_COOKIE, hv);
         mark_cookie_response(headers);
     }
@@ -598,16 +724,23 @@ pub(crate) fn build_set_cookie(
 ) -> Option<axum::http::HeaderValue> {
     // Always sign new/re-issued cookies under the CURRENT sub-key.
     // Previous-key signing only exists on the verify side (fallback).
-    let cookie_value = signing_keys.sign_cookie(session);
+    let lifetime = config.ttl.as_secs().min(i64::MAX as u64) as i64;
+    set_cookie_header(config, signing_keys.sign_cookie(session), lifetime)
+}
 
-    let mut cookie = Cookie::new(config.cookie_name.as_ref().to_string(), cookie_value);
+/// The `Set-Cookie` value of the session cookie holding `value` for
+/// `seconds`; none, with zero, has the client remove it.
+fn set_cookie_header(
+    config: &SessionConfig,
+    value: String,
+    seconds: i64,
+) -> Option<axum::http::HeaderValue> {
+    let mut cookie = Cookie::new(config.cookie_name.as_ref().to_string(), value);
     cookie.set_http_only(config.http_only);
     cookie.set_secure(config.secure);
     cookie.set_same_site(config.same_site);
     cookie.set_path(config.path.as_ref().to_string());
-    cookie.set_max_age(cookie::time::Duration::seconds(
-        config.ttl.as_secs().min(i64::MAX as u64) as i64,
-    ));
+    cookie.set_max_age(cookie::time::Duration::seconds(seconds));
 
     axum::http::HeaderValue::from_str(&cookie.to_string()).ok()
 }
@@ -625,12 +758,17 @@ mod ending_tests;
 mod policy_tests;
 #[cfg(test)]
 mod rotation_audit_tests;
+#[cfg(test)]
+mod rotation_beside_tests;
 
 #[cfg(test)]
 mod concurrency_tests;
 
 #[cfg(test)]
 mod settle_tests;
+
+#[cfg(test)]
+mod custom_lost_tests;
 
 #[cfg(test)]
 mod step_up_tests;
@@ -640,3 +778,10 @@ mod stored_version_tests;
 
 #[cfg(all(test, any(feature = "sqlite", feature = "sqlite-unbundled")))]
 mod planted_row_tests;
+
+#[cfg(all(
+    test,
+    feature = "ldap",
+    any(feature = "sqlite", feature = "sqlite-unbundled")
+))]
+mod limits_race_tests;

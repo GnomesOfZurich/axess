@@ -25,6 +25,7 @@ use axess_factors::fido2::{
     DefaultFido2Provider, Fido2Authentication, Fido2Ceremony, Fido2Key, Fido2Provider,
     Fido2Registration,
 };
+use axess_testing::stall::Gate;
 use common::{session_for, start, test_clock, test_tenant, test_user};
 use url::Url;
 use webauthn_rs::prelude::*;
@@ -36,8 +37,13 @@ pub const CCCC: &str = "Y2NjYw";
 pub const DDDD: &str = "ZGRkZA";
 
 pub fn passkey(id: &str) -> Passkey {
+    serde_json::from_value(credential_json(id)).expect("passkey fixture")
+}
+
+/// The stored form of a credential, which a passkey and a security key share.
+fn credential_json(id: &str) -> serde_json::Value {
     let coord = "A".repeat(43);
-    serde_json::from_value(serde_json::json!({
+    serde_json::json!({
         "cred": {
             "cred_id": id,
             "cred": { "type_": "ES256",
@@ -52,12 +58,12 @@ pub fn passkey(id: &str) -> Passkey {
             "attestation": { "data": "None", "metadata": "None" },
             "attestation_format": "none"
         }
-    }))
-    .expect("passkey fixture")
+    })
 }
 
 /// Real ceremony start (so the session holds genuine state); the finish
-/// step accepts any response and yields the `BBBB` passkey.
+/// step accepts any response and yields the `BBBB` credential, a security key
+/// for that ceremony and a passkey for the others.
 pub struct AcceptingProvider(pub DefaultFido2Provider);
 
 impl Fido2Provider for AcceptingProvider {
@@ -92,8 +98,13 @@ impl Fido2Provider for AcceptingProvider {
     fn finish_registration(
         &self,
         _: &RegisterPublicKeyCredential,
-        _: &Fido2Registration,
+        state: &Fido2Registration,
     ) -> WebauthnResult<Fido2Key> {
+        if matches!(state.ceremony(), Fido2Ceremony::SecurityKey(_)) {
+            let key: SecurityKey =
+                serde_json::from_value(credential_json(BBBB)).expect("security key fixture");
+            return Ok(key.into());
+        }
         Ok(passkey(BBBB).into())
     }
     fn start_discoverable_authentication(
@@ -121,6 +132,7 @@ pub struct FlakyFactors {
     /// concurrent request landing between this request's read and write.
     pub race_after_next_load: Arc<std::sync::Mutex<Option<FactorConfig>>>,
     pub fail_next_release: Arc<AtomicBool>,
+    pub fail_next_methods: Arc<AtomicBool>,
     /// What the next claim answers, without asking the store.
     pub next_claim: Arc<std::sync::Mutex<Option<Fido2CredentialClaim>>>,
     /// The credential ids whose claim the service released.
@@ -128,6 +140,10 @@ pub struct FlakyFactors {
     /// Played right before the next `resolve_factor` answers: another
     /// request landing between this request's first read and its write.
     pub before_next_resolve: Arc<std::sync::Mutex<Option<Racer>>>,
+    /// Where the next swap waits once it is made, before it is answered.
+    pub hold_next_answer: Arc<std::sync::Mutex<Option<Gate>>>,
+    /// Where the next release of a claim waits before it is made.
+    pub hold_next_release: Arc<std::sync::Mutex<Option<Gate>>>,
 }
 
 /// A concurrent request, played to its end at a chosen point of another.
@@ -177,9 +193,15 @@ impl FactorStore for FlakyFactors {
         if self.fail_next_write.swap(false, Ordering::SeqCst) {
             return Err(MockStoreError::NotFound);
         }
-        self.inner
+        let swapped = self
+            .inner
             .compare_and_save_factor(scope, prior, updated)
-            .await
+            .await;
+        let held = self.hold_next_answer.lock().unwrap().take();
+        if let Some(gate) = held {
+            gate.wait().await;
+        }
+        swapped
     }
     async fn insert_factor_if_absent(
         &self,
@@ -193,6 +215,9 @@ impl FactorStore for FlakyFactors {
         u: &axess_core::authn::ids::UserId,
         t: &axess_core::authn::ids::TenantId,
     ) -> Result<Vec<AuthMethod>, Self::Error> {
+        if self.fail_next_methods.swap(false, Ordering::SeqCst) {
+            return Err(MockStoreError::Unavailable);
+        }
         self.inner.available_methods(u, t).await
     }
     async fn save_method(&self, s: &AuthnScope, m: AuthMethod) -> Result<(), Self::Error> {
@@ -230,6 +255,10 @@ impl FactorStore for FlakyFactors {
         if self.fail_next_release.swap(false, Ordering::SeqCst) {
             return Err(MockStoreError::Unavailable);
         }
+        let held = self.hold_next_release.lock().unwrap().take();
+        if let Some(gate) = held {
+            gate.wait().await;
+        }
         self.released.lock().unwrap().push(id.to_vec());
         self.inner.release_fido2_credential(t, u, id).await
     }
@@ -256,12 +285,20 @@ pub fn fixture() -> Fixture {
 }
 
 pub fn fixture_with(options: axess_core::authn::factor::Fido2Options) -> Fixture {
+    fixture_under(options, test_clock(), None)
+}
+
+/// A fixture on `clock`, whose service has `registry`, when there is one.
+pub fn fixture_under(
+    options: axess_core::authn::factor::Fido2Options,
+    clock: MockClock,
+    registry: Option<axess_core::MemorySessionRegistry>,
+) -> Fixture {
     let user = test_user("u1", "alice");
     let scope = AuthnScope::User {
         tenant_id: user.tenant_id,
         user_id: user.id,
     };
-    let clock = test_clock();
     let existing = Fido2Credential::new(passkey(AAAA), "first", start());
     let inner = MockFactorStore::new().with_factor(
         scope.clone(),
@@ -275,9 +312,12 @@ pub fn fixture_with(options: axess_core::authn::factor::Fido2Options) -> Fixture
         fail_next_write: Arc::new(AtomicBool::new(false)),
         race_after_next_load: Arc::new(std::sync::Mutex::new(None)),
         fail_next_release: Arc::new(AtomicBool::new(false)),
+        fail_next_methods: Arc::new(AtomicBool::new(false)),
         next_claim: Arc::new(std::sync::Mutex::new(None)),
         released: Arc::new(std::sync::Mutex::new(Vec::new())),
         before_next_resolve: Arc::new(std::sync::Mutex::new(None)),
+        hold_next_answer: Arc::default(),
+        hold_next_release: Arc::default(),
     };
     let rp_origin = Url::parse("https://localhost:8443").unwrap();
     let webauthn = WebauthnBuilder::new("localhost", &rp_origin)
@@ -288,10 +328,14 @@ pub fn fixture_with(options: axess_core::authn::factor::Fido2Options) -> Fixture
         .with_clock(clock.clone())
         .with_default_tenant(test_tenant())
         .with_user(user);
-    let service = AuthnService::builder(identity.clone(), factors.clone())
+    let mut builder = AuthnService::builder(identity.clone(), factors.clone())
         .with_clock(clock.clone())
         .with_fido2(AcceptingProvider(DefaultFido2Provider::new(webauthn)))
-        .with_fido2_options(options)
+        .with_fido2_options(options);
+    if let Some(registry) = registry {
+        builder = builder.with_registry(registry);
+    }
+    let service = builder
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     Fixture {

@@ -486,6 +486,58 @@ async fn a_key_retired_in_the_store_leaves_the_jwks_even_when_the_reread_fails()
     );
 }
 
+/// A store whose `retire` is durable and whose next `load_all` never answers.
+#[derive(Clone)]
+struct ReloadHangsAfterRetire {
+    inner: MemoryLocalIdpKeyStore,
+    hang: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LocalIdpKeyStore for ReloadHangsAfterRetire {
+    type Error = <MemoryLocalIdpKeyStore as LocalIdpKeyStore>::Error;
+
+    async fn load_all(&self) -> Result<LoadedKeys, Self::Error> {
+        if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.load_all().await
+    }
+
+    async fn rotate(&self, new_current: LocalIdpSigningKey) -> Result<(), Self::Error> {
+        self.inner.rotate(new_current).await
+    }
+
+    async fn retire(&self, key_id: &str) -> Result<bool, Self::Error> {
+        let removed = self.inner.retire(key_id).await;
+        self.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+        removed
+    }
+}
+
+/// A caller that gives up while the key set is read again (a request whose
+/// client left, a timeout) has retired the key all the same: the JWKS does
+/// not go on serving it.
+#[tokio::test(start_paused = true)]
+async fn a_key_retired_in_the_store_leaves_the_jwks_when_the_caller_gives_up() {
+    let store = ReloadHangsAfterRetire {
+        inner: MemoryLocalIdpKeyStore::with_current(es("k1")),
+        hang: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let idp = LocalIdp::from_key_store("https://idp.local", store)
+        .await
+        .expect("load");
+    idp.rotate_signing_key(es("k2")).await.expect("rotate");
+
+    let given_up = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        idp.retire_historical_key("k1"),
+    )
+    .await;
+
+    assert!(given_up.is_err(), "the re-read never answered");
+    assert_eq!(kids(&idp.jwks().await), vec!["k2"]);
+}
+
 /// Two replicas over one store: the first rotates to a kid, the second,
 /// which has not reloaded, rotates to the same kid. The in-memory check on
 /// the second replica cannot see the first's key, so the store itself must
@@ -637,4 +689,59 @@ async fn a_rotation_to_an_empty_kid_is_refused() {
     ));
     assert_eq!(kids(&idp.jwks().await), vec!["k1"]);
     assert_eq!(store.load_all().await.expect("load").current.key_id(), "k1");
+}
+
+/// A store whose `retire` is durable and whose answer is lost: it fails, or
+/// never comes.
+struct RetireAnswerIsLost {
+    inner: MemoryLocalIdpKeyStore,
+    hangs: bool,
+}
+
+impl LocalIdpKeyStore for RetireAnswerIsLost {
+    type Error = ReloadFailure;
+
+    async fn load_all(&self) -> Result<LoadedKeys, Self::Error> {
+        self.inner.load_all().await.map_err(|_| ReloadFailure)
+    }
+
+    async fn rotate(&self, new_current: LocalIdpSigningKey) -> Result<(), Self::Error> {
+        self.inner
+            .rotate(new_current)
+            .await
+            .map_err(|_| ReloadFailure)
+    }
+
+    async fn retire(&self, key_id: &str) -> Result<bool, Self::Error> {
+        let removed = self.inner.retire(key_id).await.map_err(|_| ReloadFailure)?;
+        assert!(removed, "the inner store held the key");
+        if self.hangs {
+            std::future::pending::<()>().await;
+        }
+        Err(ReloadFailure)
+    }
+}
+
+/// The store may have dropped the key although nobody was told. The caller
+/// has said that no token under it is valid any more, so it is not served
+/// whatever became of the store's answer.
+#[tokio::test(start_paused = true)]
+async fn a_key_whose_retirement_was_not_confirmed_leaves_the_jwks() {
+    for hangs in [false, true] {
+        let store = RetireAnswerIsLost {
+            inner: MemoryLocalIdpKeyStore::with_current(es("k1")),
+            hangs,
+        };
+        let idp = LocalIdp::from_key_store("https://idp.local", store)
+            .await
+            .expect("load");
+        idp.rotate_signing_key(es("k2")).await.expect("rotate");
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            idp.retire_historical_key("k1"),
+        )
+        .await;
+        assert!(!matches!(waited, Ok(Ok(_))), "no answer to rely on");
+        assert_eq!(kids(&idp.jwks().await), vec!["k2"], "hangs: {hangs}");
+    }
 }

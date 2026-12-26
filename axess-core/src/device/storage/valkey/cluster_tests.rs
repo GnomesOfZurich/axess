@@ -23,8 +23,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::row::{
-    create_guard_key, fingerprint_hex, fingerprint_key, fingerprint_set_key, fingerprint_user_key,
-    fingerprint_zset_key,
+    create_guard_key, family_index_key, fingerprint_hex, fingerprint_key, fingerprint_set_key,
+    fingerprint_user_key, fingerprint_zset_key, user_index_key,
 };
 use super::*;
 use crate::device::store::consistency::{self as shared, at, device, tenant, user};

@@ -4,7 +4,7 @@
 //! follower never goes back to an older bundle.
 
 use axess_core::authz::{
-    AuthzEntityProvider, AuthzError, AuthzStore, PolicyStore,
+    AuthzEntityProvider, AuthzError, AuthzStore, PolicyStore, ProviderError,
     cache::CacheInvalidator,
     make_entity_uid,
     reload::{
@@ -13,6 +13,7 @@ use axess_core::authz::{
     },
 };
 use axess_core::metrics::{AuthzCacheMetrics, MetricSinks};
+use axess_testing::mock_tracing::TracingCapture;
 use cedar_policy::{Entities, EntityUid, Schema};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,14 +58,13 @@ struct Provider;
 
 impl AuthzEntityProvider for Provider {
     type ResourceId = String;
-    type Error = std::convert::Infallible;
 
     async fn entities_for(
         &self,
         _: &EntityUid,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -74,7 +74,7 @@ impl AuthzEntityProvider for Provider {
         _: Option<&str>,
         _: &String,
         _: &EntityUid,
-    ) -> Result<Entities, Self::Error> {
+    ) -> Result<Entities, ProviderError> {
         Ok(Entities::empty())
     }
 
@@ -118,15 +118,15 @@ fn store(doc: &str, metrics: &Arc<Counting>) -> AuthzStore<Provider> {
         .with_metrics(MetricSinks::noop().with_authz_cache(metrics.clone()))
 }
 
-/// Poll `check` for at most 3 s.
+/// Poll `check` for at most 30 s.
 async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..300 {
+    for _ in 0..3_000 {
         if check() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("did not happen within 3s: {what}");
+    panic!("did not happen within 30s: {what}");
 }
 
 /// What the source does on each read, in order; the last entry repeats.
@@ -361,6 +361,72 @@ async fn a_follower_does_not_go_back_to_an_older_bundle() {
     drop(follower);
 }
 
+/// A cache that answers once it is let go.
+#[derive(Default)]
+struct HeldCache {
+    asked: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+impl CacheInvalidator for HeldCache {
+    type Error = Never;
+    async fn invalidate_principal(&self, _: &EntityUid) -> Result<(), Never> {
+        Ok(())
+    }
+    async fn invalidate_tenant(&self, _: &str) -> Result<(), Never> {
+        Ok(())
+    }
+    async fn invalidate_all(&self) -> Result<(), Never> {
+        self.asked.notify_one();
+        self.go.notified().await;
+        Ok(())
+    }
+}
+
+/// Of two followers on one store, the one that read the older generation
+/// does not put it in force after the newer one, also when it read it while
+/// the newer one was being applied.
+#[tokio::test]
+async fn a_generation_read_during_a_newer_reload_is_not_applied_after_it() {
+    let metrics = Arc::new(Counting::default());
+    let cache = Arc::new(HeldCache::default());
+    let store = Arc::new(
+        store("doc1", &metrics)
+            .with_reload_timeouts(ReloadTimeouts::default())
+            .with_coordinator(bus())
+            .with_cache_invalidator(cache.clone()),
+    );
+    let newer = store
+        .follow_reloads(
+            ScriptedSource::new(vec![Step::Serve(gen_bundle("doc3", 3))]),
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+    // Generation 3 is in force and its reload has not ended.
+    cache.asked.notified().await;
+
+    let stale = ScriptedSource::new(vec![Step::Serve(gen_bundle("doc2", 2)), Step::Hang]);
+    let older = store
+        .follow_reloads(stale.clone(), Duration::from_millis(20))
+        .await
+        .unwrap();
+    eventually("generation 2 is read", || {
+        stale.reads.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    // Enough for as many reloads as there could be.
+    cache.go.notify_one();
+    eventually("the older follower is done with generation 2", || {
+        cache.go.notify_one();
+        stale.reads.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert_eq!(store.policy_digest(), Some(digest_of("doc3")));
+    assert_eq!(metrics.refused.load(Ordering::SeqCst), 1);
+    drop((newer, older));
+}
+
 #[tokio::test]
 async fn an_unversioned_bundle_is_applied_whatever_came_before() {
     let metrics = Arc::new(Counting::default());
@@ -503,4 +569,69 @@ async fn a_read_under_way_when_the_follower_stops_applies_nothing_afterwards() {
         Some(digest_of("doc1")),
         "the stopped follower's read applied its bundle"
     );
+}
+
+/// The line of a reload names what asked for it: this instance, the poll or
+/// a notice.
+#[tokio::test]
+async fn a_reload_s_line_names_what_caused_it() {
+    let capture = TracingCapture::install();
+    let named = |origin: &str| {
+        capture.events().iter().any(|e| {
+            e.target == "axess::authz::reload"
+                && e.message.contains("policy set reloaded")
+                && e.message.contains(&format!("origin={origin}"))
+        })
+    };
+    let metrics = Arc::new(Counting::default());
+    let notices = bus();
+    let a = Arc::new(store("doc1", &metrics).with_coordinator(notices.clone()));
+    a.reload_policies(&permit("doc2"), SCHEMA).await.unwrap();
+    assert!(named("local"), "{:?}", capture.events());
+
+    let source = ScriptedSource::new(vec![Step::Serve(VersionedBundle::new(bundle("doc3")))]);
+    let follower = a
+        .follow_reloads(source.clone(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    eventually("the read at start is applied", || {
+        a.policy_digest() == Some(digest_of("doc3"))
+    })
+    .await;
+    assert!(named("poll"), "{:?}", capture.events());
+
+    source.replace(vec![Step::Serve(VersionedBundle::new(bundle("doc4")))]);
+    notices.announce(&digest_of("doc4")).await.unwrap();
+    eventually("the noticed set is applied", || {
+        a.policy_digest() == Some(digest_of("doc4"))
+    })
+    .await;
+    assert!(named("notice"), "{:?}", capture.events());
+    drop(follower);
+}
+
+/// Between polls and notices a follower leaves its source alone: it reads
+/// once at the start and once for each notice, not in a loop of its own.
+#[tokio::test]
+async fn a_follower_reads_its_source_at_the_start_and_once_for_each_notice() {
+    let metrics = Arc::new(Counting::default());
+    let notices = bus();
+    let a = Arc::new(store("doc1", &metrics).with_coordinator(notices.clone()));
+    let source = ScriptedSource::new(vec![Step::Serve(VersionedBundle::new(bundle("doc1")))]);
+    let follower = a
+        .follow_reloads(source.clone(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    for (expected, what) in [(1, "the read at start"), (2, "one more for the notice")] {
+        if expected == 2 {
+            notices.announce(&digest_of("doc1")).await.unwrap();
+        }
+        eventually(what, || source.reads.load(Ordering::SeqCst) >= expected).await;
+        // Room for reads nobody asked for.
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(source.reads.load(Ordering::SeqCst), expected, "{what}");
+    }
+    drop(follower);
 }

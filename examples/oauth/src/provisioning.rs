@@ -76,6 +76,34 @@ pub enum EmailVerification {
     NotRequired,
 }
 
+impl EmailVerification {
+    /// [`from_setting`](Self::from_setting) over the result of reading the
+    /// environment variable: a value that is not valid Unicode is an error,
+    /// never read as unset.
+    pub fn from_env(value: Result<String, std::env::VarError>) -> Result<Self, String> {
+        match value {
+            Ok(v) => Self::from_setting(Some(&v)),
+            Err(std::env::VarError::NotPresent) => Self::from_setting(None),
+            Err(e @ std::env::VarError::NotUnicode(_)) => {
+                Err(format!("OAUTH_EMAIL_VERIFICATION is not text: {e}"))
+            }
+        }
+    }
+
+    /// Reads the `OAUTH_EMAIL_VERIFICATION` setting: `required` or
+    /// `not-required`, and required when it is not set. Any other value is an
+    /// error, so a typo cannot create users for addresses nobody verified.
+    pub fn from_setting(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("required") => Ok(Self::Required),
+            Some("not-required") => Ok(Self::NotRequired),
+            Some(other) => Err(format!(
+                "OAUTH_EMAIL_VERIFICATION must be `required` or `not-required`, not {other:?}"
+            )),
+        }
+    }
+}
+
 /// What one tenant allows when an unknown identity arrives.
 #[derive(Clone, Debug)]
 pub struct TenantPolicy {

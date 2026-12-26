@@ -7,9 +7,10 @@
 //! gives the principal's entity a parent denies the check.
 
 use super::*;
+use crate::authz::ProviderError;
 use crate::authz::store::PolicyStore;
 use crate::{HumanPrincipal, TenantId, UserId};
-use cedar_policy::{RestrictedExpression, Schema};
+use cedar_policy::{Entities, RestrictedExpression, Schema};
 use std::collections::{BTreeMap, HashSet};
 
 /// The pattern of `docs/authentication/principal.md`, "Groups and other
@@ -127,14 +128,13 @@ fn group(name: &str, members: &[&Principal], parents: &[&str]) -> Result<Entity,
 
 impl AuthzEntityProvider for Groups {
     type ResourceId = String;
-    type Error = AuthzError;
 
     async fn entities_for(
         &self,
         principal: &EntityUid,
         resource_id: &Self::ResourceId,
         action: &EntityUid,
-    ) -> Result<Entities, AuthzError> {
+    ) -> Result<Entities, ProviderError> {
         self.entities_for_tenant(principal, None, resource_id, action)
             .await
     }
@@ -145,7 +145,21 @@ impl AuthzEntityProvider for Groups {
         _: Option<&str>,
         resource_id: &Self::ResourceId,
         _: &EntityUid,
-    ) -> Result<Entities, AuthzError> {
+    ) -> Result<Entities, ProviderError> {
+        self.build(resource_id).map_err(ProviderError::undecided)
+    }
+
+    fn resource_uid(&self, id: &Self::ResourceId) -> Result<EntityUid, AuthzError> {
+        make_uid("", "Document", id)
+    }
+
+    fn validate_schema(&self, _: &Schema) -> Result<(), AuthzError> {
+        Ok(())
+    }
+}
+
+impl Groups {
+    fn build(&self, resource_id: &String) -> Result<Entities, AuthzError> {
         let mut entities = vec![
             Entity::with_uid(self.resource_uid(resource_id)?),
             group("finance", &[], &[])?,
@@ -165,14 +179,6 @@ impl AuthzEntityProvider for Groups {
         }
         Entities::from_entities(entities, None).map_err(|e| AuthzError::EntityBuild(e.to_string()))
     }
-
-    fn resource_uid(&self, id: &Self::ResourceId) -> Result<EntityUid, AuthzError> {
-        make_uid("", "Document", id)
-    }
-
-    fn validate_schema(&self, _: &Schema) -> Result<(), AuthzError> {
-        Ok(())
-    }
 }
 
 fn store(provider: Groups) -> Arc<AuthzStore<Groups>> {
@@ -191,13 +197,13 @@ async fn a_group_the_provider_supplies_admits_its_members_and_no_one_else() {
     let document = "report-1".to_string();
 
     let session = store.for_principal(&member).unwrap();
-    assert!(session.is_permitted("read", &document).await);
+    assert_eq!(session.is_permitted("read", &document).await, Ok(true));
     // The principal's entity has no parents, so a policy that asks for
     // them is not satisfied, whatever the groups say.
-    assert!(!session.is_permitted("write", &document).await);
+    assert_eq!(session.is_permitted("write", &document).await, Ok(false));
 
     let outsider = store.for_principal(&person(2)).unwrap();
-    assert!(!outsider.is_permitted("read", &document).await);
+    assert_eq!(outsider.is_permitted("read", &document).await, Ok(false));
 }
 
 #[tokio::test]
@@ -209,6 +215,6 @@ async fn a_provider_that_gives_the_principal_a_parent_denies_the_check() {
     });
     let session = store.for_principal(&member).unwrap();
     let document = "report-1".to_string();
-    assert!(!session.is_permitted("read", &document).await);
-    assert!(!session.is_permitted("write", &document).await);
+    assert_eq!(session.is_permitted("read", &document).await, Ok(false));
+    assert_eq!(session.is_permitted("write", &document).await, Ok(false));
 }

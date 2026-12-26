@@ -5,6 +5,7 @@
 
 use super::live_tests::live_client;
 use super::*;
+use crate::authz::cache::CacheInvalidator;
 use crate::authz::cache::test_support::{guest_session, uid};
 use crate::session::AuthSession;
 use crate::testing::valkey_sweep::Swept;
@@ -25,7 +26,7 @@ impl RequestEntityProvider for RecordingProvider {
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         // The log names the request; the session is not part of it.
         Box::pin(async move {
@@ -275,4 +276,32 @@ async fn valkey_invalidating_a_tenant_drops_its_entries_alone() {
         8,
         "the tenant's entries are dropped"
     );
+}
+
+/// The [`CacheInvalidator`] calls reach the cache's own: each drops what the
+/// call of its name drops. Code that holds the cache by the trait, such as a
+/// policy reload, has no other way to it.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_the_invalidator_trait_drops_what_the_inherent_calls_drop() {
+    let w = world();
+    let s = session(Some("cache-home")).await;
+    let tenant = axess_identity::testing::tenant("cache-home").to_string();
+    for (name, dropped) in [("principal", 4), ("tenant", 8), ("resource", 4), ("all", 8)] {
+        let (cache, builds) = fresh_cache().await;
+        let cache: &ValkeyEntityCache<RecordingProvider> = &cache;
+        let mut seen = 0;
+        w.load_all(cache, &s).await;
+        new_builds(&builds, &mut seen);
+
+        match name {
+            "principal" => CacheInvalidator::invalidate_principal(cache, &w.alice).await,
+            "tenant" => CacheInvalidator::invalidate_tenant(cache, &tenant).await,
+            "resource" => CacheInvalidator::invalidate_resource(cache, &w.d1).await,
+            _ => CacheInvalidator::invalidate_all(cache).await,
+        }
+        .expect("the invalidation");
+        w.load_all(cache, &s).await;
+        assert_eq!(new_builds(&builds, &mut seen).len(), dropped, "{name}");
+    }
 }

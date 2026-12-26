@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Counters reported by [`ClockTtlCache::stats`](crate::ClockTtlCache::stats),
-/// counted since construction or the last `reset_stats`.
+/// counted since construction or the last `take_stats` or `reset_stats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     /// Successful `get` hits. TTL-expired entries evicted on access count
@@ -19,7 +19,8 @@ pub struct CacheStats {
     /// Entries evicted by LRU capacity pressure during inserts.
     pub capacity_evictions: u64,
     /// Entries removed by `invalidate`, `invalidate_by`,
-    /// `invalidate_entries_by`, `invalidate_all` and `cleanup_expired`.
+    /// `invalidate_entries_by`, `invalidate_all` and `cleanup_expired`. An
+    /// `invalidate` that found only an in-flight load counts as one.
     pub invalidations: u64,
     /// `get_or_try_insert_with` calls that joined an in-flight load
     /// instead of starting their own.
@@ -54,13 +55,17 @@ impl CacheCounters {
         }
     }
 
-    pub(crate) fn reset(&self) {
-        self.hits.store(0, Ordering::Relaxed);
-        self.misses.store(0, Ordering::Relaxed);
-        self.inserts.store(0, Ordering::Relaxed);
-        self.capacity_evictions.store(0, Ordering::Relaxed);
-        self.invalidations.store(0, Ordering::Relaxed);
-        self.single_flight_joins.store(0, Ordering::Relaxed);
-        self.single_flight_errors.store(0, Ordering::Relaxed);
+    /// The snapshot, with every counter set back to zero in the step that
+    /// reads it.
+    pub(crate) fn take(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits.swap(0, Ordering::Relaxed),
+            misses: self.misses.swap(0, Ordering::Relaxed),
+            inserts: self.inserts.swap(0, Ordering::Relaxed),
+            capacity_evictions: self.capacity_evictions.swap(0, Ordering::Relaxed),
+            invalidations: self.invalidations.swap(0, Ordering::Relaxed),
+            single_flight_joins: self.single_flight_joins.swap(0, Ordering::Relaxed),
+            single_flight_errors: self.single_flight_errors.swap(0, Ordering::Relaxed),
+        }
     }
 }

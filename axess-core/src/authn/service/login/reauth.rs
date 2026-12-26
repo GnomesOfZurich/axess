@@ -13,6 +13,7 @@ use crate::authn::{
     store::{FactorStore, IdentityStore},
     types::AuthnScope,
 };
+use crate::session::age::is_within;
 use crate::session::data::{AuthFlow, AuthState, STEP_UP_LABEL};
 use crate::session::extractor::{AuthSession, ReadOnlySession};
 use axess_clock::Timestamp;
@@ -29,19 +30,23 @@ impl ReadOnlySession {
     /// says nothing about how long ago an earlier factor (the password of
     /// the original login) was verified, nor about the session's own age,
     /// which counts from its login (`signed_in_at`).
+    ///
+    /// A time up to a minute after `now` is recent: the clocks of the
+    /// instances that serve one session differ by a little. One further ahead
+    /// has no age to judge and is not.
     pub async fn authenticated_within(&self, max_age: std::time::Duration, now: Timestamp) -> bool {
         let Some(snapshot) = self.snapshot().await else {
             return false;
         };
-        std::time::Duration::try_from(now.since(snapshot.authn_time))
-            .is_ok_and(|age| age <= max_age)
+        is_within(snapshot.authn_time, now, max_age)
     }
 
     /// Whether the session is authenticated and `kind` was verified no more
     /// than `max_age` before `now`: the factor's own time, not the session's
     /// `authn_time`. After a step-up with TOTP, the password of the original
     /// login is as old as that login. A `false` is the cue to call
-    /// `begin_step_up` with `kind`.
+    /// `begin_step_up` with `kind`. A time after `now` is read as
+    /// [`authenticated_within`](Self::authenticated_within) reads it.
     pub async fn completed_factor_within(
         &self,
         kind: &FactorKind,
@@ -51,9 +56,7 @@ impl ReadOnlySession {
         self.auth_state()
             .await
             .factor_completed_at(kind)
-            .is_some_and(|at| {
-                std::time::Duration::try_from(now.since(at)).is_ok_and(|age| age <= max_age)
-            })
+            .is_some_and(|at| is_within(at, now, max_age))
     }
 
     /// Whether a step-up is open: `begin_step_up` moved an authenticated
@@ -107,7 +110,8 @@ where
     /// satisfy would leave the session unable to finish); when none of them
     /// is enrolled the call is [`AuthnError::NoFlow`] and the session is
     /// left as it was. The session must be `Authenticated`; any other state
-    /// is `NoFlow`, as is an empty `factors`. It becomes `Authenticating`
+    /// is `NoFlow`, as is an empty `factors`, and a session whose custom data
+    /// leaves no room for the record of the step-up. It becomes `Authenticating`
     /// with that single step remaining and every factor completed so far
     /// remembered, and the step is stamped like a login: a password
     /// replaced while it is open drops it. Drive it with
@@ -137,6 +141,59 @@ where
     )]
     #[cfg_attr(not(feature = "fido2"), doc = "`Fido2Options::login_ceremony`;")]
     /// [`begin_step_up_for`](Self::begin_step_up_for) names the ceremony.
+    ///
+    /// # Example
+    ///
+    /// Alice signed in with her password, and has a TOTP factor:
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::authn::{
+    ///     AuthMethod, AuthnScope, AuthnService, FactorConfig, FactorCredential, FactorKind,
+    ///     FactorOutcome, FactorStore, TotpConfig, ZeroizedString,
+    /// };
+    /// # use axess_core::authn::{AuditContext, RequestAudit};
+    /// # use axess_core::testing::{
+    /// #     MockClock, MockFactorStore, MockIdentityStore, fixtures::password_config, tenant_record_at,
+    /// #     test_session, user_record_at,
+    /// # };
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let (clock, start) = (MockClock::at_reference(), MockClock::reference_time());
+    /// # let alice = user_record_at("alice", "acme", start);
+    /// # let identity = MockIdentityStore::new()
+    /// #     .with_clock(clock.clone())
+    /// #     .with_tenant(tenant_record_at("acme", start))
+    /// #     .with_user(alice.clone());
+    /// # let scope = AuthnScope::User { tenant_id: alice.tenant_id, user_id: alice.id };
+    /// # let factors = MockFactorStore::new();
+    /// # let audit = RequestAudit::for_test(AuditContext::default());
+    /// # let session = test_session();
+    /// # factors.save_factor(&scope, password_config("Sample2+Sample")).await?;
+    /// # let method = AuthMethod::sequential("password", vec![FactorKind::Password], scope.clone());
+    /// # factors.save_method(&scope, method).await?;
+    /// # let secret = ZeroizedString::new("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").into();
+    /// # let totp = TotpConfig { secret, ..TotpConfig::default() };
+    /// # factors.save_factor(&scope, FactorConfig::Totp(totp)).await?;
+    /// # let service = AuthnService::builder(identity, factors)
+    /// #     .with_clock(clock)
+    /// #     .allow_plaintext_factor_secrets()
+    /// #     .build()
+    /// #     .with_audit_context(audit);
+    /// service.login_with_password("alice", "acme", "Sample2+Sample", &session).await?;
+    /// assert!(!session.has_completed_factor(&FactorKind::Totp).await);
+    ///
+    /// let asked = service.begin_step_up(&session, vec![FactorKind::Totp]).await?;
+    /// assert_eq!(asked, FactorKind::Totp);
+    /// assert!(!session.is_authenticated().await, "not until the code is in");
+    ///
+    /// let code = FactorCredential::OtpCode("745690".into());
+    /// let outcome = service.verify_factor(&code, &session).await?;
+    /// assert!(matches!(outcome, FactorOutcome::Authenticated));
+    /// assert!(session.has_completed_factor(&FactorKind::Totp).await);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(skip(self, session))]
     pub async fn begin_step_up(
         &self,
@@ -181,6 +238,7 @@ where
         factors: Vec<FactorKind>,
         ceremony: Option<&crate::authn::factor::Fido2Ceremony>,
     ) -> Result<FactorKind, AuthnError<I::Error>> {
+        session.require_checked().await?;
         if factors.is_empty() {
             return Err(AuthnError::NoFlow);
         }
@@ -193,13 +251,17 @@ where
         let scope = AuthnScope::User { tenant_id, user_id };
         let mut enrolled = Vec::with_capacity(factors.len());
         for kind in factors {
+            // One named twice is one alternative, and the step is stored.
+            if enrolled.contains(&kind) {
+                continue;
+            }
             let present = self
                 .inner
                 .factors
                 .resolve_factor(&scope, kind.clone())
                 .await
                 .map_err(AuthnError::Store)?
-                .is_some();
+                .is_some_and(|resolved| resolved.config.holds_credential());
             if present {
                 enrolled.push(kind);
             } else {
@@ -224,6 +286,7 @@ where
         let stamp = self
             .stamp_for_steps(&user_id, &tenant_id, STEP_UP_LABEL, &steps)
             .await?;
+        session.clear_custom_past_cap().await;
         {
             let mut guard = session.handle().0.write().await;
             let same_user = guard.data.auth_state.pending_user_id() == Some(&user_id)
@@ -231,27 +294,32 @@ where
             if !same_user || !guard.data.auth_state.is_authenticated() {
                 return Err(AuthnError::NoFlow);
             }
-            // The step-up's own ceremony, or none so the login ceremony
-            // applies, written before the state moves: a ceremony that does
-            // not fit the session refuses the step-up and leaves the session
-            // as it was.
-            let key = crate::session::data::STEP_UP_CEREMONY_KEY;
-            match ceremony {
-                Some(ceremony) => {
-                    if !guard.set_custom_value(key.to_owned(), serde_json::json!(ceremony)) {
-                        return Err(AuthnError::NoFlow);
-                    }
+            // The stamp and the step-up's own ceremony (or none, so the
+            // login ceremony applies) are written in one edit before the
+            // state moves: records that do not fit the session refuse the
+            // step-up and leave the session as it was. What an earlier login
+            // or step-up left for its step goes with them, a passkey
+            // challenge it issued and did not use among it: that was not
+            // issued for this step-up, which may ask for a stricter ceremony.
+            let before = guard.data.custom.clone();
+            let recorded = guard.edit_custom(|custom| {
+                for key in crate::session::data::STEP_STATE_KEYS {
+                    custom.remove(key);
                 }
-                None => {
-                    if let Some(custom) = guard.data.custom.as_object_mut() {
-                        custom.remove(key);
-                    }
+                if let Some(ceremony) = ceremony {
+                    let key = crate::session::data::STEP_UP_CEREMONY_KEY;
+                    custom.insert(key.to_owned(), serde_json::json!(ceremony));
                 }
-            }
-            if !guard.data.auth_state.begin_step_up(steps) {
+                custom.insert(super::flow::FLOW_KEY.to_owned(), stamp);
+            });
+            if recorded.is_none() {
+                tracing::warn!("{}", super::flow::STAMP_DOES_NOT_FIT);
                 return Err(AuthnError::NoFlow);
             }
-            guard.set_custom_value(super::flow::FLOW_KEY.to_owned(), stamp);
+            if !guard.data.auth_state.begin_step_up(steps) {
+                guard.data.custom = before;
+                return Err(AuthnError::NoFlow);
+            }
             guard.modified = true;
         }
         Ok(first)

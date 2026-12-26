@@ -46,11 +46,11 @@ use super::signing::SigningKeyRing;
 use crate::authn::event::{AuthEventBuilder, AuthEventType};
 use crate::authn::ids::{DeviceId, TenantId, UserId};
 use crate::device_key::cookie::{self as key_cookie, KeyCookieKeys};
-use crate::device_key::erased::{ErasedDeviceKeys, HeldKeys, Registration};
+use crate::device_key::erased::{ErasedDeviceKeys, HeldKeys, ProofUnjudged, Registration};
 use crate::device_key::{
     DeviceKeyError, KeyBindingPolicy, KeyChallenge, KeyCheck, KeyProof, KeyProofShape,
-    KeyThumbprint, ProvenKey, RequestHead, RequestProof, RequestProofSender, SessionKeyBinding,
-    SignedKeyRequest,
+    KeyThumbprint, MissingKeyProof, ProvenKey, RefreshSkipped, RequestHead, RequestProof,
+    RequestProofSender, SessionKeyBinding, SignedKeyRequest,
 };
 use crate::session::data::{AuthState, SessionData};
 use crate::session::extractor::AuthSession;
@@ -135,9 +135,11 @@ impl KeyGate {
 ///
 /// The end is the one the offer cookie carries
 /// ([`Until::after`](axess_clock::Until::after)): a window too long to hold
-/// never ends, here as there.
+/// never ends, here as there. A login dated further ahead than the window is
+/// outside it, as one that far back is.
 fn window_holds(signed_in_at: Timestamp, window: std::time::Duration, now: Timestamp) -> bool {
     axess_clock::Until::At(now) <= axess_clock::Until::after(signed_in_at, window)
+        && !key_cookie::too_far_ahead(axess_clock::Until::At(signed_in_at), window, now)
 }
 
 /// Step 1: judge the loaded session against what the request proved, and
@@ -179,33 +181,53 @@ where
     );
     // Owned parts only cross the await: a borrow of the request would not
     // be `Send`.
+    let mut unjudged = false;
     if let Some(riding) = RidingProof::of(gate, &load.data, req) {
         let proof = RequestProof {
             jws: &riding.jws,
             method: &riding.method,
             url: &riding.url,
         };
-        if let Some(key) = gate
+        match gate
             .keys
             .request_proof(&riding.tenant, &riding.device, riding.sender, proof, now)
             .await
-            && !proven.contains(&key)
         {
-            proven.push(key);
+            Ok(Some(key)) if !proven.contains(&key) => proven.push(key),
+            Ok(_) => {}
+            Err(ProofUnjudged) => unjudged = true,
         }
     }
 
+    let on_key_path = gate.marks_key_paths && gate.is_key_path(req);
     // The layer's own verdict, kept for the request: whether this request
     // proved the key the session is bound to. It does not depend on the
     // device resolver or on the device token being presented.
-    load.data.key_proven =
-        binding.is_some_and(|binding| proven.iter().any(|key| binding.is_met_by(key)));
-    if binding.is_some() && !load.data.key_proven {
+    let key_proven = binding.is_some_and(|binding| proven.iter().any(|key| binding.is_met_by(key)));
+    load.set_key_proven(key_proven);
+    let unproven = binding.filter(|_| !key_proven);
+    if unproven.is_some() && unjudged {
+        // Bound, and whether this request proved the key could not be asked:
+        // it runs as the session no more than one that did not prove it.
+        load = load.into_unverified_guest(rng);
+    } else if let Some(binding) = unproven {
         // Bound, and this request did not prove the key: it does not run as
         // the session. The row stays, for the client that holds the key.
         tracing::debug!("a bound session's request carried no valid key proof; serving a guest");
-        gate.keys.metrics().bound_session_unproven();
-        load = LoadOutcome::guest(rng, false);
+        let skipped = paths::refresh_skipped(req.headers(), &binding.tenant_id, &binding.device_id);
+        // A client refreshes when its proof has run out, so on a key path a
+        // missing proof is the healthy case, and the path counts its answer.
+        if !on_key_path {
+            let metrics = gate.keys.metrics();
+            metrics.bound_session_unproven();
+            if let Some(reason) = skipped {
+                metrics.bound_session_refresh_skipped(reason);
+            }
+        }
+        load = LoadOutcome {
+            missing_key_proof: Some(MissingKeyProof::new(skipped)),
+            ..LoadOutcome::guest(rng, false)
+        };
     } else if config.policy() == KeyBindingPolicy::Require
         && binding.is_none()
         && let Some(signed_in) = load.data.auth_state.signed_in()
@@ -214,10 +236,10 @@ where
         // Signed in (authenticated, or in a step-up of that session), not
         // bound, and its window is over: the session ends. A login in
         // progress and a guest have no window yet and are not held.
-        load = end_unbound(gate, load, store, now, rng).await;
+        load = Box::pin(end_unbound(gate, load, store, now, rng)).await;
     }
 
-    if gate.marks_key_paths && gate.is_key_path(req) {
+    if on_key_path {
         req.extensions_mut().insert(SignedKeyRequest);
     }
     req.extensions_mut().insert(KeyCheck::new(proven));
@@ -253,18 +275,18 @@ where
     let session = load.session;
     let ended = load.loaded_row.filter(|_| load.stored).and_then(|row| {
         let ended = ended_record(&row, *session.key(), SessionEndReason::KeyBindingRequired)?;
-        Some((row, ended))
+        Some((row.into_inner(), ended))
     });
     let Some((row, ended)) = ended else {
         // No stored row stands behind the state: nothing to end, and
         // nothing to serve.
         return LoadOutcome::guest(rng, false);
     };
-    let entries = super::lifecycle::ending::entries_left(&row, *session.key());
     tracing::info!("an unbound session outlived the registration window; ending it");
     let stored = StoredEnding {
         store: store.clone(),
         audit: gate.ending.audit.clone(),
+        registry: gate.ending.registry.clone(),
         what: Ending {
             row,
             ended,
@@ -276,10 +298,9 @@ where
     match stored.run_detached().await {
         Ended::Done => {
             gate.keys.metrics().unbound_session_ended();
-            super::lifecycle::release_entries(gate.ending.registry.as_deref(), &entries).await;
             LoadOutcome::guest(rng, true)
         }
-        Ended::Deferred => LoadOutcome::guest(rng, false),
+        Ended::Deferred | Ended::Overtaken => LoadOutcome::guest(rng, false),
     }
 }
 
@@ -368,7 +389,7 @@ pub(crate) async fn bind_after_handler(gate: &KeyGate, handle: &SessionHandle) {
         ) else {
             return;
         };
-        if proven.device != device_id || proven.tenant != *signed_in.tenant_id {
+        if !names(&proven, signed_in.tenant_id, &device_id) {
             tracing::debug!("the proven key names another tenant or device; not binding");
             return;
         }
@@ -388,12 +409,7 @@ pub(crate) async fn bind_after_handler(gate: &KeyGate, handle: &SessionHandle) {
     let mut inner = handle.0.write().await;
     // The handler is done; what it left is what is bound. A session the
     // lock shows changed since the read above is left alone.
-    let still = inner.data.auth_state.signed_in().is_some_and(|signed_in| {
-        *signed_in.user_id == user_id
-            && *signed_in.tenant_id == proven.tenant
-            && signed_in.impersonator.map(|by| by.admin) == admin
-    }) && inner.data.key_binding_in_force().is_none();
-    if !still {
+    if !still_awaits_binding(&inner.data, &user_id, admin.as_ref(), &proven.tenant) {
         return;
     }
     inner.data.key_binding = Some(SessionKeyBinding {
@@ -404,6 +420,30 @@ pub(crate) async fn bind_after_handler(gate: &KeyGate, handle: &SessionHandle) {
         bound_at: now,
     });
     inner.modified = true;
+}
+
+/// Whether `proven` is a key of `device` in `tenant`. Asked before the
+/// device's row is claimed: a session of one tenant claims no device of
+/// another.
+fn names(proven: &ProvenKey, tenant: &TenantId, device: &DeviceId) -> bool {
+    proven.tenant == *tenant && proven.device == *device
+}
+
+/// Whether `data` is still the session the binding was decided for: `user`
+/// signed in to `tenant`, impersonated by `admin` or by nobody, and bound to
+/// no key.
+fn still_awaits_binding(
+    data: &SessionData,
+    user: &UserId,
+    admin: Option<&UserId>,
+    tenant: &TenantId,
+) -> bool {
+    let same_sign_in = data.auth_state.signed_in().is_some_and(|signed_in| {
+        signed_in.user_id == user
+            && signed_in.tenant_id == tenant
+            && signed_in.impersonator.map(|by| &by.admin) == admin
+    });
+    same_sign_in && data.key_binding_in_force().is_none()
 }
 
 /// The binding this request gave the session: the one the session holds
@@ -556,8 +596,8 @@ pub(crate) async fn offer<B>(
         &device,
         expires,
     );
-    // A browser signs with the algorithm offered, and the browser shape
-    // takes one: `ES256`.
+    // A browser signs with one of the algorithms offered, and these are the
+    // ones the browser shape takes.
     let value = draft::registration_header_value(
         &axess_factors::key_proof::KeyProofShape::Browser
             .algorithms()
@@ -572,6 +612,9 @@ pub(crate) async fn offer<B>(
         gate.keys.metrics().key_offered();
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 mod paths;
 #[cfg(any(test, feature = "testing"))]

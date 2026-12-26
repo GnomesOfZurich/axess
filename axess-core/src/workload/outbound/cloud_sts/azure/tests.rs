@@ -409,7 +409,7 @@ async fn a_json_error_description_with_control_characters_is_sanitized() {
     assert!(error_description.starts_with('x'), "{error_description}");
 }
 
-/// A refusal whose description runs past the 1 KiB kept for a message keeps
+/// A refusal whose description runs past the 512 bytes kept for a message keeps
 /// its code, whichever member comes first, and the description that reaches
 /// the error is still cut.
 #[tokio::test]

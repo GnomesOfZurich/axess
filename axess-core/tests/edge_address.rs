@@ -177,6 +177,10 @@ impl CountingStore {
 impl SessionStore for CountingStore {
     type Error = <MemorySessionStore as SessionStore>::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        MemorySessionStore::is_unreadable_row(error)
+    }
+
     async fn find_sessions_for_user(
         &self,
         user: &axess_core::authn::ids::UserId,
@@ -266,7 +270,7 @@ fn unix_with_sessions(store: CountingStore) -> Router {
         .session_without_csrf(Router::new().route(
             "/",
             get(|session: AuthSession| async move {
-                session.set_custom("seen", serde_json::json!(true)).await;
+                assert!(session.set_custom("seen", serde_json::json!(true)).await);
                 "written"
             }),
         ))
@@ -445,4 +449,72 @@ fn source_names_are_pinned_in_every_form() {
             "stored as its namesake"
         );
     }
+}
+
+/// An edge tells its first refusal for a reason at error and every later one
+/// at debug, however many follow: an operator sees the fault on the first request it
+/// costs, and a proxy that labels nothing does not flood the log.
+#[tokio::test]
+async fn the_first_refusal_for_a_reason_is_its_only_error_line() {
+    let app = unix(TrustedProxies::private_transport());
+    let capture = TracingCapture::install();
+    for _ in 0..3 {
+        assert_eq!(send(app.clone(), &[]).await.0, StatusCode::BAD_REQUEST);
+    }
+    let levels: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.target == "axess::client_address")
+        .map(|e| e.level)
+        .collect();
+    assert_eq!(
+        levels,
+        [
+            tracing::Level::ERROR,
+            tracing::Level::DEBUG,
+            tracing::Level::DEBUG
+        ]
+    );
+}
+
+/// Each reason has an error line of its own: a caller who sends a chain that
+/// cannot be read does not spend the line that names a proxy which labels
+/// nothing.
+#[tokio::test]
+async fn a_refusal_for_another_reason_has_its_own_error_line() {
+    let app = unix(TrustedProxies::private_transport());
+    let capture = TracingCapture::install();
+    for _ in 0..2 {
+        send(app.clone(), &[("X-Forwarded-For", "no address")]).await;
+        send(app.clone(), &[]).await;
+    }
+    let errors: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.level == tracing::Level::ERROR)
+        .map(|e| e.message)
+        .collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].contains("reason=unreadable_chain"), "{errors:?}");
+    assert!(errors[1].contains("reason=no_forwarded_for"), "{errors:?}");
+}
+
+/// The error line of an edge with an address source of the application's
+/// names that source as what to change, and not the headers of a proxy,
+/// which this edge never reads.
+#[tokio::test]
+async fn a_refusal_of_a_supplied_source_names_the_source_and_no_proxy_header() {
+    let app = served(Edge::supplied::<UnixPeer>(|_, _| None)).into_test_router(UnixPeer);
+    let capture = TracingCapture::install();
+    assert_eq!(send(app, &[]).await.0, StatusCode::BAD_REQUEST);
+    let errors: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.level == tracing::Level::ERROR)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let line = &errors[0].message;
+    assert!(line.contains("address supplier"), "{line}");
+    assert!(line.contains("reason=supplied_none"), "{line}");
+    assert!(!line.contains("proxy_set_header"), "{line}");
 }

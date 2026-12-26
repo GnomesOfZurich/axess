@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use axess_core::authn::{AuthnService, SessionValidator, TenantId, UserId};
 use axess_core::authz::{
-    AuthzError, AuthzGates, PolicyStore, RequestEntityProvider, make_entity_uid,
+    AuthzGates, PolicyStore, ProviderError, RequestEntityProvider, make_entity_uid,
 };
 use axess_core::axum::body::Body;
 use axess_core::axum::http::{Request, StatusCode, header};
@@ -79,7 +79,7 @@ macro_rules! require_authz_from_fn {
                 async move {
                     use axess_core::axum::response::IntoResponse;
 
-                    if !validator.enforce(&auth_session).await {
+                    if validator.enforce(&auth_session).await != Ok(true) {
                         return axess_core::axum::http::StatusCode::UNAUTHORIZED.into_response();
                     }
                     let (user_id, tenant_id) = match auth_session.snapshot().await {
@@ -281,7 +281,7 @@ impl RequestEntityProvider for Provider {
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         // The entity set names only the two uids it is given.
         let _ = (session, action);
@@ -289,11 +289,11 @@ impl RequestEntityProvider for Provider {
         let resource = resource.clone();
         Box::pin(async move {
             let user = Entity::new(principal, HashMap::new(), HashSet::new())
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))?;
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))?;
             let doc = Entity::new(resource, HashMap::new(), HashSet::new())
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))?;
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))?;
             Entities::from_entities(vec![user, doc], None)
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }

@@ -103,7 +103,7 @@ async fn valkey_handlers_end_the_session_another_instance_logged_in() {
         .await
         .unwrap();
     store
-        .register_subject_session(ISS, "idp-sub", None, user, session)
+        .register_subject_session(ISS, "idp-sub", None, None, user, session)
         .await
         .unwrap();
     store

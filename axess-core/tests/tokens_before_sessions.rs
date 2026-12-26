@@ -40,6 +40,7 @@ async fn world(clock: &MockClock) -> World {
                 tenant_id: &tenant,
                 device_info: None,
                 device_id: None,
+                tenant_provider: None,
             },
             &config,
             &tokens,
@@ -82,13 +83,13 @@ async fn world(clock: &MockClock) -> World {
     }
 }
 
-/// The user's sessions were ended once, with no live refresh token of the
-/// user left at that call, and none is left afterwards.
-async fn assert_tokens_went_first(w: &World) {
+/// The user's sessions were ended `times` times, with no live refresh token
+/// of the user left at any of those calls, and none is left afterwards.
+async fn assert_tokens_went_first(w: &World, times: usize) {
     assert_eq!(
         *w.live_at_ending.lock().expect("the log"),
-        vec![0],
-        "the sessions were ended once, with no live refresh token left"
+        vec![0; times],
+        "the sessions were ended with no live refresh token left"
     );
     assert!(
         w.tokens
@@ -97,7 +98,7 @@ async fn assert_tokens_went_first(w: &World) {
             .expect("the tokens")
             .is_empty()
     );
-    assert_eq!(w.registry.count(RegistryOp::InvalidateUser), 1);
+    assert_eq!(w.registry.count(RegistryOp::InvalidateUser), times);
 }
 
 /// A suspension asks the registry to end the user's sessions only after the
@@ -116,10 +117,11 @@ async fn a_suspension_revokes_refresh_tokens_before_it_ends_the_sessions() {
         .await
         .expect("the suspension");
 
-    assert_tokens_went_first(&w).await;
+    assert_tokens_went_first(&w, 1).await;
 }
 
-/// An erasure does the same before it deletes the user.
+/// An erasure does the same before it deletes the user, and once more after
+/// it, for a login that finished in between.
 #[tokio::test]
 async fn an_erasure_revokes_refresh_tokens_before_it_ends_the_sessions() {
     let clock = common::test_clock();
@@ -130,7 +132,7 @@ async fn an_erasure_revokes_refresh_tokens_before_it_ends_the_sessions() {
         .await
         .expect("the erasure");
 
-    assert_tokens_went_first(&w).await;
+    assert_tokens_went_first(&w, 2).await;
 }
 
 /// A password reset does the same once the new password is installed.
@@ -152,5 +154,5 @@ async fn a_password_reset_revokes_refresh_tokens_before_it_ends_the_sessions() {
         .expect("the reset");
 
     assert!(reset, "the reset was refused");
-    assert_tokens_went_first(&w).await;
+    assert_tokens_went_first(&w, 1).await;
 }

@@ -21,11 +21,11 @@ enables `jwt` must name one of:
 # aws-lc-rs: the backend for production. Wraps the FIPS-validated aws-lc,
 # needs a C toolchain (and NASM on Windows), and does not build on every
 # target.
-axess = { version = "0.21.0", features = ["jwt", "jwt-aws-lc"] }
+axess = { version = "0.22.0", features = ["jwt", "jwt-aws-lc"] }
 
 # Pure Rust: for a target with no C toolchain, in a build with no TLS
 # client (below).
-axess = { version = "0.21.0", features = ["jwt", "jwt-rust-crypto"] }
+axess = { version = "0.22.0", features = ["jwt", "jwt-rust-crypto"] }
 ```
 
 Take `jwt-aws-lc` for production: aws-lc-rs is FIPS-capable and is what
@@ -73,8 +73,12 @@ With none installed, an HTTP client is not built
 directory is refused with `LdapError::Config`, before anything is sent.
 Install one at start, before building any client:
 
-```rust,ignore
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 axess::tls::install_default_provider()?;
+# assert!(axess::tls::install_cnsa_transition_provider().is_err(), "the first one stays");
+# Ok(())
+# }
 ```
 
 It installs the default provider (below) and fails with
@@ -98,15 +102,52 @@ of the egress policy that built them, and against no others:
   file) or `SSL_CERT_DIR` (a list of directories) is set, those
   certificates replace the system store on every operating system, so a
   variable set for another tool (a proxy's interception root, say) also
-  decides whom axess's clients trust. An empty store refuses the client's
-  build (`ClientBuildError::Tls`); a container image needs its CA bundle
-  installed, or `SSL_CERT_FILE` pointed at one.
+  decides whom axess's clients trust. A store that is empty or cannot
+  be read refuses the client's build (`ClientBuildError::Tls`, whose text
+  says which); a container image needs its CA bundle installed, or
+  `SSL_CERT_FILE` pointed at one.
 - `TrustAnchors::bundled()` (`bundled-roots` feature): the Mozilla root
   program's authorities, compiled in from the webpki-roots crate, the same
   on every host and independent of its store.
 - `TrustAnchors::from_pem(..)`: the deployment's own set, for identity
   providers under a private certificate authority. A PEM with no
   certificate in it is refused (`TrustAnchorsError::NoCertificate`).
+
+What the platform's store distrusts reaches a client as follows:
+
+- **macOS:** the trust settings of the user, the administrator and the
+  system are read, in that precedence, and a root they mark as never to be
+  trusted is left out. When the settings of one of them, or of one
+  certificate, cannot be read, axess reads the store again, up to three
+  times after pauses of 350 ms in all, and then refuses the client, naming
+  what failed. A user or administrator with no settings is not a failure.
+- **Windows:** the current user's `ROOT` store is read. The list of untrusted
+  certificates (the `Disallowed` store) is not, so remove a root you
+  distrust from `ROOT`.
+- **Linux, and wherever `SSL_CERT_FILE` or `SSL_CERT_DIR` is set:** the
+  files hold the trusted roots and record no distrust. A file or directory
+  that cannot be read is logged at `warn` (`axess::egress`) while another
+  certificate was found.
+
+In 0.21.0, on macOS, the errors of that read were dropped. A
+client built while the user's or the administrator's settings could not be
+read, as happens under load, trusted a root that only those settings
+distrust, for as long as the client lived; one built while the system's could
+not be read was refused as if the store were empty.
+
+Every release from 0.2.0, the first, to 0.20.0 took reqwest 0.12 with the
+web roots bundled in it, and these clients trusted those. They left the
+choice of TLS library to reqwest, though, so what else the application
+turned on in reqwest 0.12 changed it: with `default-tls`, which is on by
+default there, they ran on the platform's library and its trust store, and
+with `rustls-tls-native-roots` they trusted the platform's roots beside the
+bundled ones. From 0.13.0 on, a client that presents a certificate of its
+own stayed on rustls.
+
+Build clients at start and share them: the read holds the calling thread, on
+macOS for a tenth of a second or more, and for seconds while many are made at
+once. Discovery and the client ownership probe, which run while requests are
+served, build theirs on the blocking pool.
 
 `EgressPolicy::with_trust_anchors` sets them for every client a policy
 builds, and `ClientSettings::trust_anchors` for one client.
@@ -178,14 +219,19 @@ Handshakes under the strict provider:
   for its handshake signature. ECDSA on another curve or hash, Ed25519 or
   RSA fails. rustls's aws-lc-rs verifiers set no RSA key floor above 2048
   bits, so the strict provider verifies no RSA signature.
-- SPIRE issues P-256 SVIDs by default. A SPIRE deployment that passes the
-  strict provider issues P-384 SVIDs from a P-384 authority.
+- SPIRE issues P-384 SVIDs by default from 1.17 on, and P-256 before. A
+  SPIRE deployment that passes the strict provider issues P-384 SVIDs from
+  a P-384 authority.
 
 Pass it to the mTLS and SPIRE configurations, and install it for the
 HTTP and LDAP clients in place of the default:
 
-```rust,ignore
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 axess::tls::install_cnsa_transition_provider()?;
+# assert!(axess::tls::install_default_provider().is_err(), "the first one stays");
+# Ok(())
+# }
 ```
 
 A process keeps the first provider installed in it. The call fails with
@@ -201,10 +247,10 @@ a provider it did not choose.
 | The FAPI 2.0 profile | `JwsPolicy::fapi2()`: `PS256`, `ES256`, `EdDSA`; RSA at least 2048 bits, client assertions included | narrow it, or raise the RSA floor | FAPI 2.0 |
 | DPoP proofs signed | `ES384` where the IdP lists it, else `ES256`; `ES256` under FAPI | pin one with `with_dpop_algorithm` | the IdP's `dpop_signing_alg_values_supported` |
 | DPoP proofs verified | `ES256` | accept `ES384` as well, or alone (`DpopAlgorithms`) | the resource server |
-| Device-key proofs | an app signs `ES384` or `ES256`; a browser `ES256` | nothing | the app's key; for a browser, the Device Bound Session Credentials draft |
+| Device-key proofs | `ES384` or `ES256`; a browser is offered both, `ES384` first | nothing | the app's key; for a browser, the algorithms it supports |
 | Passkeys | webauthn-rs offers `ES384`, `RS256` and `ES256`, in that order of preference | nothing | the authenticator takes the first it supports |
 | TLS key exchange | X25519MLKEM768, SecP256r1MLKEM768, SECP384R1 | install or pass `cnsa_transition_provider()`: ML-KEM-1024, SecP384r1MLKEM1024, SECP384R1 | the client offers its groups; the server picks one both hold |
-| SPIRE SVIDs | what the SPIRE server and agent issue: P-256 unless configured | issue P-384: `ca_key_type = "ec-p384"` on the server, `workload_x509_svid_key_type = "ec-p384"` on the agent | the SPIRE deployment |
+| SPIRE SVIDs | what the SPIRE server and agent issue: P-384 unless configured, before SPIRE 1.17 P-256 | issue P-384: `ca_key_type = "ec-p384"` on the server, `workload_x509_svid_key_type = "ec-p384"` on the agent | the SPIRE deployment |
 | Session envelope, cookies, hashes | AES-256-GCM, HMAC-SHA256, SHA-256, Argon2id | nothing | axess |
 
 A quantum computer that runs Shor's algorithm breaks RSA, ECDSA, ECDH and
@@ -315,15 +361,16 @@ An example enables that opt-out only under its dev-dependencies: in its
 dependencies it would reach every release build of the workspace through
 feature unification. The four examples built on the testing stores
 (`minimal`, `oauth`, `fapi`, `fido2`) are debug demos and refuse a
-release build by name.
+release build by name, as does `checks/book`, which tests the code of
+this book on the same stores.
 
 The checks:
 
 - `scripts/check-testing-gates.sh` refuses a crate that defines the
   feature without the gate.
 - `scripts/check-release-build.sh` builds the rest of the workspace in
-  release with no testing feature and checks that each mock example
-  refuses.
+  release with no testing feature and checks that each mock example,
+  `checks/book` and `checks/device-keys-browser` refuse.
 - `scripts/supply-chain.sh` reads each published crate's and example's
   normal dependency tree (`cargo tree -e features,normal`) and fails when
   it carries `testing` or `testing-oauth` (or `memory`, in the default

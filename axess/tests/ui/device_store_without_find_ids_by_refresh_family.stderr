@@ -1,0 +1,7 @@
+error[E0046]: not all trait items implemented, missing: `find_ids_by_refresh_family`
+  --> tests/ui/device_store_without_find_ids_by_refresh_family.rs:17:1
+   |
+17 | impl DeviceStore for Wrapped {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `find_ids_by_refresh_family` in implementation
+   |
+   = help: implement the missing item: `fn find_ids_by_refresh_family(&self, _: &TenantId, _: &str) -> impl Future<Output = Result<Vec<DeviceId>, <Self as axess_core::DeviceStore>::Error>> + Send { todo!() }`

@@ -15,7 +15,9 @@
 //! binary listens on when it runs as a development server on plain HTTP
 //! (`AXESS_DEV_INSECURE_COOKIES=1`), and otherwise what `AXESS_ORIGIN`
 //! names. Reached over HTTPS with `AXESS_ORIGIN` unset, the application
-//! says so at start and serves no device keys.
+//! says so at start and serves no device keys. On plain HTTP the keys
+//! serve a client that signs its own proofs: Chrome takes a key over TLS
+//! alone, `localhost` included, and stays bound to nothing there.
 
 use std::sync::Arc;
 

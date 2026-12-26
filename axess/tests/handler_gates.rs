@@ -24,7 +24,7 @@ use axess::{
     AuthSession, Guarded, MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked,
     require_authz,
 };
-use axess_core::authz::AuthzError;
+use axess_core::authz::ProviderError;
 use axess_core::authz::cache::EntityCache;
 use axum::Router;
 use axum::body::Body;
@@ -77,18 +77,18 @@ impl RequestEntityProvider for Provider {
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         // The entity set names only the two uids it is given.
         let _ = (session, action);
         let build = |uid: &EntityUid| {
             Entity::new(uid.clone(), HashMap::new(), HashSet::new())
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         };
         let entities = build(principal).and_then(|user| {
             let items = build(resource)?;
             Entities::from_entities([user, items], None)
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         });
         Box::pin(async move { entities })
     }

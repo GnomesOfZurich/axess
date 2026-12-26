@@ -10,7 +10,7 @@
 
 **Authentication and authorization for [Axum](https://github.com/tokio-rs/axum).**
 
-Axess is a session-based multi-factor authentication and Cedar Policy authorization library. Time and randomness are injected traits, so every flow runs under deterministic simulation testing (DST).
+Axess is a session-based multi-factor authentication and Cedar Policy authorization library. Time and randomness are injected traits, so a test replays a flow exactly, under deterministic simulation testing (DST).
 
 > **Status:** pre-1.0. The public API may change between minor versions.
 
@@ -20,7 +20,7 @@ Axess is a session-based multi-factor authentication and Cedar Policy authorizat
 
 ```toml
 [dependencies]
-axess = { version = "0.21.0", features = ["sqlite", "authz", "testing"] }
+axess = { version = "0.22.0", features = ["sqlite", "authz", "testing"] }
 axum = "0.8"
 sqlx = { version = "0.9", features = ["sqlite", "runtime-tokio"] }
 tokio = { version = "1", features = ["full"] }
@@ -199,7 +199,7 @@ For the complete docs index, see [`docs/README.md`](docs/README.md).
 
 ```toml
 [dependencies]
-axess = { version = "0.21.0", features = ["sqlite", "authz"] }
+axess = { version = "0.22.0", features = ["sqlite", "authz"] }
 ```
 
 To track the development branch instead of a release:
@@ -290,6 +290,7 @@ For JWT-bearer workload identity from a non-SPIFFE issuer (GitHub Actions OIDC, 
 | `local-idp` | `LocalIdpFixture` in-process IdP for tests / on-host issuance, with ES256 and ES384 keys | no |
 | `local-idp-rsa` | RSA keys for the local IdP; compiles `rsa` | no |
 | `audit-archive-fs` | `FilesystemAuditArchiver`, the filesystem-backed reference `AuditArchiver`, under `axess::authn` | no |
+| `rkyv` | `rkyv::Archive`, `Serialize` and `Deserialize` on the ids, the audit events and `RichAuthnEvent`, for an analytics sink that sends them to a stream | no |
 
 The audit archive types (`AuditArchiver`, `AuditRetentionLoop`, `AuditRetentionPolicy` and the rest) are under `axess::authn` with every feature set; `audit-archive-fs` adds the filesystem archiver.
 

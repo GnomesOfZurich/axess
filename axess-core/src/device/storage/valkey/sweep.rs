@@ -93,28 +93,69 @@ impl ValkeyDeviceStore {
                         }
                     }
                     Ok(Applied::Removed) => counts.revoked_purged += 1,
-                    // A row that stays contended is retried by the next
-                    // sweep; it must not abort the rest of the walk. It was
-                    // due and was not moved, so the caller is told.
-                    Err(ValkeyDeviceStoreError::Contended { .. }) => {
-                        counts.skipped += 1;
-                        tracing::warn!(device = %member, "device row skipped by the sweep: its write stayed contended");
-                    }
-                    // The row was readable in the chunk read and is not when
-                    // the swap reads it again (it was rewritten under another
-                    // key, or damaged): skip it like an undecodable row of
-                    // the chunk read, so one row cannot stop the tenant.
-                    Err(
-                        error @ (ValkeyDeviceStoreError::Crypto(_)
-                        | ValkeyDeviceStoreError::Decode(_)),
-                    ) => {
-                        counts.skipped += 1;
-                        tracing::warn!(device = %member, %error, "device row skipped by the sweep: it cannot be decoded");
-                    }
-                    Err(e) => return Err(e),
+                    Err(error) => pass_over(&mut counts, &member, error)?,
                 }
             }
         }
         Ok(counts)
+    }
+}
+
+/// Count a due row whose step failed as left behind, or give the error back
+/// when it is not the row's own and the sweep has to stop.
+///
+/// A row that stays contended is retried by the next sweep; it must not
+/// abort the rest of the walk. A row that was readable in the chunk read and
+/// is not when the swap reads it again (it was rewritten under another key,
+/// or damaged) is skipped like an undecodable row of the chunk read, so one
+/// row cannot stop the tenant. Either was due and was not moved, so the
+/// caller is told.
+fn pass_over(
+    counts: &mut SweepCounts,
+    member: &str,
+    error: ValkeyDeviceStoreError,
+) -> Result<(), ValkeyDeviceStoreError> {
+    match error {
+        ValkeyDeviceStoreError::Contended { .. } => {
+            tracing::warn!(device = %member, "device row skipped by the sweep: its write stayed contended");
+        }
+        ValkeyDeviceStoreError::Crypto(_) | ValkeyDeviceStoreError::Decode(_) => {
+            tracing::warn!(device = %member, %error, "device row skipped by the sweep: it cannot be decoded");
+        }
+        error => return Err(error),
+    }
+    counts.skipped += 1;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_that_fails_by_itself_is_counted_and_any_other_failure_stops_the_sweep() {
+        let contended = || ValkeyDeviceStoreError::Contended {
+            tenant_id: "t".to_owned(),
+            device_id: "d".to_owned(),
+        };
+        let undecodable = || {
+            let reply = rmp_serde::from_slice::<u8>(&[]);
+            ValkeyDeviceStoreError::Decode(reply.expect_err("no bytes hold no number"))
+        };
+        let mut counts = SweepCounts::default();
+        for (error, skipped) in [(contended(), 1), (undecodable(), 2), (contended(), 3)] {
+            pass_over(&mut counts, "d", error).expect("the walk goes on");
+            assert_eq!(counts.skipped, skipped);
+        }
+
+        let unknown = ValkeyDeviceStoreError::UnexpectedScriptReply("?".to_owned());
+        assert!(pass_over(&mut counts, "d", unknown).is_err());
+        assert_eq!(
+            counts,
+            SweepCounts {
+                skipped: 3,
+                ..SweepCounts::default()
+            }
+        );
     }
 }

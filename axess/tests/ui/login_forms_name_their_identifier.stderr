@@ -88,6 +88,7 @@ note: required by a bound in `LimitedLogin`
 error[E0053]: method `login_identifier` has an incompatible type for trait
   --> tests/ui/login_forms_name_their_identifier.rs:18:35
    |
+17 | impl LoginIdentified for BorrowedStr {
 18 |     fn login_identifier(&self) -> Option<&str> {
    |                                   ^^^^^^^^^^^^ expected `Cow<'_, str>`, found `&str`
    |

@@ -10,7 +10,7 @@ use crate::authn::factor::FactorKind;
 use crate::authn::ids::{TenantId, UserId};
 use crate::authn::service::RequestAuthnService;
 use crate::authn::service::oauth_service::audit_ids;
-use crate::authn::store::{FactorStore, IdentityStore};
+use crate::authn::store::{AuditOutcome, FactorStore, IdentityStore};
 use crate::federation::oauth_tenant::{
     OwnershipAttestation, OwnershipPurpose, ReassignedPair, StoredTenantOAuthProviders,
     TenantOAuthProviderRecord, TenantOAuthProviderStore,
@@ -111,9 +111,11 @@ where
     /// deployment operator, or cannot be shown to be one.
     /// [`ProviderChangeError::SealedCredential`] when `record`'s credential
     /// is sealed, with a failure row.
-    /// [`ProviderChangeError::Audit`] when the row cannot be written: there
-    /// is then no attestation, since one nobody can account for proves
-    /// nothing.
+    /// [`ProviderChangeError::Audit`] when the row cannot be written, when the
+    /// audit store sheds it, or when the store does not answer within the
+    /// validation deadline: there is then no attestation, since one nobody can
+    /// account for proves nothing. The store may have kept the row, so a
+    /// failure row with the same reason and the refusal follows it.
     pub async fn attest_tenant_oauth_client_as(
         &self,
         actor: &UserId,
@@ -143,16 +145,18 @@ where
                 .await);
         };
         let row = AuthEventBuilder::success(AuthEventType::MethodEnabled)
-            .with_error(AuthFailureReason::Other(reason))
+            .with_error(AuthFailureReason::Other(reason.clone()))
             .with_actor(*actor)
             .maybe_attributed_to(None, Some(tenant))
             .with_factor(factor(record));
         let made_at = self.inner.clock.now();
-        self.emit_audit_at(row, made_at)
-            .await
-            .map_err(|e| ProviderChangeError::Audit {
-                reason: e.to_string(),
-            })?;
+        if let Err(unconfirmed) = self.write_required_row(row, made_at).await {
+            // The store may have kept the row all the same, and it reads as
+            // an attestation nobody was given.
+            return Err(self
+                .refuse_operator_act(actor, record, &reason, None, unconfirmed)
+                .await);
+        }
         Ok(OwnershipAttestation::recorded(
             *actor,
             record,
@@ -198,9 +202,8 @@ where
     /// # Errors
     ///
     /// As [`attest_tenant_oauth_client_as`](Self::attest_tenant_oauth_client_as)
-    /// for the actor, [`ProviderChangeError::Audit`] when the request row
-    /// cannot be written, and [`ProviderChangeError::HandOver`] with the
-    /// directory's refusal: the record is incomplete, its issuer URL is one
+    /// for the actor and for the request row, and
+    /// [`ProviderChangeError::HandOver`] with the directory's refusal: the record is incomplete, its issuer URL is one
     /// the egress policy refuses, ownership is not proven, the global
     /// registration holds the pair, the credential cannot be sealed, or the
     /// store fails or cannot make the removal and the write one step
@@ -229,11 +232,7 @@ where
             .with_request_id(request_id.clone())
             .maybe_attributed_to(None, Some(&tenant))
             .with_factor(factor_of_record.clone());
-        self.emit_audit(row)
-            .await
-            .map_err(|e| ProviderChangeError::Audit {
-                reason: e.to_string(),
-            })?;
+        self.write_required_row(row, self.inner.clock.now()).await?;
         let handed = directory.hand_over(record, attestation.as_ref()).await;
         let rows = match &handed {
             Ok(handed) => {
@@ -265,7 +264,7 @@ where
         };
         for row in rows {
             let row = row.with_actor(*actor).with_request_id(request_id.clone());
-            if let Err(error) = self.emit_audit(row).await {
+            if let Err(error) = self.row_in_time(row, self.inner.clock.now()).await {
                 tracing::error!(
                     target: TARGET,
                     %tenant,
@@ -276,6 +275,22 @@ where
             }
         }
         handed.map_err(ProviderChangeError::HandOver)
+    }
+
+    /// Write the row an operator's act may not go on without, by the rule a
+    /// provider change is held to: a row the store sheds, or does not answer
+    /// for in time, is not written.
+    async fn write_required_row(
+        &self,
+        row: AuthEventBuilder,
+        at: axess_clock::Timestamp,
+    ) -> Result<(), ProviderChangeError> {
+        let reason = match self.row_in_time(row, at).await {
+            Ok(AuditOutcome::Recorded) => return Ok(()),
+            Ok(AuditOutcome::Shed) => super::audited::SHED.to_owned(),
+            Err(reason) => reason,
+        };
+        Err(ProviderChangeError::Audit { reason })
     }
 
     /// Refuse `actor` unless it is a deployment operator acting for another
@@ -306,7 +321,8 @@ where
     /// Write the failure row of an operator's act on `record` that
     /// `refused` stops, with `reason` and the refusal, under `request_id`
     /// when the act has one, and give the refusal back. A row that cannot be
-    /// written is logged: the act is refused either way.
+    /// written, or is not answered for in time, is logged: the act is refused
+    /// either way.
     async fn refuse_operator_act(
         &self,
         actor: &UserId,
@@ -324,7 +340,7 @@ where
         if let Some(id) = request_id {
             row = row.with_request_id(id);
         }
-        if let Err(error) = self.emit_audit(row).await {
+        if let Err(error) = self.row_in_time(row, self.inner.clock.now()).await {
             tracing::error!(
                 target: TARGET,
                 %tenant,

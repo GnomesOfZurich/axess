@@ -16,11 +16,11 @@ use axess_rng::SecureRng;
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Request, Response, header};
 use tower::{Layer, Service};
-use zeroize::Zeroizing;
 
 use super::CsrfConfig;
 use super::presented::{is_form_urlencoded, is_state_changing};
-use super::token::mint_token;
+use super::token::{TokenKey, mint_token};
+use crate::session::cookies::cookie_pairs;
 use crate::session::layer::SessionHandle;
 
 /// What the presenter needs of a CSRF configuration: the names it presents
@@ -29,7 +29,7 @@ use crate::session::layer::SessionHandle;
 pub(crate) struct PresenterLayer {
     header: Option<HeaderName>,
     cookie: Arc<str>,
-    signing_key: Arc<Zeroizing<[u8; 32]>>,
+    signing_key: Arc<TokenKey>,
     rng: Arc<dyn SecureRng>,
 }
 
@@ -116,7 +116,7 @@ impl PresenterLayer {
         };
         req.headers_mut().insert(header.clone(), value);
         let cookies = self.cookie_header(req.headers(), &token);
-        if let Ok(cookies) = HeaderValue::from_str(&cookies) {
+        if let Ok(cookies) = HeaderValue::from_bytes(cookies.as_bytes()) {
             req.headers_mut().insert(header::COOKIE, cookies);
         }
     }
@@ -124,15 +124,9 @@ impl PresenterLayer {
     /// The request's cookies with the CSRF cookie set to `token`, in one
     /// `Cookie` header.
     fn cookie_header(&self, headers: &axum::http::HeaderMap, token: &str) -> String {
-        let mut pairs: Vec<String> = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .map(str::trim)
-            .filter(|pair| !pair.is_empty())
-            .filter(|pair| pair.split('=').next() != Some(&*self.cookie))
-            .map(str::to_owned)
+        let mut pairs: Vec<String> = cookie_pairs(headers)
+            .filter(|(name, _)| *name != &*self.cookie)
+            .map(|(name, value)| format!("{name}={value}"))
             .collect();
         pairs.push(format!("{}={token}", self.cookie));
         pairs.join("; ")
@@ -153,5 +147,36 @@ impl PresenterLayer {
         for value in kept {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    /// The presented cookie takes the place of every one of its name and
+    /// leaves the request's others as they came, one with a value outside
+    /// ASCII too.
+    #[test]
+    fn the_token_replaces_the_csrf_cookie_and_no_other() {
+        let presenter = PresenterLayer::new(&CsrfConfig::new([7; 32]));
+        let mut headers = HeaderMap::new();
+        for field in [
+            format!("axess.sid=abc; {}=old; theme=caf\u{e9}", presenter.cookie),
+            format!("{}=older; x=1", presenter.cookie),
+        ] {
+            headers.append(
+                header::COOKIE,
+                HeaderValue::from_bytes(field.as_bytes()).unwrap(),
+            );
+        }
+        assert_eq!(
+            presenter.cookie_header(&headers, "new"),
+            format!(
+                "axess.sid=abc; theme=caf\u{e9}; x=1; {}=new",
+                presenter.cookie
+            )
+        );
     }
 }

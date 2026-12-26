@@ -177,3 +177,46 @@ async fn valkey_a_backchannel_logout_for_a_session_that_is_gone_records_nothing(
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_late_token_for_a_sid_a_logout_by_subject_ended_ends_nothing_newer() {
+    swept(|run| async move {
+        let w = valkey(&run, 0).await;
+        scenarios::a_late_token_for_a_sid_a_logout_by_subject_ended(&w).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_late_token_for_a_session_that_lapsed_ends_nothing_newer() {
+    swept(|run| async move {
+        scenarios::a_late_token_for_a_session_that_lapsed(&valkey(&run, 0).await).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_request_beside_a_login_again_does_not_end_the_session() {
+    swept(|run| async move {
+        for (n, (sid, rotated)) in scenarios::RELOGINS.into_iter().enumerate() {
+            scenarios::a_request_beside_a_login_again(&valkey(&run, n).await, sid, rotated).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn valkey_a_backchannel_logout_ends_the_impersonation_begun_on_the_session() {
+    swept(|run| async move {
+        let cases = [(true, true), (true, false), (false, true), (false, false)];
+        for (n, (by_sid, stepped_up)) in cases.into_iter().enumerate() {
+            let w = valkey(&run, n).await;
+            scenarios::backchannel_during_an_impersonation(&w, by_sid, stepped_up).await;
+        }
+    })
+    .await;
+}

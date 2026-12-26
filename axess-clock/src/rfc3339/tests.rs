@@ -243,14 +243,14 @@ fn a_text_that_is_no_reading_is_refused() {
 #[test]
 fn a_second_of_sixty_reads_as_the_last_nanosecond_of_second_fifty_nine() {
     let cases = [
-        ("2026-01-01T00:00:60Z", R + 59),
-        ("2026-01-01T00:00:60.5Z", R + 59),
-        ("2026-01-01T00:00:60.000000001Z", R + 59),
-        ("2026-01-01T00:00:60.999999999Z", R + 59),
-        ("2026-01-01T12:34:60Z", R + 45_299),
-        ("2026-01-01T23:59:60Z", R + 86_399),
-        ("2026-01-01T01:00:60+01:00", R + 59),
         ("2016-12-31T23:59:60Z", 1_483_228_799),
+        ("2016-12-31T23:59:60.000000001Z", 1_483_228_799),
+        ("2016-12-31T23:59:60.999999999Z", 1_483_228_799),
+        ("2015-06-30T23:59:60Z", 1_435_708_799),
+        ("2026-01-31T23:59:60Z", R + 31 * 86_400 - 1),
+        // The other spellings this reader takes.
+        ("2016-12-31 23:59:60 utc", 1_483_228_799),
+        ("2017-01-01T00:59:60+0100", 1_483_228_799),
         ("+262142-12-31T23:59:60Z", 8_210_266_876_799),
     ];
     for (text, secs) in cases {
@@ -261,11 +261,70 @@ fn a_second_of_sixty_reads_as_the_last_nanosecond_of_second_fifty_nine() {
         Ok(Timestamp::MAX)
     );
     // Only 60: a second past it is outside its range.
-    assert_eq!(read("2026-01-01T00:00:61Z"), Err(TimeError::OutOfRange));
-    assert_eq!(read("2026-01-01T00:00:99Z"), Err(TimeError::OutOfRange));
-    // A second of 59 keeps its own fraction.
+    assert_eq!(read("2016-12-31T23:59:61Z"), Err(TimeError::OutOfRange));
+    assert_eq!(read("2016-12-31T23:59:99Z"), Err(TimeError::OutOfRange));
+    // A second of 59 keeps its own fraction, there as in any minute.
+    assert_eq!(
+        read("2016-12-31T23:59:59.5Z"),
+        Ok((1_483_228_799, 500_000_000))
+    );
     assert_eq!(read("2026-01-01T00:00:59.5Z"), Ok((R + 59, 500_000_000)));
     assert_eq!(read("2026-01-01T00:00:59Z"), Ok((R + 59, 0)));
+}
+
+/// The borders of where a leap second can stand: 23:59:60 in UTC on the
+/// last day of a month, once the offset is applied. A second of 60 one
+/// minute, one hour, one day or one minute of offset away is refused.
+#[test]
+fn a_second_of_sixty_is_refused_where_no_leap_second_can_stand() {
+    let borders = [
+        // The minute, the hour and the day around the end of a year.
+        ("2016-12-31T23:58:60Z", false),
+        ("2016-12-31T23:59:60Z", true),
+        ("2017-01-01T00:00:60Z", false),
+        ("2016-12-31T22:59:60Z", false),
+        ("2016-12-30T23:59:60Z", false),
+        ("2017-01-01T23:59:60Z", false),
+        // The offset decides, not the time written.
+        ("2017-01-01T00:59:60+01:00", true),
+        ("2017-01-01T00:59:60+00:59", false),
+        ("2017-01-01T00:59:60+01:01", false),
+        ("2017-01-01T00:59:60-01:00", false),
+        ("2017-01-01T00:59:60Z", false),
+        ("2016-12-31T23:59:60+01:00", false),
+        ("2016-12-31T18:29:60-05:30", true),
+        ("2017-01-01T23:58:60+23:59", true),
+        ("2016-12-31T00:00:60-23:59", true),
+        // The last day of a short month, and of a February.
+        ("2026-04-30T23:59:60Z", true),
+        ("2026-04-29T23:59:60Z", false),
+        ("2026-02-28T23:59:60Z", true),
+        ("2024-02-28T23:59:60Z", false),
+        ("2024-02-29T23:59:60Z", true),
+        ("2024-03-01T00:59:60+01:00", true),
+        // The ends of the range.
+        ("+262142-12-31T23:59:60Z", true),
+        ("+262142-12-30T23:59:60Z", false),
+        ("+262142-12-31T23:58:60-00:01", true),
+        ("-262143-01-31T23:59:60Z", true),
+        ("-262143-01-01T00:00:60Z", false),
+        // Anywhere else, whatever the fraction.
+        ("2026-01-01T12:34:60Z", false),
+        ("2026-01-01T12:34:60.5Z", false),
+        ("2026-01-01 12:34:60 UTC", false),
+    ];
+    for (text, stands) in borders {
+        match read(text) {
+            Ok((_, nanos)) => {
+                assert!(stands, "{text} was read");
+                assert_eq!(nanos, 999_999_999, "{text}");
+            }
+            Err(error) => {
+                assert!(!stands, "{text} was refused");
+                assert_eq!(error, TimeError::OutOfRange, "{text}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! What `complete_oauth_login` does to the `sid` map and to the sessions
 //! behind it when the map ages out or fills.
 
-use super::super::helpers::compute_claim_lock;
+use super::claim_lock::leave_finished;
 use crate::authn::service::AuthnService;
 use crate::session::{MemorySessionRegistry, store::SessionRegistry};
 use crate::testing::{
@@ -9,7 +9,7 @@ use crate::testing::{
     tenant_record_at, test_session, user_record_at,
 };
 use axess_clock::testing::MockClock;
-use axess_factors::oauth::{OAuthClaims, types::keys as oauth_keys};
+use axess_factors::oauth::OAuthClaims;
 
 fn claims(sid: &str) -> OAuthClaims {
     OAuthClaims {
@@ -53,8 +53,8 @@ fn harness_with(capacity: usize, sinks: crate::metrics::MetricSinks) -> Harness 
             axess_clock::testing::MockClock::reference_time(),
         ))
         .with_user(user.clone());
-    let registry = MemorySessionRegistry::new();
     let clock = MockClock::at_reference();
+    let registry = MemorySessionRegistry::new().with_clock(std::sync::Arc::new(clock.clone()));
     let svc = AuthnService::builder(identity, MockFactorStore::new())
         .with_registry(registry.clone())
         .with_clock(clock.clone())
@@ -78,10 +78,7 @@ impl Harness {
             ));
         let session = test_session();
         let c = claims(sid);
-        let lock = compute_claim_lock("test", &c.subject, &session).await;
-        session
-            .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-            .await;
+        leave_finished(&self.svc, &session, "test", &c.subject, None, None).await;
         req.complete_oauth_login(&self.user, &c, &session)
             .await
             .expect("login");
@@ -125,9 +122,9 @@ async fn capacity_eviction_drops_the_mapping_and_keeps_the_session() {
 }
 
 /// A capacity eviction is counted by the number of mappings it dropped; the
-/// TTL prune of routine housekeeping is not.
+/// prune of routine housekeeping is not.
 #[tokio::test]
-async fn capacity_eviction_is_counted_and_the_ttl_prune_is_not() {
+async fn capacity_eviction_is_counted_and_the_prune_is_not() {
     let recorder = std::sync::Arc::new(crate::testing::RecordingMetrics::default());
     let h = harness_with(
         3,
@@ -150,7 +147,7 @@ async fn capacity_eviction_is_counted_and_the_ttl_prune_is_not() {
         "the batch dropped all three oldest mappings"
     );
 
-    h.clock.advance_secs(25 * 3600);
+    h.clock.advance_secs(40 * 3600);
     h.login("sid-4").await;
     assert_eq!(
         recorder.count("sid_map_evicted"),
@@ -159,36 +156,73 @@ async fn capacity_eviction_is_counted_and_the_ttl_prune_is_not() {
     );
 }
 
-/// Ageing out past the TTL ends the sessions of the entries it drops, at
-/// most one batch per login; the rest wait for the next login.
+/// A session lives as long as it is used, up to its age cap, which is
+/// longer than the day after which a login checks a mapping. The check ends
+/// no session in use and leaves it in the reach of a logout for its `sid`;
+/// the mapping of a session that ended counts no more, and names it still.
 #[tokio::test]
-async fn ttl_prune_is_bounded_per_login() {
+async fn a_session_in_use_keeps_its_mapping_however_old() {
     let h = harness(10_000);
-    for n in 0..130 {
+    h.login("idle").await;
+    let idle = h.registry.active_sessions(&h.user.id).await.unwrap()[0];
+    h.login("used").await;
+    let used = h.registry.active_sessions(&h.user.id).await.unwrap()[1];
+    // Three days, used every eight hours, with a login a day.
+    for day in 0..3 {
+        for _ in 0..3 {
+            h.clock.advance_secs(8 * 3600);
+            assert!(
+                h.registry.is_valid(&h.user.id, &used).await.unwrap(),
+                "day {day}: the session in use was ended"
+            );
+        }
+        h.clock.advance_secs(1);
+        h.login(&format!("other-{day}")).await;
+    }
+
+    let held = h.registry.active_sessions(&h.user.id).await.unwrap();
+    assert!(held.contains(&used), "the session in use was ended");
+    let map = h.svc.sid_map();
+    let key = |sid: &str| ("test".to_string(), sid.to_string());
+    assert!(
+        map.contains_key(&key("used")),
+        "a logout for its `sid` finds it"
+    );
+    assert!(!held.contains(&idle), "the unused session lapsed");
+    assert!(map.contains_key(&key("idle")), "its mapping names it still");
+    let subject = claims("idle").subject;
+    let reached = map.subject_sessions("test", &subject);
+    assert!(!reached.iter().any(|(_, session)| *session == idle));
+}
+
+/// A login sets the aged mappings whose sessions are gone apart, at most 128
+/// of them and 64 more with their subject records; the rest wait for the
+/// next login.
+#[tokio::test]
+async fn the_prune_is_bounded_per_login() {
+    let h = harness(10_000);
+    for n in 0..200 {
         h.login(&format!("old-{n}")).await;
     }
-    assert_eq!(h.live_sessions().await, 130);
-    h.clock.advance_secs(25 * 3600);
+    assert_eq!(h.live_sessions().await, 200);
+    h.clock.advance_secs(40 * 3600);
 
     h.login("fresh").await;
 
     assert_eq!(
-        h.svc.sid_map().len(),
-        130 - 128 + 1,
-        "128 aged out, 2 old ones and the new login remain"
+        h.svc.sid_map().unended(),
+        200 - 128 - 64 + 1,
+        "8 old ones and the new login count"
     );
-    assert_eq!(
-        h.live_sessions().await,
-        130 - 128 + 1,
-        "the pruned entries' sessions were ended"
-    );
+    assert_eq!(h.live_sessions().await, 1, "the unused sessions lapsed");
 
     h.login("fresh-2").await;
     assert_eq!(
-        h.svc.sid_map().len(),
+        h.svc.sid_map().unended(),
         2,
         "the backlog drained on the next login"
     );
+    assert_eq!(h.svc.sid_map().len(), 202, "each `sid` stays on record");
 }
 
 #[tokio::test]
@@ -222,10 +256,7 @@ async fn a_service_without_a_registry_records_nothing() {
     for n in 0..5 {
         let session = test_session();
         let c = claims(&format!("sid-{n}"));
-        let lock = compute_claim_lock("test", &c.subject, &session).await;
-        session
-            .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-            .await;
+        leave_finished(&svc, &session, "test", &c.subject, None, None).await;
         svc.with_audit_context(crate::authn::RequestAudit::for_test(
             crate::authn::event::AuditContext::default(),
         ))
@@ -269,4 +300,22 @@ async fn a_sid_exactly_at_the_cap_is_recorded() {
     assert_eq!(map.len(), 1);
     assert!(map.contains_key(&("test".to_string(), longest)));
     assert_eq!(h.live_sessions().await, 1);
+}
+
+/// The subject record of a login says which `sid` it carried, also after the
+/// mapping was evicted, or that it carried none that is recorded.
+#[tokio::test]
+async fn a_subject_record_keeps_the_sid_of_its_login() {
+    let h = harness(1);
+    let over = "s".repeat(LONGEST_RECORDED_SID + 1);
+    for sid in ["s-1", "s-2", &over] {
+        h.login(sid).await;
+    }
+
+    let map = h.svc.sid_map();
+    assert!(!map.contains_key(&("test".to_string(), "s-1".to_string())));
+    let records = map.subject_records_in("test", "external-sub", None);
+    let mut sids: Vec<_> = records.iter().map(|held| held.sid.as_deref()).collect();
+    sids.sort_unstable();
+    assert_eq!(sids, [None, Some("s-1"), Some("s-2")]);
 }

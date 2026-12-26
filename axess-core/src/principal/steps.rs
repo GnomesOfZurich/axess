@@ -16,6 +16,9 @@ use rustls_pki_types::CertificateDer;
 use super::extractor::{PrincipalRejection, same_principal};
 use crate::stack::Private;
 
+/// The most bytes of a resolver's own text a log line carries.
+const RESOLVER_TEXT_BYTES: usize = 256;
+
 /// What a request presents to a workload step: its headers, where a bearer
 /// token or a terminator's credential header is read. A step made with
 #[cfg_attr(feature = "mtls", doc = "[`WorkloadSteps::with_certificates`]")]
@@ -338,6 +341,16 @@ impl PrincipalSteps {
                 }
                 Err(IdentityError::NotAuthenticated) => {
                     return Err(PrincipalRejection::NotAuthenticated);
+                }
+                Err(IdentityError::Unavailable(error)) => {
+                    // The resolver may be the application's own, and its text
+                    // may quote what the caller sent.
+                    let error = axess_identity::log_text::log_safe(&error, RESOLVER_TEXT_BYTES);
+                    tracing::warn!(
+                        error,
+                        "a workload step could not resolve its credential; answering 503"
+                    );
+                    return Err(PrincipalRejection::Unavailable);
                 }
                 Err(other) => return Err(PrincipalRejection::Identity(other)),
             };

@@ -1,7 +1,8 @@
 //! Core storage traits for authentication: `IdentityStore` and `FactorStore`.
 //!
-//! These replace the monolithic `AuthnBackend` trait. They use native `async fn`
-//! (Rust 1.75+), no `async-trait`, and typed [`UserId`]/[`TenantId`] for identifiers.
+//! They use native `async fn`, no `async-trait`, and typed
+//! [`UserId`]/[`TenantId`] for identifiers. A type that implements both is an
+//! [`AuthnBackend`].
 
 use crate::authn::{
     factor::{FactorConfig, FactorKind, PasswordRules},
@@ -164,6 +165,10 @@ pub trait IdentityLookup: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<Tenant, Self::Error>> + Send;
 
     /// Return the current account status for a user. Called before each factor step.
+    ///
+    /// For a user the store does not hold, answer a state that allows no
+    /// login ([`EntityState::Guest`]):
+    /// `Active` here says that the account exists and may act.
     fn account_status(
         &self,
         user_id: &UserId,
@@ -222,8 +227,9 @@ pub trait IdentityAdmin: IdentityAuthnLog {
     ///
     /// Returns an error if a tenant with the same `id` or `identifier`
     /// already exists. Callers typically invoke this through
-    /// [`create_tenant`](crate::authn::provisioning::create_tenant) so
-    /// factor and method rows are provisioned atomically alongside.
+    /// [`create_tenant`](crate::authn::provisioning::create_tenant), which
+    /// writes the tenant's factor and method rows after this one, each in a
+    /// store call of its own and in no shared transaction.
     fn create_tenant(
         &self,
         tenant: Tenant,
@@ -350,7 +356,7 @@ impl<T: IdentityAdmin> IdentityStore for T {}
 ///
 /// So the requirement is moved into the type system. A store that does
 /// not implement this trait cannot call the reset flow, and the failure
-/// is a compile error naming the two methods rather than a runtime
+/// is a compile error naming the methods rather than a runtime
 /// panic on an unauthenticated route.
 pub trait IdentityPasswordReset: IdentityLookup {
     /// Add `(user_id, token_hash, expires_at)` to the user's live reset
@@ -362,9 +368,12 @@ pub trait IdentityPasswordReset: IdentityLookup {
     /// asks for a reset must not be able to kill the link in the owner's
     /// inbox. A token is live while `expires_at > now`; expired tokens of the
     /// user are removed here. Counting the live tokens, removing the expired
-    /// ones and inserting are one atomic step (a transaction, a script), so
-    /// two concurrent requests cannot both take the last slot. Storing a
-    /// hash that is already held is `Ok(true)` and changes nothing.
+    /// ones and inserting are one atomic step, so two concurrent requests
+    /// cannot both take the last slot. A transaction alone is not one where
+    /// the database lets both read before either writes, as PostgreSQL does
+    /// at READ COMMITTED: lock the user's row first (`SELECT ... FOR UPDATE`,
+    /// `BEGIN IMMEDIATE` in SQLite), or use a script. Storing a hash that is
+    /// already held is `Ok(true)` and changes nothing.
     ///
     /// Store the **hash**, never the token: a database reader must not be
     /// able to complete a reset.
@@ -384,6 +393,11 @@ pub trait IdentityPasswordReset: IdentityLookup {
     /// Return `Ok(false)` for absent, expired and mismatched alike (no token of the user is
     /// deleted then); the
     /// caller does not distinguish them and neither should the response.
+    ///
+    /// A token works once: of two concurrent calls with one token exactly one answers `Ok(true)`,
+    /// the other `Ok(false)` and not an error. Comparing and deleting are one atomic step, under
+    /// the lock [`store_reset_token`](Self::store_reset_token) describes.
+    /// `testing::store_contract::assert_reset_token_contract` races a store on both.
     fn verify_reset_token(
         &self,
         user_id: &UserId,
@@ -498,6 +512,16 @@ pub struct ResolvedFactor {
 /// [`resolve_factor`](Self::resolve_factor) exclusively;
 /// [`load_factor`](Self::load_factor) is never on the auth hot path.
 ///
+/// # Only confirmed factors
+///
+/// At user scope a store holds only factors the user has confirmed (typed a
+/// code of the authenticator, opened the mailed link). A factor with a
+/// credential in it counts as set up: a login and a step-up accept it, and
+/// there is no flag in [`FactorConfig`] that says otherwise. Keep a setup that
+/// was begun and not confirmed elsewhere, in the session or a table of its
+/// own, and save the factor when it is confirmed. The rows of a tenant and of
+/// the system are defaults nobody confirms.
+///
 /// # System-scope semantics
 ///
 /// [`AuthnScope::System`] holds platform-owned defaults. Tenants adopt
@@ -511,6 +535,9 @@ pub trait FactorStore: Send + Sync + 'static {
 
     /// Runtime factor-config resolution: walk User → Tenant → System and
     /// return the first hit, or `Ok(None)` if the chain is empty end to end.
+    ///
+    /// Of a user's own factors it returns only confirmed ones: sign-in and
+    /// step-up accept what this returns.
     ///
     /// The returned [`ResolvedFactor`] carries both the config and the
     /// scope it was resolved from. Callers use `resolved_from` to CAS
@@ -530,7 +557,8 @@ pub trait FactorStore: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<Option<ResolvedFactor>, Self::Error>> + Send;
 
     /// Admin / display factor-config lookup: fetch the config at EXACTLY
-    /// this scope, with no fallback. Returns `Ok(None)` if no row matches.
+    /// this scope, with no fallback. Returns `Ok(None)` if no row matches,
+    /// and for a user's factor that the user has not confirmed.
     ///
     /// Use for configuration UIs answering "what did this tenant
     /// explicitly configure?", for provisioning tooling that needs to
@@ -701,10 +729,9 @@ pub use auth_method::AuthMethod;
 /// `IdentityStore` is itself an umbrella alias for the three-tier identity
 /// surface (`IdentityLookup + IdentityAuthnLog + IdentityAdmin`), so
 /// `AuthnBackend` resolves transitively to "all three identity tiers + the
-/// factor store, sharing one `Error` type". Adopters who skip
-/// [`IdentityAdmin`] (e.g. SCIM-provisioned deployments) construct the
-/// service with `AuthnService::new(identity, factors)` directly instead
-/// of the `from_backend` helper.
+/// factor store, sharing one `Error` type". `AuthnService::new(identity,
+/// factors)` takes two separate stores and asks the identity store for the
+/// same three tiers.
 pub trait AuthnBackend: IdentityStore<Error = <Self as FactorStore>::Error> + FactorStore {}
 
 impl<T> AuthnBackend for T where

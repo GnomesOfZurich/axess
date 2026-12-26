@@ -55,7 +55,8 @@ impl SessionRevoker for Held {
         &'a self,
         user_id: &'a UserId,
         session: &'a SessionKey,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RevocationError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SessionKey>, RevocationError>> + Send + 'a>>
+    {
         Box::pin(async move {
             self.entered.notify_one();
             self.release.notified().await;
@@ -278,4 +279,71 @@ async fn cancelled_while_settling(committed_first: bool) -> (Arc<jti_log::JtiLog
         .await
         .expect("the log answers");
     (log, resend)
+}
+
+/// The real in-process log, except that its first `settle` fails and changes
+/// nothing, as a shared log's does on a connection that drops.
+struct FirstSettleFails {
+    inner: Arc<jti_log::JtiLog>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl LogoutReplayLog for FirstSettleFails {
+    fn record<'a>(
+        &'a self,
+        issuer: &'a str,
+        jti: &'a str,
+        now: axess_clock::Timestamp,
+    ) -> ReplayFuture<'a, Recorded> {
+        LogoutReplayLog::record(&*self.inner, issuer, jti, now)
+    }
+
+    fn settle<'a>(&'a self, issuer: &'a str, jti: &'a str) -> ReplayFuture<'a, ()> {
+        if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(crate::federation::replay_log::ReplayLogError(
+                    "connection lost".into(),
+                ))
+            });
+        }
+        LogoutReplayLog::settle(&*self.inner, issuer, jti)
+    }
+
+    fn forget<'a>(&'a self, issuer: &'a str, jti: &'a str) -> ReplayFuture<'a, ()> {
+        LogoutReplayLog::forget(&*self.inner, issuer, jti)
+    }
+}
+
+/// A token that was acted on is spent even when the log failed to take that
+/// the first time: it does not stay in flight, a mark a shared log drops long
+/// before the token itself goes stale.
+#[tokio::test]
+async fn a_token_acted_on_is_spent_though_the_first_settle_failed() {
+    let log = Arc::new(jti_log::JtiLog::new(16));
+    let providers: Vec<Arc<dyn OAuthProvider>> = vec![Arc::new(
+        MockOAuthProvider::new("slow")
+            .with_issuer(ISS)
+            .with_client_id(CLIENT)
+            .with_clock(clock()),
+    )];
+    let handler = BackChannelLogoutHandler::new(
+        &providers,
+        Arc::new(SessionRegistryAdapter(MemorySessionRegistry::new())),
+        SidMap::new(),
+        clock(),
+    )
+    .expect("handler")
+    .with_replay_log(Arc::new(FirstSettleFails {
+        inner: log.clone(),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    }));
+
+    assert_eq!(post(&handler, token()).await, Ok(StatusCode::OK));
+    // Lets a settle repeated on a task of its own run.
+    tokio::task::yield_now().await;
+
+    let again = LogoutReplayLog::record(&*log, ISS, "slow-1", start())
+        .await
+        .expect("the log answers");
+    assert_eq!(again, Recorded::Replay);
 }

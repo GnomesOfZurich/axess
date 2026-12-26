@@ -64,15 +64,7 @@ impl BackChannelLogoutHandler {
         // Providers can share an issuer; the one whose client id the token
         // is addressed to verifies it. The first global match stands for the
         // global registration, as before tenants existed.
-        let global = self
-            .providers_by_issuer
-            .get(iss)
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .find(|e| addressed_to(unverified, &e.client_id))
-            })
-            .cloned();
+        let global = self.global.entry_for(iss, unverified);
         let Some(source) = &self.tenants else {
             return Ok(global);
         };

@@ -32,6 +32,7 @@ use axess_factors::oauth::OAuthError;
 use axess_testing::oauth_wiremock::oauth_discovery_document;
 use common::{test_tenant, test_user_in_tenant, uid};
 use std::sync::Arc;
+use std::time::Duration;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -295,6 +296,71 @@ async fn an_attestation_whose_row_cannot_be_written_is_refused() {
     assert!(
         matches!(refused, ProviderChangeError::Audit { .. }),
         "{refused}"
+    );
+}
+
+/// A row the audit store sheds is not written, so there is no attestation
+/// and no hand-over without it.
+#[tokio::test]
+async fn an_operators_act_whose_row_is_shed_is_refused() {
+    refused_without_its_row(MockIdentityStore::arm_record_event_shedding).await;
+}
+
+/// A row the audit store never answers for counts as not written once the
+/// deadline of a provider change has passed.
+#[tokio::test]
+async fn an_operators_act_whose_row_is_never_answered_for_is_refused() {
+    refused_without_its_row(MockIdentityStore::arm_record_event_hang).await;
+}
+
+/// An attestation and a hand-over over an audit store `arm` has put out of
+/// order are both refused, and change nothing.
+async fn refused_without_its_row(arm: fn(&MockIdentityStore)) {
+    let clock = common::test_clock();
+    let server = idp().await;
+    let issuer = server.uri();
+    let store = Arc::new(MemoryTenantOAuthProviderStore::new());
+    let directory = directory_over(&clock, store.clone(), probe_or_attestation());
+    let identity = identity(&clock);
+    let service = AuthnService::builder(identity.clone(), MockFactorStore::new())
+        .with_clock(clock.clone())
+        .with_provider_validation_timeout(Duration::from_millis(20))
+        .build();
+    let request = service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    store
+        .put(record("squatter", &issuer, OWNERS_CLIENT, "guessed"))
+        .await
+        .unwrap();
+    arm(&identity);
+
+    let operator = uid("operator-1");
+    let public = record("acme", "https://idp.example", "public-app", "");
+    let owners = record("owner", &issuer, OWNERS_CLIENT, "owners-secret");
+    let acts = async {
+        let attested = request
+            .attest_tenant_oauth_client_as(&operator, &public, OwnershipPurpose::Register)
+            .await;
+        let handed = request
+            .reassign_tenant_oauth_pair_as(&operator, &directory, owners, None)
+            .await;
+        (attested, handed)
+    };
+    let (attested, handed) = tokio::time::timeout(Duration::from_secs(10), acts)
+        .await
+        .expect("both are answered");
+
+    assert_eq!(
+        [
+            matches!(attested, Err(ProviderChangeError::Audit { .. })),
+            matches!(handed, Err(ProviderChangeError::Audit { .. })),
+        ],
+        [true, true],
+        "attestation, hand-over"
+    );
+    assert_eq!(
+        directory.holder_of(&issuer, OWNERS_CLIENT).await.unwrap(),
+        Some((tenant("squatter"), "sso".to_string())),
+        "nothing changed"
     );
 }
 

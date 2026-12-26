@@ -2,6 +2,7 @@
 //! omitted scope is unchanged, a bearer string is for bearer tokens, a
 //! callback needs a state, and no response is read without a bound.
 
+use super::test_clients::{exchange_client, session};
 use super::*;
 use crate::delegated::error::DelegatedError;
 use axess_clock::Timestamp;
@@ -42,7 +43,6 @@ async fn respond(server: &MockServer, status: u16, body: Vec<u8>) {
 }
 
 async fn grant(server: &MockServer) -> Result<StoredDelegation, DelegatedError> {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let provider = provider(server);
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
     complete_grant_at(
@@ -50,7 +50,7 @@ async fn grant(server: &MockServer) -> Result<StoredDelegation, DelegatedError> 
         &ctx,
         "code",
         &ctx.state,
-        &grant_client(|settings| settings).expect("client"),
+        &exchange_client(),
         t0(),
     )
     .await
@@ -80,9 +80,8 @@ async fn session_over(
     let store = Arc::new(MemoryDelegatedCredentialStore::new());
     let (tenant, user) = (TenantId::from_bytes([1; 16]), UserId::from_bytes([2; 16]));
     store.save(&tenant, &user, credential).await.expect("save");
-    let session = StoredDelegationSession::new(provider, store.clone(), tenant, user)
-        .expect("the default client builds")
-        .with_clock(Arc::new(MockClock::at(t0())));
+    let session =
+        session(provider, store.clone(), tenant, user).with_clock(Arc::new(MockClock::at(t0())));
     (session, store, tenant, user)
 }
 
@@ -194,7 +193,6 @@ async fn code_exchange_without_scope_stores_the_requested_scopes() {
 
 #[tokio::test]
 async fn an_empty_state_is_refused_even_when_the_callback_state_is_empty_too() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     let provider = provider(&server);
     let (_, mut ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
@@ -205,7 +203,7 @@ async fn an_empty_state_is_refused_even_when_the_callback_state_is_empty_too() {
         &ctx,
         "code",
         "",
-        &grant_client(|settings| settings).expect("client"),
+        &exchange_client(),
         &axess_clock::testing::MockClock::at_reference(),
     )
     .await
@@ -457,4 +455,59 @@ async fn a_refused_non_bearer_refresh_still_saves_the_rotated_refresh_token() {
         .expect("load")
         .expect("present");
     assert_eq!(after.refresh_token.as_deref(), Some("rotated-rt"));
+}
+
+/// A refresh whose answer names no token type leaves the type as it was
+/// stored: a token bound to a key is not handed out as a bearer string
+/// because the answer did not say so again.
+#[tokio::test]
+async fn a_refresh_that_names_no_token_type_keeps_the_stored_one() {
+    let server = MockServer::start().await;
+    respond(
+        &server,
+        200,
+        br#"{"access_token":"bound","expires_in":3600}"#.to_vec(),
+    )
+    .await;
+    let provider = provider(&server);
+    let (session, store, tenant, user) =
+        session_over(provider.clone(), stored(&provider, &[], "DPoP")).await;
+
+    let answer = session.get_access_token().await;
+
+    assert!(
+        matches!(&answer, Err(DelegatedError::UnsupportedTokenType(t)) if t == "DPoP"),
+        "got {answer:?}"
+    );
+    let after = store
+        .load(&tenant, &user, &provider.name)
+        .await
+        .expect("load")
+        .expect("present");
+    assert_eq!(after.token_type, "DPoP");
+}
+
+/// An empty refresh token is no refresh token: the answer rotated nothing,
+/// so the stored one is kept as when the field is left out.
+#[tokio::test]
+async fn an_empty_refresh_token_in_the_answer_keeps_the_stored_one() {
+    let server = MockServer::start().await;
+    respond(
+        &server,
+        200,
+        br#"{"access_token":"renewed","refresh_token":"","expires_in":3600}"#.to_vec(),
+    )
+    .await;
+    let provider = provider(&server);
+    let (session, store, tenant, user) =
+        session_over(provider.clone(), stored(&provider, &[], "Bearer")).await;
+
+    session.get_access_token().await.expect("token");
+
+    let after = store
+        .load(&tenant, &user, &provider.name)
+        .await
+        .expect("load")
+        .expect("present");
+    assert_eq!(after.refresh_token.as_deref(), Some("rfr"));
 }

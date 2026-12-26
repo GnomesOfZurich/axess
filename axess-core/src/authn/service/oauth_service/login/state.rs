@@ -29,13 +29,9 @@ where
     /// request and only records, leaving the ceremony in place):
     /// the audit row gives the SOC the signal that the ceremony was
     /// cut short, and `clear_oauth_state` releases the session-side
-    /// PKCE verifier / CSRF state / nonce / etc. so a subsequent
-    /// `begin_oauth_login` doesn't trip the "in-flight ceremony
-    /// already running" rail. Earlier these were two manual calls
-    /// at five sites; one of them subtly omitted the clear in an
-    /// earlier revision before being fixed. Roll them into one
-    /// helper so the next site that fails partway through gets the
-    /// contract for free.
+    /// PKCE verifier, CSRF state, nonce and the rest, so that no later
+    /// callback completes the ceremony that failed. One helper does both, so
+    /// a site that fails partway through cannot omit the clear.
     pub(super) async fn record_oauth_failure_and_clear(
         &self,
         reason: AuthFailureReason,
@@ -64,9 +60,19 @@ where
         binding: Option<CeremonyTenant>,
         provider_name: &str,
     ) -> FederatedProvider {
-        if let Some(kind) = recorded_ceremony_kind(session).await {
-            return kind;
+        match recorded_ceremony_kind(session).await {
+            Some(kind) => kind,
+            None => self.bound_provider_kind(binding, provider_name).await,
         }
+    }
+
+    /// The kind of the provider `provider_name` of a ceremony bound by
+    /// `binding`, as it is configured now.
+    pub(super) async fn bound_provider_kind(
+        &self,
+        binding: Option<CeremonyTenant>,
+        provider_name: &str,
+    ) -> FederatedProvider {
         let scope = match binding {
             Some(binding) => Scope::ceremony(binding, provider_name),
             None => Scope::global(),
@@ -88,7 +94,12 @@ where
         let tenant_id = session.pending_tenant_id().await;
         // The ceremony's provider decides the kind: a binding that does not
         // read names no provider, and the row records the name as it is.
-        let kind = match ceremony_tenant(session).await {
+        let state = session.get_custom(oauth_keys::CSRF_STATE).await;
+        let binding = match state.as_ref().and_then(serde_json::Value::as_str) {
+            Some(state) => ceremony_tenant(state, session).await,
+            None => Err(UnreadableBinding),
+        };
+        let kind = match binding {
             Ok(binding) => {
                 self.ceremony_provider_kind(session, binding, provider_name)
                     .await
@@ -173,19 +184,7 @@ where
     /// the session with partial ceremony state that downstream calls would
     /// treat as an active flow.
     pub(super) async fn clear_oauth_state(&self, session: &AuthSession) {
-        remove_ceremony_keys(session, true, self.inner.clock.now()).await;
-    }
-
-    /// Clear the ceremony state but keep the tenant binding and the kind
-    /// the callback recorded.
-    ///
-    /// `finish_oauth_login` uses this: the binding must survive until
-    /// `complete_oauth_login` has compared it with the resolved user's
-    /// tenant, and the kind until the login and its session record it, and
-    /// `complete` removes both afterwards ([`take_ceremony_tenant`],
-    /// [`forget_ceremony_kind`]).
-    pub(super) async fn clear_oauth_state_except_tenant(&self, session: &AuthSession) {
-        remove_ceremony_keys(session, false, self.inner.clock.now()).await;
+        remove_ceremony_keys(session, self.inner.clock.now()).await;
     }
 }
 
@@ -200,40 +199,35 @@ const CEREMONY_KEYS: &[&str] = &[
     oauth_keys::STARTED,
     oauth_keys::DPOP_KEY,
     oauth_keys::PAR_INFLIGHT,
+    oauth_keys::CEREMONY_TENANT,
+    oauth_keys::CEREMONY_KIND,
 ];
 
 /// The member of a PAR marker that names the `state` of the ceremony the
 /// marker was pushed for: a FAPI begin writes it with its ceremony.
 pub(super) const PAR_MARKER_STATE: &str = "state";
 
-/// Remove the ceremony the session holds, for a callback that ends it: its
-/// keys, and the tenant binding and the recorded kind when `with_tenant`.
-/// The PAR marker goes with the ceremony it was pushed for
+/// Remove the ceremony the session holds, for a callback that ends it. The
+/// PAR marker goes with the ceremony it was pushed for
 /// ([`marker_is_the_ceremonys`]), or once its window has ended at `now`; a
 /// live marker of another ceremony (one a begin without the FAPI profile
 /// kept) stays, and the next FAPI begin meets it.
-async fn remove_ceremony_keys(
-    session: &AuthSession,
-    with_tenant: bool,
-    now: axess_clock::Timestamp,
-) {
+async fn remove_ceremony_keys(session: &AuthSession, now: axess_clock::Timestamp) {
     session
-        .mutate_custom(|obj| {
+        .prune_custom(|obj| {
             let keep_marker = par_marker_is_live(obj.get(oauth_keys::PAR_INFLIGHT), now)
                 && !marker_is_the_ceremonys(obj);
             remove_keys(obj, keep_marker);
-            if with_tenant {
-                obj.remove(oauth_keys::CEREMONY_TENANT);
-                obj.remove(oauth_keys::CEREMONY_KIND);
-            }
         })
         .await;
 }
 
 /// Remove an earlier ceremony from the custom data, for a begin that writes
 /// a new one: the keys [`clear_oauth_state`](AuthnService::clear_oauth_state)
-/// removes, except a PAR marker still live at `now`
-/// ([`par_marker_is_live`]). Every begin keeps such a marker, a begin of a
+/// removes, and the claim lock of a callback that was finished and not
+/// completed, whose claims would otherwise complete under the tenant binding
+/// of the new ceremony. A PAR marker still live at `now`
+/// ([`par_marker_is_live`]) stays. Every begin keeps such a marker, a begin of a
 /// provider without the FAPI profile included: the request it stands for is
 /// still in its single-use window, and the next FAPI begin must meet it.
 /// The callback of the ceremony such a begin started keeps it too
@@ -246,8 +240,7 @@ pub(super) fn clear_for_begin(
         obj,
         par_marker_is_live(obj.get(oauth_keys::PAR_INFLIGHT), now),
     );
-    obj.remove(oauth_keys::CEREMONY_TENANT);
-    obj.remove(oauth_keys::CEREMONY_KIND);
+    obj.remove(oauth_keys::CLAIM_LOCK);
 }
 
 /// Remove [`CEREMONY_KEYS`], the PAR marker only when not `keep_marker`.
@@ -286,8 +279,8 @@ pub(super) fn par_marker_is_live(
         })
 }
 
-/// A stored tenant binding that does not read: tampering, or a session
-/// written by something else. Refused, never taken for no binding.
+/// A tenant binding that is missing, does not read or is another
+/// ceremony's. Refused, never taken for a login of no tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct UnreadableBinding;
 
@@ -301,73 +294,69 @@ pub(in crate::authn::service::oauth_service) struct CeremonyTenant {
     pub(in crate::authn::service::oauth_service) provider_from_tenant: bool,
 }
 
-impl CeremonyTenant {
-    /// The session-bag form: `{"tenant": <id>, "provider_from_tenant": bool}`.
-    pub(super) fn to_value(self) -> serde_json::Value {
-        serde_json::json!({
-            "tenant": self.tenant.to_string(),
-            "provider_from_tenant": self.provider_from_tenant,
-        })
-    }
+/// What a ceremony is begun for, as the session holds it, with the ceremony's
+/// `csrf_state`: `{"tenant": <id or null>, "provider_from_tenant": bool,
+/// "state": <text>}`.
+///
+/// Every begin writes it, one for no tenant with `null`, and it names the
+/// ceremony it belongs to. Requests that share a session merge their writes
+/// key by key, so a value can be gone, or be another ceremony's, while the
+/// rest of the ceremony is there; either is refused by [`ceremony_tenant`].
+pub(super) fn begun_for(binding: Option<CeremonyTenant>, csrf_state: &str) -> serde_json::Value {
+    let mut value = binding_value(binding);
+    value["state"] = csrf_state.into();
+    value
+}
 
-    /// Read the session-bag form. A plain string is the binding a 0.13
-    /// `begin_oauth_login_in_tenant` wrote under the same key (a tenant
-    /// with the global provider). [`UnreadableBinding`] for anything else.
-    fn from_value(value: &serde_json::Value) -> Result<Self, UnreadableBinding> {
-        let parse = |v: &serde_json::Value| {
-            v.as_str()
-                .and_then(|t| t.parse().ok())
-                .ok_or(UnreadableBinding)
-        };
-        match value {
-            serde_json::Value::String(_) => Ok(Self {
-                tenant: parse(value)?,
-                provider_from_tenant: false,
-            }),
-            serde_json::Value::Object(map) => Ok(Self {
-                tenant: map.get("tenant").map(parse).ok_or(UnreadableBinding)??,
-                provider_from_tenant: map
-                    .get("provider_from_tenant")
-                    .and_then(serde_json::Value::as_bool)
-                    .ok_or(UnreadableBinding)?,
-            }),
-            _ => Err(UnreadableBinding),
-        }
+/// `binding` as a JSON object: `{"tenant": <id or null>,
+/// "provider_from_tenant": bool}`.
+pub(super) fn binding_value(binding: Option<CeremonyTenant>) -> serde_json::Value {
+    serde_json::json!({
+        "tenant": binding.map(|bound| bound.tenant.to_string()),
+        "provider_from_tenant": binding.is_some_and(|bound| bound.provider_from_tenant),
+    })
+}
+
+/// Read what [`binding_value`] wrote: `None` for a login of no tenant, which
+/// is stated. A value that leaves either member out is unreadable.
+pub(super) fn read_binding(
+    value: &serde_json::Value,
+) -> Result<Option<CeremonyTenant>, UnreadableBinding> {
+    let provider_from_tenant = value
+        .get("provider_from_tenant")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or(UnreadableBinding)?;
+    match value.get("tenant").ok_or(UnreadableBinding)? {
+        serde_json::Value::Null if !provider_from_tenant => Ok(None),
+        serde_json::Value::String(tenant) => Ok(Some(CeremonyTenant {
+            tenant: tenant.parse().map_err(|_| UnreadableBinding)?,
+            provider_from_tenant,
+        })),
+        _ => Err(UnreadableBinding),
     }
 }
 
-/// The ceremony's tenant binding, if it has one; `Err` when the stored
-/// binding does not read.
+/// The tenant the ceremony with `csrf_state` was begun for, `None` for one
+/// begun for none; `Err` when the session does not say, or says it of a
+/// ceremony with another `state`.
 pub(super) async fn ceremony_tenant(
+    csrf_state: &str,
     session: &AuthSession,
 ) -> Result<Option<CeremonyTenant>, UnreadableBinding> {
-    session
+    let begun_for = session
         .get_custom(oauth_keys::CEREMONY_TENANT)
         .await
-        .map(|v| CeremonyTenant::from_value(&v))
-        .transpose()
-}
-
-/// Remove the ceremony's tenant binding and return what it was: the binding
-/// is single-use, gone whether the check that reads it passes or not.
-pub(super) async fn take_ceremony_tenant(
-    session: &AuthSession,
-) -> Result<Option<CeremonyTenant>, UnreadableBinding> {
-    // Removed under the session's own lock, not `take_custom`: that one
-    // answers `None` when the store cannot confirm the removal, and `None`
-    // here would read as "no binding" and skip the tenant check.
-    session
-        .mutate_custom(|obj| obj.remove(oauth_keys::CEREMONY_TENANT))
-        .await
-        .map(|v| CeremonyTenant::from_value(&v))
-        .transpose()
+        .ok_or(UnreadableBinding)?;
+    if begun_for.get("state").and_then(serde_json::Value::as_str) != Some(csrf_state) {
+        return Err(UnreadableBinding);
+    }
+    read_binding(&begun_for)
 }
 
 /// Record `kind` in `session` as the kind of the ceremony's provider, read
-/// with the provider when the callback resolved it: the rows of the
-/// ceremony that follow, the login's row and the session's assurance name
-/// it, whatever the provider's configuration says by then. `false` when the
-/// session's custom data cannot hold it.
+/// with the provider when the callback resolved it: the failure rows of the
+/// ceremony that follow name it, whatever the provider's configuration says
+/// by then. `false` when the session's custom data cannot hold it.
 pub(super) async fn record_ceremony_kind(session: &AuthSession, kind: &FederatedProvider) -> bool {
     match serde_json::to_value(kind) {
         Ok(value) => session.set_custom(oauth_keys::CEREMONY_KIND, value).await,
@@ -383,10 +372,5 @@ async fn recorded_ceremony_kind(session: &AuthSession) -> Option<FederatedProvid
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
-/// Remove the kind the callback recorded: `complete_oauth_login` has read
-/// it, and like the tenant binding it serves one completion.
-pub(super) async fn forget_ceremony_kind(session: &AuthSession) {
-    session
-        .mutate_custom(|obj| obj.remove(oauth_keys::CEREMONY_KIND))
-        .await;
-}
+#[cfg(test)]
+mod kind_tests;

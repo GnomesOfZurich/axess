@@ -7,13 +7,14 @@ use axess_core::testing::fixtures as common;
 use axess_core::Clock;
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
+use axess_core::authn::assurance::StepUp;
 use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor::{
     FactorConfig, FactorCredential, FactorKind, FactorStep, Fido2Config, Fido2Credential,
     Fido2Options,
 };
 use axess_core::authn::service::FactorOutcome;
-use axess_core::authn::service::{AuthnService, RequestAuthnService};
+use axess_core::authn::service::{AuthnService, PrepareOutcome, RequestAuthnService};
 use axess_core::authn::store::{AuthMethod, FactorStore, IdentityAdmin};
 use axess_core::authn::types::{AuthnScope, StatusDetail};
 use axess_core::testing::{
@@ -258,6 +259,23 @@ fn fixture_with_steps(
     }
 }
 
+/// As [`fixture`] with a passkey stored, its service running on `options`.
+fn fixture_with_options(options: Fido2Options) -> Fixture {
+    let f = fixture(true);
+    let webauthn =
+        WebauthnBuilder::new("localhost", &Url::parse("https://localhost:8443").unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+    let service = AuthnService::builder(f.identity.clone(), f.factors.clone())
+        .with_fido2(AcceptingProvider(DefaultFido2Provider::new(webauthn)))
+        .with_clock(f.clock.clone())
+        .with_fido2_options(options)
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    Fixture { service, ..f }
+}
+
 async fn stored(f: &Fixture) -> Option<Vec<Fido2Credential>> {
     match f
         .factors
@@ -316,6 +334,58 @@ async fn a_passkey_deleted_mid_login_cannot_finish_a_discoverable_login() {
     );
 }
 
+/// Another write to the passkey list while an assertion is verified, which
+/// leaves the passkey in it, does not stop the login: the use is written on
+/// top of it.
+#[tokio::test]
+async fn a_passkey_list_written_while_an_assertion_is_verified_does_not_stop_the_login() {
+    let f = fixture(true);
+    let session = test_session();
+    let list = begin_discoverable(&f, &session).await;
+    f.factors
+        .arm_concurrent_write_on_lost_swap(FactorConfig::clone);
+    f.factors.arm_cas_failures(1);
+
+    let kept = f
+        .service
+        .finish_discoverable_login(&assertion(), &alice(), &list, &session)
+        .await;
+
+    assert!(matches!(kept, Ok(FactorOutcome::Authenticated)), "{kept:?}");
+}
+
+/// The deletion lands after the keys were read and the assertion verified,
+/// when the use is written back: the passkey is gone from the store, so the
+/// assertion fails.
+#[tokio::test]
+async fn a_passkey_deleted_while_its_assertion_is_verified_does_not_log_in() {
+    let f = fixture(true);
+    let session = test_session();
+    let list = begin_discoverable(&f, &session).await;
+    f.factors.arm_concurrent_write_on_lost_swap(|_| {
+        FactorConfig::Fido2(Fido2Config {
+            credentials: vec![],
+        })
+    });
+    f.factors.arm_cas_failures(1);
+
+    let deleted = f
+        .service
+        .finish_discoverable_login(&assertion(), &alice(), &list, &session)
+        .await;
+
+    assert!(
+        matches!(deleted, Err(AuthnError::InvalidAssertion)),
+        "{deleted:?}"
+    );
+    assert!(!session.is_authenticated().await);
+    assert_eq!(f.identity.failed_attempts_for("u1"), 1);
+    assert!(
+        stored(&f).await.unwrap().is_empty(),
+        "nothing was written back"
+    );
+}
+
 /// The assertion is verified against the caller's list, so a credential
 /// that carries the stored credential's id but another key (one a second
 /// account registered under a copied id) must not stand in for it: the
@@ -360,6 +430,48 @@ async fn a_stored_passkey_still_finishes_a_discoverable_login_and_records_use() 
         creds[0].last_used_at.is_some(),
         "the used passkey records its use"
     );
+}
+
+/// Fill the session's custom data so that no value of 200 bytes fits.
+async fn fill(session: &axess_core::session::extractor::AuthSession) {
+    let mut refused = 0;
+    for size in (4..16).rev().map(|power| 1_usize << power) {
+        let kept = session.set_custom(format!("fill{size}"), "x".repeat(size).into());
+        refused += usize::from(!kept.await);
+    }
+    assert!(refused > 0, "the session has room left");
+}
+
+/// A step-up with a ceremony of its own writes its stamp and then the
+/// ceremony. When the second does not fit, the first goes as well: the
+/// session's data is what it was.
+#[tokio::test]
+async fn a_step_up_whose_ceremony_does_not_fit_leaves_the_custom_data_as_it_was() {
+    let f = fixture(true);
+    let session = session_for(&alice()).await;
+    assert!(session.set_custom("room", "x".repeat(600).into()).await);
+    fill(&session).await;
+    session.remove_custom("room").await;
+    let before = session.data().await.custom;
+    let step_up = |anchor: String| {
+        StepUp::Fido2(Fido2Ceremony::AttestedPasskey {
+            trust_anchor: anchor,
+        })
+    };
+
+    let begun = f
+        .service
+        .begin_step_up_for(&session, &step_up("a".repeat(2000)))
+        .await;
+
+    assert!(matches!(begun, Err(AuthnError::NoFlow)), "{begun:?}");
+    assert!(session.is_authenticated().await, "still signed in");
+    assert_eq!(session.data().await.custom, before);
+    let begun = f
+        .service
+        .begin_step_up_for(&session, &step_up("a".to_owned()))
+        .await;
+    assert!(begun.is_ok(), "the stamp had the room: {begun:?}");
 }
 
 #[tokio::test]
@@ -431,6 +543,177 @@ async fn a_stored_passkey_still_satisfies_the_fido2_factor() {
     assert!(session.is_authenticated().await);
 }
 
+/// Add Mallory, of another tenant, with a passkey registered under a copy of
+/// Alice's credential id and a key of her own.
+fn add_mallory(f: &Fixture) {
+    let mut other_tenant = test_tenant();
+    other_tenant.id = common::tid("t2");
+    other_tenant.identifier = "other".into();
+    let mallory = common::test_user_in_tenant("u2", "mallory", "t2");
+    let scope = AuthnScope::User {
+        tenant_id: mallory.tenant_id,
+        user_id: mallory.id,
+    };
+    f.identity
+        .clone()
+        .with_tenant(other_tenant)
+        .with_user(mallory);
+    f.factors
+        .clone()
+        .with_method(
+            &uid("u2"),
+            AuthMethod {
+                name: "passkey".into(),
+                steps: vec![FactorStep::Required(FactorKind::Fido2)],
+                scope: scope.clone(),
+            },
+        )
+        .with_factor(
+            scope,
+            FactorConfig::Fido2(Fido2Config {
+                credentials: vec![Fido2Credential::new(
+                    passkey_with_key(AAAA, 'B'),
+                    "copied id",
+                    f.stored_at,
+                )],
+            }),
+        );
+}
+
+/// A challenge belongs to the login it was issued in. Mallory prepares her
+/// passkey in a login of hers, then begins Alice's on the same session: the
+/// challenge she can answer is not one Alice's login issued, and it verifies
+/// nothing there.
+#[tokio::test]
+async fn a_challenge_of_one_users_login_does_not_verify_in_anothers() {
+    let f = fixture(true);
+    add_mallory(&f);
+    let session = test_session();
+    f.service
+        .begin_login("mallory", "other", &session)
+        .await
+        .unwrap();
+    f.service.prepare_factor(&session).await.unwrap();
+
+    f.service
+        .begin_login("alice", "default", &session)
+        .await
+        .unwrap();
+    let cred = FactorCredential::fido2_assertion(&assertion()).unwrap();
+    let outcome = f.service.verify_factor(&cred, &session).await.unwrap();
+
+    assert!(
+        matches!(outcome, FactorOutcome::InvalidCredential),
+        "got {outcome:?}"
+    );
+    assert!(!session.is_authenticated().await);
+}
+
+/// The challenge names whose login it was issued in, so one that came to lie
+/// in another's login, however it got there, verifies nothing; nor does one
+/// that names nobody, as an earlier release stored it.
+#[tokio::test]
+async fn a_challenge_verifies_only_in_the_login_it_names() {
+    const STATE: &str = "axess.fido2.auth_state";
+    let f = fixture(true);
+    add_mallory(&f);
+    let begun = async |name: &str, tenant: &str| {
+        let session = test_session();
+        let begun = f.service.begin_login(name, tenant, &session).await;
+        begun.unwrap();
+        f.service.prepare_factor(&session).await.unwrap();
+        session
+    };
+    let verified = async |state: serde_json::Value| {
+        let session = begun("alice", "default").await;
+        assert!(session.set_custom(STATE, state).await);
+        let cred = FactorCredential::fido2_assertion(&assertion()).unwrap();
+        let outcome = f.service.verify_factor(&cred, &session).await.unwrap();
+        (outcome, session.is_authenticated().await)
+    };
+    let alices = begun("alice", "default").await.get_custom(STATE).await;
+    let mallorys = begun("mallory", "other").await.get_custom(STATE).await;
+    let (alices, mallorys) = (alices.unwrap(), mallorys.unwrap());
+
+    let without = |member: &str| {
+        let mut state = alices.clone();
+        state.as_object_mut().unwrap().remove(member);
+        state
+    };
+    for (whose, state) in [
+        ("mallory's", mallorys),
+        ("a login's of no user", without("user")),
+        ("a login's of no tenant", without("tenant")),
+        ("an earlier release's", alices["state"].clone()),
+    ] {
+        let (outcome, signed_in) = verified(state).await;
+        assert!(
+            matches!(outcome, FactorOutcome::InvalidCredential),
+            "{whose}: {outcome:?}"
+        );
+        assert!(!signed_in, "{whose}");
+    }
+    let (outcome, signed_in) = verified(alices).await;
+    assert!(
+        matches!(outcome, FactorOutcome::Authenticated) && signed_in,
+        "alice's own: {outcome:?}"
+    );
+}
+
+/// The counter an assertion is held to is the stored one, not the one the
+/// challenge was issued against: of two logins open at once, the one that
+/// answers second with a counter the first already reached is a copy of the
+/// authenticator.
+#[tokio::test]
+async fn a_counter_another_login_already_reached_is_refused() {
+    let f = fixture(true);
+    let (first, second) = (test_session(), test_session());
+    for session in [&first, &second] {
+        f.service
+            .begin_login("alice", "default", session)
+            .await
+            .unwrap();
+        f.service.prepare_factor(session).await.unwrap();
+    }
+    let cred = FactorCredential::fido2_assertion(&assertion()).unwrap();
+    let outcome = f.service.verify_factor(&cred, &first).await.unwrap();
+    assert!(
+        matches!(outcome, FactorOutcome::Authenticated),
+        "got {outcome:?}"
+    );
+
+    let outcome = f.service.verify_factor(&cred, &second).await.unwrap();
+
+    assert!(
+        matches!(outcome, FactorOutcome::InvalidCredential),
+        "got {outcome:?}"
+    );
+    assert!(!second.is_authenticated().await);
+}
+
+/// The same for a discoverable login, whose caller hands in a list read
+/// before another login moved the stored counter.
+#[tokio::test]
+async fn a_discoverable_login_is_held_to_the_stored_counter() {
+    let f = fixture(true);
+    let (first, second) = (test_session(), test_session());
+    let list = begin_discoverable(&f, &first).await;
+    begin_discoverable(&f, &second).await;
+    f.service
+        .finish_discoverable_login(&assertion(), &alice(), &list, &first)
+        .await
+        .unwrap();
+
+    let err = f
+        .service
+        .finish_discoverable_login(&assertion(), &alice(), &list, &second)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, AuthnError::InvalidAssertion), "got {err:?}");
+    assert!(!second.is_authenticated().await);
+}
+
 /// The factor a person picked at a step belongs to that step: once a
 /// passkey passes it, the next step of the method begins with no pick.
 #[tokio::test]
@@ -482,21 +765,48 @@ async fn fill_custom_data(session: &axess_core::session::extractor::AuthSession)
     }
 }
 
+/// Pad the session's custom data so that exactly `free` bytes are left
+/// under its limit of 64 KiB.
+async fn leave_free(session: &axess_core::session::extractor::AuthSession, free: usize) {
+    let used = session
+        .mutate_custom(|bag| {
+            bag.insert("pad".to_string(), serde_json::json!(""));
+            serde_json::to_string(bag).unwrap().len()
+        })
+        .await
+        .expect("the empty pad fits");
+    let pad = "x".repeat(64 * 1024 - used - free);
+    assert!(session.set_custom("pad", serde_json::json!(pad)).await);
+}
+
 /// A challenge handed out without the state that finishes it could never be
 /// finished: when the state does not fit the session, neither flow issues one.
+/// The smaller room holds the start time, so only the state is too large.
 #[tokio::test]
 async fn a_password_flow_challenge_is_refused_when_its_state_does_not_fit() {
     let f = fixture(true);
-    let session = test_session();
-    f.service
-        .begin_login("alice", "default", &session)
-        .await
-        .unwrap();
-    fill_custom_data(&session).await;
+    for (free, issued) in [(120, false), (4_000, true)] {
+        let session = test_session();
+        f.service
+            .begin_login("alice", "default", &session)
+            .await
+            .unwrap();
+        leave_free(&session, free).await;
 
-    let err = f.service.prepare_factor(&session).await.unwrap_err();
+        let prepared = f.service.prepare_factor(&session).await;
 
-    assert!(matches!(err, AuthnError::NoFlow), "got {err:?}");
+        if issued {
+            assert!(
+                matches!(prepared, Ok(PrepareOutcome::Fido2Challenge { .. })),
+                "{free} bytes free: {prepared:?}"
+            );
+        } else {
+            assert!(
+                matches!(prepared, Err(AuthnError::NoFlow)),
+                "{free} bytes free: {prepared:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -533,22 +843,35 @@ async fn a_tenant_bound_challenge_is_refused_when_the_tenant_does_not_fit() {
     assert!(matches!(err, AuthnError::NoFlow), "got {err:?}");
 }
 
-/// A ceremony that cannot be timed must not start.
+/// A ceremony that cannot be timed must not start. The session already
+/// holds a state of the same length and an empty start time, so the start
+/// time is all a new begin needs room for, and one more byte lets it start.
 #[tokio::test]
 async fn a_challenge_is_refused_when_its_start_time_does_not_fit() {
     let f = fixture(true);
-    let session = test_session();
-    f.service.begin_discoverable_login(&session).await.unwrap();
-    session.remove_custom("axess.fido2.disc_started").await;
-    fill_custom_data(&session).await;
+    let start_time = serde_json::json!(f.clock.now().to_rfc3339_numeric_offset()).to_string();
+    let needed = start_time.len() - "null".len();
+    for (free, issued) in [(needed - 1, false), (needed, true)] {
+        let session = test_session();
+        f.service.begin_discoverable_login(&session).await.unwrap();
+        assert!(
+            session
+                .set_custom("axess.fido2.disc_started", serde_json::Value::Null)
+                .await
+        );
+        leave_free(&session, free).await;
 
-    let err = f
-        .service
-        .begin_discoverable_login(&session)
-        .await
-        .unwrap_err();
+        let begun = f.service.begin_discoverable_login(&session).await;
 
-    assert!(matches!(err, AuthnError::NoFlow), "got {err:?}");
+        if issued {
+            assert!(begun.is_ok(), "{free} bytes free: {begun:?}");
+        } else {
+            assert!(
+                matches!(begun, Err(AuthnError::NoFlow)),
+                "{free} bytes free: {begun:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -556,15 +879,19 @@ async fn a_discoverable_failure_leaves_no_ceremony_timestamp() {
     let f = fixture(true);
     let session = test_session();
     // State that is not a `DiscoverableAuthentication`, with its timestamp.
-    session
-        .set_custom("axess.fido2.disc_state", serde_json::json!("not a state"))
-        .await;
-    session
-        .set_custom(
-            "axess.fido2.disc_started",
-            serde_json::Value::String(f.clock.now().to_rfc3339_numeric_offset()),
-        )
-        .await;
+    assert!(
+        session
+            .set_custom("axess.fido2.disc_state", serde_json::json!("not a state"))
+            .await
+    );
+    assert!(
+        session
+            .set_custom(
+                "axess.fido2.disc_started",
+                serde_json::Value::String(f.clock.now().to_rfc3339_numeric_offset()),
+            )
+            .await
+    );
     let err = f
         .service
         .finish_discoverable_login(&assertion(), &alice(), &[], &session)
@@ -668,9 +995,11 @@ async fn a_failed_registration_finish_consumes_the_state() {
         .await
         .unwrap();
     // The ceremony is live, but its state no longer parses.
-    session
-        .set_custom("axess.fido2.reg_state", serde_json::json!("not a state"))
-        .await;
+    assert!(
+        session
+            .set_custom("axess.fido2.reg_state", serde_json::json!("not a state"))
+            .await
+    );
     let err = f
         .service
         .finish_fido2_registration(&user, &registration(), "x", &session)
@@ -711,9 +1040,15 @@ async fn an_account_suspended_mid_registration_cannot_add_a_passkey() {
     assert_eq!(stored(&f).await.unwrap().len(), 1, "no passkey was added");
 }
 
+/// The service sets no limit on the age of the authentication, so the
+/// ceremony timeout of five minutes is all that can refuse the finish. A
+/// registration begun a second later is still inside it and finishes.
 #[tokio::test]
 async fn starting_one_ceremony_does_not_refresh_another_ones_timeout() {
-    let f = fixture(true);
+    let f = fixture_with_options(Fido2Options {
+        max_authn_age: None,
+        ..Fido2Options::default()
+    });
     let user = test_user("u1", "alice");
     let session = session_for(&user).await;
     // A registration left in flight, then the clock runs past the timeout.
@@ -721,7 +1056,13 @@ async fn starting_one_ceremony_does_not_refresh_another_ones_timeout() {
         .begin_fido2_registration(&user, &session)
         .await
         .unwrap();
-    f.clock.advance_secs(301);
+    f.clock.advance_secs(1);
+    let in_time = session_for(&user).await;
+    f.service
+        .begin_fido2_registration(&user, &in_time)
+        .await
+        .unwrap();
+    f.clock.advance_secs(300);
     // A different ceremony starts and stamps its own timestamp.
     f.service.begin_discoverable_login(&session).await.unwrap();
 
@@ -737,6 +1078,12 @@ async fn starting_one_ceremony_does_not_refresh_another_ones_timeout() {
         1,
         "the stale registration did not complete"
     );
+
+    f.service
+        .finish_fido2_registration(&user, &registration(), "in time", &in_time)
+        .await
+        .expect("five minutes old is within the timeout");
+    assert_eq!(stored(&f).await.unwrap().len(), 2);
 }
 
 // ── The passkey login honours the user's own method and the tenant ──────────
@@ -850,6 +1197,30 @@ async fn a_suspended_tenant_refuses_the_passkey_login() {
     assert!(!session.is_authenticated().await);
 }
 
+/// State an earlier release wrote holds no tenant beside it to compare with,
+/// so it is refused rather than taken for a ceremony of no tenant.
+#[tokio::test]
+async fn passkey_login_state_without_its_tenant_is_refused() {
+    for member in ["tenant", "state"] {
+        let f = fixture(true);
+        let session = test_session();
+        let list = begin_discoverable(&f, &session).await;
+        let mut state = session
+            .get_custom("axess.fido2.disc_state")
+            .await
+            .expect("state");
+        let left_out = state.as_object_mut().unwrap().remove(member);
+        assert!(left_out.is_some(), "{member} is in the state");
+        assert!(session.set_custom("axess.fido2.disc_state", state).await);
+        let refused = f
+            .service
+            .finish_discoverable_login(&assertion(), &alice(), &list, &session)
+            .await;
+        assert!(matches!(refused, Err(AuthnError::NoFlow)), "{refused:?}");
+        assert!(!session.is_authenticated().await);
+    }
+}
+
 #[tokio::test]
 async fn a_tenant_bound_ceremony_refuses_a_user_of_another_tenant() {
     let f = fixture(true);
@@ -866,6 +1237,103 @@ async fn a_tenant_bound_ceremony_refuses_a_user_of_another_tenant() {
         .unwrap_err();
     assert!(matches!(err, AuthnError::CrossTenant), "{err:?}");
     assert!(!session.is_authenticated().await);
+}
+
+/// The tenant a ceremony began for binds it also when the stored session is
+/// over its limit, as one that was stored under a higher one is: taking the
+/// ceremony state writes the session, and that write drops the custom data.
+#[tokio::test]
+async fn a_tenant_bound_ceremony_stays_bound_when_the_session_is_over_its_limit() {
+    use axess_core::session::extractor::AuthSession;
+    use axess_core::session::{Sessions, UnrecordedSessionEnds, store::MemorySessionStore};
+    use axess_core::stack::{SessionOnly, Stacked};
+    use axum::{Router, body::Body, http::Request, http::header, routing::get};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const LIMIT: usize = 4096;
+    let f = Arc::new(fixture(true));
+    let store = MemorySessionStore::new().with_clock(Arc::new(f.clock.clone()));
+    let sessions = |limit: usize| {
+        Sessions::without_registry_insecure(
+            store.clone(),
+            axess_core::testing::test_signing_key(45),
+            UnrecordedSessionEnds::insecure(),
+        )
+        .with_clock(f.clock.clone())
+        .with_secure(false)
+        .with_max_custom_bytes(limit)
+    };
+    let draft = |session: AuthSession| async move {
+        let draft = "x".repeat(2 * LIMIT);
+        assert!(session.set_custom("app.draft", draft.into()).await);
+    };
+    let higher = common::serve_session_only(
+        Router::<Stacked<SessionOnly>>::new().route("/draft", get(draft)),
+        sessions(4 * LIMIT),
+    );
+    let sessions = sessions(LIMIT);
+    let begin = {
+        let f = f.clone();
+        move |session: AuthSession| async move {
+            f.service
+                .begin_discoverable_login_in_tenant(
+                    &axess_identity::testing::tenant("t2"),
+                    &session,
+                )
+                .await
+                .expect("begin");
+        }
+    };
+    let finish = move |session: AuthSession| async move {
+        assert!(session.get_custom("app.draft").await.is_some());
+        let list = stored(&f).await.unwrap_or_default();
+        let outcome = f
+            .service
+            .finish_discoverable_login(&assertion(), &alice(), &list, &session)
+            .await;
+        let refused = matches!(outcome, Err(AuthnError::CrossTenant));
+        let signed_in = session.is_authenticated().await;
+        format!("refused={refused} signed_in={signed_in}")
+    };
+    let app = common::serve_session_only(
+        Router::<Stacked<SessionOnly>>::new()
+            .route("/begin", get(begin))
+            .route("/finish", get(finish)),
+        sessions,
+    );
+
+    let begun = app
+        .clone()
+        .oneshot(Request::get("/begin").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let cookie = begun.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let drafted = Request::get("/draft").header(header::COOKIE, &cookie);
+    let drafted = higher.oneshot(drafted.body(Body::empty()).unwrap()).await;
+    assert!(drafted.unwrap().status().is_success());
+    let finished = app
+        .oneshot(
+            Request::get("/finish")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(finished.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::str::from_utf8(&body).unwrap(),
+        "refused=true signed_in=false"
+    );
 }
 
 /// The caller resolved `user` from the credential's user handle and may
@@ -910,12 +1378,14 @@ async fn a_user_supplied_with_the_wrong_tenant_is_refused_before_any_gate_runs()
 async fn a_missing_ceremony_state_does_not_leave_its_timestamp_behind() {
     let f = fixture(true);
     let session = test_session();
-    session
-        .set_custom(
-            "axess.fido2.disc_started",
-            serde_json::Value::String(f.clock.now().to_rfc3339_numeric_offset()),
-        )
-        .await;
+    assert!(
+        session
+            .set_custom(
+                "axess.fido2.disc_started",
+                serde_json::Value::String(f.clock.now().to_rfc3339_numeric_offset()),
+            )
+            .await
+    );
     let err = f
         .service
         .finish_discoverable_login(&assertion(), &alice(), &[], &session)
@@ -1059,10 +1529,10 @@ async fn the_ceremony_tenant_is_cleared_on_the_tenant_gate_exit() {
         .await
         .unwrap_err();
     assert!(matches!(err, AuthnError::InvalidAssertion), "{err:?}");
-    let left = session.get_custom("axess.fido2.disc_tenant").await;
+    let left = session.get_custom("axess.fido2.disc_state").await;
     assert!(
         left.as_ref().is_none_or(|v| v.is_null()),
-        "the ceremony tenant is cleared with the ceremony: {left:?}"
+        "the ceremony is cleared, and the tenant it holds: {left:?}"
     );
 }
 
@@ -1083,10 +1553,10 @@ async fn the_ceremony_tenant_is_cleared_on_the_expiry_exit() {
         .await
         .unwrap_err();
     assert!(matches!(err, AuthnError::NoFlow), "{err:?}");
-    let left = session.get_custom("axess.fido2.disc_tenant").await;
+    let left = session.get_custom("axess.fido2.disc_state").await;
     assert!(
         left.as_ref().is_none_or(|v| v.is_null()),
-        "the ceremony tenant is cleared with the ceremony: {left:?}"
+        "the ceremony is cleared, and the tenant it holds: {left:?}"
     );
 }
 
@@ -1206,4 +1676,134 @@ async fn a_ceremony_start_is_stored_as_rfc_3339_with_a_numeric_offset() {
     f.service.begin_discoverable_login(&session).await.unwrap();
     let stored = session.get_custom("axess.fido2.disc_started").await;
     assert_eq!(stored, Some(serde_json::json!("2026-01-01T00:00:00+00:00")));
+}
+
+/// A passkey login begun for tenant `begun_for` and finished for `alice` of
+/// the default tenant, through the session layer, with `bytes` of the
+/// application's own put in the session on the way, under the higher limit
+/// of an earlier deployment: no edit stores more than the present one holds.
+/// Answers whether the next request is signed in.
+async fn passkey_login_begun_for(
+    begun_for: axess_core::authn::ids::TenantId,
+    faults: axess_core::testing::faults::Faults,
+    bytes: usize,
+) -> bool {
+    use axess_core::session::store::MemorySessionStore;
+    use axess_core::session::{UnrecordedSessionEnds, extractor::AuthSession, layer::Sessions};
+    use axess_core::testing::store_double::StoreDouble;
+    use axum::{Router, body::Body, http::Request, http::header, routing::get};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let f = fixture(true);
+    let list = stored(&f).await.unwrap_or_default();
+    let service = Arc::new(f.service);
+    let begin = service.clone();
+    let clock = f.clock;
+    let store = StoreDouble::over(MemorySessionStore::new().with_clock(Arc::new(clock.clone())))
+        .before(faults.store_hook());
+    let sessions = || {
+        Sessions::without_registry_insecure(
+            store.clone(),
+            axess_core::testing::test_signing_key(9),
+            UnrecordedSessionEnds::insecure(),
+        )
+        .with_secure(false)
+        .with_clock(clock.clone())
+    };
+    let keep = Router::new().route(
+        "/keep",
+        get(move |session: AuthSession| async move {
+            let kept = session
+                .mutate_custom(|own| own.insert("app.cart".into(), "c".repeat(bytes).into()))
+                .await;
+            assert!(kept.is_some(), "{bytes} bytes are stored");
+        }),
+    );
+    let routes = Router::new()
+        .route(
+            "/begin",
+            get(move |session: AuthSession| async move {
+                begin
+                    .begin_discoverable_login_in_tenant(&begun_for, &session)
+                    .await
+                    .unwrap();
+            }),
+        )
+        .route(
+            "/finish",
+            get(move |session: AuthSession| async move {
+                let _ = service
+                    .finish_discoverable_login(&assertion(), &alice(), &list, &session)
+                    .await;
+            }),
+        )
+        .route(
+            "/whoami",
+            get(move |session: AuthSession| async move {
+                let kept = session.get_custom("app.cart").await.is_some();
+                assert!(bytes < 65_536 || !kept, "{bytes} bytes are over the limit");
+                session.is_authenticated().await.to_string()
+            }),
+        );
+    let app = common::serve_session_only(routes, sessions());
+    let earlier = common::serve_session_only(keep, sessions().with_max_custom_bytes(100 * 1024));
+    let mut cookie: Option<String> = None;
+    let mut answers = Vec::new();
+    for path in ["/begin", "/keep", "/finish", "/whoami"] {
+        let mut request = Request::get(path);
+        if let Some(cookie) = &cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let app = if path == "/keep" { &earlier } else { &app };
+        let request = app.clone().oneshot(request.body(Body::empty()).unwrap());
+        let answer = if path == "/finish" {
+            faults.during(request).await.unwrap()
+        } else {
+            request.await.unwrap()
+        };
+        if let Some(set) = answer.headers().get(header::SET_COOKIE) {
+            cookie = set.to_str().unwrap().split(';').next().map(str::to_owned);
+        }
+        let body = axum::body::to_bytes(answer.into_body(), 4096)
+            .await
+            .unwrap();
+        answers.push(String::from_utf8(body.to_vec()).unwrap());
+    }
+    answers.pop().unwrap() == "true"
+}
+
+/// The control: begun for her own tenant, the same login signs her in.
+#[tokio::test]
+async fn a_passkey_login_begun_for_the_users_tenant_signs_in() {
+    for bytes in [0, 60_000] {
+        let own = alice().tenant_id;
+        assert!(passkey_login_begun_for(own, Default::default(), bytes).await);
+    }
+}
+
+/// What the application keeps in the session does not decide who may sign
+/// in: below the limit of 64 KiB and above it.
+#[tokio::test]
+async fn a_full_session_does_not_lift_the_tenant_of_a_passkey_login() {
+    let mut let_in = Vec::new();
+    for bytes in [0, 60_000, 65_536, 70_000] {
+        let other = axess_identity::testing::tenant("t2");
+        if passkey_login_begun_for(other, Default::default(), bytes).await {
+            let_in.push(bytes);
+        }
+    }
+    assert!(let_in.is_empty(), "let in with {let_in:?} bytes");
+}
+
+#[tokio::test]
+async fn a_failed_store_call_does_not_lift_the_tenant_of_a_passkey_login() {
+    use axess_core::testing::faults::{FaultKind, every_fault};
+    let sweep = every_fault(&FaultKind::ANSWERED, |faults| {
+        passkey_login_begun_for(axess_identity::testing::tenant("t2"), faults, 0)
+    })
+    .await;
+    assert!(!sweep.healthy);
+    let let_in: Vec<_> = sweep.failed.iter().filter(|(_, in_)| *in_).collect();
+    assert!(let_in.is_empty(), "let in by {let_in:?}");
 }

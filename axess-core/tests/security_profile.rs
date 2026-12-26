@@ -645,6 +645,23 @@ mod held_at_build {
         assert_eq!(waived.profile_deviations(), [setting]);
     }
 
+    /// The refusal says what it found beside what the profile holds, a limit
+    /// that is longer and one that is missing told apart.
+    #[tokio::test]
+    async fn a_refused_recency_says_what_was_found() {
+        let clock = common::test_clock();
+        let longer = strict(&clock).with_impersonation_max_authn_age(Duration::from_secs(HOUR));
+        let missing = strict(&clock).without_impersonation_max_authn_age();
+        for (builder, expected) in [(longer, "3600s"), (missing, "no limit")] {
+            match builder.try_build().err() {
+                Some(AuthnBuildError::BelowProfileFloor { found, floor, .. }) => {
+                    assert_eq!((found.as_str(), floor.as_str()), (expected, "900s"));
+                }
+                other => panic!("{expected}: {other:?}"),
+            }
+        }
+    }
+
     /// A service that holds its profile lists no deviation: built as the
     /// profile left it, with a waiver it did not need, or with a value
     /// tightened after the profile. A service under no profile says none

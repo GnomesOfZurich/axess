@@ -59,9 +59,11 @@ fn epoch_millis(now: Timestamp) -> u64 {
 ///
 /// The estimate of requests in the trailing window is the previous window's
 /// count weighted by how much of it still overlaps, plus the current count,
-/// all in integer arithmetic. It never undercounts a burst that straddles a
-/// window boundary, so about `max_requests` pass in any trailing window and
-/// not twice that.
+/// all in integer arithmetic. The weight takes the previous requests as spread
+/// evenly over their window. Of requests that all came at its end it counts
+/// too few later in the next one, so up to twice `max_requests` can pass in a
+/// trailing window, and never more: no fixed window admits more than
+/// `max_requests`, and a trailing one lies in two of them.
 #[derive(Debug)]
 pub(super) struct TokenBucket {
     /// Requests admitted in the window that began at `window_start_ms`.
@@ -527,3 +529,6 @@ impl BucketStore {
         }
     }
 }
+
+#[cfg(test)]
+mod group_count_tests;

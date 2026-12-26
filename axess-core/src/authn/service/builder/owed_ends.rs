@@ -35,9 +35,9 @@ struct State {
     idle: Notify,
 }
 
-/// One running task's place in the count, given back when the task ends or
-/// is dropped unrun.
-struct Running(Arc<State>);
+/// One place in the count, of a running task or of an end that waits for the
+/// finish of its request, given back when the task ends or is dropped unrun.
+pub(crate) struct Running(Arc<State>);
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -61,6 +61,12 @@ impl OwedEnds {
         self.spawn_on(&tokio::runtime::Handle::current(), task)
     }
 
+    /// A place in the count for an end that is owed and not yet begun.
+    pub(crate) fn hold(&self) -> Running {
+        self.state.running.fetch_add(1, Ordering::SeqCst);
+        Running(Arc::clone(&self.state))
+    }
+
     /// Run `task` on `runtime`, counted until it ends or is dropped unrun.
     pub(crate) fn spawn_on<F>(
         &self,
@@ -71,8 +77,7 @@ impl OwedEnds {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.state.running.fetch_add(1, Ordering::SeqCst);
-        let running = Running(Arc::clone(&self.state));
+        let running = self.hold();
         runtime.spawn(async move {
             let output = task.await;
             drop(running);
@@ -113,8 +118,9 @@ where
     /// before the runtime is dropped, so those ends are done (see
     /// `OPERATIONS.md`, "Graceful shutdown").
     ///
-    /// Returns how many of the tasks that end them were still running when
-    /// `timeout` passed: `0` when every one had finished. An end left
+    /// Returns how many of the ends were still running, or waiting for the
+    /// finish of their request, when `timeout` passed: `0` when every one had
+    /// finished. An end left
     /// unfinished is not forgotten when the `sid` store outlives the process
     /// (`ValkeySidStore`): the store keeps the session owed, and a login
     /// after the restart ends it. With the in-process map it is lost with

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cedar_policy::{Entities, Entity, EntityUid};
 
-use crate::authz::error::AuthzError;
+use crate::authz::ProviderError;
 use crate::authz::provider::RequestEntityProvider;
 use crate::session::{AuthSession, ReadOnlySession};
 
@@ -46,7 +46,7 @@ impl RequestEntityProvider for CountingProvider {
         resource: &'a EntityUid,
         _: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         // The set depends on the principal and the resource alone.
         Box::pin(async move {

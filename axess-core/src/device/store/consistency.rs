@@ -595,6 +595,16 @@ where
     assert_eq!(level(&store, &t, "recent").await, Some(Trusted), "not due");
     assert_eq!(level(&store, &t, "unknown").await, Some(Unknown));
     assert_eq!(level(&store, &elsewhere, "foreign").await, Some(Trusted));
+    let mut revoked = Vec::new();
+    for label in ["ladder", "never-trusted"] {
+        let row = store.load(&t, &dev_id(label)).await.unwrap().unwrap();
+        revoked.push(row.revoked_at);
+    }
+    assert_eq!(
+        revoked,
+        [None, Some(t0.plus(secs(25)))],
+        "the revoked row carries the time of the sweep, the demoted one none"
+    );
 
     // The same instant again: every window restarted at the step just
     // taken, so nothing is due and nothing is counted.

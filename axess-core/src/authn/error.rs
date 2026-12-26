@@ -1,6 +1,7 @@
 //! Error type for authentication service operations.
 
 use crate::authn::types::EntityState;
+use crate::session::UncheckedSession;
 
 /// Errors that can occur during authentication flows.
 ///
@@ -17,13 +18,19 @@ use crate::authn::types::EntityState;
 /// | `NotActive` | `403 Forbidden` | Account exists and its `EntityState` does not admit a login: pending, terminated, archived, or a `Suspended` reached on a path that does not answer `Locked`. An administrative suspension ends only when an operator ends it. |
 /// | `Locked` | `423 Locked` | The failure counter's lockout (ends by itself after the policy's `duration`, or when an operator resets the counter), or a `Suspended` account on the login path. One status for both: a client retries after `Retry-After`, which a lock that never ends does not carry; it learns nothing about which it was. |
 /// | `Throttled` | `429 Too Many Requests` | Consecutive wrong guesses under this key have earned a delay that has not run; `Retry-After` carries it. |
+/// | `Busy` | `503 Service Unavailable` | Too many password hashes at once; the client retries. |
+/// | `CrossTenant` | `403 Forbidden` | The user, the ceremony or the credential belongs to another tenant. |
+/// | `UnknownTenant` | `403 Forbidden` | The tenant named does not exist. |
 /// | `InvalidAssertion` | `401 Unauthorized` | FIDO2 cryptographic validation failed; credential rejected. |
-/// | `ExternalService` | `502 Bad Gateway` | Upstream provider (LDAP, OAuth IdP) returned an error or timed out. |
+/// | `ExternalService` | `502 Bad Gateway` | Upstream provider (LDAP, OAuth IdP) returned an error or timed out, or the session store failed at the end of a login. |
+/// | `SessionUnverified` | `503 Service Unavailable` | The session the request brought could not be checked, so nothing was begun or completed on it; the client retries. |
+/// | `SessionNotEnded` | `503 Service Unavailable` | A sign-out on a session no store could be asked about: the browser gave it up, the server still holds it. No `Retry-After`: the browser's retry names no session. |
+/// | `BoundSessionNotEnded` | `401 Unauthorized` | A sign-out on a request without the proof of its session's device key: nothing was ended, and the browser keeps the session. |
 /// | `Internal` | `500 Internal Server Error` | The library failed in a way that is not the client's fault and not a store error (a hashing task panicked or the blocking pool shut down). |
 ///
-/// These are suggestions for handler authors. The library does not convert
-/// errors to HTTP responses automatically; that mapping belongs in your
-/// application's error-handling layer.
+/// With the `default-error-response` feature, which the `axess` facade turns
+/// on, the type implements `IntoResponse` with this table, so a handler can
+/// return it. Match on the variants for a body or a status of your own.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthnError<E: std::error::Error + Send + Sync + 'static> {
     /// An error from the underlying identity or factor store.
@@ -38,7 +45,7 @@ pub enum AuthnError<E: std::error::Error + Send + Sync + 'static> {
 
     /// The session is an impersonation, and the deployment does not let an
     /// impersonated session do this: issue a refresh token, enrol or delete
-    /// a factor, or impersonate again (see
+    /// a passkey, or impersonate again (see
     /// [`with_impersonated_credential_changes_allowed`](crate::authn::service::AuthnServiceBuilder::with_impersonated_credential_changes_allowed)).
     /// Suggested HTTP status `403 Forbidden`. The refusal is audited with
     /// [`AuthFailureReason::Impersonated`](crate::authn::event::AuthFailureReason::Impersonated)
@@ -56,8 +63,10 @@ pub enum AuthnError<E: std::error::Error + Send + Sync + 'static> {
     /// is an operator's act and ends only when an operator ends it (or at
     /// the `until` the operator set); the detail's
     /// [`cause`](crate::authn::types::StatusDetail::cause) says which, and
-    /// [`EntityState::is_administratively_disabled`] reads it.
-    #[error("account not active: {0:?}")]
+    /// [`EntityState::is_administratively_disabled`] reads it. The text of the
+    /// error names none of it, since an application may show it to the caller:
+    /// log the state itself.
+    #[error("account not active")]
     NotActive(EntityState),
 
     /// The login was refused because the account is locked.
@@ -109,7 +118,8 @@ pub enum AuthnError<E: std::error::Error + Send + Sync + 'static> {
     InvalidAssertion,
 
     /// An external service (LDAP, OAuth IdP, etc.) failed with a
-    /// non-credential error (connection timeout, network issue, etc.).
+    /// non-credential error (connection timeout, network issue, etc.), or
+    /// the session store failed where a login ends.
     ///
     /// Callers should treat this as a transient failure and may retry or
     /// show a "service unavailable" message, not "invalid credentials".
@@ -176,6 +186,58 @@ pub enum AuthnError<E: std::error::Error + Send + Sync + 'static> {
         /// How long until a guess under this key runs again.
         retry_after: std::time::Duration,
     },
+
+    /// The session the request brought could not be checked: the session
+    /// store, the session registry or the judge of its device key's proof did
+    /// not answer
+    /// ([`ReadOnlySession::is_unverified`](crate::session::ReadOnlySession::is_unverified)).
+    ///
+    /// Nothing of such a request's session is stored, so a sign-in made on it
+    /// would be lost, and the person would go on as whoever the client's
+    /// session belongs to. Every call that begins or completes a sign-in, a
+    /// step-up, a sign-up, an impersonation or a change of a credential
+    /// refuses with this before it asks a store anything: no factor is spent,
+    /// no failure counted, no session ended and no audit event written.
+    /// Suggested HTTP status `503 Service Unavailable` with a `Retry-After`;
+    #[cfg_attr(
+        feature = "default-error-response",
+        doc = "[`into_response_at`](Self::into_response_at)"
+    )]
+    #[cfg_attr(not(feature = "default-error-response"), doc = "`into_response_at`")]
+    /// sends both.
+    #[error(transparent)]
+    SessionUnverified(#[from] crate::authn::SessionUnverified),
+
+    /// A sign-out that did not end the session at the server: the session
+    /// store or the session registry did not answer, so the session the
+    /// browser named could not be read
+    /// ([`ReadOnlySession::is_unverified`](crate::session::ReadOnlySession::is_unverified)).
+    ///
+    /// The response takes the session cookie from the browser, so the person
+    /// is signed out there. The stored session is as it was, and whoever holds
+    /// a copy of the cookie is signed in with it once the store answers. Tell
+    /// the person so, keep the [`UncheckedSession`], and end it when the
+    /// stores are back with
+    /// [`end_unchecked_session`](crate::authn::service::RequestAuthnService::end_unchecked_session),
+    /// which follows it to the key it has by then. Deleting the row under the
+    /// key alone misses a session that has rotated since. Suggested HTTP status `503 Service Unavailable`, without a `Retry-After`, since
+    /// the browser's next request names no session to end.
+    #[error("the session could not be ended: a store did not answer")]
+    SessionNotEnded(UncheckedSession),
+
+    /// A sign-out that ended nothing: the request presented the cookie of a
+    /// session bound to a device key and no proof of the key
+    /// ([`ReadOnlySession::missing_key_proof`](crate::session::ReadOnlySession::missing_key_proof)),
+    /// so it ran as a guest in that session's place.
+    ///
+    /// The session is as it was, in the store, in the registry and in the
+    /// browser, whose cookies the response leaves alone. It is not ended,
+    /// since whoever copied the cookie can send such a request as well. Do
+    /// not tell the person that they are signed out: the same call ends the
+    /// session on a request that carries the proof, which a browser refreshes
+    /// before its next request. Suggested HTTP status `401 Unauthorized`.
+    #[error("the session was not ended: the request did not prove its device key")]
+    BoundSessionNotEnded,
 
     /// The library itself failed: a blocking task (password hashing) panicked
     /// or the blocking pool was shut down. Not the client's fault and not a
@@ -327,6 +389,17 @@ impl<E: std::error::Error + Send + Sync + 'static> AuthnError<E> {
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many attempts, retry later",
             ),
+            AuthnError::SessionUnverified(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "service busy, retry later")
+            }
+            AuthnError::SessionNotEnded(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "signed out here, but the session could not be ended",
+            ),
+            AuthnError::BoundSessionNotEnded => (
+                StatusCode::UNAUTHORIZED,
+                "not signed out: the request did not prove its device key",
+            ),
             AuthnError::Internal(_) => {
                 tracing::error!(error = %self, "internal authentication error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -346,6 +419,7 @@ impl<E: std::error::Error + Send + Sync + 'static> AuthnError<E> {
             AuthnError::Busy { retry_after } | AuthnError::Throttled { retry_after } => Some(
                 u64::try_from(retry_after.as_millis().div_ceil(1000).max(1)).unwrap_or(u64::MAX),
             ),
+            AuthnError::SessionUnverified(_) => Some(crate::unavailable::RETRY_AFTER_SECS),
             _ => None,
         };
         // `Retry-After` can only state a time, so a lock that never ends

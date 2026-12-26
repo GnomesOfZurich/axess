@@ -385,10 +385,20 @@ fn missing_exp_rejected_by_default() {
 }
 
 /// An `exp` the verifier cannot read as an integer (a float, a string) is
-/// not "no exp" and not "a far future": it is refused.
+/// not "no exp" and not "a far future": it is refused for what it is, also
+/// by a caller that takes a token with no `exp`.
 #[test]
 fn non_integer_exp_rejected() {
     let (der, jwks, kid) = rsa_keypair();
+    let clock = axess_clock::testing::MockClock::at_reference();
+    let verify = |claims: &serde_json::Value, require_exp: bool| {
+        let config = ValidationConfig {
+            require_exp,
+            ..lax_config()
+        };
+        let token = sign_jwt(claims, &kid, &der);
+        verify_jwt(&token, &jwks, &config, &JwsPolicy::default(), &clock)
+    };
     for exp in [
         serde_json::json!(1.0e9),
         serde_json::json!("1"),
@@ -396,12 +406,21 @@ fn non_integer_exp_rejected() {
     ] {
         let mut claims = sample_claims();
         claims["exp"] = exp.clone();
-        let token = sign_jwt(&claims, &kid, &der);
-        let result = verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default());
-        assert!(
-            matches!(result, Err(JwtError::VerificationFailed(ref m)) if m.contains("exp")),
-            "exp {exp} must be rejected: {result:?}"
-        );
+        for require_exp in [true, false] {
+            let result = verify(&claims, require_exp);
+            assert!(
+                matches!(
+                    result,
+                    Err(JwtError::VerificationFailed(ref m)) if m == "exp claim is not an integer"
+                ),
+                "exp {exp} with require_exp {require_exp} must be rejected: {result:?}"
+            );
+        }
+    }
+    // The same token with an integer `exp` verifies either way.
+    for require_exp in [true, false] {
+        let result = verify(&sample_claims(), require_exp);
+        assert!(result.is_ok(), "{result:?}");
     }
 }
 
@@ -552,6 +571,50 @@ fn a_jwk_marked_for_encryption_is_not_a_signature_key() {
     let token_no_use = sign_jwt(&sample_claims(), &kid, &der);
     assert!(verify_jwt_signature(&token_no_use, &jwks, None, &JwsPolicy::default()).is_ok());
     let _ = token;
+}
+
+/// `key_ops` says what a key may be used for as `use` does (RFC 7517
+/// section 4.3): a key that lists its operations without `verify` is not a
+/// signature key.
+#[test]
+fn a_jwk_whose_operations_leave_out_verify_is_not_a_signature_key() {
+    let (der, jwks, kid) = rsa_keypair();
+    let token = sign_jwt(&sample_claims(), &kid, &der);
+    let verdict = |key_ops: serde_json::Value| {
+        let mut value = serde_json::to_value(&jwks).expect("serialise");
+        let key = value["keys"][0].as_object_mut().unwrap();
+        key.remove("use");
+        key.insert("key_ops".to_owned(), key_ops);
+        let jwks: JwkSet = serde_json::from_value(value).expect("JwkSet parse");
+        verify_jwt_signature(&token, &jwks, None, &JwsPolicy::default())
+    };
+
+    let refused = verdict(serde_json::json!(["encrypt", "wrapKey"]));
+    assert!(
+        matches!(&refused, Err(JwtError::KeyConstruction(m)) if m.contains("key_ops")),
+        "{refused:?}"
+    );
+    assert!(verdict(serde_json::json!(["verify"])).is_ok());
+}
+
+/// A named key verifies a token exactly when its `use` and `key_ops` say
+/// that it may, by the table every such path is held to.
+#[test]
+fn a_named_key_verifies_only_what_it_is_published_for() {
+    let (der, jwks, kid) = rsa_keypair();
+    let token = sign_jwt(&sample_claims(), &kid, &der);
+    let key = serde_json::to_value(&jwks.keys[0]).expect("serialise");
+    let mut wrong = Vec::new();
+    for case in axess_testing::jwk_uses::jwk_uses() {
+        let set = serde_json::json!({ "keys": [case.on(key.clone())] });
+        let verified = serde_json::from_value(set).is_ok_and(|set| {
+            verify_jwt_signature(&token, &set, None, &JwsPolicy::default()).is_ok()
+        });
+        if verified != case.verifies {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "RFC 7517 says otherwise: {wrong:#?}");
 }
 
 /// A token whose header lists, under `crit`, an extension parameter the

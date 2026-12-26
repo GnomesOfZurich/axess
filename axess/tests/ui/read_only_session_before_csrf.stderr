@@ -5,19 +5,21 @@ error[E0599]: no method named `clear` found for struct `ReadOnlySession` in the 
    |             ^^^^^ method not found in `ReadOnlySession`
 
 error[E0308]: mismatched types
-  --> tests/ui/read_only_session_before_csrf.rs:25:23
+  --> tests/ui/read_only_session_before_csrf.rs:25:15
    |
-25 |     validator.enforce(&session).await
-   |               ------- ^^^^^^^^ expected `&AuthSession`, found `&ReadOnlySession`
-   |               |
-   |               arguments to this method are incorrect
+25 |     v.enforce(&s).await
+   |       ------- ^^ expected `&AuthSession`, found `&ReadOnlySession`
+   |       |
+   |       arguments to this method are incorrect
    |
    = note: expected reference `&AuthSession`
               found reference `&ReadOnlySession`
 note: method defined here
   --> $WORKSPACE/axess-core/src/authn/service/session_validator.rs
    |
-   |     pub async fn enforce(&self, session: &AuthSession) -> bool {
+   | impl SessionValidator {
+...
+   |     pub async fn enforce(&self, session: &AuthSession) -> Result<bool, SessionUnverified> {
    |                  ^^^^^^^
 
 error[E0277]: `GateFn<fn(AuthSession, axum::http::Request<axum::body::Body>, Next) -> impl Future<Output = axum::http::Response<axum::body::Body>> {writes}, ()>` is not a gate of the level and edge it is attached at

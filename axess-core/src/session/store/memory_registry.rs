@@ -3,6 +3,7 @@
 
 use super::{
     Admission, CutOff, MAX_MOVE_RECORDS_PER_USER, MoveOutcome, RegisterOutcome, SessionRegistry,
+    StandOutcome,
 };
 use crate::authn::ids::UserId;
 use crate::health::{HealthCheck, HealthStatus};
@@ -20,12 +21,14 @@ use std::time::Duration;
 /// their sessions' moves. **For testing and single-node development only.**
 ///
 /// The entries are a `Vec<SessionKey>` whose push order tracks insertion order so
-/// [`Self::active_sessions`] returns sessions oldest-first, satisfying
+/// [`Self::active_sessions`] returns sessions oldest-first, those unused for
+/// a lifetime before the others, satisfying
 /// the [`SessionRegistry::active_sessions`] "ordered oldest first"
 /// contract (load-bearing for the
 /// [`max_sessions_per_user`](crate::authn::service::AuthnServiceBuilder::with_max_sessions_per_user)
 /// FIFO eviction in `complete_factor_step`). A move replaces a session's
-/// key in place, so the session keeps its place in that order. The cost is
+/// key in place, so the session keeps its place in that order, and a pending
+/// session goes last when it comes to stand. The cost is
 /// O(N) lookup for `is_valid` and `invalidate_session`, but N is bounded by
 /// the concurrent-session limit (typically ≤10) and the Memory registry is
 /// testing-only.
@@ -35,18 +38,21 @@ use std::time::Duration;
 ///
 /// # Lifetime
 ///
-/// Each entry carries the time it was registered or last used, and is
-/// forgotten once it is older than the registry's TTL (24 hours by default,
-/// as in `ValkeySessionRegistry`; see [`with_ttl`](Self::with_ttl)). A
-/// session that is used keeps its entry: `is_valid` moves the stamp forward
-/// once half the TTL has gone. A move record lives as long as the entry it
-/// leads to. The clock is injectable with [`with_clock`](Self::with_clock).
+/// Each entry carries the time it was registered or last used. A session
+/// that is used keeps its entry: `is_valid` moves the stamp forward once
+/// an eighth of the registry's TTL has gone (24 hours by default, as in
+/// `ValkeySessionRegistry`; see [`with_ttl`](Self::with_ttl)). An entry is
+/// forgotten nine eighths of a TTL after its stamp, so it lives for at least
+/// a whole TTL after the check that last found it. A move record lives as
+/// long as the entry it leads to. The clock is injectable with [`with_clock`](Self::with_clock).
 ///
 /// [`invalidate_user`](SessionRegistry::invalidate_user) keeps the latest
-/// time it ran for a user, for the TTL, so a session admitted at or before
+/// time it ran for a user, for as long as an entry lives, so a session admitted at or before
 /// it is refused by `register` and not held valid by `is_valid`; each entry
 /// keeps the time its session was admitted, which a move carries to the new
-/// key.
+/// key. [`invalidate_other_sessions`](SessionRegistry::invalidate_other_sessions)
+/// keeps the time too, one tick back, and admits the kept session again at
+/// the time it ran.
 #[derive(Clone)]
 pub struct MemorySessionRegistry {
     pub(super) valid: Arc<Mutex<HashMap<Arc<str>, UserEntries>>>,
@@ -63,12 +69,14 @@ pub struct MemorySessionRegistry {
 const MIN_SWEEP_USERS: usize = 32;
 
 /// A session's entry: its key, when it was registered or last used, and
-/// when the session was admitted ([`Admission`]).
+/// when the session was admitted ([`Admission`]), and whether its login
+/// stands ([`SessionRegistry::stand`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RegisteredSession {
     pub(super) key: SessionKey,
     pub(super) seen: axess_clock::Timestamp,
     pub(super) admitted: axess_clock::Timestamp,
+    pub(super) stands: bool,
 }
 
 /// A move record: the session that was under `former` is under `target`.
@@ -111,6 +119,16 @@ impl UserEntries {
         entry.seen > cutoff && self.admits(entry.admitted)
     }
 
+    /// Record that the user's sessions admitted before `now` were cut off.
+    /// The time kept is a tick back, so a sign-in admitted at `now` itself
+    /// came after, and it never moves back.
+    fn cut_off_at(&mut self, now: axess_clock::Timestamp) {
+        let before = now
+            .checked_sub(axess_clock::SignedDuration::nanoseconds(1))
+            .unwrap_or(axess_clock::Timestamp::MIN);
+        self.ended_at = Some(self.ended_at.map_or(before, |earlier| earlier.max(before)));
+    }
+
     /// Whether nothing is left to keep: no entry and no time of an ending.
     fn is_empty(&self) -> bool {
         self.sessions.is_empty() && self.ended_at.is_none()
@@ -121,6 +139,51 @@ impl UserEntries {
         self.sessions
             .iter()
             .any(|entry| entry.key == *session && self.holds(entry, cutoff))
+    }
+
+    /// Enter `session`, seen `now`, unless the user's sessions were ended
+    /// since it was admitted. A session held already keeps its entry, and its
+    /// place unless it comes to stand with this.
+    fn enter(
+        &mut self,
+        session: &SessionKey,
+        now: axess_clock::Timestamp,
+        admitted: axess_clock::Timestamp,
+        stands: bool,
+    ) -> RegisterOutcome {
+        if !self.admits(admitted) {
+            return RegisterOutcome::EndedSince;
+        }
+        match self.sessions.iter_mut().find(|e| e.key == *session) {
+            Some(found) => {
+                found.seen = now;
+                if stands {
+                    self.settle(session);
+                }
+            }
+            None => self.sessions.push(RegisteredSession {
+                key: *session,
+                seen: now,
+                admitted,
+                stands,
+            }),
+        }
+        // A registered key is not a former one.
+        self.moves.retain(|record| record.former != *session);
+        RegisterOutcome::Registered
+    }
+
+    /// The session under `session` stands: one that was pending takes the
+    /// last place, as the newest.
+    fn settle(&mut self, session: &SessionKey) {
+        let pending = |entry: &RegisteredSession| entry.key == *session && !entry.stands;
+        if let Some(at) = self.sessions.iter().position(pending) {
+            let entry = self.sessions.remove(at);
+            self.sessions.push(RegisteredSession {
+                stands: true,
+                ..entry
+            });
+        }
     }
 
     /// The key the session once under `session` is under now, when live.
@@ -177,7 +240,9 @@ impl MemorySessionRegistry {
         Arc::new(super::SessionRegistryAdapter(self))
     }
 
-    /// Set how long an entry lives without being used. Defaults to 24 hours.
+    /// Set how long a session lives without being used: the TTL of the
+    /// sessions, or longer. An entry lives for at least this long after its
+    /// last use, and for at most an eighth longer. Defaults to 24 hours.
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
         self
@@ -192,13 +257,51 @@ impl MemorySessionRegistry {
 
     /// The oldest stamp that is still live at `now`.
     fn cutoff(&self, now: axess_clock::Timestamp) -> axess_clock::Timestamp {
-        axess_clock::SignedDuration::try_from(self.ttl)
-            .ok()
-            .and_then(|ttl| now.checked_sub(ttl))
-            // A lifetime longer than the range reaches back before every
-            // reading: every stamp is still live.
-            .unwrap_or(axess_clock::Timestamp::MIN)
+        before(now, super::entry_lifetime(self.ttl))
     }
+
+    /// Both registrations: the check of the user's last ending and the write
+    /// are under one hold of the lock.
+    fn enter(
+        &self,
+        user_id: &UserId,
+        session: &SessionKey,
+        admission: Admission,
+        stands: bool,
+    ) -> RegisterOutcome {
+        let now = self.clock.now();
+        let cutoff = self.cutoff(now);
+        let mut valid = lock(&self.valid);
+        // Entries past the TTL go, and so do the records that led to them.
+        let entry = valid.entry(Arc::from(user_id.to_string())).or_default();
+        entry.prune(cutoff);
+        let outcome = entry.enter(session, now, admission.admitted_at(now), stands);
+        if outcome == RegisterOutcome::EndedSince {
+            return outcome;
+        }
+        // Users who never return would keep their entries for ever, since
+        // the prune above reaches only the registering user. Once the map
+        // has grown to the sweep size, every user's expired entries go.
+        use std::sync::atomic::Ordering::Relaxed;
+        if valid.len() >= self.sweep_at.load(Relaxed) {
+            valid.retain(|_, entry| {
+                entry.prune(cutoff);
+                !entry.is_empty()
+            });
+            self.sweep_at
+                .store(valid.len().saturating_mul(2).max(MIN_SWEEP_USERS), Relaxed);
+        }
+        outcome
+    }
+}
+
+/// The time `lifetime` before `now`, or the earliest there is when that lies
+/// before the range: then no stamp is older.
+fn before(now: axess_clock::Timestamp, lifetime: Duration) -> axess_clock::Timestamp {
+    axess_clock::SignedDuration::try_from(lifetime)
+        .ok()
+        .and_then(|lifetime| now.checked_sub(lifetime))
+        .unwrap_or(axess_clock::Timestamp::MIN)
 }
 
 /// Infallible error for the in-memory registry. The in-memory backend
@@ -217,43 +320,32 @@ impl SessionRegistry for MemorySessionRegistry {
         session: &SessionKey,
         admission: Admission,
     ) -> Result<RegisterOutcome, Self::Error> {
-        // Dedup-on-insert preserves FIFO semantics; a re-register of an
-        // existing key keeps the original position (it renews the stamp)
-        // rather than appending a duplicate. Entries past the TTL go, and so
-        // do the records that led to them. The check of the user's last
-        // ending and the write are under one hold of the lock.
-        let now = self.clock.now();
-        let cutoff = self.cutoff(now);
-        let admitted = admission.admitted_at(now);
+        Ok(self.enter(user_id, session, admission, true))
+    }
+
+    async fn register_pending(
+        &self,
+        user_id: &UserId,
+        session: &SessionKey,
+        admission: Admission,
+    ) -> Result<RegisterOutcome, Self::Error> {
+        Ok(self.enter(user_id, session, admission, false))
+    }
+
+    async fn stand(
+        &self,
+        user_id: &UserId,
+        session: &SessionKey,
+    ) -> Result<StandOutcome, Self::Error> {
+        let cutoff = self.cutoff(self.clock.now());
         let mut valid = lock(&self.valid);
-        let entry = valid.entry(Arc::from(user_id.to_string())).or_default();
-        entry.prune(cutoff);
-        if !entry.admits(admitted) {
-            return Ok(RegisterOutcome::EndedSince);
-        }
-        match entry.sessions.iter_mut().find(|e| e.key == *session) {
-            Some(found) => found.seen = now,
-            None => entry.sessions.push(RegisteredSession {
-                key: *session,
-                seen: now,
-                admitted,
-            }),
-        }
-        // A registered key is not a former one.
-        entry.moves.retain(|record| record.former != *session);
-        // Users who never return would keep their entries for ever, since
-        // the prune above reaches only the registering user. Once the map
-        // has grown to the sweep size, every user's expired entries go.
-        use std::sync::atomic::Ordering::Relaxed;
-        if valid.len() >= self.sweep_at.load(Relaxed) {
-            valid.retain(|_, entry| {
-                entry.prune(cutoff);
-                !entry.is_empty()
-            });
-            self.sweep_at
-                .store(valid.len().saturating_mul(2).max(MIN_SWEEP_USERS), Relaxed);
-        }
-        Ok(RegisterOutcome::Registered)
+        Ok(match valid.get_mut(user_id.to_string().as_str()) {
+            Some(entry) if entry.live(session, cutoff) => {
+                entry.settle(session);
+                StandOutcome::Stands
+            }
+            _ => StandOutcome::NotHeld,
+        })
     }
 
     async fn is_valid(&self, user_id: &UserId, session: &SessionKey) -> Result<bool, Self::Error> {
@@ -265,7 +357,7 @@ impl SessionRegistry for MemorySessionRegistry {
         let Some(entry) = valid.get_mut(user_id.to_string().as_str()) else {
             return Ok(false);
         };
-        let half = axess_clock::SignedDuration::try_from(self.ttl / 2)
+        let due = axess_clock::SignedDuration::try_from(super::stamp_due_after(self.ttl))
             .unwrap_or(axess_clock::SignedDuration::MAX);
         let ended_at = entry.ended_at;
         Ok(entry
@@ -278,8 +370,9 @@ impl SessionRegistry for MemorySessionRegistry {
                 let live =
                     found.seen > cutoff && ended_at.is_none_or(|ended| found.admitted > ended);
                 // A session that is used keeps its entry, as in the Valkey
-                // registry: the stamp moves forward once half the TTL has gone.
-                if live && now.since(found.seen) >= half {
+                // registry: the stamp moves forward once an eighth of
+                // the TTL has gone.
+                if live && now.since(found.seen) >= due {
                     found.seen = now;
                 }
                 live
@@ -288,7 +381,7 @@ impl SessionRegistry for MemorySessionRegistry {
 
     async fn invalidate_user(&self, user_id: &UserId) -> Result<(), Self::Error> {
         // The entries and the records go; the time of the ending stays, for
-        // the TTL, so a session admitted before it cannot register after.
+        // as long as an entry lives, so a session admitted before it cannot register after.
         // The time is read under the lock and never moves back: of two
         // endings that overlap, or of two on a clock set back between them,
         // the later time stays.
@@ -313,15 +406,16 @@ impl SessionRegistry for MemorySessionRegistry {
         &self,
         user_id: &UserId,
         session: &SessionKey,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<Option<SessionKey>, Self::Error> {
         // One hold of the lock: the session `session` names, or the one a
         // move took it to, is ended with everything under `session` and the
         // records that led to it.
         let cutoff = self.cutoff(self.clock.now());
         let key = user_id.to_string();
         let mut valid = lock(&self.valid);
+        let mut target = None;
         if let Some(entry) = valid.get_mut(key.as_str()) {
-            let target = entry.current(session, cutoff);
+            target = entry.current(session, cutoff);
             entry
                 .sessions
                 .retain(|e| e.key != *session && Some(e.key) != target);
@@ -332,7 +426,7 @@ impl SessionRegistry for MemorySessionRegistry {
         // A user with no session left, and no ending to remember, keeps no
         // entry.
         valid.retain(|k, v| &**k != key.as_str() || !v.is_empty());
-        Ok(())
+        Ok(target)
     }
 
     async fn invalidate_other_sessions(
@@ -342,10 +436,12 @@ impl SessionRegistry for MemorySessionRegistry {
     ) -> Result<CutOff, Self::Error> {
         // One hold of the map's lock from the look for `keep` to the last
         // removal: a registration or a move lands before it and is ended, or
-        // after it.
-        let cutoff = self.cutoff(self.clock.now());
-        let key = user_id.to_string();
+        // after it. The time it ran stays, so one whose checks passed before
+        // it cannot register after it.
         let mut valid = lock(&self.valid);
+        let now = self.clock.now();
+        let cutoff = self.cutoff(now);
+        let key = user_id.to_string();
         let Some(entry) = valid.get_mut(key.as_str()) else {
             return Ok(CutOff::NotHeld);
         };
@@ -358,6 +454,10 @@ impl SessionRegistry for MemorySessionRegistry {
                 .collect();
             entry.sessions.retain(|e| e.key == *keep);
             entry.moves.retain(|record| record.target == *keep);
+            entry.cut_off_at(now);
+            for kept in &mut entry.sessions {
+                kept.admitted = kept.admitted.max(now);
+            }
             return Ok(CutOff::KeptOne {
                 ended,
                 missed: None,
@@ -367,12 +467,11 @@ impl SessionRegistry for MemorySessionRegistry {
             return Ok(CutOff::NotHeld);
         }
         // Another request moved the session to keep: every session of the
-        // user ends, that one included (see the trait). The time of an
-        // earlier ending of every session stays.
+        // user ends, that one included (see the trait).
         let ended = entry.sessions.iter().map(|e| e.key).collect();
         entry.sessions.clear();
         entry.moves.clear();
-        valid.retain(|k, v| &**k != key.as_str() || !v.is_empty());
+        entry.cut_off_at(now);
         Ok(CutOff::KeptNone {
             ended,
             missed: None,
@@ -400,7 +499,13 @@ impl SessionRegistry for MemorySessionRegistry {
             .iter()
             .position(|e| e.key == *old && entry.admits(e.admitted))
         else {
-            return Ok(MoveOutcome::OldGone);
+            // The move was made already, and is asked for again.
+            let made = old != new && entry.current(old, cutoff) == Some(*new);
+            return Ok(if made {
+                MoveOutcome::Moved
+            } else {
+                MoveOutcome::OldGone
+            });
         };
         if old == new {
             entry.sessions[at].seen = now;
@@ -418,13 +523,10 @@ impl SessionRegistry for MemorySessionRegistry {
             }
             None => at,
         };
-        // The session keeps the time it was admitted.
-        let admitted = entry.sessions[at].admitted;
-        entry.sessions[at] = RegisteredSession {
-            key: *new,
-            seen: now,
-            admitted,
-        };
+        // The session keeps the time it was admitted, and stands or is
+        // pending as it was.
+        entry.sessions[at].key = *new;
+        entry.sessions[at].seen = now;
         for record in &mut entry.moves {
             if record.target == *old {
                 record.target = *new;
@@ -452,18 +554,22 @@ impl SessionRegistry for MemorySessionRegistry {
     }
 
     async fn active_sessions(&self, user_id: &UserId) -> Result<Vec<SessionKey>, Self::Error> {
-        let cutoff = self.cutoff(self.clock.now());
-        Ok(lock(&self.valid)
-            .get(user_id.to_string().as_str())
-            .map(|entry| {
-                entry
-                    .sessions
-                    .iter()
-                    .filter(|e| entry.holds(e, cutoff))
-                    .map(|e| e.key)
-                    .collect()
-            })
-            .unwrap_or_default())
+        let now = self.clock.now();
+        let cutoff = self.cutoff(now);
+        let unused_since = before(now, self.ttl);
+        let valid = lock(&self.valid);
+        let Some(entry) = valid.get(user_id.to_string().as_str()) else {
+            return Ok(Vec::new());
+        };
+        // The sessions that stand, in registration order, but a session whose
+        // last recorded use is a TTL or more ago first, so the limit ends it
+        // before one in use.
+        let (in_use, unused): (Vec<&RegisteredSession>, Vec<_>) = entry
+            .sessions
+            .iter()
+            .filter(|e| e.stands && entry.holds(e, cutoff))
+            .partition(|e| e.seen > unused_since);
+        Ok(unused.into_iter().chain(in_use).map(|e| e.key).collect())
     }
 }
 

@@ -33,14 +33,24 @@ fn a_varint_reads_back_at_every_width() {
     }
 }
 
+/// The bits of the first ten bytes fit in 64, so only the length refuses the
+/// eleventh; the same encoding one byte shorter is read.
 #[test]
 fn an_eleven_byte_varint_is_refused() {
     let mut message = vec![0x08];
-    message.extend([0xFF; 10]);
+    message.extend([0x80; 10]);
     message.push(0x01);
     assert_eq!(
         Reader::new(&message).next_field(),
         Err(WireError::VarintOverflow)
+    );
+
+    let mut message = vec![0x08];
+    message.extend([0x80; 9]);
+    message.push(0x01);
+    assert_eq!(
+        Reader::new(&message).next_field(),
+        Ok(Some((1, Field::Varint(1 << 63))))
     );
 }
 

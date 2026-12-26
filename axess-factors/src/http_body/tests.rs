@@ -301,6 +301,34 @@ fn a_body_read_up_to_its_cap_keeps_the_first_bytes_and_says_it_cut() {
     assert_eq!(bytes.capacity(), 10);
 }
 
+/// The buffer is allocated once for a declared length, and one that must
+/// grow moves to a buffer of twice the size, never past the cap: growth in
+/// place would free the bytes of a token unwiped. The rendering tells the
+/// two lengths and none of the bytes.
+#[test]
+fn a_body_moves_to_a_new_buffer_only_when_it_outgrows_the_one_it_has() {
+    let mut declared = BoundedBody::new(Some(6), 20).unwrap();
+    let first = declared.bytes.as_ptr();
+    declared.push(b"abc").unwrap();
+    declared.push(b"def").unwrap();
+    assert_eq!(declared.bytes.as_ptr(), first, "filled where it stood");
+    assert_eq!(declared.bytes.capacity(), 6);
+
+    for (chunk, capacity) in [(1, 12), (5, 12), (1, 20), (7, 20)] {
+        declared.push(&vec![b'x'; chunk]).unwrap();
+        assert_eq!(declared.bytes.capacity(), capacity, "{declared:?}");
+    }
+    assert_eq!(format!("{declared:?}"), "BoundedBody { len: 20, max: 20 }");
+    assert_eq!(declared.push(b"y"), Err(BodyError::TooLarge { max: 20 }));
+    assert_eq!(*declared.into_bytes(), *b"abcdefxxxxxxxxxxxxxx");
+}
+
+#[test]
+fn the_bounds_of_a_success_body_are_64_and_256_kibibytes() {
+    assert_eq!(MAX_TOKEN_BODY_BYTES, 65_536);
+    assert_eq!(MAX_USERINFO_BODY_BYTES, 262_144);
+}
+
 /// Install the process's rustls crypto provider, as an application does at
 /// start: every client the egress policy builds runs on it.
 fn install_provider() {

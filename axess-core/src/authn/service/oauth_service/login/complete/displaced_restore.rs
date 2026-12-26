@@ -60,7 +60,7 @@ async fn run_race(store: Arc<dyn SidStore>, registry: &RegistryDouble, r: &Race)
             .unwrap();
     }
     store
-        .register_subject_session(ISS, SUBJECT, None, r.user, r.displaced)
+        .register_subject_session(ISS, SUBJECT, None, None, r.user, r.displaced)
         .await
         .unwrap();
     store
@@ -70,7 +70,7 @@ async fn run_race(store: Arc<dyn SidStore>, registry: &RegistryDouble, r: &Race)
 
     // Login A displaces S.
     store
-        .register_subject_session(ISS, SUBJECT, None, r.user, r.refused)
+        .register_subject_session(ISS, SUBJECT, None, None, r.user, r.refused)
         .await
         .unwrap();
     let displaced = store
@@ -86,7 +86,7 @@ async fn run_race(store: Arc<dyn SidStore>, registry: &RegistryDouble, r: &Race)
     store.remove_session(&r.refused).await.unwrap();
     // Login B, with the same IdP `sid`, takes the vacant key.
     store
-        .register_subject_session(ISS, SUBJECT, None, r.user, r.concurrent)
+        .register_subject_session(ISS, SUBJECT, None, None, r.user, r.concurrent)
         .await
         .unwrap();
     let taken = store
@@ -131,6 +131,31 @@ async fn a_refused_login_ends_the_displaced_session_when_a_concurrent_login_took
     let map = SidMap::new();
     run_race(Arc::new(map.clone()), &registry, &r).await;
     assert_outcome(&map, &registry, &r).await;
+}
+
+/// A refused login that took the `sid` over from a session a logout had ended
+/// leaves the `sid` that session's: a token sent again names it, where a `sid`
+/// that maps to nothing would end the subject's other sessions.
+#[tokio::test]
+async fn a_refused_login_leaves_the_sid_to_the_ended_session_it_took_it_from() {
+    let r = race();
+    let registry = RegistryDouble::new();
+    let map = SidMap::new();
+    map.register_subject_session(ISS, SUBJECT, None, None, r.user, r.displaced);
+    map.insert(key(), SUBJECT, None, r.user, r.displaced, at());
+    assert!(map.forget_subject_session(ISS, &r.user, &r.displaced));
+
+    map.register_subject_session(ISS, SUBJECT, None, None, r.user, r.refused);
+    let displaced = map.insert_displacing(key(), SUBJECT, None, r.user, r.refused, at());
+    let handle: Arc<dyn SessionRegistryHandle> = registry.clone().handle();
+    let store: Arc<dyn SidStore> = Arc::new(map.clone());
+    let mut pending = PendingEnds::new(Some(handle), store, OwedEnds::default());
+    pending.displace(key(), displaced.expect("the ended session's mapping"));
+    map.remove_session(&r.refused);
+    pending.refuse().await;
+
+    assert_eq!(map.get(&key()).map(|entry| entry.1), Some(r.displaced));
+    assert_eq!(map.subject_sessions(ISS, SUBJECT), []);
 }
 
 /// The same race against the Valkey store.

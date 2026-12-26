@@ -33,51 +33,104 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use axess_core::authz::{AuthzEntityProvider, AuthzError};
-//! use cedar_policy::{Entities, EntityUid};
+//! ```
+//! use axess_core::authz::{
+//!     AuthzEntityProvider, AuthzError, ProviderError, make_entity_uid, validate_sample_entities,
+//! };
+//! use cedar_policy::{Entities, Entity, EntityUid, RestrictedExpression, Schema};
+//! use std::collections::{HashMap, HashSet};
 //!
-//! pub struct MyEntityProvider {
-//!     db: sqlx::SqlitePool,
-//!     namespace: String,
+//! /// The documents, by id, with the id of each one's owner. A provider over a
+//! /// database holds its pool here and queries it in `entities_for`.
+//! struct MyEntityProvider {
+//!     owners: HashMap<String, String>,
+//! }
+//!
+//! impl MyEntityProvider {
+//!     fn document(&self, id: &str, owner: &str) -> Result<Entity, AuthzError> {
+//!         let owner = make_entity_uid("MyApp", "User", owner)?;
+//!         let owner = ("owner".to_string(), RestrictedExpression::new_entity_uid(owner));
+//!         Entity::new(self.resource_uid(&id.to_string())?, HashMap::from([owner]), HashSet::new())
+//!             .map_err(|e| AuthzError::EntityBuild(e.to_string()))
+//!     }
 //! }
 //!
 //! impl AuthzEntityProvider for MyEntityProvider {
-//!     type ResourceId = uuid::Uuid;
-//!     type Error = sqlx::Error;
+//!     type ResourceId = String;
 //!
 //!     async fn entities_for(
 //!         &self,
 //!         principal: &EntityUid,
-//!         resource_id: &uuid::Uuid,
+//!         resource_id: &String,
 //!         _: &EntityUid,
-//!     ) -> Result<Entities, sqlx::Error> {
-//!         // load user, roles, document from DB and build Entities
-//!         todo!()
+//!     ) -> Result<Entities, ProviderError> {
+//!         // A document that does not exist is a denial, as a forbidden one is.
+//!         // Entities that cannot be built are no answer, as a query is that fails.
+//!         let not_found = || ProviderError::deny("no document has this id");
+//!         let owner = self.owners.get(resource_id).ok_or_else(not_found)?;
+//!         let document = self.document(resource_id, owner).map_err(ProviderError::undecided)?;
+//!         Entities::from_entities([Entity::with_uid(principal.clone()), document], None)
+//!             .map_err(ProviderError::undecided)
 //!     }
 //!
+//!     // An application with tenants loads the same entities scoped to `tenant`.
 //!     async fn entities_for_tenant(
 //!         &self,
 //!         principal: &EntityUid,
 //!         tenant: Option<&str>,
-//!         resource_id: &uuid::Uuid,
+//!         resource_id: &String,
 //!         action: &EntityUid,
-//!     ) -> Result<Entities, sqlx::Error> {
-//!         // load the same entities, scoped to `tenant`; an application with
-//!         // no tenants calls `entities_for` for `None` and refuses `Some`
-//!         todo!()
+//!     ) -> Result<Entities, ProviderError> {
+//!         match tenant {
+//!             None => self.entities_for(principal, resource_id, action).await,
+//!             Some(tenant) => Err(ProviderError::deny(format!("no tenant {tenant}"))),
+//!         }
 //!     }
 //!
-//!     fn resource_uid(&self, id: &uuid::Uuid) -> Result<EntityUid, AuthzError> {
-//!         // build Document::"uuid" UID
-//!         todo!()
+//!     fn resource_uid(&self, id: &String) -> Result<EntityUid, AuthzError> {
+//!         make_entity_uid("MyApp", "Document", id)
+//!     }
+//!
+//!     fn validate_schema(&self, schema: &Schema) -> Result<(), AuthzError> {
+//!         validate_sample_entities([self.document("sample", "sample")?], schema)
 //!     }
 //! }
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use axess_core::authz::{AuthzStore, PolicyStore};
+//! # use std::sync::Arc;
+//! # let schema = r#"{ "MyApp": {
+//! #     "entityTypes": { "User": {}, "Document": { "shape": { "type": "Record", "attributes": {
+//! #         "owner": { "type": "Entity", "name": "User" }
+//! #     } } } },
+//! #     "actions": { "View": { "appliesTo": {
+//! #         "principalTypes": ["User"], "resourceTypes": ["Document"]
+//! #     } } }
+//! # } }"#;
+//! # let policies = "permit (principal, action, resource) when { resource.owner == principal };";
+//! # let provider = || {
+//! #     let owners = HashMap::from([("report".to_string(), "alice".to_string())]);
+//! #     Arc::new(MyEntityProvider { owners })
+//! # };
+//! # let store = AuthzStore::try_new(
+//! #     Arc::new(PolicyStore::from_text(policies, schema)?), provider(), "MyApp")?;
+//! # let (store, report) = (Arc::new(store), "report".to_string());
+//! # assert!(store.for_user_id("alice")?.is_permitted("View", &report).await?);
+//! # assert!(!store.for_user_id("bob")?.is_permitted("View", &report).await?);
+//! # assert!(!store.for_user_in_tenant("alice", "acme")?.is_permitted("View", &report).await?);
+//! # let without_owner = r#"{ "MyApp": {
+//! #     "entityTypes": { "User": {}, "Document": {} }, "actions": {}
+//! # } }"#;
+//! # let evaluator = Arc::new(PolicyStore::from_text("", without_owner)?);
+//! # assert!(AuthzStore::try_new(evaluator, provider(), "MyApp").is_err());
+//! # Ok(())
+//! # }
 //! ```
 
 use cedar_policy::{Entities, Entity, EntityUid, Schema};
 
 use super::error::AuthzError;
+use super::undecided::ProviderError;
 
 // ── validate_sample_entities ────────────────────────────────────────────────
 
@@ -95,23 +148,38 @@ use super::error::AuthzError;
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use axess_core::authz::{AuthzEntityProvider, AuthzError, validate_sample_entities};
-/// use cedar_policy::Schema;
+/// ```
+/// use axess_core::authz::{AuthzError, make_entity_uid, validate_sample_entities};
+/// use cedar_policy::{Entity, Schema};
+/// use std::collections::{HashMap, HashSet};
 ///
-/// impl AuthzEntityProvider for MyProvider {
-///     // ...
-///     fn validate_schema(&self, schema: &Schema) -> Result<(), AuthzError> {
-///         validate_sample_entities(
-///             [
-///                 self.sample_user()?,
-///                 self.sample_document()?,
-///                 self.sample_tenant()?,
-///             ],
-///             schema,
-///         )
-///     }
+/// /// The body of the provider's `validate_schema`.
+/// fn validate(schema: &Schema) -> Result<(), AuthzError> {
+///     let role = make_entity_uid("MyApp", "Role", "sample")?;
+///     let user = Entity::new(
+///         make_entity_uid("MyApp", "User", "sample")?,
+///         HashMap::new(),
+///         HashSet::from([role.clone()]),
+///     )
+///     .map_err(|e| AuthzError::EntityBuild(e.to_string()))?;
+///     validate_sample_entities([user, Entity::with_uid(role)], schema)
 /// }
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+///
+/// let schema = Schema::from_json_str(r#"{ "MyApp": {
+///     "entityTypes": { "Role": {}, "User": { "memberOfTypes": ["Role"] } },
+///     "actions": {}
+/// } }"#)?;
+/// assert!(validate(&schema).is_ok());
+///
+/// // A schema whose users have no roles refuses the provider.
+/// let schema = Schema::from_json_str(r#"{ "MyApp": {
+///     "entityTypes": { "Role": {}, "User": {} },
+///     "actions": {}
+/// } }"#)?;
+/// assert!(validate(&schema).is_err());
+/// # Ok(())
+/// # }
 /// ```
 pub fn validate_sample_entities(
     samples: impl IntoIterator<Item = Entity>,
@@ -166,21 +234,20 @@ pub fn validate_sample_entities(
 /// so, so there is no default:
 ///
 /// ```compile_fail,E0046
-/// use axess_core::authz::{AuthzEntityProvider, AuthzError};
+/// use axess_core::authz::{AuthzEntityProvider, AuthzError, ProviderError};
 /// use cedar_policy::{Entities, EntityUid, Schema};
 ///
 /// struct Silent;
 ///
 /// impl AuthzEntityProvider for Silent {
 ///     type ResourceId = String;
-///     type Error = AuthzError;
 ///
 ///     async fn entities_for(
 ///         &self,
 ///         _: &EntityUid,
 ///         _: &String,
 ///         _: &EntityUid,
-///     ) -> Result<Entities, AuthzError> {
+///     ) -> Result<Entities, ProviderError> {
 ///         Ok(Entities::empty())
 ///     }
 ///
@@ -198,22 +265,25 @@ pub trait AuthzEntityProvider: Send + Sync {
     /// (e.g. `uuid::Uuid`, `i64`, a domain-specific newtype).
     type ResourceId: Send + Sync;
 
-    /// The error type returned when entity materialization fails.
-    type Error: std::error::Error + Send + Sync + 'static;
-
     /// Build the Cedar entity set for a single authorization check.
     ///
     /// Called once per `require` / `is_permitted` call unless the result is
     /// already in the request-scoped entity cache. See the module-level docs
     /// for what must be included in the returned [`Entities`].
     ///
-    /// Any error from this method is treated as a denial (fail-closed).
+    /// # Errors
+    ///
+    /// No error lets the check pass. [`ProviderError::Deny`] is a denial, for
+    /// a resource that does not exist or that this caller may not name.
+    /// [`ProviderError::Undecided`] says that the provider could not find
+    /// out, as a query that failed or timed out: the check is
+    /// [`AuthzUndecided`](super::AuthzUndecided), which is no denial.
     fn entities_for(
         &self,
         principal: &EntityUid,
         resource_id: &Self::ResourceId,
         action: &EntityUid,
-    ) -> impl std::future::Future<Output = Result<Entities, Self::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Entities, ProviderError>> + Send;
 
     /// [`entities_for`](Self::entities_for) for a check made in a known
     /// tenant.
@@ -228,15 +298,14 @@ pub trait AuthzEntityProvider: Send + Sync {
     /// Required, with no default: a provider that ignored the tenant would
     /// give no tenant isolation without saying so. One that is not tenant
     /// aware answers `None` by calling [`entities_for`](Self::entities_for)
-    /// and refuses `Some(tenant)` with an error of its own, which the session
-    /// treats as a denial.
+    /// and refuses `Some(tenant)` with a [`ProviderError::Deny`].
     fn entities_for_tenant(
         &self,
         principal: &EntityUid,
         tenant: Option<&str>,
         resource_id: &Self::ResourceId,
         action: &EntityUid,
-    ) -> impl std::future::Future<Output = Result<Entities, Self::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Entities, ProviderError>> + Send;
 
     /// Build the Cedar [`EntityUid`] for a resource instance.
     ///
@@ -248,8 +317,9 @@ pub trait AuthzEntityProvider: Send + Sync {
     /// Startup validation: assert that this provider's entity types
     /// exist in the compiled Cedar schema.
     ///
-    /// Called by [`AuthzStore::validate`][super::session::AuthzStore::validate]
-    /// if you invoke it at startup. **No default implementation**: every
+    /// Called by [`AuthzStore::try_new`][super::session::AuthzStore::try_new],
+    /// by every policy reload, and by
+    /// [`AuthzStore::validate`][super::session::AuthzStore::validate]. **No default implementation**: every
     /// adopter must type the body explicitly. If your application has no
     /// tenant model (single-tenant or system-only) and no schema invariants
     /// to enforce, write `Ok(())` as a deliberate acknowledgement. A silent
@@ -287,16 +357,9 @@ pub trait AuthzEntityProvider: Send + Sync {
 ///
 /// The cache decorators in [`crate::authz::cache`] are parameterised over
 /// `RequestEntityProvider` so the same cache stack composes regardless of
-/// the concrete inner provider:
-///
-/// ```rust,ignore
-/// let provider: PlatformProvider = ...;                                    // typed
-/// let provider: Arc<dyn RequestEntityProvider> = Arc::new(
-///     EntityCache::new(
-///         ValkeyEntityCache::new(provider, valkey, Duration::from_secs(60))
-///     )
-/// );
-/// ```
+/// the concrete inner provider: an [`EntityCache`](super::cache::EntityCache)
+/// over a `ValkeyEntityCache` over your provider is itself a provider. Each
+/// cache's documentation has the example.
 ///
 /// # Why the session is in the signature, read only
 ///
@@ -356,10 +419,19 @@ pub trait RequestEntityProvider: Send + Sync {
     /// bag) for attributes the provider needs to set on the principal
     /// entity, and none of its writes.
     ///
-    /// Returning an `Err` is treated as authorization denial (fail-closed)
-    /// by callers. Errors from this method are NOT cached by the
-    /// decorators in [`crate::authz::cache`]; transient failures retry
-    /// on the next call.
+    /// # Errors
+    ///
+    /// No error lets the request through. A [`ProviderError::Deny`] is a
+    /// denial: what the request names does not exist, or is not this
+    /// caller's to name. A gate answers it 403. A
+    /// [`ProviderError::Undecided`] says that the provider could not find
+    /// out, as a query that failed or timed out. A gate answers it 503 with a
+    /// `Retry-After`, and the decision event says `undecided`. Answer `Deny`
+    /// for what the client chose, so that a tampered path is not told to try
+    /// again.
+    ///
+    /// Neither is cached by the decorators in [`crate::authz::cache`], which
+    /// hand the error on as it is: the next request asks again.
     fn entities_for<'a>(
         &'a self,
         session: &'a crate::session::ReadOnlySession,
@@ -367,7 +439,7 @@ pub trait RequestEntityProvider: Send + Sync {
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     >;
 
     /// A string naming the session state this provider's entities depend on
@@ -410,7 +482,7 @@ pub trait RequestEntityProvider: Send + Sync {
         action: &'a EntityUid,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<std::sync::Arc<Entities>, AuthzError>>
+            dyn std::future::Future<Output = Result<std::sync::Arc<Entities>, ProviderError>>
                 + Send
                 + 'a,
         >,

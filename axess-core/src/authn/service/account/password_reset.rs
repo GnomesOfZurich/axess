@@ -15,6 +15,7 @@
 //!   expensive Argon2id-flavoured rest of the flow.
 
 use crate::authn::service::RequestAuthnService;
+use crate::authn::service::detached::run_to_end;
 use crate::authn::service::reset_cooldown::Asked;
 use crate::authn::{
     error::AuthnError,
@@ -410,6 +411,17 @@ where
     /// registered session of the user is invalidated, with no token left to
     /// refresh into a session once they are.
     ///
+    /// When the factor store answers the write of the new password with an
+    /// error, that error is the answer, and the user is signed out everywhere
+    /// all the same: the store may have saved it. No `PasswordReset` row is
+    /// written then.
+    ///
+    /// A factor store that does not answer that write within ten seconds is
+    /// [`AuthnError::ExternalService`], and the user is signed out everywhere
+    /// too. The write goes on for five minutes: when the store answers in that
+    /// time, the user is signed out everywhere once more, and the row is written
+    /// if the password was.
+    ///
     /// # Arguments
     ///
     /// * `user_id`: the user's opaque ID (from the reset link context).
@@ -418,6 +430,8 @@ where
     ///   Argon2id (salt from the service's RNG, on the service's KDF
     ///   executor) *after* the history-reuse check passes, so passing the
     ///   hash here would defeat the check.
+    ///
+    #[cfg_attr(feature = "testing", doc = include_str!("password_reset/complete_password_reset.md"))]
     #[tracing::instrument(skip(self, token, new_password))]
     pub async fn complete_password_reset(
         &self,
@@ -609,15 +623,8 @@ where
                 .await;
         }
 
-        self.commit_password_reset(
-            user_id,
-            &user,
-            user_scope,
-            replaced,
-            new_password_hash,
-            rules,
-        )
-        .await
+        self.commit_password_reset(&user, user_scope, replaced, new_password_hash, rules)
+            .await
     }
 
     /// Whether `token` is the user's outstanding reset token, leaving it
@@ -671,7 +678,6 @@ where
     /// Install the new password and finish the reset once the token is spent.
     async fn commit_password_reset(
         &self,
-        user_id: &crate::authn::ids::UserId,
         user: &crate::authn::types::User,
         user_scope: AuthnScope,
         replaced: Option<String>,
@@ -687,27 +693,14 @@ where
         let service = self.clone();
         let committing = {
             let user = user.clone();
-            let user_id = *user_id;
-            tokio::spawn(async move {
+            run_to_end("a password reset", async move {
                 service
-                    .install_new_password(&user_id, &user_scope, replaced, new_password_hash, rules)
+                    .install_new_password(&user, &user_scope, replaced, new_password_hash, rules)
                     .await?;
                 service.finish_password_reset(&user).await
             })
         };
-        match committing.await {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                tracing::error!(
-                    user_id = %user_id,
-                    error = %e,
-                    "the password reset commit task did not finish"
-                );
-                Err(AuthnError::Internal(format!(
-                    "the password reset commit task did not finish: {e}"
-                )))
-            }
-        }
+        committing.await?
     }
 
     /// Everything after the new password is installed: refresh tokens,
@@ -724,8 +717,7 @@ where
         // does not reach them. Revoked before the sessions are ended, none is
         // left to refresh into a session once they are, and a refresh whose
         // checks ran earlier cannot register its session after the ending.
-        // A failure is returned to the caller after the audit row is written.
-        let revoked = self.revoke_refresh_tokens(user_id).await;
+        self.revoke_refresh_tokens_early(user_id).await;
 
         // Then every live session of the user. A stolen session cookie must
         // not survive a password change, and the longer the window between
@@ -733,6 +725,9 @@ where
         // request) the longer it does. A registry that fails is returned
         // after the audit row below, like a refresh-token revocation.
         let sessions_ended = self.end_user_sessions(user_id).await;
+        // And the tokens issued in between. A failure is returned to the
+        // caller after the audit row is written.
+        let revoked = self.revoke_refresh_tokens(user_id).await;
         if sessions_ended.is_ok() && self.inner.registry.is_some() {
             tracing::info!(
                 user_id = %user_id,

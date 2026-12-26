@@ -11,7 +11,7 @@
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 use axum::extract::{ConnectInfo, Request};
@@ -22,6 +22,7 @@ use tower::{Layer, Service};
 
 use super::Peer;
 use crate::client_address::{Ipv6Grouping, NoAddress, Resolved, Source, TrustedProxies};
+use crate::locked::lock;
 
 #[cfg(feature = "mtls")]
 use super::certificates::{CertificateSlot, CertificateSource};
@@ -85,17 +86,28 @@ struct Shared<P> {
     grouping: Ipv6Grouping,
     #[cfg(feature = "mtls")]
     certificates: Option<CertificateSource<P>>,
-    /// Set by the edge's first refusal, which logs at `error!`; the later
-    /// ones log at `debug!`. Touched on a refusal only.
-    refused: AtomicBool,
+    /// The reasons the edge has refused a request for. The first refusal of
+    /// each logs at `error!`, the later ones at `debug!`: a caller picks some
+    /// of the reasons, and must not spend the line that names the proxy's
+    /// fault. Touched on a refusal only.
+    refused: Mutex<Vec<NoAddress>>,
 }
 
 impl<P: Peer> Shared<P> {
-    /// Log a refusal: the first at `error!`, with what to change, the rest
-    /// at `debug!`.
+    /// Whether `why` is a reason no request was refused for before.
+    fn is_first(&self, why: NoAddress) -> bool {
+        let mut refused = lock(&self.refused);
+        let first = !refused.contains(&why);
+        if first {
+            refused.push(why);
+        }
+        first
+    }
+
+    /// Log a refusal: the first of its reason at `error!`, with what to
+    /// change, the rest at `debug!`.
     fn report(&self, why: NoAddress) {
-        let first = !self.refused.swap(true, Ordering::Relaxed);
-        if !first {
+        if !self.is_first(why) {
             tracing::debug!(
                 target: TARGET,
                 reason = why.as_str(),
@@ -109,7 +121,7 @@ impl<P: Peer> Shared<P> {
                 reason = why.as_str(),
                 "the edge's address supplier named no client address for a request on a \
                  connection that has no peer address, so the request was refused with 400; \
-                 every such request is refused, and later refusals log at debug. Make the \
+                 every such request is refused, and later ones log at debug. Make the \
                  supplier answer for every request the front end sends"
             );
         } else {
@@ -118,7 +130,7 @@ impl<P: Peer> Shared<P> {
                 reason = why.as_str(),
                 "a request on a connection with no peer address carried no client address the \
                  proxy vouches for, so it was refused with 400; every such request is refused, \
-                 and later refusals log at debug. The proxy in front must set X-Forwarded-For \
+                 and later ones for this reason log at debug. The proxy in front must set X-Forwarded-For \
                  (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`), or \
                  overwrite X-Real-IP (nginx: `proxy_set_header X-Real-IP $remote_addr;`) with \
                  the edge built from \
@@ -154,7 +166,7 @@ impl<P: Peer> AddressLayer<P> {
                 grouping,
                 #[cfg(feature = "mtls")]
                 certificates,
-                refused: AtomicBool::new(false),
+                refused: Mutex::default(),
             }),
         }
     }

@@ -2,7 +2,7 @@
 //! the callback arrived at, the RFC 9207 `iss` parameter and the UserInfo
 //! `sub` binding.
 //!
-//! Run with: `cargo test -p axess-core --features testing,oauth --test oauth_callback_checks`
+//! Run with: `cargo test -p axess-core --features testing,oauth,jwt-aws-lc --test oauth_callback_checks`
 
 #![cfg(all(feature = "testing", feature = "oauth"))]
 

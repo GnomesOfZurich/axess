@@ -1,10 +1,13 @@
 use super::*;
+use crate::authn::ids::UserId;
 use crate::federation::sid_map::SidMap;
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::SessionRegistryAdapter;
-use crate::session::store::{MemorySessionRegistry, SessionRegistry};
+use crate::session::store::{MemorySessionRegistry, RevocationError, SessionRegistry};
 use crate::testing::mock_random::MockRng;
 use crate::testing::test_session;
+use std::future::Future;
+use std::pin::Pin;
 
 fn known_issuers() -> HashSet<String> {
     ["https://idp.example.com".to_string()]
@@ -50,7 +53,7 @@ async fn frontchannel_logout_invalidates_by_sid() {
         .await;
 
     assert!(!registry.is_valid(&user_id, &session_id).await.unwrap());
-    assert!(!sid_map.contains_key(&key));
+    assert!(sid_map.contains_key(&key), "the sid still names it");
 }
 
 #[tokio::test]
@@ -88,22 +91,50 @@ async fn frontchannel_logout_rejects_unknown_issuer() {
     assert!(!handler.known_issuers.contains("https://evil.example.com"));
 }
 
+/// A request without `iss` is refused and ends nothing, though its `sid` is
+/// mapped; the same request with the issuer ends the session.
 #[tokio::test]
 async fn frontchannel_logout_rejects_missing_iss() {
+    let registry = MemorySessionRegistry::new();
+    let sid_map: SidMap = SidMap::new();
+    let session = SessionKey::of(&SessionId::new(&MockRng::new(11)));
+    let user = axess_identity::testing::user("no-issuer");
+    registry
+        .register(&user, &session, crate::Admission::immediate())
+        .await
+        .unwrap();
+    let key: SidKey = ("https://idp.example.com".to_string(), "s1".to_string());
+    sid_map.insert(
+        key.clone(),
+        "sub-1",
+        None,
+        user,
+        session,
+        axess_clock::testing::MockClock::reference_time(),
+    );
     let handler = FrontChannelLogoutHandler::new_unbound(
-        SidMap::new(),
-        Arc::new(SessionRegistryAdapter(MemorySessionRegistry::new())),
+        sid_map.clone(),
+        Arc::new(SessionRegistryAdapter(registry.clone())),
         known_issuers(),
     );
-    // No iss → should be rejected (handler returns 400).
-    let params = FrontChannelLogoutParams {
-        sid: Some("s1".into()),
-        iss: None,
-    };
-    assert!(params.iss.is_none());
-    // The actual 400 is returned by the Axum handler; here we verify
-    // the validation logic is in place.
-    assert!(!handler.known_issuers.contains(""));
+
+    let response = FrontChannelLogoutHandler::handle_frontchannel_logout(
+        State(handler.clone()),
+        Query(FrontChannelLogoutParams {
+            sid: Some("s1".to_string()),
+            iss: None,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(registry.is_valid(&user, &session).await.unwrap());
+    assert!(sid_map.contains_key(&key), "the mapping is untouched");
+
+    let response =
+        FrontChannelLogoutHandler::handle_frontchannel_logout(State(handler), sid_params("s1"))
+            .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!registry.is_valid(&user, &session).await.unwrap());
 }
 
 /// drives `handle_frontchannel_logout` end-to-end via the
@@ -244,7 +275,7 @@ async fn a_bound_logout_ends_only_the_callers_own_session() {
     let response = bound.handle(&victim_cookie, &sid_params("sid-1").0).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!registry.is_valid(&victim, &victim_session).await.unwrap());
-    assert!(!sid_map.contains_key(&key));
+    assert!(sid_map.contains_key(&key), "the sid still names it");
 }
 
 /// The bound route checks the parameters as the plain one does: an unknown
@@ -268,10 +299,15 @@ async fn the_bound_route_refuses_an_unknown_issuer() {
 /// logged, and an unknown issuer is refused.
 #[test]
 fn oversized_or_unknown_parameters_are_refused() {
+    // Both long issuers are known, so only the length can refuse one.
+    let longest_issuer = format!("https://{}", "a".repeat(MAX_PARAM_BYTES - 8));
+    let oversized_issuer = format!("{longest_issuer}a");
+    let mut issuers = known_issuers();
+    issuers.extend([longest_issuer.clone(), oversized_issuer.clone()]);
     let handler = FrontChannelLogoutHandler::new_unbound(
         SidMap::new(),
         Arc::new(SessionRegistryAdapter(MemorySessionRegistry::new())),
-        known_issuers(),
+        issuers,
     );
     let params = |iss: &str, sid: &str| FrontChannelLogoutParams {
         iss: Some(iss.to_string()),
@@ -290,9 +326,14 @@ fn oversized_or_unknown_parameters_are_refused() {
     );
     assert_eq!(
         handler
-            .accepted_params(&params(&format!("https://{}", "a".repeat(300)), "ok"))
+            .accepted_params(&params(&oversized_issuer, "ok"))
             .unwrap_err(),
         StatusCode::BAD_REQUEST
+    );
+    assert!(
+        handler
+            .accepted_params(&params(&longest_issuer, "ok"))
+            .is_ok()
     );
     assert_eq!(
         handler
@@ -302,10 +343,10 @@ fn oversized_or_unknown_parameters_are_refused() {
     );
 }
 
-/// Between the look-up and the removal another login can map the same sid
-/// to a new session; the removal takes only the mapping the caller matched.
+/// Another login can have mapped the same sid to a new session; the page of
+/// the old one touches neither.
 #[tokio::test]
-async fn end_by_sid_removes_only_the_mapping_it_matched() {
+async fn end_by_sid_leaves_a_mapping_that_names_another_session() {
     let registry = MemorySessionRegistry::new();
     let sid_map: SidMap = SidMap::new();
     let rng = MockRng::new(34);
@@ -343,4 +384,130 @@ async fn end_by_sid_removes_only_the_mapping_it_matched() {
         "the new mapping stands"
     );
     assert!(registry.is_valid(&user, &new).await.unwrap());
+}
+
+/// A registry in which another login maps the sid to its own session while
+/// the logout ends the one it looked up.
+struct RemapsWhileEnding {
+    inner: SessionRegistryAdapter<MemorySessionRegistry>,
+    sid_map: SidMap,
+    key: SidKey,
+    next: SessionKey,
+}
+
+impl SessionRevoker for RemapsWhileEnding {
+    fn invalidate_user<'a>(
+        &'a self,
+        user_id: &'a UserId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RevocationError>> + Send + 'a>> {
+        self.inner.invalidate_user(user_id)
+    }
+
+    fn invalidate_session<'a>(
+        &'a self,
+        user_id: &'a UserId,
+        session: &'a SessionKey,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SessionKey>, RevocationError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let ended = self.inner.invalidate_session(user_id, session).await?;
+            self.sid_map.insert(
+                self.key.clone(),
+                "sub-r",
+                None,
+                *user_id,
+                self.next,
+                axess_clock::testing::MockClock::reference_time(),
+            );
+            Ok(ended)
+        })
+    }
+
+    fn current_key<'a>(
+        &'a self,
+        user_id: &'a UserId,
+        session: &'a SessionKey,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SessionKey>, RevocationError>> + Send + 'a>>
+    {
+        self.inner.current_key(user_id, session)
+    }
+}
+
+/// Between the look-up and the removal another login can map the same sid
+/// to a new session; the removal takes only the mapping the caller matched.
+#[tokio::test]
+async fn end_by_sid_removes_only_the_mapping_it_matched() {
+    let registry = MemorySessionRegistry::new();
+    let sid_map: SidMap = SidMap::new();
+    let rng = MockRng::new(34);
+    let (old, new) = (
+        SessionKey::of(&SessionId::new(&rng)),
+        SessionKey::of(&SessionId::new(&rng)),
+    );
+    let user = axess_identity::testing::user("re-mapped");
+    for session in [&old, &new] {
+        registry
+            .register(&user, session, crate::Admission::immediate())
+            .await
+            .unwrap();
+    }
+    let key: SidKey = ("https://idp.example.com".to_string(), "sid-r".to_string());
+    sid_map.insert(
+        key.clone(),
+        "sub-r",
+        None,
+        user,
+        old,
+        axess_clock::testing::MockClock::reference_time(),
+    );
+    let handler = FrontChannelLogoutHandler::new_unbound(
+        sid_map.clone(),
+        Arc::new(RemapsWhileEnding {
+            inner: SessionRegistryAdapter(registry.clone()),
+            sid_map: sid_map.clone(),
+            key: key.clone(),
+            next: new,
+        }),
+        known_issuers(),
+    );
+
+    handler
+        .end_by_sid("https://idp.example.com", "sid-r", Some(&old))
+        .await;
+    assert!(
+        !registry.is_valid(&user, &old).await.unwrap(),
+        "the session the sid named at the look-up is ended"
+    );
+    assert_eq!(
+        sid_map.get(&key).map(|e| e.1),
+        Some(new),
+        "the new mapping stands"
+    );
+    assert!(registry.is_valid(&user, &new).await.unwrap());
+}
+
+/// A `sid` of exactly the longest length is accepted, and the answer is the
+/// empty page an iframe renders, marked as not to be stored: a cached answer
+/// would keep the next logout from reaching the application.
+#[tokio::test]
+async fn the_longest_sid_is_accepted_and_answered_with_the_uncached_page() {
+    let handler = FrontChannelLogoutHandler::new_unbound(
+        SidMap::new(),
+        Arc::new(SessionRegistryAdapter(MemorySessionRegistry::new())),
+        known_issuers(),
+    );
+    let longest = "s".repeat(MAX_PARAM_BYTES);
+
+    let response =
+        FrontChannelLogoutHandler::handle_frontchannel_logout(State(handler), sid_params(&longest))
+            .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let kind = response.headers()["content-type"].to_str().unwrap();
+    assert!(kind.starts_with("text/html"), "{kind}");
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"<!DOCTYPE html><html><body></body></html>");
 }

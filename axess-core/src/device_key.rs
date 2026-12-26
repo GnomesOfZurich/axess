@@ -1,7 +1,7 @@
 //! Device keys: the values a device-bound session is made of.
 //!
 //! A device key is a key pair the client generates where the private half
-//! can be used and cannot be read: P-256 from a browser, P-384 or P-256 from
+//! can be used and cannot be read: P-384 or P-256, from a browser or from
 //! an app. The server keeps the public half, with its curve, on the device
 //! row, and from then on serves a bound session, and counts the
 //! device as proven, only for a request that proves the key: by a
@@ -130,8 +130,8 @@ impl std::fmt::Debug for KeyThumbprint {
 ///
 /// Stored as `crv` (`P-256` or `P-384`) and the coordinates `x` and `y` in
 /// hex. A row written by 0.20, when every device key was P-256, holds `x`
-/// and `y` alone and reads as a P-256 key through 0.21.x; 0.22 reads only
-/// the form with `crv`.
+/// and `y` alone. Such a row is refused with an error that says so, and the
+/// device store's `reseal_earlier_rows` names the curve in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DevicePublicKey {
     /// A P-256 key, whose proofs are signed with `ES256`.
@@ -159,7 +159,7 @@ struct StoredKeyOut {
 }
 
 /// The row form of a [`DevicePublicKey`] as it is read: `crv` is absent from
-/// a row 0.20 wrote.
+/// a row 0.20 wrote, which is refused by name rather than as a missing field.
 #[derive(Deserialize)]
 struct StoredKeyIn {
     #[serde(default)]
@@ -193,8 +193,12 @@ impl<'de> Deserialize<'de> for DevicePublicKey {
         }
         let row = StoredKeyIn::deserialize(d)?;
         match row.crv.as_deref() {
-            // No `crv`: a row from before P-384 keys, which were all P-256.
-            None | Some("P-256") => Ok(Self::P256 {
+            None => Err(serde::de::Error::custom(
+                "a stored device key names no curve, as 0.20 wrote it: run the device store's \
+                 `reseal_earlier_rows`, or give a key the application stored itself a `crv` of \
+                 `P-256`",
+            )),
+            Some("P-256") => Ok(Self::P256 {
                 x: coordinate(&row.x)?,
                 y: coordinate(&row.y)?,
             }),
@@ -238,6 +242,77 @@ pub enum KeyProofShape {
     Browser,
     /// A client that signs RFC 9449 proofs itself.
     App,
+}
+
+/// Why a browser says it sent a request without refreshing the session's
+/// proof first ([`MissingKeyProof::refresh_skipped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefreshSkipped {
+    /// It could not reach the refresh path.
+    Unreachable,
+    /// The refresh path answered with a fault of the server's, such as the
+    /// 503 it gives while the device store does not answer.
+    ServerError,
+    /// It had signed as often as it allows a site, and signs again once some
+    /// minutes have passed. A proof lifetime
+    /// (`DeviceKeyConfig::with_proof_ttl`) that is too short brings it about.
+    QuotaExceeded,
+}
+
+impl RefreshSkipped {
+    /// A stable snake_case name for use as a label value: the token of the
+    /// draft.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::ServerError => "server_error",
+            Self::QuotaExceeded => "quota_exceeded",
+        }
+    }
+}
+
+#[cfg(feature = "device-keys")]
+impl From<axess_factors::key_proof::browser_draft::SkipReason> for RefreshSkipped {
+    fn from(reason: axess_factors::key_proof::browser_draft::SkipReason) -> Self {
+        use axess_factors::key_proof::browser_draft::SkipReason;
+        match reason {
+            SkipReason::Unreachable => Self::Unreachable,
+            SkipReason::ServerError => Self::ServerError,
+            SkipReason::QuotaExceeded => Self::QuotaExceeded,
+        }
+    }
+}
+
+/// The request presented the cookie of a session bound to a device key and
+/// no proof of the key, so it runs as a guest
+/// ([`ReadOnlySession::missing_key_proof`](crate::session::extractor::ReadOnlySession::missing_key_proof)).
+///
+/// Three callers look like this: the session's own browser, whose proof ran
+/// out and was not refreshed; a browser whose device was revoked or lost its
+/// key; and whoever copied the cookie. With a
+/// [`refresh_skipped`](Self::refresh_skipped) the caller says it is the
+/// first, and a page that asks to try again serves it better than a login
+/// page. Without one, a sign-in is the way on, and a link to the same
+/// address helps a browser that came from another site, which refreshes only
+/// for a request of the application's own. Nothing here proves which caller
+/// it is, so it is never a reason to serve what a guest is not served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MissingKeyProof {
+    refresh_skipped: Option<RefreshSkipped>,
+}
+
+impl MissingKeyProof {
+    #[cfg(feature = "device-keys")]
+    pub(crate) fn new(refresh_skipped: Option<RefreshSkipped>) -> Self {
+        Self { refresh_skipped }
+    }
+
+    /// Why the browser says it did not refresh first, when the request
+    /// says so for this session. A claim of the caller's: any client can
+    /// send the header.
+    pub fn refresh_skipped(self) -> Option<RefreshSkipped> {
+        self.refresh_skipped
+    }
 }
 
 /// A challenge a device key signs: 32 bytes from the injected RNG, accepted
@@ -538,6 +613,11 @@ mod tests {
         let other_device = crate::authn::ids::testing::device("other");
         assert_eq!(check.for_device(&other_tenant, &device), None);
         assert_eq!(check.for_device(&tenant, &other_device), None);
+        let thumbprint = proven.thumbprint;
+        assert_eq!(check.key_of(&device, &thumbprint), Some(proven));
+        assert_eq!(check.key_of(&other_device, &thumbprint), None);
+        let other_key = KeyThumbprint::from_bytes([6; 32]);
+        assert_eq!(check.key_of(&device, &other_key), None);
         assert_eq!(
             KeyEnforcement::from_proven(Some(&[])).for_device(&tenant, &device),
             None
@@ -546,6 +626,18 @@ mod tests {
             KeyEnforcement::from_proven(None).for_device(&tenant, &device),
             None
         );
+    }
+
+    /// The names are label values a dashboard selects on.
+    #[test]
+    fn a_skipped_refresh_is_named_by_the_drafts_token() {
+        for (reason, name) in [
+            (RefreshSkipped::Unreachable, "unreachable"),
+            (RefreshSkipped::ServerError, "server_error"),
+            (RefreshSkipped::QuotaExceeded, "quota_exceeded"),
+        ] {
+            assert_eq!(reason.as_str(), name);
+        }
     }
 
     #[test]
@@ -577,5 +669,28 @@ mod tests {
             thumbprint: KeyThumbprint::from_bytes([6; 32]),
             ..proven
         }));
+    }
+
+    /// The proven key of a device is found by the device and the key
+    /// together: a key registered on two devices, or two keys proven for one
+    /// device, never answers for the other.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_proven_key_is_found_by_its_device_and_its_thumbprint_together() {
+        let tenant = crate::authn::ids::testing::tenant("t");
+        let first = crate::authn::ids::testing::device("first");
+        let second = crate::authn::ids::testing::device("second");
+        let shared = KeyThumbprint::from_bytes([5; 32]);
+        let other = KeyThumbprint::from_bytes([6; 32]);
+        let key = |device, thumbprint| ProvenKey {
+            tenant,
+            device,
+            thumbprint,
+        };
+        let proven = [key(first, shared), key(second, other), key(second, shared)];
+        let check = KeyEnforcement::from_proven(Some(&proven));
+        assert_eq!(check.key_of(&second, &shared), Some(proven[2]));
+        assert_eq!(check.key_of(&first, &shared), Some(proven[0]));
+        assert_eq!(check.key_of(&first, &other), None);
     }
 }

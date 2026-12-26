@@ -5,7 +5,7 @@
 //! produces.
 
 use super::*;
-use crate::session::data::SessionData;
+use crate::session::data::{CustomLimits, SessionData};
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::layer::handle::{SessionHandle, SessionInner};
 use crate::session::store::{CycleOutcome, MemorySessionStore};
@@ -48,6 +48,10 @@ impl CallCountingStore {
 
 impl crate::session::store::SessionStore for CallCountingStore {
     type Error = <MemorySessionStore as crate::session::store::SessionStore>::Error;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        <MemorySessionStore as crate::session::store::SessionStore>::is_unreadable_row(error)
+    }
     async fn find_sessions_for_user(
         &self,
         _: &crate::authn::ids::UserId,
@@ -153,7 +157,7 @@ async fn finalize_session_cap_disabled_when_max_custom_bytes_is_zero() {
     let mut inner = fresh_inner(id);
     inner.data.custom = big.clone();
     inner.modified = true;
-    inner.max_custom_bytes = 0;
+    inner.custom_limits = CustomLimits::cap(0);
     let handle = handle_from(inner);
 
     let _ = finalize_session(
@@ -361,6 +365,10 @@ struct FailingCycleStore {
 
 impl crate::session::store::SessionStore for FailingCycleStore {
     type Error = std::io::Error;
+
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
     async fn find_sessions_for_user(
         &self,
         _: &crate::authn::ids::UserId,
@@ -530,59 +538,94 @@ async fn finalize_session_session_changed_or_over_regenerate_alone() {
     assert_eq!(store.save_calls.load(Ordering::SeqCst), 0);
 }
 
-/// Metrics-emission gate: `if session_changed &&
-/// (guard.regenerate || existing_id.is_none())`. The inner `||`
-/// drives the `session_created` emission.
-///
-/// Fixture: `regenerate=true, existing_id=Some(id)`. As written:
-/// `true && (true || false) = true` → emit. With the inner `||` written `&&`:
-/// `true && (true && false) = false` → no emit. Discriminate via
-/// a `SessionMetrics` recorder that counts `session_created` calls.
+/// A session is counted as created when its request gives it a new id: a
+/// guest stored for the first time, and a stored session that rotates. A
+/// stored session that only changed is not counted again, and neither is
+/// one that was only read.
 #[tokio::test]
-async fn finalize_session_emits_session_created_on_regenerate() {
-    #[derive(Default)]
-    struct CountingMetrics {
-        session_created_calls: AtomicUsize,
-    }
-    impl crate::metrics::SessionMetrics for CountingMetrics {
-        fn session_created(&self) {
-            self.session_created_calls.fetch_add(1, Ordering::SeqCst);
+async fn a_session_is_counted_once_for_each_new_id() {
+    for (stored, modified, regenerate, counted) in [
+        (false, true, false, 1),
+        (true, false, true, 1),
+        (true, true, true, 1),
+        (true, true, false, 0),
+        (true, false, false, 0),
+        (false, false, false, 0),
+    ] {
+        let recorder = Arc::new(crate::testing::RecordingMetrics::default());
+        let metrics = crate::metrics::MetricSinks::noop().with_session(recorder.clone());
+        let store = MemorySessionStore::new();
+        let cfg = SessionConfig::default();
+        let id = SessionId::new(&MockRng::new(9));
+        let mut inner = fresh_inner(id);
+        inner.data.touched_at = Some(axess_clock::testing::MockClock::reference_time());
+        inner.modified = modified;
+        inner.regenerate = regenerate;
+        if stored {
+            store
+                .save(&SessionKey::of(&id), &inner.data, cfg.ttl)
+                .await
+                .expect("seed");
         }
+
+        finalize_session(
+            &store,
+            &cfg,
+            Reporting {
+                metrics: Some(&metrics),
+                ..Reporting::unrecorded()
+            },
+            &axess_clock::testing::MockClock::at_reference(),
+            &handle_from(inner),
+            stored,
+            &MockRng::new(1),
+        )
+        .await;
+
+        assert_eq!(
+            recorder.count("session_created"),
+            counted,
+            "stored {stored}, modified {modified}, regenerate {regenerate}"
+        );
     }
+}
 
-    let recorder = Arc::new(CountingMetrics::default());
-    let metrics = crate::metrics::MetricSinks::noop().with_session(recorder.clone());
-    let store = CallCountingStore::new();
-    let cfg = SessionConfig::default();
-    let id = SessionId::new(&MockRng::new(9));
-    let mut inner = fresh_inner(id);
-    inner.modified = false;
-    inner.regenerate = true;
-    store
-        .inner
-        .save(&SessionKey::of(&id), &SessionData::default(), cfg.ttl)
-        .await
-        .expect("seed");
-    let handle = handle_from(inner);
+/// A session that only reads is kept alive after the clock was set back: a
+/// stamp further ahead than the clocks of two instances differ says nothing
+/// of when the row was last written, and waiting for it to come round again
+/// would let the row lapse under a session in use.
+#[tokio::test]
+async fn a_stamp_ahead_of_the_clock_is_due() {
+    let clock = axess_clock::testing::MockClock::at_reference();
+    let now = axess_clock::Clock::now(&clock);
+    for (ahead, due) in [(0, false), (60, false), (61, true), (3_600, true)] {
+        let store = MemorySessionStore::new();
+        let cfg = SessionConfig::default();
+        let id = SessionId::new(&MockRng::new(9));
+        let mut inner = fresh_inner(id);
+        let stamp =
+            axess_clock::testing::Shift::plus(now, axess_clock::SignedDuration::seconds(ahead));
+        inner.data.touched_at = Some(stamp);
+        inner.modified = false;
+        inner.regenerate = false;
+        let key = SessionKey::of(&id);
+        store.save(&key, &inner.data, cfg.ttl).await.expect("seed");
 
-    let _ = finalize_session(
-        &store,
-        &cfg,
-        Reporting {
-            metrics: Some(&metrics),
-            ..Reporting::unrecorded()
-        },
-        &axess_clock::testing::MockClock::at_reference(),
-        &handle,
-        true,
-        &MockRng::new(1),
-    )
-    .await;
-    assert_eq!(
-        recorder.session_created_calls.load(Ordering::SeqCst),
-        1,
-        "regenerate=true must trigger session_created (kills 766:30 `||→&&`)"
-    );
+        finalize_session(
+            &store,
+            &cfg,
+            Reporting::unrecorded(),
+            &clock,
+            &handle_from(inner),
+            true,
+            &MockRng::new(1),
+        )
+        .await;
+
+        let row = store.load(&key).await.expect("load").expect("the row");
+        let expected = if due { now } else { stamp };
+        assert_eq!(row.touched_at, Some(expected), "{ahead} seconds ahead");
+    }
 }
 
 /// A fresh guest (`existing_id=None`, no `regenerate`) is *saved* under
@@ -694,6 +737,11 @@ async fn load_session_keeps_session_when_fingerprint_matches() {
         outcome.data.fingerprint,
         Some(stored_fp),
         "session data must NOT be reset to default when fingerprints match"
+    );
+    let row = outcome.loaded_row.expect("a trusted row is the merge base");
+    assert!(
+        outcome.data.shares_with(&row),
+        "a load that changes nothing copies nothing"
     );
 }
 
@@ -1037,6 +1085,31 @@ fn a_cookie_response_overrides_a_cacheable_policy_with_no_store() {
     );
 }
 
+/// `private` with field names keeps those fields alone out of a shared cache,
+/// which may store the rest of the response, the cookie included (RFC 9111
+/// section 5.2.2.7). A name inside a quoted argument is no directive.
+#[test]
+fn a_cookie_response_replaces_a_policy_that_is_private_for_named_fields_only() {
+    for cacheable in [
+        "private=\"x-user\", max-age=600",
+        "max-age=600, private = \"x-user\"",
+        "private=\"a, private, b\"",
+        "public, no-cache=\"x-user, no-store, private\"",
+    ] {
+        assert_eq!(
+            cache_control_after_marking(&[cacheable]),
+            vec!["no-store".to_string()],
+            "`{cacheable}` lets a shared cache store the cookie"
+        );
+    }
+    let private = "max-age=60, no-cache=\"a, b\", private";
+    assert_eq!(
+        cache_control_after_marking(&[private]),
+        vec![private.to_string()],
+        "a policy that is private as a whole stays"
+    );
+}
+
 /// A policy that already keeps the response out of shared caches is the
 /// handler's own choice and stays.
 #[test]
@@ -1049,6 +1122,43 @@ fn a_cookie_response_keeps_a_policy_shared_caches_already_refuse() {
     }
     assert_eq!(
         cache_control_after_marking(&[]),
+        vec!["no-store".to_string()]
+    );
+}
+
+/// A response that sets a session cookie names `Cookie` in `Vary`, for a
+/// cache that keeps it anyway: added to the headers a handler varies on, and
+/// not a second time where the handler named it, or named every header.
+#[test]
+fn a_cookie_response_varies_on_the_cookie_exactly_once() {
+    use axum::http::{HeaderValue, header};
+    for (handler_set, expected) in [
+        (&[][..], &["Cookie"][..]),
+        (&["Accept-Encoding"], &["Accept-Encoding", "Cookie"]),
+        (&["Accept", "Origin"], &["Accept", "Origin", "Cookie"]),
+        (&["Cookie"], &["Cookie"]),
+        (&["accept, cookie"], &["accept, cookie"]),
+        (&["*"], &["*"]),
+    ] {
+        let mut headers = axum::http::HeaderMap::new();
+        for value in handler_set {
+            headers.append(header::VARY, HeaderValue::from_static(value));
+        }
+        mark_cookie_response(&mut headers);
+        assert_eq!(
+            headers.get_all(header::VARY).iter().collect::<Vec<_>>(),
+            expected,
+            "the handler set {handler_set:?}"
+        );
+    }
+}
+
+/// `private` with a field name covers that field only, so the response would
+/// still be stored by a shared cache, session cookie included.
+#[test]
+fn a_policy_private_to_one_field_does_not_cover_the_cookie() {
+    assert_eq!(
+        cache_control_after_marking(&["private=\"X-Foo\", max-age=600"]),
         vec!["no-store".to_string()]
     );
 }

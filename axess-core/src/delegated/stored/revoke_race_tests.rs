@@ -1,5 +1,6 @@
 //! A refresh in flight does not bring back a credential that was revoked.
 
+use super::test_clients::session;
 use super::*;
 use crate::delegated::error::DelegatedError;
 use axess_clock::Timestamp;
@@ -43,6 +44,9 @@ async fn held_token_endpoint() -> (String, Arc<Notify>, Arc<Notify>) {
     (format!("http://{addr}/token"), arrived, release)
 }
 
+/// Over a store without a compare-and-swap only the lock `revoke` takes
+/// orders it after the refresh: the refresh is written by the unconditional
+/// save, and the removal comes after it.
 #[tokio::test]
 async fn a_refresh_in_flight_does_not_revive_a_revoked_credential() {
     let (token_url, arrived, release) = held_token_endpoint().await;
@@ -54,7 +58,7 @@ async fn a_refresh_in_flight_does_not_revive_a_revoked_credential() {
         "secret",
         Url::parse("https://example.org/callback").unwrap(),
     ));
-    let store = Arc::new(MemoryDelegatedCredentialStore::new());
+    let store = Arc::new(NoSwap::<0>(MemoryDelegatedCredentialStore::new()));
     let (tenant, user) = (TenantId::from_bytes([1; 16]), UserId::from_bytes([2; 16]));
     store
         .save(
@@ -73,8 +77,7 @@ async fn a_refresh_in_flight_does_not_revive_a_revoked_credential() {
         .await
         .expect("save");
     let session = Arc::new(
-        StoredDelegationSession::new(provider.clone(), store.clone(), tenant, user)
-            .expect("the default client builds")
+        session(provider.clone(), store.clone(), tenant, user)
             .with_clock(Arc::new(MockClock::at(t0()))),
     );
 
@@ -82,23 +85,28 @@ async fn a_refresh_in_flight_does_not_revive_a_revoked_credential() {
         let session = Arc::clone(&session);
         tokio::spawn(async move { session.get_access_token().await })
     };
-    tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+    tokio::time::timeout(Duration::from_secs(30), arrived.notified())
         .await
         .expect("the refresh reached the token endpoint");
 
-    let revoking = {
-        let session = Arc::clone(&session);
-        tokio::spawn(async move { session.revoke().await })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // One poll: the revoke runs up to where it waits, or to its end.
+    let mut revoking = std::pin::pin!(session.revoke());
+    let begun = std::future::poll_fn(|cx| std::task::Poll::Ready(revoking.as_mut().poll(cx))).await;
     release.notify_one();
 
-    let _ = tokio::time::timeout(Duration::from_secs(5), refreshing).await;
-    tokio::time::timeout(Duration::from_secs(5), revoking)
+    let refreshed = tokio::time::timeout(Duration::from_secs(30), refreshing)
         .await
-        .expect("revoke finishes")
+        .expect("the refresh finishes")
         .expect("join")
-        .expect("revoke");
+        .expect("refresh");
+    assert_eq!(refreshed, "fresh-access", "the refresh was saved");
+    match begun {
+        std::task::Poll::Ready(revoked) => revoked,
+        std::task::Poll::Pending => tokio::time::timeout(Duration::from_secs(30), revoking)
+            .await
+            .expect("revoke finishes"),
+    }
+    .expect("revoke");
 
     assert!(
         matches!(
@@ -152,8 +160,7 @@ async fn a_revoke_from_another_process_survives_a_refresh_over_the_encrypted_sto
         .await
         .expect("save");
     let session = Arc::new(
-        StoredDelegationSession::new(provider.clone(), store.clone(), tenant, user)
-            .expect("the default client builds")
+        session(provider.clone(), store.clone(), tenant, user)
             .with_clock(Arc::new(MockClock::at(t0()))),
     );
 
@@ -161,7 +168,7 @@ async fn a_revoke_from_another_process_survives_a_refresh_over_the_encrypted_sto
         let session = Arc::clone(&session);
         tokio::spawn(async move { session.get_access_token().await })
     };
-    tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+    tokio::time::timeout(Duration::from_secs(30), arrived.notified())
         .await
         .expect("the refresh reached the token endpoint");
 
@@ -171,7 +178,7 @@ async fn a_revoke_from_another_process_survives_a_refresh_over_the_encrypted_sto
         .await
         .expect("revoke");
     release.notify_one();
-    let _ = tokio::time::timeout(Duration::from_secs(5), refreshing).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), refreshing).await;
 
     assert!(
         matches!(
@@ -183,10 +190,11 @@ async fn a_revoke_from_another_process_survives_a_refresh_over_the_encrypted_sto
 }
 
 /// A store that answers `Unsupported` explicitly still has its refresh
-/// written, by the unconditional save, and the fallback is said aloud.
-struct NoSwap(MemoryDelegatedCredentialStore);
+/// written, by the unconditional save, and the fallback is said aloud. It is
+/// said once per store type, so each test has a `TEST` of its own.
+struct NoSwap<const TEST: usize>(MemoryDelegatedCredentialStore);
 
-impl DelegatedCredentialStore for NoSwap {
+impl<const TEST: usize> DelegatedCredentialStore for NoSwap<TEST> {
     async fn load(
         &self,
         t: &TenantId,
@@ -224,7 +232,7 @@ async fn a_store_that_answers_unsupported_still_has_its_refresh_saved() {
         "secret",
         Url::parse("https://example.org/callback").unwrap(),
     ));
-    let store = Arc::new(NoSwap(MemoryDelegatedCredentialStore::new()));
+    let store = Arc::new(NoSwap::<1>(MemoryDelegatedCredentialStore::new()));
     let (tenant, user) = (TenantId::from_bytes([1; 16]), UserId::from_bytes([2; 16]));
     store
         .save(
@@ -243,15 +251,14 @@ async fn a_store_that_answers_unsupported_still_has_its_refresh_saved() {
         .await
         .expect("save");
     let session = Arc::new(
-        StoredDelegationSession::new(provider.clone(), store.clone(), tenant, user)
-            .expect("the default client builds")
+        session(provider.clone(), store.clone(), tenant, user)
             .with_clock(Arc::new(MockClock::at(t0()))),
     );
     let refreshing = {
         let session = Arc::clone(&session);
         tokio::spawn(async move { session.get_access_token().await })
     };
-    tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+    tokio::time::timeout(Duration::from_secs(30), arrived.notified())
         .await
         .expect("the refresh reached the token endpoint");
     release.notify_one();

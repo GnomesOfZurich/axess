@@ -36,6 +36,12 @@ pub(super) const CREATE_GUARD_TTL: Duration = Duration::from_secs(60);
 /// set again by another create in between.
 const CREATE_READ_MAX_AGE: Duration = Duration::from_secs(CREATE_GUARD_TTL.as_secs() / 2);
 
+/// Whether a create round that read `age` ago must start again, per
+/// [`CREATE_READ_MAX_AGE`].
+fn read_is_too_old(age: Duration) -> bool {
+    age > CREATE_READ_MAX_AGE
+}
+
 impl ValkeyDeviceStore {
     /// `create_or_find`: the live device of `device`'s key, or `device`
     /// inserted as a new row (through `for_save`) when there is none.
@@ -60,7 +66,7 @@ impl ValkeyDeviceStore {
             if let Some(existing) = self.live_of_key(&device, held.as_deref()).await? {
                 return Ok(existing);
             }
-            if read_at.elapsed() > CREATE_READ_MAX_AGE {
+            if read_is_too_old(read_at.elapsed()) {
                 continue;
             }
             let keys = [
@@ -115,5 +121,22 @@ impl ValkeyDeviceStore {
                 .collect(),
         };
         Ok(candidates.into_iter().min_by(order_newest_first))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_create_starts_again_once_its_read_is_half_as_old_as_a_guard_lives() {
+        let half = CREATE_GUARD_TTL / 2;
+        assert!(!read_is_too_old(Duration::ZERO));
+        assert!(!read_is_too_old(half), "the limit itself still counts");
+        assert!(read_is_too_old(half + Duration::from_nanos(1)));
+        assert!(
+            read_is_too_old(CREATE_GUARD_TTL),
+            "the guard that was read may have expired and been set again"
+        );
     }
 }

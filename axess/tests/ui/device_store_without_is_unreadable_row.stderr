@@ -1,0 +1,7 @@
+error[E0046]: not all trait items implemented, missing: `is_unreadable_row`
+  --> tests/ui/device_store_without_is_unreadable_row.rs:17:1
+   |
+17 | impl DeviceStore for Wrapped {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `is_unreadable_row` in implementation
+   |
+   = help: implement the missing item: `fn is_unreadable_row(_: &<Self as axess_core::DeviceStore>::Error) -> bool { todo!() }`

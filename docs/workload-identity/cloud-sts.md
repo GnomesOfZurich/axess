@@ -45,8 +45,8 @@ missing provider.
 
 The constructor builds that client, so it also fixes whom the client
 believes: `new` takes the operating system's trust store, and is refused
-with `ClientBuild` where the store holds no certificate (a container
-with no CA bundle). `new_with_trust_anchors` takes the anchors instead
+with `ClientBuild` where the store cannot be read or holds no certificate
+(a container with no CA bundle). `new_with_trust_anchors` takes the anchors instead
 (`TrustAnchors::bundled()` behind `bundled-roots`, or
 `TrustAnchors::from_pem` for a private authority, see
 [Security posture](../production/security-posture.md#trust-anchors)), and
@@ -57,11 +57,18 @@ with no CA bundle). `new_with_trust_anchors` takes the anchors instead
 The AWS adapter calls `AssumeRoleWithWebIdentity`, the STS API for
 identity federation. The configuration:
 
-```rust,ignore
-use axess_core::workload::outbound::cloud_sts::aws::{
-    AssumeRoleWithWebIdentityRequest, AwsStsClient,
+```rust
+use std::time::Duration;
+
+use axess::workload::outbound::cloud_sts::aws::{
+    AssumeRoleWithWebIdentityRequest, AwsStsClient, AwsStsError,
 };
 
+# use axess_check_book::setup::workload::clouds::{Clouds, TOKEN};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let (clouds, token) = (Clouds::start().await?, TOKEN);
 // Defaults to the global endpoint; `with_endpoint` pins a regional one
 // (or LocalStack), `with_client_settings` names a User-Agent, a private
 // root or an outbound-mTLS certificate; a proxy comes from HTTPS_PROXY.
@@ -70,6 +77,7 @@ use axess_core::workload::outbound::cloud_sts::aws::{
 // constructor fails when the default HTTP client cannot be built, rather
 // than fall back to one that follows redirects.
 let client = AwsStsClient::new()?;
+# let client = client.with_endpoint(clouds.aws().parse()?);
 
 let request = AssumeRoleWithWebIdentityRequest::new(
     "arn:aws:iam::123456789012:role/billing-api-prod",
@@ -77,6 +85,20 @@ let request = AssumeRoleWithWebIdentityRequest::new(
     token,           // the workload's own JWT
 )
 .with_duration(Duration::from_secs(900))?; // 15 minutes
+
+let assumed = client.assume_role_with_web_identity(&request).await?;
+assert!(assumed.assumed_role_arn.ends_with("/billing-api-prod/billing-api"));
+
+// The trust policy of another role does not admit this workload.
+let request = AssumeRoleWithWebIdentityRequest::new(
+    "arn:aws:iam::123456789012:role/payroll-prod",
+    "billing-api",
+    token,
+);
+let refused = client.assume_role_with_web_identity(&request).await;
+assert!(matches!(refused, Err(AwsStsError::StsError { code, .. }) if code == "AccessDenied"));
+# Ok(())
+# }
 ```
 
 The `role_arn` is the AWS role the credential assumes. The role's
@@ -105,17 +127,15 @@ secret, session token and expiry), not as an AWS SDK credentials
 provider, so the application builds the SDK's `Credentials` from
 them:
 
+<!-- not compiled: the AWS SDK is no dependency of this workspace -->
 ```rust,ignore
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use axess::workload::outbound::cloud_sts::aws::AssumeRoleWithWebIdentityResponse;
 use std::time::SystemTime;
 
-async fn call_aws(
-    client: &AwsStsClient,
-    principal: &Principal,
-) -> Result<(), Error> {
-    let assumed = client
-        .assume_role_with_web_identity(&request_for(principal))
-        .await?;
+async fn list_buckets(
+    assumed: &AssumeRoleWithWebIdentityResponse,
+) -> Result<(), Box<dyn std::error::Error>> {
     let c = &assumed.credentials;
     let creds = Credentials::new(
         &*c.access_key_id,
@@ -143,17 +163,23 @@ The GCP adapter calls Google Cloud's federated-credentials
 endpoint, which exchanges a token from an external identity
 provider for a Google Cloud access token. The configuration:
 
-```rust,ignore
-use axess_core::workload::outbound::cloud_sts::gcp::{
-    GcpServiceAccountImpersonator, GcpStsClient, WorkloadIdentityPoolProvider,
+```rust
+use axess::workload::outbound::cloud_sts::gcp::{
+    GcpError, GcpServiceAccountImpersonator, GcpStsClient, WorkloadIdentityPoolProvider,
 };
 
+# use axess_check_book::setup::workload::clouds::{Clouds, TOKEN};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let (clouds, token) = (Clouds::start().await?, TOKEN);
 let provider = WorkloadIdentityPoolProvider::new(
     123_456_789,            // project number
     "axess",                // pool id
     "external-oidc",        // provider id
 );
 let client = GcpStsClient::new()?;
+# let client = client.with_endpoint(clouds.gcp().parse()?);
 let federated = client
     .exchange_token(
         token,              // the workload's own JWT
@@ -163,6 +189,7 @@ let federated = client
     .await?;
 
 let impersonator = GcpServiceAccountImpersonator::new()?;
+# let impersonator = impersonator.with_endpoint_base(clouds.gcp_accounts().parse()?);
 let sa_token = impersonator
     .generate_access_token(
         &federated.access_token,
@@ -171,6 +198,16 @@ let sa_token = impersonator
         Some(900),          // lifetime in seconds; None means GCP's 3600
     )
     .await?;
+# assert_eq!(&*sa_token.access_token, "service-account-token");
+
+// A provider the pool does not hold.
+let unknown = WorkloadIdentityPoolProvider::new(123_456_789, "axess", "another-provider");
+let refused = client
+    .exchange_token(token, &unknown, &["https://www.googleapis.com/auth/cloud-platform"])
+    .await;
+assert!(matches!(refused, Err(GcpError::Sts { http_status: 400, .. })));
+# Ok(())
+# }
 ```
 
 The project number, pool id and provider id name the GCP-side
@@ -199,19 +236,33 @@ The Azure adapter exchanges an external identity for an Azure AD
 access token through the FIC (Federated Identity Credential)
 mechanism. The configuration:
 
-```rust,ignore
-use axess_core::workload::outbound::cloud_sts::azure::{
+```rust
+use axess::workload::outbound::cloud_sts::azure::{
     AzureFicClient, AzureFicRequest,
 };
 
+# use axess_check_book::setup::workload::clouds::{Clouds, TOKEN};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# axess::tls::install_default_provider()?;
+# let (clouds, token) = (Clouds::start().await?, TOKEN);
 let client = AzureFicClient::new(
     "00000000-0000-0000-0000-000000000000",   // Azure AD tenant
     "11111111-1111-1111-1111-111111111111",   // managed identity / app id
 )?;
+# let client = client.with_token_endpoint(clouds.azure().parse()?);
 
 let request = AzureFicRequest::new(token)
     .with_scope("https://storage.azure.com/.default");
 let response = client.acquire_token(&request).await?;
+# assert_eq!(&*response.access_token, "storage-token");
+
+// A token the federated credential does not name.
+let request = AzureFicRequest::new("another-token")
+    .with_scope("https://storage.azure.com/.default");
+assert!(client.acquire_token(&request).await.is_err());
+# Ok(())
+# }
 ```
 
 The `tenant_id` is the Azure AD tenant. The `client_id` is the

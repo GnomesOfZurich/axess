@@ -22,6 +22,7 @@ const CORPUS: &[&str] = &[
     "[::1]",
     "[::1]:8443",
     "[0:0:0:0:0:0:0:1]",
+    "[::ffff:192.0.2.1]",
     "acme.example.",
 ];
 
@@ -110,4 +111,45 @@ fn from_target_reads_one_source_or_two_that_agree() {
         RequestHost::from_target(&origin_form, &HeaderMap::new()),
         None
     );
+}
+
+/// The origin is written for every scheme a caller may name: a scheme
+/// shorter than the separator, and one shorter than the port, included.
+#[test]
+fn the_origin_is_written_for_a_scheme_of_any_length() {
+    for (scheme, authority, origin) in [
+        ("ws", "acme.example", "ws://acme.example"),
+        ("ws", "acme.example:80", "ws://acme.example"),
+        ("wss", "acme.example:443", "wss://acme.example"),
+        ("wss", "acme.example:8443", "wss://acme.example:8443"),
+        ("a", "b:65535", "a://b:65535"),
+    ] {
+        let scheme: Scheme = scheme.parse().unwrap();
+        let host = RequestHost::parse(authority).unwrap();
+        assert_eq!(host.origin(&scheme), origin);
+    }
+}
+
+/// A port is decimal digits alone: a sign before them, which `u16` reads,
+/// makes the text no authority.
+#[test]
+fn a_signed_port_is_no_port() {
+    for authority in ["acme.example:+443", "acme.example:0+443", "[::1]:+8443"] {
+        assert_eq!(RequestHost::parse(authority), None, "{authority:?}");
+    }
+}
+
+/// A port of five digits is read, up to the last one there is.
+#[test]
+fn a_five_digit_port_is_read_up_to_65535() {
+    for (authority, port) in [
+        ("acme.example:10000", 10000),
+        ("acme.example:18080", 18080),
+        ("acme.example:065535", 65535),
+        ("[::1]:65535", 65535),
+    ] {
+        let host = RequestHost::parse(authority).unwrap();
+        assert_eq!(host.port(), Some(port), "{authority:?}");
+    }
+    assert_eq!(RequestHost::parse("acme.example:65536"), None);
 }

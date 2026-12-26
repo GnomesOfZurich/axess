@@ -169,9 +169,23 @@ fn refresh_ticker(interval: std::time::Duration) -> tokio::time::Interval {
 /// This function is runtime-boundary code: the tick comes from
 /// `tokio::time::interval`, not from an injected `Clock`.
 ///
-/// ```rust,ignore
-/// let provider = Arc::new(OAuthProviderConfig::discover(...).await?);
+#[cfg_attr(feature = "testing", doc = "```")]
+#[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+/// use axess_factors::oauth::spawn_jwks_refresh;
+/// use std::{sync::Arc, time::Duration};
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// # let provider = axess_factors::oauth::MockOAuthProvider::new("sso");
+///
+/// // `provider` is what `OAuthProviderBuilder::build` returned.
+/// let provider = Arc::new(provider);
 /// let refresh_task = spawn_jwks_refresh(provider.clone(), Duration::from_secs(3600));
+///
+/// // At shutdown:
+/// refresh_task.abort();
+/// # assert!(refresh_task.await.is_err_and(|e| e.is_cancelled()));
+/// # assert_eq!(Arc::strong_count(&provider), 1);
+/// # }
 /// ```
 pub fn spawn_jwks_refresh(
     provider: Arc<dyn OAuthProvider>,

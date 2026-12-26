@@ -27,11 +27,13 @@ pub(super) struct EntryToken {
 /// submit is refused. It is treated as absent here, so the handler
 /// sees a fresh token bound to the current key, and the same token
 /// goes out as the replacement cookie. Validation of a
-/// state-changing request is unchanged and has already run.
+/// state-changing request is unchanged and has already run: `validated` says
+/// that it did, and so that this cookie verified against this key.
 pub(super) fn entry_token(
     config: &CsrfConfig,
     cookie_token: Option<&str>,
     session_key: Option<SessionKey>,
+    validated: bool,
 ) -> EntryToken {
     // The CSRF step stands inside the sessions of its assembly, so a request
     // without the session is one a layer rebuilt without its extensions.
@@ -47,9 +49,9 @@ pub(super) fn entry_token(
     // the client's own.
     let usable_cookie = cookie_token.filter(|c| {
         !c.is_empty()
-            && session_key
-                .as_ref()
-                .is_some_and(|key| validate_token(c, key.as_bytes(), &config.signing_key))
+            && session_key.as_ref().is_some_and(|key| {
+                validated || validate_token(c, key.as_bytes(), &config.signing_key)
+            })
     });
     let provisional_mint = match (usable_cookie, session_key.as_ref()) {
         (Some(_), _) => None,
@@ -75,11 +77,14 @@ pub(super) fn entry_token(
 /// The post-handler session key decides: if the cookie the client will present
 /// next no longer verifies against it (typical after `session.regenerate()`), a
 /// token for the new key is issued; otherwise only a token minted at entry is sent.
+/// The token held at entry was checked or minted against `session_key` there,
+/// so it is checked again only against another key.
 pub(super) fn replacement_token(
     config: &CsrfConfig,
     issuer: &Issuer,
     provisional_mint: Option<String>,
     cookie_token: Option<&str>,
+    session_key: Option<SessionKey>,
     session_key_after: Option<SessionKey>,
 ) -> Option<String> {
     // The token the client would present next request: either the
@@ -92,7 +97,8 @@ pub(super) fn replacement_token(
         .filter(|t| !t.is_empty());
     match (effective_cookie, session_key_after.as_ref()) {
         (Some(existing), Some(key_after))
-            if validate_token(existing, key_after.as_bytes(), &config.signing_key) =>
+            if session_key == session_key_after
+                || validate_token(existing, key_after.as_bytes(), &config.signing_key) =>
         {
             // Cookie still binds to the post-handler session key
             // (usually because the handler didn't rotate). Mint

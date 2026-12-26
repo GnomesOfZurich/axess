@@ -3,13 +3,14 @@
 // before a store is touched.
 //
 // The contract, held for two kinds of input: arbitrary text proves nothing,
-// and a genuine cookie proves its key exactly when it is whole and has not
-// ended; with one byte of it changed it proves nothing. The reader is
+// and a genuine cookie proves its key exactly when it is whole, has not
+// ended and does not end later than any cookie minted now would; with one byte of it changed it proves nothing. The reader is
 // private to axess-core and is reached through the entry points the crate
 // keeps for this target.
 
 #![no_main]
 
+use axess_core::device_key::DeviceKeyConfig;
 use axess_core::testing::device_key_parsers::{
     GRACE, mint_proof_cookie, proven_key, read_proof_cookie,
 };
@@ -38,9 +39,14 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // The genuine value at a time from the input: proven until its expiry
-    // plus the grace, and not from then on.
+    // plus the grace and not from then on, nor while that expiry is further
+    // ahead than the longest lifetime a proof has, on a node whose clock is
+    // behind the minting one's by the allowance.
     let grace = i64::try_from(GRACE.as_secs()).unwrap_or(i64::MAX);
-    let live = now < EXPIRES.saturating_add(grace);
+    let longest =
+        (DeviceKeyConfig::PROOF_TTL_RANGE.1 + DeviceKeyConfig::NODE_CLOCK_ALLOWANCE).as_secs();
+    let ahead = u64::try_from(EXPIRES.saturating_sub(now)).unwrap_or(0);
+    let live = now < EXPIRES.saturating_add(grace) && ahead <= longest;
     let read = read_proof_cookie(&genuine, now);
     if axess_clock::Timestamp::from_unix_seconds(now).is_some() {
         assert_eq!(read, live.then(proven_key), "now {now}");

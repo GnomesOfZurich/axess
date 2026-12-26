@@ -18,6 +18,7 @@ use url::Url;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use super::test_clients::{exchange_client, session};
 use super::*;
 use crate::delegated::error::DelegatedError;
 
@@ -77,7 +78,6 @@ fn begin_grant_draws_verifier_then_state_from_the_injected_rng() {
 
 #[tokio::test]
 async fn complete_grant_at_measures_expiry_from_the_supplied_instant() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/token"))
@@ -91,7 +91,7 @@ async fn complete_grant_at_measures_expiry_from_the_supplied_instant() {
         &ctx,
         "code",
         &ctx.state,
-        &grant_client(|settings| settings).expect("client"),
+        &exchange_client(),
         t0(),
     )
     .await
@@ -104,10 +104,9 @@ async fn complete_grant_at_measures_expiry_from_the_supplied_instant() {
 
 #[tokio::test]
 async fn complete_grant_rejects_a_state_of_the_same_length_and_a_prefix() {
-    crate::tls::install_default_provider().expect("the default provider is in force");
     let provider = provider("https://idp.example");
     let (_, ctx) = begin_grant(&provider, &[], &MockRng::new(1)).expect("begin_grant");
-    let http = grant_client(|settings| settings).expect("client");
+    let http = exchange_client();
     let mut flipped = ctx.state.clone().into_bytes();
     flipped[0] = if flipped[0] == b'A' { b'B' } else { b'A' };
     let flipped = String::from_utf8(flipped).unwrap();
@@ -141,8 +140,7 @@ async fn session_refresh_expiry_follows_the_injected_clock() {
         .save(&tenant, &user, stale("r1", &provider))
         .await
         .unwrap();
-    let session = StoredDelegationSession::new(provider.clone(), store.clone(), tenant, user)
-        .expect("the default client builds")
+    let session = session(provider.clone(), store.clone(), tenant, user)
         .with_clock(Arc::new(MockClock::at(t0())));
     assert_eq!(session.get_access_token().await.unwrap(), "fresh");
     let saved = store
@@ -189,9 +187,8 @@ async fn concurrent_refreshes_redeem_a_rotating_token_once() {
 
     let mut tasks = Vec::new();
     for _ in 0..8 {
-        let session = StoredDelegationSession::new(provider.clone(), store.clone(), tenant, user)
-            .expect("the default client builds")
-            .with_clock(clock.clone());
+        let session =
+            session(provider.clone(), store.clone(), tenant, user).with_clock(clock.clone());
         tasks.push(tokio::spawn(
             async move { session.get_access_token().await },
         ));
@@ -261,13 +258,12 @@ async fn rejected_refresh_reloads_and_uses_a_credential_another_node_rotated() {
             rotated,
         ]),
     });
-    let session = StoredDelegationSession::new(
+    let session = session(
         provider,
         store,
         TenantId::from_bytes([9; 16]),
         UserId::from_bytes([3; 16]),
     )
-    .expect("the default client builds")
     .with_clock(Arc::new(MockClock::at(t0())));
     assert_eq!(session.get_access_token().await.unwrap(), "from-other-node");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -290,8 +286,7 @@ async fn token_with_skew(
     let store = Arc::new(MemoryDelegatedCredentialStore::new());
     let (tenant, user) = (TenantId::from_bytes([9; 16]), UserId::from_bytes([1; 16]));
     store.save(&tenant, &user, row(&provider)).await.unwrap();
-    let session = StoredDelegationSession::new(provider, store, tenant, user)
-        .expect("the default client builds")
+    let session = session(provider, store, tenant, user)
         .with_clock(Arc::new(MockClock::at(t0())))
         .with_refresh_skew(skew);
     session.get_access_token().await.unwrap()
@@ -327,4 +322,105 @@ fn is_fresh_treats_no_skew_as_none_and_a_huge_one_as_stale() {
         ..row
     };
     assert!(!live.is_fresh(t0(), std::time::Duration::MAX));
+}
+
+/// A rejected refresh is tried once more only with a refresh token another
+/// node rotated in meanwhile. The rejected token itself is not sent again:
+/// some IdPs revoke the whole grant when a spent token is replayed.
+#[tokio::test]
+async fn a_rejected_refresh_is_tried_again_only_with_a_token_another_node_rotated_in() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
+    for (reloaded, outcome, posts) in [("r2", Some("fresh"), 2), ("r1", None, 1)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=r1"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=r2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_body("fresh", "r3")))
+            .mount(&server)
+            .await;
+        let provider = provider(&server.uri());
+        // Loads: initial, after the lock, then after the rejection. The last
+        // is stale too, so only its refresh token decides.
+        let store = Arc::new(ScriptedStore {
+            loads: Mutex::new(vec![
+                stale("r1", &provider),
+                stale("r1", &provider),
+                stale(reloaded, &provider),
+            ]),
+        });
+        let session = StoredDelegationSession::new(
+            provider,
+            store,
+            TenantId::from_bytes([9; 16]),
+            UserId::from_bytes([4; 16]),
+        )
+        .expect("the default client builds")
+        .with_clock(Arc::new(MockClock::at(t0())));
+
+        let token = session.get_access_token().await;
+        match outcome {
+            Some(expected) => assert_eq!(token.expect("the rotated token is redeemed"), expected),
+            None => assert!(
+                matches!(token, Err(DelegatedError::RefreshRejected)),
+                "{token:?}"
+            ),
+        }
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            posts,
+            "reloaded: {reloaded}"
+        );
+    }
+}
+
+/// Of two instances that refresh one credential at once, the slower one is
+/// refused while the faster one's answer is not stored yet, or finds a token a
+/// third has spent since. It reads the row once more before it says that the
+/// user has to connect again, and sends no rejected token a second time.
+#[tokio::test]
+async fn a_rejected_refresh_reads_the_row_once_more_before_it_gives_up() {
+    crate::tls::install_default_provider().expect("the default provider is in force");
+    for (first_read, posts) in [("r1", 1), ("r2", 2)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})),
+            )
+            .mount(&server)
+            .await;
+        let provider = provider(&server.uri());
+        let mut stored = stale("r3", &provider);
+        stored.access_token = "from-other-node".into();
+        stored.expires_at = Some(t0().plus(SignedDuration::seconds(3600)));
+        // Loads: initial, after the lock, after the rejection, once more.
+        let store = Arc::new(ScriptedStore {
+            loads: Mutex::new(vec![
+                stale("r1", &provider),
+                stale("r1", &provider),
+                stale(first_read, &provider),
+                stored,
+            ]),
+        });
+        let session = session(
+            provider,
+            store,
+            TenantId::from_bytes([9; 16]),
+            UserId::from_bytes([5; 16]),
+        )
+        .with_clock(Arc::new(MockClock::at(t0())));
+
+        let token = session.get_access_token().await;
+        assert_eq!(token.expect("the row stored since"), "from-other-node");
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), posts, "first read: {first_read}");
+    }
 }

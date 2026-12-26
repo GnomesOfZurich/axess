@@ -102,15 +102,19 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn becoming_authenticated_clears_pre_login_custom_data() {
         let session = make_session();
-        session
-            .set_custom("planted", serde_json::json!("by the visitor"))
-            .await;
-        session
-            .set_custom(
-                crate::session::data::LOGIN_FLOW_KEY,
-                serde_json::json!({"started": true}),
-            )
-            .await;
+        assert!(
+            session
+                .set_custom("planted", serde_json::json!("by the visitor"))
+                .await
+        );
+        assert!(
+            session
+                .set_custom(
+                    crate::session::data::LOGIN_FLOW_KEY,
+                    serde_json::json!({"started": true}),
+                )
+                .await
+        );
 
         session
             .set_authenticated(
@@ -134,8 +138,8 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn registered_custom_keys_survive_the_login() {
         let session = make_session();
-        session.set_custom("locale", serde_json::json!("sv")).await;
-        session.set_custom("cart", serde_json::json!([1])).await;
+        assert!(session.set_custom("locale", serde_json::json!("sv")).await);
+        assert!(session.set_custom("cart", serde_json::json!([1])).await);
 
         session
             .set_authenticated_keeping(
@@ -159,7 +163,7 @@ mod custom_bag_tests {
     async fn completing_a_factor_chain_clears_pre_login_custom_data() {
         use crate::authn::factor::{FactorKind, FactorStep};
         let session = make_session();
-        session.set_custom("planted", serde_json::json!(1)).await;
+        assert!(session.set_custom("planted", serde_json::json!(1)).await);
         session
             .begin_authenticating(
                 axess_identity::testing::user("alice"),
@@ -180,6 +184,38 @@ mod custom_bag_tests {
 
         assert!(session.is_authenticated().await);
         assert!(session.get_custom("planted").await.is_none());
+
+        // The same person's step-up: what the session holds by now is
+        // theirs and stays, and the records the step-up made go.
+        use crate::session::data::{CHOSEN_FACTOR_KEY, STEP_UP_CEREMONY_KEY};
+        for key in ["cart", CHOSEN_FACTOR_KEY, STEP_UP_CEREMONY_KEY] {
+            assert!(session.set_custom(key, serde_json::json!(1)).await);
+        }
+        let step = vec![FactorStep::Required(FactorKind::Totp)];
+        assert!(
+            session
+                .handle()
+                .0
+                .write()
+                .await
+                .data
+                .auth_state
+                .begin_step_up(step)
+        );
+        session
+            .advance_factor(
+                crate::authn::assurance::FactorAssurance::for_kind(
+                    FactorKind::Totp,
+                    axess_clock::testing::MockClock::reference_time(),
+                ),
+                &[],
+            )
+            .await;
+
+        assert!(session.is_authenticated().await);
+        assert_eq!(session.get_custom("cart").await, Some(1.into()));
+        assert!(session.get_custom(CHOSEN_FACTOR_KEY).await.is_none());
+        assert!(session.get_custom(STEP_UP_CEREMONY_KEY).await.is_none());
     }
 
     /// `clear` retires the identifier that carried the authenticated session.
@@ -243,7 +279,7 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn with_data_sees_set_custom() {
         let session = make_session();
-        session.set_custom("key", serde_json::json!("value")).await;
+        assert!(session.set_custom("key", serde_json::json!("value")).await);
         let observed = session
             .with_data(|d| {
                 d.custom
@@ -261,15 +297,14 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn mutate_custom_removes_keys_atomically() {
         let session = make_session();
-        session.set_custom("a", serde_json::json!(1)).await;
-        session.set_custom("b", serde_json::json!(2)).await;
-        session.set_custom("c", serde_json::json!(3)).await;
-        session
-            .mutate_custom(|obj| {
-                obj.remove("a");
-                obj.remove("b");
-            })
-            .await;
+        assert!(session.set_custom("a", serde_json::json!(1)).await);
+        assert!(session.set_custom("b", serde_json::json!(2)).await);
+        assert!(session.set_custom("c", serde_json::json!(3)).await);
+        let edited = session.mutate_custom(|obj| {
+            obj.remove("a");
+            obj.remove("b");
+        });
+        assert_eq!(edited.await, Some(()));
         let after = session.with_data(|d| d.custom.clone()).await;
         let map = after.as_object().expect("custom is an object");
         assert!(!map.contains_key("a"));
@@ -282,17 +317,16 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn mutate_custom_marks_modified_when_changed() {
         let session = make_session();
-        session.set_custom("k", serde_json::json!("v")).await;
+        assert!(session.set_custom("k", serde_json::json!("v")).await);
         // Reset modified to observe just the next operation.
         {
             let mut g = session.handle().0.write().await;
             g.modified = false;
         }
-        session
-            .mutate_custom(|obj| {
-                obj.remove("k");
-            })
-            .await;
+        let edited = session.mutate_custom(|obj| {
+            obj.remove("k");
+        });
+        assert_eq!(edited.await, Some(()));
         let modified = { session.handle().0.read().await.modified };
         assert!(modified, "removing a key should mark session modified");
     }
@@ -302,12 +336,12 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn mutate_custom_no_op_does_not_mark_modified() {
         let session = make_session();
-        session.set_custom("k", serde_json::json!("v")).await;
+        assert!(session.set_custom("k", serde_json::json!("v")).await);
         {
             let mut g = session.handle().0.write().await;
             g.modified = false;
         }
-        session.mutate_custom(|_| { /* noop */ }).await;
+        assert_eq!(session.mutate_custom(|_| { /* noop */ }).await, Some(()));
         let modified = { session.handle().0.read().await.modified };
         assert!(!modified, "no-op mutate_custom should not mark modified");
     }
@@ -318,23 +352,21 @@ mod custom_bag_tests {
     #[tokio::test]
     async fn mutate_custom_marks_a_change_of_equal_length() {
         let session = make_session();
-        session
-            .mutate_custom(|bag| {
-                bag.insert("state".into(), serde_json::json!("aaaa"));
-            })
-            .await;
+        let edited = session.mutate_custom(|bag| {
+            bag.insert("state".into(), serde_json::json!("aaaa"));
+        });
+        assert_eq!(edited.await, Some(()));
         session.handle().0.write().await.modified = false;
-        session
-            .mutate_custom(|bag| {
-                bag.insert("state".into(), serde_json::json!("bbbb"));
-            })
-            .await;
+        let edited = session.mutate_custom(|bag| {
+            bag.insert("state".into(), serde_json::json!("bbbb"));
+        });
+        assert_eq!(edited.await, Some(()));
         assert!(
             session.handle().0.read().await.modified,
             "an equal-length change must be persisted"
         );
         session.handle().0.write().await.modified = false;
-        session.mutate_custom(|_| {}).await;
+        assert_eq!(session.mutate_custom(|_| {}).await, Some(()));
         assert!(
             !session.handle().0.read().await.modified,
             "no change, no write"
@@ -345,6 +377,7 @@ mod custom_bag_tests {
 #[cfg(test)]
 mod extractor_tests {
     use super::super::*;
+    use crate::session::data::CustomLimits;
     use crate::session::layer::SessionInner;
 
     fn make_session() -> AuthSession {
@@ -467,13 +500,90 @@ mod extractor_tests {
         assert_eq!(saw.1, tenant);
     }
 
+    /// The record of the tenant provider a session logged in through is the
+    /// library's: without it the session reads as one of the global
+    /// registration, whose provider of the same name would be sent the
+    /// tenant provider's tokens. No clearing of the application's data
+    /// takes it, and none sees it.
+    #[cfg(feature = "oauth")]
+    #[tokio::test]
+    async fn clearing_custom_data_keeps_the_login_tenant() {
+        use axess_factors::oauth::keys::LOGIN_TENANT;
+        let record = serde_json::json!({ "provider": "sso", "tenant": "t1" });
+        for clear in ["clear_custom", "mutate_custom"] {
+            let session = crate::testing::test_session();
+            session.set_login_tenant(record.clone()).await;
+            assert!(session.set_custom("cart", 1.into()).await);
+            if clear == "clear_custom" {
+                session.clear_custom().await;
+            } else {
+                let seen = session
+                    .mutate_custom(|custom| {
+                        let seen = custom.contains_key(LOGIN_TENANT);
+                        custom.clear();
+                        seen
+                    })
+                    .await;
+                assert_eq!(
+                    seen,
+                    Some(false),
+                    "the closure sees the application's data alone"
+                );
+            }
+            assert_eq!(session.get_custom("cart").await, None, "{clear}");
+            assert_eq!(
+                session.get_custom(LOGIN_TENANT).await,
+                Some(record.clone()),
+                "{clear}"
+            );
+        }
+    }
+
+    /// The records the library keeps of a login are out of the reach of an
+    /// application's edits by key as well: none reads as removed or taken,
+    /// none is written over, and none is written where there is none.
+    #[cfg(feature = "oauth")]
+    #[tokio::test]
+    async fn no_edit_by_key_reaches_the_records_of_the_login() {
+        use crate::session::data::carry_records;
+        let keys = [
+            "axess.login.claim",
+            axess_factors::oauth::keys::LOGIN_TENANT,
+        ];
+        for key in keys {
+            let session = make_session();
+            assert!(!session.set_custom(key, "planted".into()).await, "{key}");
+            let written = session.mutate_custom(|bag| {
+                bag.insert(key.to_owned(), "planted".into());
+                bag.insert("cart".to_owned(), 1.into());
+            });
+            assert_eq!(written.await, Some(()), "{key}");
+            assert_eq!(session.get_custom(key).await, None, "{key}");
+            assert_eq!(session.get_custom("cart").await, Some(1.into()), "{key}");
+
+            let record = serde_json::json!({ key: "the login's" });
+            let handle = session.handle();
+            carry_records(&record, &mut handle.0.write().await.data.custom);
+            assert!(!session.set_custom(key, "planted".into()).await, "{key}");
+            assert!(!session.remove_custom(key).await, "{key}");
+            assert_eq!(session.take_custom(key).await, None, "{key}");
+            let written = session.mutate_custom(|bag| bag.insert(key.to_owned(), 1.into()));
+            assert_eq!(written.await, Some(None), "{key}");
+            assert_eq!(
+                session.get_custom(key).await,
+                Some("the login's".into()),
+                "{key}"
+            );
+        }
+    }
+
     /// `clear_custom` empties the custom JSON bag. Mutation
     /// `-> ()` would leave the bag populated.
     #[tokio::test]
     async fn clear_custom_wipes_the_bag() {
         let session = make_session();
-        session.set_custom("k1", serde_json::json!("v1")).await;
-        session.set_custom("k2", serde_json::json!(2)).await;
+        assert!(session.set_custom("k1", serde_json::json!("v1")).await);
+        assert!(session.set_custom("k2", serde_json::json!(2)).await);
         assert!(session.get_custom("k1").await.is_some());
 
         session.clear_custom().await;
@@ -491,7 +601,7 @@ mod extractor_tests {
     #[tokio::test]
     async fn remove_custom_returns_true_only_when_key_present() {
         let session = make_session();
-        session.set_custom("present", serde_json::json!(1)).await;
+        assert!(session.set_custom("present", serde_json::json!(1)).await);
 
         // Absent key first; original returns false; `-> true` mutation flips.
         let absent = session.remove_custom("never-set").await;
@@ -517,7 +627,7 @@ mod extractor_tests {
         const CAP: usize = 256;
         {
             let mut g = session.handle().0.write().await;
-            g.max_custom_bytes = CAP;
+            g.custom_limits = CustomLimits::cap(CAP);
         }
         // Empty object is ~2 bytes ("{}"). With key "k" and a string
         // value "v...v" of length N, total ≈ 8 + N. Aim for exactly CAP.
@@ -548,6 +658,60 @@ mod extractor_tests {
         assert_eq!(stored, Some(exactly_at_cap));
     }
 
+    /// An edit of the whole bag is held to the limits as one: one byte over
+    /// the cap is refused, the bag is as it was, what the edit took out
+    /// included, and nothing is to be written. What the edit returned is not
+    /// handed on, since the value is still in the bag.
+    #[tokio::test]
+    async fn mutate_custom_past_the_cap_leaves_the_bag_as_it_was() {
+        let session = make_session();
+        assert!(session.set_custom("voucher", serde_json::json!(7)).await);
+        {
+            let mut g = session.handle().0.write().await;
+            g.custom_limits = CustomLimits::cap(64);
+            g.modified = false;
+        }
+        let exchange = |len: usize| {
+            move |bag: &mut serde_json::Map<String, serde_json::Value>| {
+                bag.insert("k".into(), serde_json::json!("v".repeat(len)));
+                bag.remove("voucher")
+            }
+        };
+        assert_eq!(session.mutate_custom(exchange(57)).await, None);
+        assert_eq!(
+            session.handle().0.read().await.data.custom,
+            serde_json::json!({"voucher": 7})
+        );
+        assert!(!session.handle().0.read().await.modified);
+
+        assert_eq!(
+            session.mutate_custom(exchange(56)).await,
+            Some(Some(serde_json::json!(7)))
+        );
+        assert!(session.handle().0.read().await.modified);
+        assert_eq!(session.get_custom("voucher").await, None);
+    }
+
+    /// A bag stored under a higher cap may be brought within the present
+    /// one, and an edit that leaves it past the cap is refused. An edit that
+    /// changes nothing is not measured.
+    #[tokio::test]
+    async fn a_bag_past_the_cap_can_be_brought_within_it() {
+        let session = make_session();
+        assert!(
+            session
+                .set_custom("a", serde_json::json!("v".repeat(100)))
+                .await
+        );
+        assert!(session.set_custom("b", serde_json::json!(1)).await);
+        session.handle().0.write().await.custom_limits = CustomLimits::cap(64);
+
+        assert_eq!(session.mutate_custom(|bag| bag.len()).await, Some(2));
+        assert!(session.mutate_custom(|bag| bag.remove("b")).await.is_none());
+        assert!(session.mutate_custom(|bag| bag.remove("a")).await.is_some());
+        assert_eq!(session.get_custom("b").await, Some(serde_json::json!(1)));
+    }
+
     /// max_custom_bytes == 0 means "no limit". Mutation `> → >=` would
     /// turn that into "always reject", silently dropping every custom
     /// value. Pin the unlimited semantics by writing a value larger
@@ -557,7 +721,7 @@ mod extractor_tests {
         let session = make_session();
         {
             let mut g = session.handle().0.write().await;
-            g.max_custom_bytes = 0;
+            g.custom_limits = CustomLimits::cap(0);
         }
         let large_value = "v".repeat(10_000);
         let stored = session
@@ -619,7 +783,7 @@ mod extractor_tests {
     #[tokio::test]
     async fn data_reflects_set_custom() {
         let session = make_session();
-        session.set_custom("k", serde_json::json!("v")).await;
+        assert!(session.set_custom("k", serde_json::json!("v")).await);
         let data = session.data().await;
         assert_eq!(data.custom.get("k").and_then(|v| v.as_str()), Some("v"));
     }
@@ -703,7 +867,7 @@ mod extractor_tests {
                 axess_clock::testing::MockClock::reference_time(),
             )
             .await;
-        session.set_custom("k", serde_json::json!("v")).await;
+        assert!(session.set_custom("k", serde_json::json!("v")).await);
         session.clear().await;
         assert!(matches!(session.auth_state().await, AuthState::Guest));
         assert!(session.get_custom("k").await.is_none());
@@ -725,7 +889,7 @@ mod extractor_tests {
     #[tokio::test]
     async fn take_custom_returns_and_removes_present_value() {
         let session = make_session();
-        session.set_custom("k", serde_json::json!("v")).await;
+        assert!(session.set_custom("k", serde_json::json!("v")).await);
         let taken = session.take_custom("k").await;
         assert_eq!(taken, Some(serde_json::json!("v")));
         assert!(session.get_custom("k").await.is_none());
@@ -735,6 +899,38 @@ mod extractor_tests {
     async fn take_custom_returns_none_for_absent_key() {
         let session = make_session();
         assert!(session.take_custom("missing").await.is_none());
+    }
+
+    /// An edit that only removes keys marks the session for a write when it
+    /// removed something, and leaves it unmarked when there was nothing to
+    /// remove.
+    #[cfg(feature = "oauth")]
+    #[tokio::test]
+    async fn pruning_custom_data_is_written_when_it_removed_something() {
+        let session = make_session();
+        session.handle().0.write().await.data.custom = serde_json::json!({"k": "v"});
+
+        let absent = session.prune_custom(|bag| bag.remove("other")).await;
+        assert_eq!(absent, None);
+        assert!(!session.handle().0.read().await.modified);
+
+        let removed = session.prune_custom(|bag| bag.remove("k")).await;
+        assert_eq!(removed, Some(serde_json::json!("v")));
+        assert!(session.handle().0.read().await.modified);
+        assert_eq!(session.get_custom("k").await, None);
+    }
+
+    /// A session holds custom data while its bag holds a key: not before the
+    /// first one is set, nor after the last one is removed.
+    #[tokio::test]
+    async fn a_session_has_custom_data_while_a_key_is_set() {
+        let session = make_session();
+        assert!(!session.has_custom().await);
+        assert!(session.set_custom("k", serde_json::json!("v")).await);
+        assert!(session.has_custom().await);
+        assert!(session.remove_custom("k").await);
+        assert_eq!(session.data().await.custom, serde_json::json!({}));
+        assert!(!session.has_custom().await);
     }
 
     /// `device_id()` returns the value stored on `SessionData`,
@@ -824,4 +1020,65 @@ mod no_carrier_tests {
             Err(SessionMissing)
         ));
     }
+}
+
+/// A session registered again for the person signed in on it leaves nothing to
+/// end. Registered for another, it hands the caller every entry of the person
+/// before: the session is no longer theirs.
+#[tokio::test]
+async fn a_registration_hands_back_another_persons_entries_only() {
+    use crate::session::id::SessionKey;
+
+    let session = crate::testing::test_session();
+    let alice = axess_identity::testing::user("alice");
+    let bob = axess_identity::testing::user("bob");
+    let [first, second, third] = [1, 2, 3].map(|byte| SessionKey::from_bytes([byte; 32]));
+
+    for entry in [(alice, first), (alice, second)] {
+        session.entries(|known| known.note(entry)).await;
+        assert_eq!(session.entries_of_others(&alice).await, vec![]);
+    }
+    session.entries(|known| known.note((bob, third))).await;
+    assert_eq!(
+        session.entries_of_others(&bob).await,
+        vec![(alice, first), (alice, second)],
+        "the entries of the person signed in before are the caller's to end"
+    );
+}
+
+/// An edit of the custom data is held to the cap to the byte: one that lands
+/// on it stands, one a byte over leaves the bag as it was, and a cap of 0 is
+/// no cap. Only an edit that changed the bag marks the session for saving.
+#[tokio::test]
+async fn a_custom_data_edit_is_held_to_the_cap_to_the_byte() {
+    use super::AuthSession;
+    use crate::session::data::{CustomLimits, json_byte_len};
+
+    /// Fill one key with `len` bytes. Returns whether the edit stood and
+    /// whether it marked the session as modified.
+    async fn fill(session: &AuthSession, len: usize) -> (bool, bool) {
+        session.handle().0.write().await.modified = false;
+        let stood = session
+            .mutate_custom(|bag| {
+                bag.insert("k".to_string(), "x".repeat(len).into());
+            })
+            .await
+            .is_some();
+        (stood, session.handle().0.read().await.modified)
+    }
+
+    let session = crate::testing::test_session();
+    session.handle().0.write().await.custom_limits = CustomLimits::cap(0);
+    assert_eq!(fill(&session, 100).await, (true, true), "no cap");
+
+    {
+        let mut inner = session.handle().0.write().await;
+        inner.custom_limits = CustomLimits::cap(json_byte_len(&inner.data.custom));
+    }
+    let full = session.data().await.custom;
+    assert_eq!(fill(&session, 101).await, (false, false), "one byte over");
+    assert_eq!(session.data().await.custom, full, "the bag is put back");
+    assert_eq!(fill(&session, 100).await, (true, false), "nothing changed");
+    assert_eq!(fill(&session, 99).await, (true, true), "below the cap");
+    assert_eq!(fill(&session, 100).await, (true, true), "on the cap");
 }

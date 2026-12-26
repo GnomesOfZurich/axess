@@ -42,8 +42,15 @@ error[E0308]: mismatched types
 note: associated function defined here
   --> $RUST/core/src/convert/mod.rs
    |
+   | pub const trait From<T>: Sized {
+...
    |     fn from(value: T) -> Self;
    |        ^^^^
+note: associated function provided through this blanket `impl`
+  --> $RUST/core/src/convert/mod.rs
+   |
+   | const impl<T> From<T> for T {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error[E0277]: the trait bound `KeyOrigin: FromStr` is not satisfied
   --> tests/ui/key_origin_is_typed.rs:17:36

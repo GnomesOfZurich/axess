@@ -28,11 +28,12 @@ use axum::extract::{FromRequestParts, RawPathParams};
 use axum::http::request::Parts;
 use cedar_policy::{Context, Entities, EntityId, EntityTypeName, EntityUid};
 
+use super::undecided::{Asked, Provider};
 use super::{
-    AuthzDecision, AuthzError, AuthzRefusal, ContextRequest, PolicyEvaluator, PolicyStore,
-    RequestContextProvider, RequestEntityProvider, store::Snapshot,
+    AuthzDecision, AuthzError, AuthzRefusal, AuthzUndecided, ContextRequest, PolicyEvaluator,
+    PolicyStore, ProviderError, RequestContextProvider, RequestEntityProvider, store::Snapshot,
 };
-use crate::authn::SessionValidator;
+use crate::authn::{SessionUnverified, SessionValidator};
 use crate::session::extractor::{AuthSession, AuthSnapshot, ReadOnlySession};
 use crate::stack::AuthGate;
 
@@ -48,23 +49,68 @@ use template::{TemplateId, split_template};
 /// Build it once with [`new`](Self::new), where the router is built, and
 /// hand it to `require_authz!`:
 ///
-/// ```rust,ignore
-/// use axess::prelude::*;
+#[cfg_attr(all(feature = "testing", feature = "memory"), doc = "```")]
+#[cfg_attr(not(all(feature = "testing", feature = "memory")), doc = "```ignore")]
+/// use axess_core::authz::{AssuranceContextProvider, AuthzError, AuthzGates, PolicyStore};
+/// use axess_core::require_authz;
+/// use axess_core::stack::prelude::*;
+/// use axess_core::stack::{Guarded, Stacked};
+/// use axum::{Router, routing::get};
+/// use std::sync::Arc;
+/// # use axess_core::authn::AuthnService;
+/// # use axess_core::authz::{ProviderError, RequestEntityProvider, merge_assurance_schema};
+/// # use axess_core::testing::MockClock;
+/// # use axess_core::{InMemoryBackend, ReadOnlySession};
+/// # use cedar_policy::{Entities, EntityUid};
+/// # use std::pin::Pin;
+/// # struct MyEntities;
+/// # impl RequestEntityProvider for MyEntities {
+/// #     fn entities_for<'a>(
+/// #         &'a self,
+/// #         _: &'a ReadOnlySession,
+/// #         _: &'a EntityUid,
+/// #         _: &'a EntityUid,
+/// #         _: &'a EntityUid,
+/// #     ) -> Pin<Box<dyn Future<Output = Result<Entities, ProviderError>> + Send + 'a>> {
+/// #         Box::pin(async { Ok(Entities::empty()) })
+/// #     }
+/// # }
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let mut schema = serde_json::json!({ "MyApp": {
+/// #     "entityTypes": { "User": {}, "Platform": {} },
+/// #     "actions": { "ManageSettings": { "appliesTo": {
+/// #         "principalTypes": ["User"], "resourceTypes": ["Platform"],
+/// #         "context": { "type": "Record", "attributes": { "assurance": { "type": "AxessAssurance" } } }
+/// #     } } }
+/// # } });
+/// # merge_assurance_schema(&mut schema, "MyApp")?;
+/// # let schema = &schema.to_string();
+/// # let policy_text = "permit (principal, action, resource) when { context.assurance has totp };";
+/// # let authn = AuthnService::builder_from_backend(InMemoryBackend::new()).build();
+/// # let clock = Arc::new(MockClock::at_reference());
+/// # let settings = || async { "the settings" };
 ///
+/// let policies = Arc::new(PolicyStore::from_text(policy_text, schema)?);
 /// let gates = AuthzGates::new(
 ///     policies.clone(),
-///     Arc::new(MyEntities::new(db)),
-///     Some(Arc::new(MyContext::new(clock))),
+///     Arc::new(MyEntities),
+///     // The policies read `context`, so this is not optional.
+///     Some(Arc::new(AssuranceContextProvider::new(clock))),
 ///     authn.session_validator(),
 ///     "MyApp",
 /// )?;
+/// let without_context =
+///     AuthzGates::new(policies, Arc::new(MyEntities), None, authn.session_validator(), "MyApp");
+/// assert!(matches!(without_context, Err(AuthzError::ContextProviderRequired)));
 ///
-/// let routes: Router<Stacked<Guarded, AppState>> = Router::new()
+/// let routes: Router<Stacked<Guarded>> = Router::new()
 ///     .route("/settings", get(settings).gate(require_authz!(gates, "ManageSettings", "Platform:tenant")));
-/// let routes = axess::route_gate!(routes, "/ledgers/{id}",
-///     get(view_ledger) => axess::require_authz!(gates, "ViewLedger", "Ledger:{id}"),
-/// );
+/// # Ok(())
+/// # }
 /// ```
+///
+/// A gate whose resource id is a path placeholder attaches through
+/// [`route_gate!`](crate::route_gate), whose example shows the answers.
 ///
 /// It is not a layer, and the gates read nothing of it from the request:
 /// each gate holds the handle it was built from.
@@ -123,7 +169,8 @@ impl AuthzGates {
     /// - `validator`: the session check every gate makes first, the
     ///   service's [`session_validator`](crate::authn::service::AuthnService::session_validator).
     ///   A session the registry no longer holds, or whose tenant the
-    ///   identity store does not confirm, is ended and answered 401.
+    ///   identity store does not confirm, is ended and answered 401; one the
+    ///   two could not be asked about is kept, and answered 503.
     /// - `namespace`: the Cedar namespace of the principal, the action and
     ///   the resource types, `"MyApp"` or `"MyApp::Sub"`; empty for names in
     ///   no namespace. [`in_namespace`](Self::in_namespace) derives a handle
@@ -322,13 +369,14 @@ enum SpecResource {
     },
 }
 
-/// Why a gate refused a request.
+/// Why a gate did not let a request through.
 pub(crate) enum AuthzRefused {
     /// The validator refused the session, or it is not signed in: 401, or
     /// the gate's login redirect.
     NotSignedIn,
     /// The policies, or a provider or the request's resource before them,
     /// deny: 403, or `step_up_required` with the step-up that would permit.
+    /// Or the check could not be made: 503.
     Policy(AuthzRefusal),
 }
 
@@ -338,15 +386,30 @@ pub(crate) enum AuthzRefused {
 /// The session is asked first: a caller the validator refuses is refused as
 /// not signed in, whatever the path. Then the resource is built from the
 /// request, the entities and the context are asked for, and the policies
-/// decide.
+/// decide. What does not answer on the way leaves the request undecided: it
+/// is let through no more than a denied one, and is not called denied.
 pub(crate) async fn decide(
     spec: &AuthzSpec,
     session: &AuthSession,
     parts: &mut Parts,
 ) -> Result<AuthSnapshot, AuthzRefused> {
     let inputs = &spec.gates.inner;
-    if !inputs.validator.enforce_read_only(session).await {
-        return Err(AuthzRefused::NotSignedIn);
+    match inputs.validator.enforce_read_only(session).await {
+        Ok(true) => {}
+        Ok(false) => return Err(AuthzRefused::NotSignedIn),
+        Err(SessionUnverified) => {
+            // The person is not known when the layer could not check the
+            // session, and no name is built yet: the event carries the
+            // strings the names would be built from.
+            let user_id = session.user_id().await.map(|id| id.to_string());
+            super::audit::emit_undecided(
+                user_id.as_deref().unwrap_or_default(),
+                spec.action_name,
+                spec.template,
+                "session_unverified",
+            );
+            return Err(AuthzRefused::Policy(AuthzUndecided::Session.into()));
+        }
     }
     // One read of the session answers "as whom": the id cannot come from
     // another state than the check.
@@ -541,40 +604,38 @@ async fn evaluate(
     let action_uid_parsed = &spec.action;
     let principal = spec.principal(user_id);
     let resource = source.uid();
+    let asked = Asked {
+        principal: &principal,
+        action: action_uid_parsed,
+        resource: &resource,
+    };
 
     // The entities, through the provider (and the caching decorators it may
     // be wrapped in). The provider reads the session, read only, for the
     // tenant and any other session state the principal's attributes need.
+    //
+    // A record that does not exist, which the provider denies, and one the
+    // policies deny are answered alike. So a denial here is held until the
+    // context is asked for, as it is for the other: a context provider that
+    // cannot answer leaves both undecided, and its time is spent on both.
     let read: &ReadOnlySession = session;
     let entities = match inputs
         .entities
         .shared_entities_for(read, &principal, &resource, action_uid_parsed)
         .await
     {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::warn!(
-                ?e,
-                principal = %principal,
-                resource = %resource,
-                action = %action_uid_parsed,
-                route = %route(parts),
-                "entities_for failed; treating as deny"
-            );
-            audit_early_deny(
-                &principal,
-                action_uid_parsed,
-                &resource,
-                "entity_provider_error",
-            );
-            return Err(AuthzRefused::Policy(AuthzRefusal::Denied));
+        Ok(entities) => Ok(entities),
+        Err(denied @ ProviderError::Deny(_)) => Err(denied),
+        Err(error) => {
+            let refusal = Provider::Entities.refusal(error, &asked, Some(route(parts)));
+            return Err(AuthzRefused::Policy(refusal));
         }
     };
 
     // The request context. The handle's provider builds it from the session,
-    // read only, and what the gate reads of the request; an error is a
-    // denial. A handle without one decides on an empty context: its store
-    // refuses a set that reads `context` for as long as the handle lives.
+    // read only, and what the gate reads of the request. A handle without
+    // one decides on an empty context: its store refuses a set that reads
+    // `context` for as long as the handle lives.
     let answer = match &inputs.context {
         Some(provider) => {
             let request = ContextRequest::new(read, parts);
@@ -588,19 +649,18 @@ async fn evaluate(
     };
     let context = match answer {
         Some(Ok(c)) => c,
-        Some(Err(e)) => {
-            tracing::warn!(
-                ?e,
-                principal = %principal,
-                resource = %resource,
-                action = %action_uid_parsed,
-                route = %route(parts),
-                "context_for failed; treating as deny"
-            );
-            audit_early_deny(&principal, action_uid_parsed, &resource, "context_error");
-            return Err(AuthzRefused::Policy(AuthzRefusal::Denied));
+        Some(Err(error)) => {
+            let refusal = Provider::Context.refusal(error, &asked, Some(route(parts)));
+            return Err(AuthzRefused::Policy(refusal));
         }
         None => Context::empty(),
+    };
+    let entities = match entities {
+        Ok(entities) => entities,
+        Err(denied) => {
+            let refusal = Provider::Entities.refusal(denied, &asked, Some(route(parts)));
+            return Err(AuthzRefused::Policy(refusal));
+        }
     };
 
     // A denial is the standard 403; one a step-up the policies name would
@@ -639,17 +699,6 @@ async fn evaluate(
             Err(AuthzRefused::Policy(refused))
         }
     }
-}
-
-/// Emit the authorization decision event for a gate that denied before the
-/// policy evaluator ran (see [`super::audit`]).
-fn audit_early_deny(principal: &EntityUid, action: &EntityUid, resource: &EntityUid, reason: &str) {
-    super::audit::emit_early_deny(
-        &principal.to_string(),
-        &action.to_string(),
-        &resource.to_string(),
-        reason,
-    );
 }
 
 /// The refusal of a denied request: `step_up_required` with the step-up

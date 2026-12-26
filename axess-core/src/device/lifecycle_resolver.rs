@@ -299,7 +299,17 @@ where
 
     /// Choose how the device cookie is named and sent. The default is the
     /// strict `__Host-` form; see [`DeviceCookieConfig`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a browser would not keep the cookie: its lifetime is below
+    /// one second, its name is no cookie name, or a `__Host-` or `__Secure-`
+    /// name lacks `Secure`. Every request would then create a device anew.
+    #[track_caller]
     pub fn with_cookie(mut self, cookie: DeviceCookieConfig) -> Self {
+        if let Some(why) = cookie.refusal() {
+            panic!("DeviceCookieConfig: {why} (name {:?})", cookie.name());
+        }
         self.cookie = cookie;
         self
     }

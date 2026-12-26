@@ -7,7 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 /// A P-256 key from `openssl ecparam -name prime256v1 -genkey | openssl
 /// pkcs8 -topk8 -nocrypt`, made for this test only.
-const EC_PKCS8: &str = "-----BEGIN PRIVATE KEY-----
+pub(crate) const EC_PKCS8: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSaIdz1CBm27c+a2Q
 4lwMZOSeBZnbM1KkbBPv4xizy4WhRANCAAQZIaDN9tHlIbqHc9mOKzezhVGVY+CJ
 AOvrqvniGAwR3I6EXZI5vT/mB8JRD6e+Ir1nRbrutHGH5kyENsRjhn9P
@@ -367,4 +367,81 @@ fn a_client_assertion_key_under_2048_bits_is_refused() {
     assert_eq!(signer.algorithm(), Algorithm::PS256);
     let ec = ClientAssertionSigner::from_pem("c", EC_PKCS8, Algorithm::ES256).expect("an EC key");
     assert_eq!(ec.rsa_bits(), None);
+}
+
+/// The size read from a PEM is the modulus's own, and the size of a key
+/// handed in whole is that of its signature, in whole bytes. The audience
+/// reads back, and the rendering names every setting but the key.
+#[test]
+fn a_signer_reports_its_key_size_and_audience_and_renders_without_the_key() {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2052).expect("rsa key");
+    let der = key.to_pkcs1_der().expect("pkcs1 der");
+    let pem = key.to_pkcs1_pem(Default::default()).expect("pkcs1");
+
+    let read = ClientAssertionSigner::from_pem("c", &pem, Algorithm::RS256).expect("a PEM");
+    assert_eq!(read.rsa_bits(), Some(2052));
+    let measured = ClientAssertionSigner::new(
+        "c",
+        EncodingKey::from_rsa_der(der.as_bytes()),
+        Algorithm::RS256,
+    )
+    .expect("a key");
+    assert_eq!(measured.rsa_bits(), Some(2056), "257 bytes");
+
+    assert_eq!(read.audience(), None);
+    let set = read
+        .with_audience("https://idp.example.com")
+        .with_key_id("k1");
+    assert_eq!(set.audience(), Some("https://idp.example.com"));
+    assert_eq!(
+        format!("{set:?}"),
+        "ClientAssertionSigner { client_id: \"c\", algorithm: RS256, key_id: Some(\"k1\"), \
+         audience: Some(\"https://idp.example.com\"), ttl: 60s, rsa_bits: Some(2052), \
+         key: \"<redacted>\" }"
+    );
+}
+
+/// A DER length is one byte under 128, or up to four big-endian bytes after
+/// a count of them. A length past the end of the input, a count of none (the
+/// indefinite form, which DER has not) or of more than four, and a cut-off
+/// length are no element.
+#[test]
+fn a_der_element_ends_where_its_length_says() {
+    let element = |length: &[u8], content: usize| {
+        let mut der = vec![0x04];
+        der.extend_from_slice(length);
+        der.extend(std::iter::repeat_n(7_u8, content));
+        der
+    };
+    for (length, content) in [
+        (&[0x00][..], 0),
+        (&[0x05], 5),
+        (&[0x7f], 127),
+        (&[0x81, 0x80], 128),
+        (&[0x82, 0x01, 0x02], 258),
+        (&[0x84, 0x00, 0x00, 0x01, 0x02], 258),
+    ] {
+        let whole = element(length, content);
+        let (inside, after) = der_take(&whole, 0x04).expect("an element");
+        assert_eq!((inside.len(), after.len()), (content, 0), "{length:x?}");
+        let followed = [whole.as_slice(), &[9, 9]].concat();
+        let (inside, after) = der_take(&followed, 0x04).expect("an element");
+        assert_eq!((inside.len(), after), (content, &[9, 9][..]), "{length:x?}");
+        assert!(der_take(&whole, 0x02).is_none(), "another tag");
+        if content > 0 {
+            assert!(der_take(&whole[..whole.len() - 1], 0x04).is_none());
+        }
+    }
+    for refused in [
+        element(&[0x80], 128),
+        element(&[0x85, 0, 0, 0, 0, 1], 1),
+        element(&[0xff], 200),
+        element(&[0x82, 0x01], 0),
+        element(&[0x84, 0xff, 0xff, 0xff, 0xff], 16),
+        vec![0x04],
+        vec![],
+    ] {
+        assert!(der_take(&refused, 0x04).is_none(), "{refused:x?}");
+    }
 }

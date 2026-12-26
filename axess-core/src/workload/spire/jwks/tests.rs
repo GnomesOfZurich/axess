@@ -496,3 +496,28 @@ mod verified {
         ));
     }
 }
+
+/// A verifier holds the key set and not the source, so it can outlive the
+/// watcher. Its keys go with the watcher: nobody would withdraw them.
+#[tokio::test(start_paused = true)]
+async fn a_key_set_has_no_keys_once_its_source_is_gone() {
+    let world = World::new();
+    let agent = world.agent();
+    agent.set_jwt_bundles(&[("example.org", bundle(&[ec_key("k1")]).as_slice())]);
+    let source = world
+        .client("example.org")
+        .watch_jwt_bundles()
+        .expect("inside a runtime");
+    within(source.ready()).await;
+    let key_set = source.key_set(&trust_domain("example.org"));
+
+    // Another handle on the source keeps it, and with it the keys.
+    let other = source.clone();
+    drop(source);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(key_ids(&key_set), ["k1"]);
+
+    drop(other);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(key_ids(&key_set).is_empty(), "{:?}", key_ids(&key_set));
+}

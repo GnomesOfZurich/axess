@@ -5,7 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axess_testing::uri_name_forms::{in_der, not_in_der};
 use rustls::crypto::KeyProvider;
+use rustls::server::ServerSessionMemoryCache;
 use rustls::{ClientConnection, HandshakeKind, ServerConnection};
 
 use super::*;
@@ -385,6 +387,58 @@ async fn no_session_is_resumed() {
         assert_ne!(server_end.handshake_kind(), Some(HandshakeKind::Resumed));
         assert!(client_end.handshake_kind().is_some());
     }
+}
+
+/// The kind each end says the second of two handshakes was: `(client's,
+/// server's)`. The first one is where a pair that resumes takes its ticket.
+fn second_handshake(
+    client: &ClientConfig,
+    server: &ServerConfig,
+) -> (Option<HandshakeKind>, Option<HandshakeKind>) {
+    connect(client, server).expect("the first handshake");
+    let (client, server) = connect(client, server).expect("the second handshake");
+    (client.handshake_kind(), server.handshake_kind())
+}
+
+/// The other end of a connection is often not one of these configurations,
+/// so each end resumes nothing by itself, whatever its peer offers.
+#[tokio::test(start_paused = true)]
+async fn neither_end_resumes_with_a_peer_that_would() {
+    let domain = Domain::new("example.org");
+    let billing = domain.ca.svid(BILLING, Day(1), Day(2));
+    let api = domain.ca.svid(API, Day(1), Day(2));
+    domain.serve(&[&billing, &api], &[]);
+    let own = [trust_domain("example.org")];
+    let client_config = domain
+        .source(BILLING)
+        .await
+        .rustls_client_config(provider(), own.clone())
+        .expect("a client configuration");
+    let server_config = domain
+        .source(API)
+        .await
+        .rustls_server_config(provider(), own)
+        .expect("a server configuration");
+    // The same configurations with rustls's own resumption put back.
+    let mut resuming_client = client_config.clone();
+    resuming_client.resumption = Resumption::in_memory_sessions(8);
+    let mut resuming_server = server_config.clone();
+    resuming_server.session_storage = ServerSessionMemoryCache::new(8);
+    resuming_server.send_tls13_tickets = 2;
+
+    let resumed = Some(HandshakeKind::Resumed);
+    let (client_kind, server_kind) = second_handshake(&client_config, &resuming_server);
+    assert!(client_kind.is_some() && client_kind != resumed);
+    assert!(server_kind.is_some() && server_kind != resumed);
+    let (client_kind, server_kind) = second_handshake(&resuming_client, &server_config);
+    assert!(client_kind.is_some() && client_kind != resumed);
+    assert!(server_kind.is_some() && server_kind != resumed);
+
+    // The two peers do resume with each other.
+    assert_eq!(
+        second_handshake(&resuming_client, &resuming_server),
+        (resumed, resumed)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -902,6 +956,20 @@ fn a_root_store_holds_the_authorities_that_are_valid() {
         retired.root_store(clock.now()).err(),
         Some(SpireError::AuthoritiesExpired(trust_domain("example.org")))
     );
+
+    let next = X509Bundle::new(
+        trust_domain("example.org"),
+        vec![CertificateDer::from(
+            TestCa::valid_from("next", Day(9)).bundle_der(),
+        )],
+    )
+    .expect("a certificate");
+    assert_eq!(
+        next.root_store(clock.now()).err(),
+        Some(SpireError::AuthoritiesNotYetValid(trust_domain(
+            "example.org"
+        )))
+    );
 }
 
 #[test]
@@ -922,4 +990,33 @@ fn rustls_reads_the_injected_clock() {
         )))
     );
     assert!(format!("{time:?}").contains("ClockTimeProvider"));
+}
+
+/// A peer is admitted by the URI name of its certificate, so the name counts
+/// only as DER spells it.
+#[tokio::test(start_paused = true)]
+async fn a_peer_whose_uri_name_is_not_der_is_refused() {
+    let domain = Domain::new("example.org");
+    let api = domain.ca.svid(API, Day(1), Day(2));
+    domain.serve(&[&api], &[]);
+    let source = Arc::new(domain.source(API).await);
+    let own = [trust_domain("example.org")];
+    let servers = SpiffeServerCertVerifier::new(source.clone(), provider(), own.clone());
+    let clients = SpiffeClientCertVerifier::new(source, provider(), own);
+    let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_767_225_660));
+    let name = ServerName::try_from("workload.invalid").expect("a name");
+    let admitted = |name_written: &[u8]| {
+        let peer = domain.ca.svid_written(name_written, BILLING);
+        let leaf = CertificateDer::from(peer.cert_der);
+        (
+            servers
+                .verify_server_cert(&leaf, &[], &name, &[], now)
+                .is_ok(),
+            clients.verify_client_cert(&leaf, &[], now).is_ok(),
+        )
+    };
+    assert_eq!(admitted(&in_der(BILLING)), (true, true), "the form of DER");
+    for form in not_in_der(BILLING) {
+        assert_eq!(admitted(&form.bytes), (false, false), "{}", form.name);
+    }
 }

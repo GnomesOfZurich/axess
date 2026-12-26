@@ -5,9 +5,15 @@
 /// it takes before the row is set aside.
 const STRIKES_BEFORE_SKIP: u32 = 3;
 
-/// How long a row the sink keeps refusing is left out of the selection before
-/// it is offered again.
-const SKIP_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// How long a row the sink keeps refusing is left out of the selection the
+/// first time. Each time it is set aside again the time doubles, up to
+/// [`MAX_SKIP`]: were it the same each time, a run of refused rows as long as
+/// a drain can set aside would be on offer again at every hourly wake, and
+/// the rows behind it never reached.
+const FIRST_SKIP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The longest a refused row is left out of the selection: a week.
+const MAX_SKIP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The most rows tracked at once; past it a refused row is retried every tick
 /// as before rather than growing the record without bound.
@@ -23,6 +29,8 @@ pub(super) struct Skipped {
 struct RowRefusals {
     strikes: u32,
     until: Option<axess_clock::Until>,
+    /// How long the row is left out when it is next set aside.
+    next_skip: std::time::Duration,
 }
 
 impl Skipped {
@@ -56,11 +64,13 @@ impl Skipped {
         let row = self.rows.entry(id).or_insert(RowRefusals {
             strikes: 0,
             until: None,
+            next_skip: FIRST_SKIP,
         });
         row.strikes += 1;
         if certain || row.strikes >= STRIKES_BEFORE_SKIP {
             row.strikes = STRIKES_BEFORE_SKIP - 1;
-            row.until = Some(axess_clock::Until::after(now, SKIP_FOR));
+            row.until = Some(axess_clock::Until::after(now, row.next_skip));
+            row.next_skip = (row.next_skip * 2).min(MAX_SKIP);
         }
     }
 
@@ -68,3 +78,6 @@ impl Skipped {
         self.rows.remove(id);
     }
 }
+
+#[cfg(test)]
+mod tests;

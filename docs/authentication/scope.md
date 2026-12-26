@@ -10,12 +10,16 @@ configuration wins.
 [`axess-core/src/authn/types.rs`](https://github.com/GnomesOfZurich/axess/blob/main/axess-core/src/authn/types.rs),
 broadest to narrowest:
 
-```rust,ignore
+```rust
+# use axess::authn::{TenantId, UserId};
 pub enum AuthnScope {
     System,
     Tenant(TenantId),
     User { tenant_id: TenantId, user_id: UserId },
 }
+# axess_check_book::same_enum!(axess::authn::AuthnScope => AuthnScope {
+#     System, Tenant(tenant), User { tenant_id, user_id },
+# });
 ```
 
 - `System`: platform-owned factor templates. No methods live here.
@@ -37,24 +41,48 @@ then the config source, never the grant.
 
 ## Resolution
 
-At `begin_login` and at each `verify_factor` step, the service asks the
-factor store for the config of the next factor kind.
+At `prepare_factor`, for a factor with a challenge, and at each
+`verify_factor`, the service asks the factor store for the config of the
+step's factor kind.
 `AuthnScope::resolution_chain` gives the order: for tenant `T` and user
 `U`, `[User { T, U }, Tenant(T), System]`. The store resolves it in one
 query and returns the config with the tier it came from:
 
-```rust,ignore
+```rust
+# use axess::authn::{AuthnScope, FactorConfig};
 pub struct ResolvedFactor {
     pub config: FactorConfig,
     pub resolved_from: AuthnScope,
 }
+# axess_check_book::same_struct!(axess::authn::ResolvedFactor => ResolvedFactor {
+#     config, resolved_from,
+# });
+```
 
-// In service code, one call:
-let resolved = factors
-    .resolve_factor(&user_scope, kind)
-    .await
-    .map_err(AuthnError::Store)?
-    .ok_or(AuthnError::NoFlow)?;
+A tenant's LDAP settings answer for a user who has no row of their own:
+
+```rust
+use axess::authn::{AuthnScope, FactorConfig, FactorKind, FactorStore};
+# use axess::authn::LdapBindFactorConfig;
+# use axess_check_book::setup::authentication::acme;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = acme();
+# let (factors, tenant_id) = (acme.store, acme.tenant_id);
+# let user_id = axess::testing::user("bob");
+
+let tenant = AuthnScope::Tenant(tenant_id);
+let ldap = FactorConfig::LdapBind(LdapBindFactorConfig { bind_dn: None });
+factors.save_factor(&tenant, ldap).await?;
+
+let user = AuthnScope::User { tenant_id, user_id };
+let resolved = factors.resolve_factor(&user, FactorKind::LdapBind).await?;
+assert!(resolved.is_some_and(|factor| factor.resolved_from == tenant));
+
+let totp = factors.resolve_factor(&user, FactorKind::Totp).await?;
+assert!(totp.is_none(), "no tier configures it");
+# Ok(())
+# }
 ```
 
 - Backends implement `resolve_factor` as one ordered `SELECT`; the SQLite
@@ -91,8 +119,9 @@ user), never System.
 
 - **Factor configurations** resolve through the chain. Credentials (a
   password hash, a TOTP secret, FIDO2 public keys) are user-scoped.
-  Policy-shaped configs (Argon2id parameters, TOTP drift, LDAP bind
-  settings) are tenant- or system-scoped.
+  Policy-shaped configs (password rules, TOTP drift) are tenant- or
+  system-scoped. The Argon2id cost and the LDAP connection are set on the
+  service.
 - **Methods** live at User or Tenant scope. `available_methods` returns
   the enabled methods of the user and the user's tenant. The SQLite
   example refuses System scope in `save_method`, `remove_method` and

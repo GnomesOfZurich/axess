@@ -231,3 +231,24 @@ async fn an_entrys_kind_is_the_one_its_set_named() {
         FederatedProvider::Custom("sso".into())
     );
 }
+
+/// The registry names a tenant's providers to that tenant only, and is empty
+/// until one is set.
+#[test]
+fn a_registry_names_the_providers_of_the_tenant_asked_for() {
+    let live = LiveTenantOAuthProviders::new();
+    assert!(live.is_empty());
+    live.set(
+        tenant("acme"),
+        "sso".into(),
+        provider("sso", "https://idp.example.org", "client-1"),
+        custom(),
+    )
+    .expect("the pair is free");
+
+    assert!(!live.is_empty());
+    let names = live.names(&tenant("acme"));
+    assert_eq!(names.len(), 1);
+    assert_eq!(&*names[0], "sso");
+    assert!(live.names(&tenant("beta")).is_empty());
+}

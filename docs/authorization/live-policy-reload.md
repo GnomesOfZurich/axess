@@ -63,6 +63,43 @@ start; it is accepted whether or not the first set reads `context`.
 
 ## The reload entry point
 
+```rust
+use axess::authz::{AuthzEntityProvider, AuthzStore};
+# use axess_check_book::setup::authorization::{POLICIES, SCHEMA, documents};
+# use std::sync::Arc;
+# use axess::{authz::StandardRequestContext, testing::user};
+
+/// Puts a new policy set in force and says what became of it, for the
+/// administrator who asked. A refused set changes nothing.
+async fn publish<P: AuthzEntityProvider>(
+    authz_store: &AuthzStore<P>,
+    policy_text: &str,
+    schema_json: &str,
+) -> String {
+    match authz_store.reload_policies(policy_text, schema_json).await {
+        Ok(reloaded) => format!("in force: {}", reloaded.digest),
+        Err(refused) => format!("refused, the earlier policies stay: {refused}"),
+    }
+}
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (store, report) = (documents()?, "report".to_string());
+# let bob_views = async || {
+#     let context = StandardRequestContext::new(false, None);
+#     let bob = store.for_user_id_with_context(&user("bob").to_string(), context)?;
+#     Ok::<_, Box<dyn std::error::Error>>(bob.is_permitted("View", &report).await?)
+# };
+# assert!(bob_views().await?);
+# let told = publish(&store, "permit (this is no policy);", SCHEMA).await;
+# assert!(told.starts_with("refused") && bob_views().await?);
+# let told = publish(&store, &POLICIES.replace("viewer", "auditor"), SCHEMA).await;
+# assert!(told.starts_with("in force") && !bob_views().await?);
+# Ok(())
+# }
+```
+
+The call takes these steps:
+
 ```text
 reload_policies(policy_text, schema_json)
   1. take the reload lock            (reloads are serialised, requests are not)
@@ -126,7 +163,10 @@ successful swap the store calls `invalidate_all()` on each. Any cached
 entity set may be stale under new policies; in particular, an entity with
 an attribute the new schema retired would be denied by strict request
 validation until its TTL ran out. The caches' generation guard stops a
-load begun before the swap from writing its result back.
+load begun before the swap from writing its result back. A cache does not
+pass the call on to a cache it wraps: register stacked caches as one
+`CacheInvalidator` of your own that drops the wrapped one first, then the
+outer.
 
 ## Coordination across instances
 
@@ -153,13 +193,72 @@ ship:
 `AuthzStore::follow_reloads(source, poll_every)` starts the follower, over
 a `PolicySource` you implement to return the current
 `PolicyBundle { policy_text, schema_json }` from a file, a row or an
-object store.
+object store:
+
+```rust
+use axess::authz::reload::{InProcessCoordinator, PolicyBundle, PolicySource, ReloadFuture};
+use axess::authz::{AuthzError, AuthzStore};
+use std::{num::NonZeroUsize, path::PathBuf, sync::Arc, time::Duration};
+# use axess_check_book::setup::authorization::{Documents, POLICIES, SCHEMA, policies};
+
+/// The directory the deployment publishes its policies to.
+struct PolicyFiles(PathBuf);
+
+impl PolicySource for PolicyFiles {
+    fn load(&self) -> ReloadFuture<'_, Result<PolicyBundle, AuthzError>> {
+        Box::pin(async move {
+            let read = async |name: &str| {
+                let text = tokio::fs::read_to_string(self.0.join(name)).await;
+                text.map_err(|e| AuthzError::PolicyParse(format!("{name}: {e}")))
+            };
+            Ok(PolicyBundle {
+                policy_text: read("app.cedar").await?,
+                schema_json: read("app.cedarschema.json").await?,
+            })
+        })
+    }
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (policy_store, provider, published) = (policies()?, Arc::new(Documents), tempfile::tempdir()?);
+# std::fs::write(published.path().join("app.cedar"), POLICIES)?;
+# std::fs::write(published.path().join("app.cedarschema.json"), SCHEMA)?;
+# let directory = published.path().to_path_buf();
+// Several instances share a `ValkeyReloadCoordinator` instead.
+let coordinator = Arc::new(InProcessCoordinator::new(NonZeroUsize::MIN));
+let authz_store = Arc::new(
+    AuthzStore::try_new(policy_store, provider, "MyApp")?.with_coordinator(coordinator.clone()),
+);
+// Keep the follower for as long as the store: dropping it ends the following.
+let follower = authz_store
+    .follow_reloads(Arc::new(PolicyFiles(directory)), Duration::from_secs(60))
+    .await?;
+# let other = AuthzStore::try_new(policies()?, Arc::new(Documents), "MyApp")?.with_coordinator(coordinator);
+# let stricter = POLICIES.replace("viewer", "auditor");
+# std::fs::write(published.path().join("app.cedar"), &stricter)?;
+# let reloaded = other.reload_policies(&stricter, SCHEMA).await?;
+# assert!(reloaded.announced);
+# tokio::time::timeout(Duration::from_secs(30), async {
+#     while authz_store.policy_digest() != Some(reloaded.digest.clone()) {
+#         tokio::time::sleep(Duration::from_millis(5)).await;
+#     }
+# })
+# .await?;
+# assert!(!follower.is_finished());
+# Ok(())
+# }
+```
 
 - **A notice cannot inject policy.** The follower ignores the notice's
   contents, calls `source.load()`, and applies the result after the same
   validation as a local reload. Publishing on the channel can only cause a
   re-read. The source is the trust boundary; protect it as you protect
   the policy files.
+- **Publish whole bundles.** A file cut short at the end of a policy still
+  parses, without the `forbid` that followed. Write each release to a
+  directory of its own and switch a link to it, so a load reads all of the
+  old bundle or all of the new one.
 - **Missed notices.** Pub/sub is at-most-once, so the follower also
   re-reads every `poll_every` and applies the bundle when its digest
   differs. `poll_every` is required, since how long an instance may run a

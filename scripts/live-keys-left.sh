@@ -61,6 +61,14 @@ ask() {
   esac
 }
 
+# scan ARG...: every key $pattern names, asked for in rounds of a thousand
+# where the client can: redis-cli before 7.2 knows no --count.
+scan() {
+  local args=("$@" --scan)
+  [ "$client" = redis-cli ] || args+=(--count 1000)
+  ask "${args[@]}" --pattern "$pattern"
+}
+
 # The host and port of a redis:// or redis-cluster:// URL, as "host port".
 host_port() {
   if [[ "$1" =~ ^redis(-cluster)?://([^@/]*@)?([^:/@]+):([0-9]+)(/.*)?$ ]]; then
@@ -112,7 +120,7 @@ for server in "${servers[@]}"; do
     echo "REFUSED: $server does not answer." >&2
     exit 2
   fi
-  found="$(ask -h "$host" -p "$port" --scan --count 1000 --pattern "$pattern")" || {
+  found="$(scan -h "$host" -p "$port")" || {
     echo "REFUSED: $server did not answer the scan." >&2
     exit 2
   }

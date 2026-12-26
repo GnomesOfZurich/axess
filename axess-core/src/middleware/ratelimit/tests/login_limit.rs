@@ -735,3 +735,30 @@ async fn a_trip_beneath_body_wrappers_is_still_413() {
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "stack {n}");
     }
 }
+
+/// The bound is the largest body served: a login that declares exactly
+/// that many bytes is read, and one that declares a byte more is refused.
+#[tokio::test]
+async fn a_declared_length_of_exactly_the_bound_is_served_and_one_more_is_413() {
+    let body = r#"{"username":"victim","password":"g"}"#;
+    let limiter = RateLimiter::by_login_identifier(cfg(100), body.len());
+    let app = app_of::<Json<LoginForm>>(limiter, Seen::default());
+    let declared = |text: String| {
+        let length = text.len();
+        let mut request = login(JSON, text, peer(1));
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, length.into());
+        request
+    };
+    assert_eq!(
+        send(&app, declared(body.to_owned())).await,
+        StatusCode::OK,
+        "exactly the bound"
+    );
+    assert_eq!(
+        send(&app, declared(format!("{body} "))).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "one byte over it"
+    );
+}

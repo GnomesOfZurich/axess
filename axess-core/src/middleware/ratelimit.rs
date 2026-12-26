@@ -35,10 +35,13 @@
 //! The body is read once, and the limit counts the name the handler logs in.
 //! Route the handler with [`limit_logins`](LoginHandlers::limit_logins):
 //!
-//! ```rust,ignore
-//! use axess::prelude::*;
-//! use axess::{LimitedLogin, LoginIdentified, RateLimitConfig, RateLimiter};
-//! use std::borrow::Cow;
+//! ```rust
+//! use axess_core::middleware::ratelimit::{
+//!     LimitedLogin, LoginHandlers, LoginIdentified, RateLimitConfig, RateLimiter,
+//! };
+//! use axess_core::stack::MethodGates;
+//! use axum::{Json, http::StatusCode, routing::post};
+//! use std::{borrow::Cow, time::Duration};
 //!
 //! #[derive(serde::Deserialize)]
 //! struct LoginForm {
@@ -55,13 +58,37 @@
 //!     }
 //! }
 //!
-//! async fn login(LimitedLogin(Json(form)): LimitedLogin<Json<LoginForm>>) -> Response {
-//!     // ..
+//! async fn login(LimitedLogin(Json(form)): LimitedLogin<Json<LoginForm>>) -> StatusCode {
+//!     // ... sign `form.username` in with `form.password`.
+//!     StatusCode::UNAUTHORIZED
 //! }
 //!
-//! let per_login = RateLimiter::by_login_identifier(cfg_per_account, 16 * 1024);
+//! # #[cfg(not(feature = "testing"))]
+//! # fn main() {}
+//! # #[cfg(feature = "testing")]
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # use axess_core::stack::{AuthStack, Sessionless, Stacked};
+//! # use axess_core::testing::{fixtures::TEST_PEER, test_edge};
+//! # use axum::{Router, body::Body, http::Request};
+//! # use tower::ServiceExt;
+//! let limit = |max| {
+//!     RateLimitConfig::builder().max_requests(max).window(Duration::from_secs(60)).build()
+//! };
+//! let per_login = RateLimiter::by_login_identifier(limit(2), 16 * 1024);
 //! let route = post(login.limit_logins(per_login))
-//!     .gate_routes(RateLimiter::by_client_address(cfg_per_address));
+//!     .gate_routes(RateLimiter::by_client_address(limit(20)));
+//! # let routes: Router<Stacked<Sessionless>> = Router::new().route("/login", route);
+//! # let app = AuthStack::new((), test_edge()).edge(routes).serve().into_test_router(TEST_PEER);
+//! # for (username, status) in [("alice", 401), ("Alice", 401), ("alice", 429), ("bob", 401)] {
+//! #     let body = format!(r#"{{ "username": "{username}", "password": "guess" }}"#);
+//! #     let request = Request::post("/login")
+//! #         .header("Content-Type", "application/json")
+//! #         .body(Body::from(body))?;
+//! #     assert_eq!(app.clone().oneshot(request).await?.status().as_u16(), status);
+//! # }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! - The identifier is normalised (Unicode NFKC, lowercase, invisible format
@@ -93,7 +120,8 @@
 //! - An IPv6 client is keyed by its prefix under
 //!   [`Edge::ipv6_grouping`](crate::stack::Edge::ipv6_grouping) (a /64 by
 //!   default), as the login throttle and the device fingerprint are.
-//! - A header value selects one of 16 sub-buckets of its user.
+//! - A header value selects one of 16 sub-buckets of its user, each with
+//!   the whole limit; a request without the header has one more.
 //!
 //! The table as a whole is bounded:
 //!
@@ -129,7 +157,10 @@
 //! Each key keeps a count for the current fixed window and the one before.
 //! A request is admitted when the previous count, weighted by how much of it
 //! still overlaps the trailing window, plus the current count leaves room, so
-//! a burst split across a window boundary is counted once and not twice.
+//! a burst at a window boundary leaves no second allowance at once. The weight
+//! takes the previous requests as spread evenly over their window: where all
+//! came at its end, the allowance that comes back during the next one can bring
+//! a trailing window to twice the limit, and never past it.
 //!
 //! # Time
 //!

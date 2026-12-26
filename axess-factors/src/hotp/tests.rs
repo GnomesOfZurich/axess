@@ -3,14 +3,20 @@
 
 use super::*;
 
-/// A too-short HOTP secret (8 bytes / 64 bits)
-/// must be refused at verification time per RFC 4226 §4 R6.
+/// A secret under 128 bits is refused at verification time per RFC 4226 §4
+/// R6, even for the code it gives: only its length stands against it.
 #[test]
 fn hotp_rejects_short_secret() {
-    let short_raw: [u8; 8] = [0xab; 8];
-    let short_b32 = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &short_raw);
-    let result = verify_hotp(&short_b32, "123456", 0, 6, 0, HotpAlgorithm::Sha1);
-    assert!(result.is_none(), "HOTP must reject sub-128-bit secrets");
+    for short in [8, MIN_OTP_SECRET_BYTES - 1] {
+        let raw = vec![0xab_u8; short];
+        let b32 = base32::encode(base32::Alphabet::Rfc4648 { padding: false }, &raw);
+        let code = hotp_generate(&raw, 0, 6, HotpAlgorithm::Sha1);
+        assert_eq!(
+            verify_hotp(&b32, &code, 0, 6, 0, HotpAlgorithm::Sha1),
+            None,
+            "a secret of {short} bytes must be refused"
+        );
+    }
 }
 
 #[test]
@@ -96,19 +102,19 @@ fn rfc_4226_vector_does_not_match_wrong_counter() {
     );
 }
 
-/// A code length below six is brute-forceable, and a length of 0 would
-/// make the code "0" match every counter; both are refused.
+/// A code length below six is brute-forceable, so it is refused even for
+/// the right code of that length.
 #[test]
 fn verify_hotp_rejects_length_below_min() {
     let b32 = rfc_4226_secret_b32();
-    assert!(
-        verify_hotp(&b32, "0", 0, 0, 0, HotpAlgorithm::Sha1).is_none(),
-        "length 0 must be refused"
-    );
-    assert!(
-        verify_hotp(&b32, "12345", 0, 5, 0, HotpAlgorithm::Sha1).is_none(),
-        "length 5 must be refused"
-    );
+    for length in 0..MIN_OTP_DIGITS {
+        let code = hotp_generate(RFC_4226_SECRET, 0, length, HotpAlgorithm::Sha1);
+        assert_eq!(
+            verify_hotp(&b32, &code, 0, length, 0, HotpAlgorithm::Sha1),
+            None,
+            "length {length} must be refused"
+        );
+    }
     let code = hotp_generate(RFC_4226_SECRET, 0, 6, HotpAlgorithm::Sha1);
     assert_eq!(
         verify_hotp(&b32, &code, 0, 6, 0, HotpAlgorithm::Sha1),
@@ -117,13 +123,16 @@ fn verify_hotp_rejects_length_below_min() {
     );
 }
 
-/// `verify_hotp` MUST reject `length > MAX_HOTP_DIGITS` (=10).
+/// `verify_hotp` MUST reject `length > MAX_HOTP_DIGITS` (=10), even for the
+/// right code of that length.
 #[test]
 fn verify_hotp_rejects_length_above_max() {
     let b32 = rfc_4226_secret_b32();
-    let result = verify_hotp(&b32, "12345678901", 0, 11, 0, HotpAlgorithm::Sha1);
-    assert!(
-        result.is_none(),
+    let over = MAX_HOTP_DIGITS + 1;
+    let code = hotp_generate(RFC_4226_SECRET, 0, over, HotpAlgorithm::Sha1);
+    assert_eq!(
+        verify_hotp(&b32, &code, 0, over, 0, HotpAlgorithm::Sha1),
+        None,
         "verify_hotp must reject length > MAX_HOTP_DIGITS (=10)"
     );
 }

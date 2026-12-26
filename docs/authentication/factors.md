@@ -12,8 +12,8 @@ that together make a successful login.
 - **Step**: one position in a method. `Required(kind)` demands one factor;
   `AnyOf(vec![kind1, kind2, ...])` lets the user choose.
 - **Method**: an ordered list of steps with a stable name, such as
-  "password-then-TOTP". The session records which method is in progress,
-  and audit rows name it.
+  "password-then-TOTP". The session records which method is in progress;
+  audit rows name the factors, not the method.
 - **Scope**: the tier a configuration is set at: `System`, `Tenant` or
   `User`. The narrowest tier that holds a config wins. See
   [Scope hierarchy](scope.md).
@@ -23,7 +23,11 @@ that together make a successful login.
 The enums are in
 [`axess-core/src/authn/factor.rs`](https://github.com/GnomesOfZurich/axess/blob/main/axess-core/src/authn/factor.rs):
 
-```rust,ignore
+```rust
+# use axess::authn::{
+#     EmailOtpConfig, FederatedProvider, Fido2Config, HotpConfig, LdapBindFactorConfig,
+#     PasswordConfig, RecoveryCodesConfig, TotpConfig,
+# };
 pub enum FactorKind {
     Password,
     Totp,
@@ -33,13 +37,6 @@ pub enum FactorKind {
     LdapBind,
     RecoveryCode,
     Federated(FederatedProvider),
-}
-
-pub enum FederatedProvider {
-    Github,
-    Google,
-    Microsoft,
-    Custom(String),
 }
 
 pub enum FactorConfig {
@@ -52,6 +49,12 @@ pub enum FactorConfig {
     RecoveryCodes(RecoveryCodesConfig),
     // Federated configs live with their provider's verifier crate.
 }
+# axess_check_book::same_enum!(axess::authn::FactorKind => FactorKind {
+#     Password, Totp, Hotp, EmailOtp, Fido2, LdapBind, RecoveryCode, Federated(provider),
+# });
+# axess_check_book::same_enum!(axess::authn::FactorConfig => FactorConfig {
+#     Password(c), Totp(c), Hotp(c), EmailOtp(c), Fido2(c), LdapBind(c), RecoveryCodes(c),
+# });
 ```
 
 `FactorKind` is what the state machine carries; `FactorConfig` is what the
@@ -60,7 +63,19 @@ kinds and composition live in `axess-core` (see
 [Architecture at a glance](../intro/architecture.md)).
 
 `Federated` is parameterised because each provider's configuration and
-wire format differ.
+wire format differ:
+
+```rust
+pub enum FederatedProvider {
+    Github,
+    Google,
+    Microsoft,
+    Custom(String),
+}
+# axess_check_book::same_enum!(axess::authn::FederatedProvider => FederatedProvider {
+#     Github, Google, Microsoft, Custom(name),
+# });
+```
 
 - The kind a login records comes from the provider's registration, never
   from its issuer URL. A provider registered with
@@ -81,17 +96,30 @@ wire format differ.
 
 ## Composing factors
 
-```rust,ignore
+A step is one factor or a choice:
+
+```rust
+# use axess::authn::FactorKind;
 pub enum FactorStep {
     Required(FactorKind),
     AnyOf(Vec<FactorKind>),
 }
+# axess_check_book::same_enum!(axess::authn::FactorStep => FactorStep {
+#     Required(kind), AnyOf(kinds),
+# });
+```
 
+A method is its steps under a name, at a scope:
+
+```rust
+# use axess::authn::{AuthnScope, FactorStep};
+# use std::sync::Arc;
 pub struct AuthMethod {
     pub name: Arc<str>,
     pub steps: Vec<FactorStep>,
     pub scope: AuthnScope,
 }
+# axess_check_book::same_struct!(axess::authn::AuthMethod => AuthMethod { name, steps, scope });
 ```
 
 A method `Required(Password)` then `AnyOf(vec![Totp, Fido2])` asks for a
@@ -112,26 +140,62 @@ renders the choice.
 ## Verifying a factor
 
 Drive verification with `RequestAuthnService::verify_factor`, on the
-request-scoped handle `AuthnService::with_audit_context` returns:
+request-scoped handle `AuthnService::with_audit_context` returns. Alice's
+method is a password, then a TOTP code or a passkey:
 
-```rust,ignore
-pub async fn verify_factor(
-    &self,
-    credential: &FactorCredential,
-    session: &AuthSession,
-) -> Result<FactorOutcome, AuthnError<I::Error>>;
+```rust
+use axess::authn::{FactorCredential, FactorKind, FactorOutcome, LoginOutcome};
+# use axess::authn::{AuditContext, RequestAudit, ZeroizedString};
+# use axess_check_book::setup::authentication::{PASSWORD, TOTP_CODE, acme_with_alice};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let authn = acme_with_alice().await?.authn;
+# let audit = RequestAudit::for_test(AuditContext::default());
+# let session = axess::testing::test_session();
+# let (password, code) = (ZeroizedString::new(PASSWORD), TOTP_CODE);
+
+// `audit` is the request's `RequestAudit`, `session` its `AuthSession`.
+let service = authn.with_audit_context(audit);
+let login = service.begin_login("alice", "acme", &session).await?;
+assert!(matches!(login, LoginOutcome::FactorRequired(FactorKind::Password)));
+
+let password = FactorCredential::Password(password);
+let outcome = service.verify_factor(&password, &session).await?;
+assert!(matches!(outcome, FactorOutcome::FactorRequired(FactorKind::Totp)));
+
+let code = FactorCredential::OtpCode(code.into());
+let outcome = service.verify_factor(&code, &session).await?;
+assert!(matches!(outcome, FactorOutcome::Authenticated));
+assert!(session.is_authenticated().await);
+# Ok(())
+# }
 ```
 
-```rust,ignore
+An identifier nobody has answers `LoginOutcome::InvalidCredentials` and begins
+no login, so a form that takes the identifier and the password together calls
+`login_with_password` instead: it answers an unknown identifier and a wrong
+password alike.
+
+The credential says which input the person gave:
+
+```rust
+# use axess::authn::ZeroizedString;
+# use std::sync::Arc;
 pub enum FactorCredential {
     Password(ZeroizedString),
     OtpCode(Arc<str>),
     RecoveryCode(Arc<str>),
     Fido2Assertion(serde_json::Value),
 }
+# axess_check_book::same_enum!(axess::authn::FactorCredential => FactorCredential {
+#     Password(given), OtpCode(given), RecoveryCode(given), Fido2Assertion(given),
+# });
 ```
 
-```rust,ignore
+The outcome says what to show next:
+
+```rust
+# use axess::{Until, authn::FactorKind};
 pub enum FactorOutcome {
     Authenticated,
     FactorRequired(FactorKind),
@@ -139,6 +203,10 @@ pub enum FactorOutcome {
     Locked { until: Option<Until> },
     Throttled { retry_after: std::time::Duration },
 }
+# axess_check_book::same_enum!(axess::authn::FactorOutcome => FactorOutcome {
+#     Authenticated, FactorRequired(kind), InvalidCredential, Locked { until },
+#     Throttled { retry_after },
+# });
 ```
 
 Your handler reads the credential from the request, wraps it in the right
@@ -167,10 +235,11 @@ Your handler reads the credential from the request, wraps it in the right
 - `None` means an administrator must clear it.
 
 `until` carries an end only for the counter's lockout and for a suspension
-stored with `StatusCause::Lockout`. An administrative hold, a pending
-verification or a closure met on a later step answers
-`Locked { until: None }`, so a caller who passed one factor does not learn
-that an operator holds the account. The audit row records which it was.
+stored with `StatusCause::Lockout`. Any other suspension met on a later step
+answers `Locked { until: None }`, so a caller who passed one factor does not
+learn that an operator holds the account; the audit row records which it was.
+An account that is pending, terminated or archived answers
+`Err(AuthnError::NotActive(..))` (403).
 
 Anyone who knows a username can lock its account.
 `AuthnServiceBuilder::with_device_store` narrows that: a login from a
@@ -187,7 +256,8 @@ before `last_failure + min(first_delay * 2^(n-1), max_delay)` is refused as
 4, 8, 16, 32, 64, 64 seconds.
 
 - The key is `ThrottleKey::AccountAndAddress`: tenant, user and the client
-  address the edge resolved, so a guesser on one address does not delay
+  address the edge resolved (an IPv6 address as its network prefix), so a
+  guesser on one address does not delay
   the owner on another. `ThrottleKey::Account` shares one delay across
   addresses. A handle with no client (`AuthnService::without_client()`)
   keys on the account, and the service logs an error once saying so.
@@ -249,8 +319,7 @@ verification or a closure answers `InvalidCredentials` either way.
 username-and-password form calls `login_with_password`, which answers
 every path alike.
 
-The last factor promotes the session to `Authenticated`, or to
-`PendingWorkflow` while a workflow runs.
+The last factor promotes the session to `Authenticated`.
 
 ## Signup
 
@@ -261,7 +330,9 @@ The last factor promotes the session to `Authenticated`, or to
 - hashes it once, keeps the account and hash in the session, and mints a
   single-use verification secret, keeping only its digest;
 - answers `SignupOutcome::Started(Some(verification))`. It writes no user.
-  Mail the secret to the given address, off the request path.
+  Mail the secret to the given address, off the request path. **The secret
+  works only in the browser that signed up**, whose session holds the account,
+  so the page and the mail should say to open the link there.
 
 `complete_signup(&session, secret)`:
 
@@ -271,13 +342,46 @@ The last factor promotes the session to `Authenticated`, or to
   session from `PendingWorkflow { kind: Signup, ... }` to `Authenticated`.
   Write your own rows for the user (a method, a profile) after it returns.
 
+**An account needs a method to sign in again.** Signup stores the password and
+no method. In a tenant whose own method starts with the password (what
+`create_tenant` installs) there is nothing to add. In a tenant without one, the
+session the signup left works until it ends, and the next login is refused as a
+wrong password (the audit row says `NoFactorsConfigured`). Save the user's method there:
+
+```rust
+use axess::authn::{AuthMethod, AuthnScope, FactorKind, FactorStep, FactorStore};
+# use axess_check_book::setup::authentication::acme;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let acme = acme();
+# let (tenant_id, user_id) = (acme.tenant_id, acme.sign_up("alice").await?);
+# let store = &acme.store;
+# assert!(!acme.signs_in("alice").await?, "no method yet");
+
+let scope = AuthnScope::User { tenant_id, user_id };
+store
+    .save_method(
+        &scope,
+        AuthMethod {
+            name: "password".into(),
+            steps: vec![FactorStep::Required(FactorKind::Password)],
+            scope: scope.clone(),
+        },
+    )
+    .await?;
+# assert!(acme.signs_in("alice").await?);
+# Ok(())
+# }
+```
+
 A taken identifier answers `Started(None)` after the same store calls and
 hash; there is nothing to mail. Its session looks like a free identifier's,
-and `complete_signup` refuses any secret on both. Only the outcome, which
+and `complete_signup` refuses any wrong secret on both. Only the outcome, which
 only the application sees, says no secret was issued.
 
 - An identifier taken by another account between begin and complete
-  answers as a wrong secret.
+  answers as a wrong secret (or as `AuthnError::Store`, when it is taken
+  while the account is being created).
 - Submitting again from the same session replaces the secret.
 - The session a signup leaves has no completed factors
   (`factors_completed` is empty): the secret proves control of the
@@ -289,14 +393,18 @@ only the application sees, says no secret was issued.
   (`session_not_registered`), writes nothing else, and leaves the session
   pending so the same link works again. A store failure creating the
   account or password leaves the same state with `AuthnError::Store`.
+- `AuthnError::ExternalService` has a second cause: the session store did not
+  answer as the request claimed the signup. Nothing is written then, no row
+  either, and the same link works again, after half a minute at the latest.
 
 ## Step-up
 
 `begin_step_up(session, factors)` asks an `Authenticated` session to prove
 itself again before a sensitive action. The session becomes
-`Authenticating` with one step offering `factors`; earlier factors are
-remembered. `prepare_factor` and `verify_factor` then work as at login,
-with counting, audit and lockout.
+`Authenticating` with one step offering those of `factors` the user has
+enrolled (`NoFlow` when there is none); earlier factors are remembered.
+`prepare_factor` and `verify_factor` then work as at login, with counting,
+audit and lockout.
 
 On success the session:
 
@@ -321,15 +429,18 @@ call `begin_step_up`:
   After a TOTP step-up, `completed_factor_within(&FactorKind::Password, ..)`
   reports the original password's age.
 
+A time up to a minute after `now` counts as recent, since the clocks of two
+instances differ by a little; one further ahead does not.
+
 ### Step-up by device
 
 `decide_step_up_for_user` takes a `Device`, the user and a `StepUpPolicy`,
 and returns `Some(factors)` when the device's trust level calls for them.
 `StepUpPolicy` is a factor list per `DeviceTrustLevel`.
 
-- Every list demands a factor by default. A device is matched on a
-  fingerprint the client controls, so a `Trusted` device skips step-up
-  only if you set `trusted` to an empty list.
+- Every list demands a factor by default. A device is known by the secret
+  in its cookie, which whoever copies the cookie holds too, so a `Trusted`
+  device skips step-up only if you set `trusted` to an empty list.
 - An empty `revoked` list applies the `unknown` list, so a `Revoked`
   device is never judged more leniently than an `Unknown` one.
 - `decide_step_up_for_optional` judges a request with no device as

@@ -695,8 +695,8 @@ impl axess_factors::jwt::verifier::JtiReplayStore for Jtis {
 }
 
 /// A replay store that cannot answer and says so by quoting the key it was
-/// handed (the namespace, the tenant, the key's thumbprint and the `jti`),
-/// with a control character, a bidi override and a long tail of its own.
+/// handed (the namespace, the key's thumbprint and the `jti`), with a
+/// control character, a bidi override and a long tail of its own.
 #[derive(Clone)]
 struct QuotingJtis;
 
@@ -819,8 +819,52 @@ async fn ask_as(
         .await
 }
 
+/// A proof is accepted once by two nodes that share a replay store and whose
+/// clocks differ by what the service allows for: first by the node ahead, as
+/// early as a proof may come, then by the one behind, in the last second the
+/// proof is good for.
+#[tokio::test]
+async fn nodes_whose_clocks_differ_accept_a_request_proof_once() {
+    let (plain, _) = service().await;
+    register(&plain, KeyProofShape::App).await.unwrap();
+    let store_clock = axess_clock::testing::MockClock::at_reference();
+    let replay = crate::replay::MemoryJtiReplayStore::new()
+        .with_clock(std::sync::Arc::new(store_clock.clone()));
+    let service = plain
+        .with_request_proofs(replay, Duration::from_secs(60))
+        .unwrap();
+    let made_at = 100;
+    let jws = riding(&key(), made_at, "j1");
+    let prove = |secs: i64| {
+        let proof = RequestProof {
+            jws: &jws,
+            method: "GET",
+            url: REQUEST_URL,
+        };
+        let sender = RequestProofSender::BoundSession;
+        let (service, tenant, device) = (&service, tenant(), dev_id("laptop"));
+        async move {
+            service
+                .prove_request(&tenant, &device, sender, proof, at(secs))
+                .await
+        }
+    };
+    let ahead = REQUEST_PROOF_CLOCK_ALLOWANCE.as_secs().cast_signed();
+    let differ = DeviceKeyConfig::NODE_CLOCK_ALLOWANCE
+        .as_secs()
+        .cast_signed();
+
+    prove(made_at - ahead).await.expect("the node ahead");
+    // The node behind reads the proof's last second.
+    store_clock.advance_secs(ahead + 60 + differ);
+    assert!(matches!(
+        prove(made_at + 60).await,
+        Err(DeviceKeyError::Replayed)
+    ));
+}
+
 /// A request proof by the device's key stands once and is counted, and its
-/// `jti` is recorded under this service's namespace, the tenant and the key,
+/// `jti` is recorded under this service's namespace and the key,
 /// for the span over which the proof is accepted. It is refused when
 /// replayed, when another key signed it and when it is dated further ahead
 /// than clocks differ, and a refused proof records no `jti`. A replay, and
@@ -864,12 +908,8 @@ async fn a_request_proof_stands_once_for_the_devices_key() {
     assert_eq!(
         jtis.seen.lock().unwrap().as_slice(),
         &[(
-            format!(
-                "axess.device-key.request:{}:{}:j1",
-                tenant(),
-                thumbprint.to_text()
-            ),
-            Duration::from_secs(66)
+            format!("axess.device-key.request:{}:j1", thumbprint.to_text()),
+            Duration::from_secs(71)
         )]
     );
 
@@ -960,8 +1000,44 @@ async fn a_request_proof_stands_once_for_the_devices_key() {
         )
         .await
         .unwrap();
+    for (sender, jti) in [
+        (RequestProofSender::BoundSession, "j8"),
+        (RequestProofSender::Unbound, "j9"),
+    ] {
+        assert!(matches!(
+            ask_as(&service, sender, &riding(&key(), 20, jti)).await,
+            Err(DeviceKeyError::Ended)
+        ));
+    }
+}
+
+/// A device that is revoked with its key still on it proves nothing on a
+/// request without a bound session either.
+#[tokio::test]
+async fn a_revoked_device_is_not_recognised_by_its_key() {
+    let (service, _) = service().await;
+    let service = service
+        .with_request_proofs(Jtis::default(), Duration::from_secs(60))
+        .unwrap();
+    register(&service, KeyProofShape::App).await.unwrap();
+    let unbound = RequestProofSender::Unbound;
+    assert!(
+        ask_as(&service, unbound, &riding(&key(), 20, "j1"))
+            .await
+            .is_ok()
+    );
+    service
+        .store()
+        .set_trust_level(
+            &tenant(),
+            &dev_id("laptop"),
+            DeviceTrustLevel::Revoked,
+            at(21),
+        )
+        .await
+        .unwrap();
     assert!(matches!(
-        ask(&service, &riding(&key(), 20, "j8")).await,
+        ask_as(&service, unbound, &riding(&key(), 20, "j2")).await,
         Err(DeviceKeyError::Ended)
     ));
 }
@@ -1088,13 +1164,14 @@ async fn the_layer_takes_request_proofs_only_where_the_service_accepts_them() {
     assert_eq!(
         off.request_proof(&tenant, &device, sender, proof(), at(20))
             .await,
-        None
+        Ok(None)
     );
     let on: &dyn ErasedDeviceKeys = &service;
     assert!(on.takes_request_proofs());
     assert!(
         on.request_proof(&tenant, &device, sender, proof(), at(20))
             .await
+            .unwrap()
             .is_some()
     );
 }
@@ -1135,7 +1212,7 @@ async fn a_wrong_key_under_a_bound_session_is_recorded() {
                 at(20)
             )
             .await,
-        None
+        Ok(None)
     );
     assert_eq!(suspicious(), 0);
     assert_eq!(
@@ -1148,7 +1225,7 @@ async fn a_wrong_key_under_a_bound_session_is_recorded() {
                 at(20),
             )
             .await,
-        None
+        Ok(None)
     );
     assert_eq!(suspicious(), 1);
 }
@@ -1296,8 +1373,8 @@ async fn one_device_filling_the_in_process_replay_store_leaves_another_able_to_p
     loop {
         match ask(&service, &riding(&key(), 20, &format!("flood-{recorded}"))).await {
             Ok(_) => recorded += 1,
-            Err(DeviceKeyError::ReplayStore(_)) => break,
-            Err(other) => panic!("a flood proof is refused only by the full store: {other:?}"),
+            Err(DeviceKeyError::TooManyProofs) => break,
+            Err(other) => panic!("a flood proof is refused only for its own share: {other:?}"),
         }
         assert!(
             recorded <= CAPACITY,
@@ -1322,4 +1399,45 @@ async fn one_device_filling_the_in_process_replay_store_leaves_another_able_to_p
         )
         .await;
     assert!(phone.is_ok(), "the other device is refused: {phone:?}");
+}
+
+/// A request that holds no session bound to the device and names it by its
+/// identifier proves the device's key while the device is live. Once the
+/// device is revoked the same key proves nothing, and no `jti` is recorded
+/// for it.
+#[tokio::test]
+async fn a_revoked_device_is_not_proven_beside_its_identifier() {
+    let jtis = Jtis::default();
+    let (plain, _) = service().await;
+    let service = plain
+        .with_request_proofs(jtis.clone(), Duration::from_secs(60))
+        .unwrap();
+    register(&service, KeyProofShape::App).await.unwrap();
+    let unbound = RequestProofSender::Unbound;
+    assert!(
+        ask_as(&service, unbound, &riding(&key(), 20, "j1"))
+            .await
+            .is_ok()
+    );
+
+    service
+        .store()
+        .set_trust_level(
+            &tenant(),
+            &dev_id("laptop"),
+            DeviceTrustLevel::Revoked,
+            at(20),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        ask_as(&service, unbound, &riding(&key(), 20, "j2")).await,
+        Err(DeviceKeyError::Ended)
+    ));
+    assert_eq!(
+        jtis.seen.lock().unwrap().len(),
+        1,
+        "the refused proof records no jti"
+    );
 }

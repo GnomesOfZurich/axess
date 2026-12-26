@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::federation::replay_log::{ReplayFuture, ReplayLogError};
+use crate::federation::sid_map::{SidLookup, SubjectSession};
 use crate::federation::sid_store::{SidFuture, SidStoreError};
 use crate::session::id::{SessionId, SessionKey};
 use crate::session::store::{MemorySessionRegistry, SessionRegistry, SessionRegistryAdapter};
@@ -14,10 +15,10 @@ use axess_factors::oidc::logout_token::BACKCHANNEL_LOGOUT_EVENT;
 use axum::extract::{Form, State};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-const ISS: &str = "https://shared.example.com";
+pub(super) const ISS: &str = "https://shared.example.com";
 const CLIENT: &str = "client-shared";
 
-fn token(extra: serde_json::Value) -> String {
+pub(super) fn token(extra: serde_json::Value) -> String {
     let mut payload = serde_json::json!({
         "iss": ISS,
         "aud": CLIENT,
@@ -36,7 +37,10 @@ fn token(extra: serde_json::Value) -> String {
     )
 }
 
-fn handler(registry: &MemorySessionRegistry, store: Arc<dyn SidStore>) -> BackChannelLogoutHandler {
+pub(super) fn handler(
+    registry: &MemorySessionRegistry,
+    store: Arc<dyn SidStore>,
+) -> BackChannelLogoutHandler {
     let providers: Vec<Arc<dyn OAuthProvider>> = vec![Arc::new(
         MockOAuthProvider::new("shared")
             .with_issuer(ISS)
@@ -52,7 +56,10 @@ fn handler(registry: &MemorySessionRegistry, store: Arc<dyn SidStore>) -> BackCh
     .with_sid_store(store)
 }
 
-async fn post(h: &BackChannelLogoutHandler, t: String) -> Result<StatusCode, StatusCode> {
+pub(super) async fn post(
+    h: &BackChannelLogoutHandler,
+    t: String,
+) -> Result<StatusCode, StatusCode> {
     BackChannelLogoutHandler::handle_outcome(
         State(h.clone()),
         Form(LogoutParams { logout_token: t }),
@@ -61,7 +68,7 @@ async fn post(h: &BackChannelLogoutHandler, t: String) -> Result<StatusCode, Sta
 }
 
 /// A login of `user` with `sid`, recorded in `store` as the login path does.
-async fn login(
+pub(super) async fn login(
     registry: &MemorySessionRegistry,
     store: &Arc<dyn SidStore>,
     sid: &str,
@@ -73,7 +80,7 @@ async fn login(
         .await
         .unwrap();
     store
-        .register_subject_session(ISS, "idp-sub", None, user, session)
+        .register_subject_session(ISS, "idp-sub", None, None, user, session)
         .await
         .unwrap();
     store
@@ -161,7 +168,7 @@ async fn a_shared_replay_log_refuses_a_token_replayed_to_another_handler() {
     assert_eq!(post(&b, t).await, Err(StatusCode::BAD_REQUEST));
 }
 
-/// A store that fails every read.
+/// A store that fails every call.
 struct DownStore;
 
 impl SidStore for DownStore {
@@ -211,6 +218,7 @@ impl SidStore for DownStore {
         &'a self,
         _: &'a str,
         _: &'a str,
+        _: Option<&'a str>,
         _: Option<TenantId>,
         _: UserId,
         _: SessionKey,
@@ -230,7 +238,7 @@ impl SidStore for DownStore {
         _: &'a str,
         _: &'a str,
         _: Option<&'a TenantId>,
-    ) -> SidFuture<'a, Vec<(UserId, SessionKey)>> {
+    ) -> SidFuture<'a, Vec<SubjectSession>> {
         Box::pin(async { Err(SidStoreError("down".into())) })
     }
     fn sweep_subject_candidates(
@@ -242,17 +250,48 @@ impl SidStore for DownStore {
     fn remove_session<'a>(&'a self, _: &'a SessionKey) -> SidFuture<'a, usize> {
         Box::pin(async { Err(SidStoreError("down".into())) })
     }
-    fn evict_inserted_before(
+    fn mappings_before(
         &self,
         _: axess_clock::Timestamp,
         _: usize,
     ) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
         Box::pin(async { Err(SidStoreError("down".into())) })
     }
+    fn renew_mapping<'a>(
+        &'a self,
+        _: &'a SidKey,
+        _: &'a SessionKey,
+        _: axess_clock::Timestamp,
+    ) -> SidFuture<'a, bool> {
+        Box::pin(async { Err(SidStoreError("down".into())) })
+    }
     fn evict_oldest(&self, _: usize) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
         Box::pin(async { Err(SidStoreError("down".into())) })
     }
     fn mapping_count(&self) -> SidFuture<'_, usize> {
+        Box::pin(async { Err(SidStoreError("down".into())) })
+    }
+    fn look_up<'a>(&'a self, _: &'a SidKey, _: Option<&'a TenantId>) -> SidFuture<'a, SidLookup> {
+        Box::pin(async { Err(SidStoreError("down".into())) })
+    }
+    fn note_logout<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+        _: Option<&'a TenantId>,
+        _: axess_clock::Timestamp,
+    ) -> SidFuture<'a, ()> {
+        Box::pin(async { Err(SidStoreError("down".into())) })
+    }
+    fn logout_noted_after<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: Option<&'a TenantId>,
+        _: axess_clock::Timestamp,
+    ) -> SidFuture<'a, bool> {
         Box::pin(async { Err(SidStoreError("down".into())) })
     }
 }

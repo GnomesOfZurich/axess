@@ -21,7 +21,7 @@ use std::error::Error as StdError;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tracing::{error, info, warn};
+use tracing::{Instrument as _, error, info, warn};
 
 #[cfg(feature = "valkey")]
 #[cfg_attr(docsrs, doc(cfg(feature = "valkey")))]
@@ -124,7 +124,7 @@ impl Default for ReloadTimeouts {
 #[derive(Default)]
 pub(super) struct ReloadState {
     /// Serialises reloads; the request path never takes it.
-    lock: tokio::sync::Mutex<()>,
+    lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) timeouts: ReloadTimeouts,
     /// The highest source generation a follower has applied.
     pub(super) generation: std::sync::Mutex<Option<u64>>,
@@ -140,7 +140,9 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
     /// Register every entity cache the provider reads through. A cached
     /// entity set was built for the retired policies and schema; a schema
     /// that dropped an attribute would deny the requests that hit it until
-    /// the TTL ran out.
+    /// the TTL ran out. A cache does not pass the call on to a cache it wraps,
+    /// so give stacked caches as one [`CacheInvalidator`] of your own that
+    /// drops the wrapped one first, then the outer.
     #[must_use]
     pub fn with_cache_invalidator<C: CacheInvalidator>(mut self, cache: Arc<C>) -> Self {
         self.reload.hooks.push(Arc::new(InvalidateAll(cache)));
@@ -212,29 +214,41 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
     ///
     /// Reloads are serialised; concurrent calls apply one after the other,
     /// each fully validated.
+    ///
+    /// Once the new set is in force the steps after the swap run to their end
+    /// in a task of their own, also when the caller goes away: a client that
+    /// disconnects from the route that reloads leaves no cache of the retired
+    /// policies behind.
     pub async fn reload_policies(
         &self,
         policy_text: &str,
         schema_json: &str,
     ) -> Result<Reloaded, AuthzError> {
-        self.reload_from(policy_text, schema_json, ReloadOrigin::Local)
-            .await
+        let set = Offered {
+            policy_text,
+            schema_json,
+            generation: None,
+            origin: ReloadOrigin::Local,
+        };
+        self.reload_under(self.reload_lock().await, set).await
     }
 
-    pub(super) async fn reload_from(
+    /// The reload lock, waited for: one reload at a time.
+    async fn reload_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.reload.lock).lock_owned().await
+    }
+
+    /// Reload under the lock `serialised`. A refusal is logged and counted
+    /// here; the set in force stays.
+    async fn reload_under(
         &self,
-        policy_text: &str,
-        schema_json: &str,
-        origin: ReloadOrigin,
+        serialised: tokio::sync::OwnedMutexGuard<()>,
+        set: Offered<'_>,
     ) -> Result<Reloaded, AuthzError> {
-        let outcome = self.swap_policies(policy_text, schema_json, origin).await;
-        if let Some(metrics) = &self.reload.metrics {
-            match &outcome {
-                Ok(_) => metrics.authz_cache().authz_policy_reloaded(),
-                Err(_) => metrics.authz_cache().authz_policy_reload_refused(),
-            }
-        }
+        let origin = set.origin;
+        let outcome = self.swap_policies(serialised, set).await;
         if let Err(e) = &outcome {
+            self.count_refused();
             warn!(
                 target: "axess::authz::reload",
                 origin = origin.as_str(),
@@ -247,12 +261,15 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
 
     async fn swap_policies(
         &self,
-        policy_text: &str,
-        schema_json: &str,
-        origin: ReloadOrigin,
+        serialised: tokio::sync::OwnedMutexGuard<()>,
+        set: Offered<'_>,
     ) -> Result<Reloaded, AuthzError> {
-        let serialised = self.reload.lock.lock().await;
-
+        let Offered {
+            policy_text,
+            schema_json,
+            generation,
+            origin,
+        } = set;
         // Validate before swap: nothing below the next three lines runs for
         // a set that failed to parse, validate or fit the provider.
         let store = PolicyStore::from_text(policy_text, schema_json)?;
@@ -276,9 +293,84 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
             }
         }
 
+        // While the lock is held: the next follower to take it compares its
+        // own generation with this one.
+        self.record_generation(generation);
+
+        let unfinished = Reloaded {
+            digest: digest.clone(),
+            cache_invalidated: false,
+            announced: false,
+        };
+        let after = AfterSwap {
+            serialised,
+            hooks: self.reload.hooks.clone(),
+            coordinator: match origin {
+                ReloadOrigin::Local => self.reload.coordinator.clone(),
+                _ => None,
+            },
+            timeouts: self.reload.timeouts,
+            metrics: self.reload.metrics.clone(),
+            origin,
+            digest,
+            previous_digest,
+        };
+        // A task of its own: the swap is done, so the caller going away must
+        // not stop what has to follow it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(after.run().await);
+        };
+        match runtime.spawn(after.run().in_current_span()).await {
+            Ok(reloaded) => Ok(reloaded),
+            Err(ended) => match ended.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // The runtime is shutting down and ended the task.
+                Err(_) => Ok(unfinished),
+            },
+        }
+    }
+}
+
+/// A policy set to put in force, and where it comes from.
+struct Offered<'a> {
+    policy_text: &'a str,
+    schema_json: &'a str,
+    /// The generation the source published it at, when it gave one.
+    generation: Option<u64>,
+    origin: ReloadOrigin,
+}
+
+/// What follows a swap: the caches are dropped and the other instances told.
+struct AfterSwap {
+    /// The reload lock. One reload at a time, from the parse through the
+    /// hooks and the announcement: the next one begins after this one is
+    /// logged.
+    serialised: tokio::sync::OwnedMutexGuard<()>,
+    hooks: Vec<Arc<dyn ReloadHook>>,
+    /// Who is told of the swap; `None` when nobody is.
+    coordinator: Option<Arc<dyn ReloadCoordinator>>,
+    timeouts: ReloadTimeouts,
+    metrics: Option<MetricSinks>,
+    origin: ReloadOrigin,
+    digest: String,
+    previous_digest: Option<String>,
+}
+
+impl AfterSwap {
+    async fn run(self) -> Reloaded {
+        let Self {
+            serialised,
+            hooks,
+            coordinator,
+            timeouts,
+            metrics,
+            origin,
+            digest,
+            previous_digest,
+        } = self;
         let mut cache_invalidated = true;
-        for hook in &self.reload.hooks {
-            match tokio::time::timeout(self.reload.timeouts.hook, hook.policies_reloaded()).await {
+        for hook in &hooks {
+            match tokio::time::timeout(timeouts.hook, hook.policies_reloaded()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     cache_invalidated = false;
@@ -292,7 +384,7 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
                     cache_invalidated = false;
                     error!(
                         target: "axess::authz::reload",
-                        limit_ms = self.reload.timeouts.hook.as_millis() as u64,
+                        limit_ms = timeouts.hook.as_millis() as u64,
                         "a cache did not answer after the policy swap in time; its entries age out by TTL",
                     );
                 }
@@ -300,12 +392,8 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
         }
 
         let mut announced = false;
-        if origin == ReloadOrigin::Local
-            && let Some(coordinator) = &self.reload.coordinator
-        {
-            match tokio::time::timeout(self.reload.timeouts.announce, coordinator.announce(&digest))
-                .await
-            {
+        if let Some(coordinator) = &coordinator {
+            match tokio::time::timeout(timeouts.announce, coordinator.announce(&digest)).await {
                 Ok(Ok(())) => announced = true,
                 Ok(Err(e)) => error!(
                     target: "axess::authz::reload",
@@ -314,7 +402,7 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
                 ),
                 Err(_) => error!(
                     target: "axess::authz::reload",
-                    limit_ms = self.reload.timeouts.announce.as_millis() as u64,
+                    limit_ms = timeouts.announce.as_millis() as u64,
                     "announcing the reload timed out; other instances catch up by their poll",
                 ),
             }
@@ -329,13 +417,14 @@ impl<P: AuthzEntityProvider> AuthzStore<P> {
             announced,
             "policy set reloaded",
         );
-        // One reload at a time, from the parse through the hooks and the
-        // announcement: the next reload begins after this one is logged.
+        if let Some(metrics) = &metrics {
+            metrics.authz_cache().authz_policy_reloaded();
+        }
         drop(serialised);
-        Ok(Reloaded {
+        Reloaded {
             digest,
             cache_invalidated,
             announced,
-        })
+        }
     }
 }

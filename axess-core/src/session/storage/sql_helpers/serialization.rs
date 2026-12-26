@@ -25,6 +25,13 @@
 //! the row instead of being refused. A run that CockroachDB refuses, with
 //! READ COMMITTED switched off, runs again, [`POSTGRES_ATTEMPTS`] times in
 //! all.
+//!
+//! MySQL answers 40001 for a deadlock: InnoDB rolls one of the transactions
+//! that wait for each other back whole. Two that each delete rows that are
+//! not there and then insert them, as the first save of a device and the
+//! rotation of a session not stored yet do, each lock the gap the other
+//! inserts into, so such a deadlock is an everyday one. The refused
+//! transaction runs again, [`MYSQL_ATTEMPTS`] times in all.
 
 use axess_rng::{SecureRng, SystemRng};
 use std::future::Future;
@@ -36,6 +43,12 @@ use std::time::Duration;
 /// last refusal is returned to the caller.
 #[cfg(feature = "postgres")]
 pub(crate) const POSTGRES_ATTEMPTS: u32 = 10;
+
+/// How many times, in all, a transaction of the MySQL stores runs while the
+/// server refuses it as a deadlock. The last refusal is returned to the
+/// caller.
+#[cfg(feature = "mysql")]
+pub(crate) const MYSQL_ATTEMPTS: u32 = 10;
 
 /// The statement every transaction of the PostgreSQL stores begins with:
 /// PostgreSQL's syntax, and CockroachDB's, which runs it as SERIALIZABLE on

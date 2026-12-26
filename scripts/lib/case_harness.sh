@@ -3,16 +3,33 @@
 #
 # A case runs a check with its two output streams apart, the error stream
 # into "$WORK/stderr", and hands the result to `judge`. A case passes when
-# the check ended with the status it wants and one of the two streams holds
-# the fragment it wants. A case that wants success also fails when the
-# check wrote to its error stream, unless the fragment it wants stands
-# there: a check that passes says nothing on that stream, and a tool that
+# the check ended with the status it wants and the two streams hold the
+# fragment it wants: a fragment of one line may stand anywhere in a line,
+# and each line of a fragment of several lines must be a whole line of
+# either stream. A case that wants success also fails when the check
+# wrote to its error stream, unless the fragment it wants stands there: a
+# check that passes says nothing on that stream, and a tool that
 # complains while the check still passes (a `sed` that could not open a
 # file, an option a program no longer takes) is a defect the status alone
 # does not show.
 #
 # The script that sources this holds `passed`, `failed` and `WORK`, and for
 # `listed` below `SCRIPT_DIR`.
+
+# holds_fragment TEXT FRAGMENT: TEXT holds FRAGMENT. A fragment of one line
+# may stand anywhere in a line. A fragment of several lines holds only when
+# each of its lines is a whole line of TEXT: `grep -F` alone takes the lines
+# of a fragment as alternatives and passes on any one of them.
+holds_fragment() {
+  local text="$1" fragment="$2" line
+  case "$fragment" in
+    *$'\n'*)
+      while IFS= read -r line; do
+        grep -qxF -- "$line" <<<"$text" || return 1
+      done <<<"$fragment" ;;
+    *) grep -qF -- "$fragment" <<<"$text" ;;
+  esac
+}
 
 # judge NAME WANTED_EXIT FRAGMENT EXIT OUTPUT [UNWANTED]: count one case.
 # UNWANTED is a fragment neither stream may hold.
@@ -23,11 +40,11 @@ judge() {
   all="$out"
   [ -z "$err" ] || all="${out:+$out
 }$err"
-  if [ "$want" -eq 0 ] && [ -n "$err" ] && { [ -z "$fragment" ] || ! grep -qF -- "$fragment" <<<"$err"; }; then
+  if [ "$want" -eq 0 ] && [ -n "$err" ] && { [ -z "$fragment" ] || ! holds_fragment "$err" "$fragment"; }; then
     quiet=no
   fi
-  if [ "$status" -eq "$want" ] && [ "$quiet" = yes ] && grep -qF -- "$fragment" <<<"$all" \
-     && { [ -z "$unwanted" ] || ! grep -qF -- "$unwanted" <<<"$all"; }; then
+  if [ "$status" -eq "$want" ] && [ "$quiet" = yes ] && holds_fragment "$all" "$fragment" \
+     && { [ -z "$unwanted" ] || ! holds_fragment "$all" "$unwanted"; }; then
     passed=$((passed + 1))
     return
   fi

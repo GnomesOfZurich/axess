@@ -204,3 +204,80 @@ async fn a_bare_id_line_does_not_hide_a_batch_with_other_events() {
         .unwrap();
     assert_eq!(line_count(&path), 1, "the events were archived");
 }
+
+/// A sidecar that does not exist records nothing; one that cannot be looked
+/// up is an error, because read as empty it would let a batch it records be
+/// archived again.
+#[cfg(unix)]
+#[test]
+fn a_sidecar_that_cannot_be_looked_up_is_an_error_and_not_an_empty_one() {
+    let tmp = tempdir();
+    let file = tmp.path().join("a-file");
+    std::fs::write(&file, b"").unwrap();
+    let mut cache = SidecarCache::default();
+    assert!(
+        !cache
+            .recorded(&tmp.path().join("missing"), "id digest")
+            .unwrap()
+    );
+    // A path that goes through a file is no "not found".
+    let through_a_file = file.join("audit.jsonl.batches");
+    assert!(cache.recorded(&through_a_file, "id digest").is_err());
+}
+
+/// The index of a sidecar is trusted only while both its length and its
+/// modification time are the ones last seen. Either changed alone (a
+/// replacement of equal length, an append within one tick of the file
+/// system's clock) means another process wrote it.
+#[test]
+fn a_sidecar_changed_in_its_time_or_its_length_alone_is_read_again() {
+    use std::time::{Duration, SystemTime};
+    let tmp = tempdir();
+    let path = tmp.path().join("audit.jsonl.batches");
+    let write = |text: &str, modified: SystemTime| {
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    let first = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let later = first + Duration::from_secs(1);
+    let mut cache = SidecarCache::default();
+
+    write("one digest\n", first);
+    assert!(cache.recorded(&path, "one digest").unwrap());
+
+    write("two digest\n", later);
+    assert!(
+        cache.recorded(&path, "two digest").unwrap(),
+        "the same length at a later time"
+    );
+    assert!(!cache.recorded(&path, "one digest").unwrap());
+
+    write("two digest\nsix digest\n", later);
+    assert!(
+        cache.recorded(&path, "six digest").unwrap(),
+        "longer at the same time"
+    );
+}
+
+/// Two days checked in turn, as batches that span midnight check them, are
+/// read from disk once each: a table below its bound is not cleared.
+#[test]
+fn two_days_checked_in_turn_are_each_read_once() {
+    let tmp = tempdir();
+    let days = ["19", "20"].map(|d| tmp.path().join(format!("audit-2026-05-{d}.jsonl.batches")));
+    let mut cache = SidecarCache::default();
+    for path in &days {
+        std::fs::write(path, "id digest\n").unwrap();
+    }
+    for _ in 0..5 {
+        for path in &days {
+            assert!(cache.recorded(path, "id digest").unwrap());
+        }
+    }
+    assert_eq!(cache.loads(), 2, "one read for each day");
+}

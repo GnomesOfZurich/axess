@@ -59,6 +59,8 @@ case_ "the minimal example compiling in release is refused" 1 "REFUSED: axess-ex
 case_ "the oauth example compiling in release is refused" 1 "REFUSED: axess-example-oauth compiled in release" "axess-example-oauth=compiles"
 case_ "the fapi example compiling in release is refused" 1 "REFUSED: axess-example-fapi compiled in release" "axess-example-fapi=compiles"
 case_ "the fido2 example compiling in release is refused" 1 "REFUSED: axess-example-fido2 compiled in release" "axess-example-fido2=compiles"
+case_ "the book's check crate compiling in release is refused" 1 "REFUSED: axess-check-book compiled in release" "axess-check-book=compiles"
+case_ "the browser check crate compiling in release is refused" 1 "REFUSED: axess-check-device-keys-browser compiled in release" "axess-check-device-keys-browser=compiles"
 case_ "an example failing on another error is refused" 1 "REFUSED: axess-example-fapi failed to build in release, but not on the release-build gate" "axess-example-fapi=breaks"
 
 echo "check-release-build tests: $passed passed, $failed failed"

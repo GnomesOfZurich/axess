@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_core::authn::Actor;
 use axess_core::authn::RequestAudit;
+use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::{AuditContext, RequestAuthnService};
 use axess_core::authn::{error::AuthnError, service::AuthnService, types::StatusDetail};
 use axess_core::testing::AuthSessionTestExt;
@@ -62,6 +63,58 @@ async fn activate_user_in_tenant_rejects_cross_tenant_target() {
         .activate_user(Actor::System, &uid("u1"), &tid("t2"))
         .await;
     assert!(matches!(res, Err(AuthnError::CrossTenant)));
+}
+
+/// A refused action leaves one failed row, of the action that was tried and
+/// naming who tried it, so a probe across the rail can be told from another.
+#[tokio::test]
+async fn each_refused_action_is_recorded_as_itself_and_names_its_actor() {
+    for action in ["suspend", "activate", "delete"] {
+        let clock = common::test_clock();
+        let identity = MockIdentityStore::new()
+            .with_clock(clock.clone())
+            .with_tenant(test_tenant())
+            .with_user(test_user_in_tenant("u1", "alice", "t1"));
+        let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
+            .with_clock(clock.clone())
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+        let (admin, target, other) = (uid("admin"), uid("u1"), tid("t2"));
+        let actor = Actor::Admin(&admin);
+        let (res, expected) = match action {
+            "suspend" => {
+                let detail = StatusDetail::administrative("test", common::start());
+                (
+                    svc.suspend_user(actor, &target, &other, detail).await,
+                    AuthEventType::AccountSuspended,
+                )
+            }
+            "activate" => (
+                svc.activate_user(actor, &target, &other).await,
+                AuthEventType::AccountActivated,
+            ),
+            _ => (
+                svc.delete_user(actor, &target, &other).await,
+                AuthEventType::AccountDeleted,
+            ),
+        };
+
+        assert!(matches!(res, Err(AuthnError::CrossTenant)), "{action}");
+        let rows = identity.events();
+        assert_eq!(rows.len(), 1, "{action}: {rows:?}");
+        assert_eq!(rows[0].event_type, expected, "{action}");
+        assert_eq!(rows[0].event_status, AuthEventStatus::Failure);
+        assert_eq!(rows[0].actor_id, Some(admin));
+        assert_eq!(rows[0].tenant_id, Some(other));
+        assert_eq!(
+            rows[0].user_id, None,
+            "the row does not vouch for the id that was named"
+        );
+        assert_eq!(
+            rows[0].error.as_ref().map(|reason| reason.as_str()),
+            Some("cross_tenant_admin_action")
+        );
+    }
 }
 
 #[tokio::test]

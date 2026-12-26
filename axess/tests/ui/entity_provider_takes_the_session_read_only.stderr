@@ -1,11 +1,13 @@
 error[E0053]: method `entities_for` has an incompatible type for trait
   --> tests/ui/entity_provider_takes_the_session_read_only.rs:18:18
    |
+15 | impl RequestEntityProvider for WritesForItsEntities {
+...
 18 |         session: &'a AuthSession,
    |                  ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
    |
-   = note: expected signature `fn(&'a WritesForItsEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send + 'a)>>`
-              found signature `fn(&WritesForItsEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send>>`
+   = note: expected signature `fn(&'a WritesForItsEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, ProviderError>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, ProviderError>> + Send>>`
 help: change the parameter type to match the trait
    |
 18 -         session: &'a AuthSession,
@@ -15,11 +17,13 @@ help: change the parameter type to match the trait
 error[E0053]: method `entities_for` has an incompatible type for trait
   --> tests/ui/entity_provider_takes_the_session_read_only.rs:35:12
    |
+32 | impl RequestEntityProvider for WritesForItsDiscriminator {
+...
 35 |         _: &'a AuthSession,
    |            ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
    |
-   = note: expected signature `fn(&'a WritesForItsDiscriminator, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send + 'a)>>`
-              found signature `fn(&WritesForItsDiscriminator, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send>>`
+   = note: expected signature `fn(&'a WritesForItsDiscriminator, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, ProviderError>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsDiscriminator, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, ProviderError>> + Send>>`
 help: change the parameter type to match the trait
    |
 35 -         _: &'a AuthSession,
@@ -29,6 +33,8 @@ help: change the parameter type to match the trait
 error[E0053]: method `cache_discriminator` has an incompatible type for trait
   --> tests/ui/entity_provider_takes_the_session_read_only.rs:45:18
    |
+32 | impl RequestEntityProvider for WritesForItsDiscriminator {
+...
 45 |         session: &'a AuthSession,
    |                  ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
    |
@@ -43,11 +49,13 @@ help: change the parameter type to match the trait
 error[E0053]: method `entities_for` has an incompatible type for trait
   --> tests/ui/entity_provider_takes_the_session_read_only.rs:59:12
    |
+56 | impl RequestEntityProvider for WritesForItsSharedEntities {
+...
 59 |         _: &'a AuthSession,
    |            ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
    |
-   = note: expected signature `fn(&'a WritesForItsSharedEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send + 'a)>>`
-              found signature `fn(&WritesForItsSharedEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, AuthzError>> + Send>>`
+   = note: expected signature `fn(&'a WritesForItsSharedEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<cedar_policy::Entities, ProviderError>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsSharedEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<cedar_policy::Entities, ProviderError>> + Send>>`
 help: change the parameter type to match the trait
    |
 59 -         _: &'a AuthSession,
@@ -57,11 +65,13 @@ help: change the parameter type to match the trait
 error[E0053]: method `shared_entities_for` has an incompatible type for trait
   --> tests/ui/entity_provider_takes_the_session_read_only.rs:69:18
    |
+56 | impl RequestEntityProvider for WritesForItsSharedEntities {
+...
 69 |         session: &'a AuthSession,
    |                  ^^^^^^^^^^^^^^^ expected `ReadOnlySession`, found `AuthSession`
    |
-   = note: expected signature `fn(&'a WritesForItsSharedEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<Arc<cedar_policy::Entities>, AuthzError>> + Send + 'a)>>`
-              found signature `fn(&WritesForItsSharedEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<Arc<cedar_policy::Entities>, AuthzError>> + Send>>`
+   = note: expected signature `fn(&'a WritesForItsSharedEntities, &'a ReadOnlySession, &'a EntityUid, &'a EntityUid, &'a EntityUid) -> Pin<Box<(dyn Future<Output = Result<Arc<cedar_policy::Entities>, ProviderError>> + Send + 'a)>>`
+              found signature `fn(&WritesForItsSharedEntities, &AuthSession, &EntityUid, &EntityUid, &EntityUid) -> Pin<Box<dyn Future<Output = Result<Arc<cedar_policy::Entities>, ProviderError>> + Send>>`
 help: change the parameter type to match the trait
    |
 69 -         session: &'a AuthSession,

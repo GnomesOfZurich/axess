@@ -11,6 +11,8 @@ error[E0308]: mismatched types
 note: method defined here
   --> $CARGO/axum-$VERSION/src/routing/mod.rs
    |
+   | impl<S> Router<S>
+...
    |     pub fn route(self, path: &str, method_router: MethodRouter<S>) -> Self {
    |            ^^^^^
 
@@ -123,7 +125,6 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge
    |
    = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
    = help: the following other types implement trait `IntoGate<L, E, M>`:
-             RateLimiter<WorkloadPrincipal>
              RateLimiter<axess::limit_key::BearerWorkload>
              RateLimiter<axess::limit_key::ClientAddress>
              RateLimiter<axess::limit_key::Custom<L>>
@@ -132,6 +133,7 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge
              RateLimiter<axess::limit_key::ServiceSecretCaller>
              RateLimiter<axess::limit_key::Tenant>
              RateLimiter<axess::limit_key::User>
+             RateLimiter<axess::limit_key::WorkloadPrincipal>
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -152,7 +154,6 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole
    |
    = note: attach a gate whose resource is a path placeholder through `route_gate!`
    = help: the following other types implement trait `RouterWide`:
-             RateLimiter<WorkloadPrincipal>
              RateLimiter<axess::limit_key::BearerWorkload>
              RateLimiter<axess::limit_key::ClientAddress>
              RateLimiter<axess::limit_key::Custom<L>>
@@ -161,6 +162,7 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole
              RateLimiter<axess::limit_key::ServiceSecretCaller>
              RateLimiter<axess::limit_key::Tenant>
              RateLimiter<axess::limit_key::User>
+             RateLimiter<axess::limit_key::WorkloadPrincipal>
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -181,7 +183,6 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge
    |
    = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
    = help: the following other types implement trait `IntoGate<L, E, M>`:
-             RateLimiter<WorkloadPrincipal>
              RateLimiter<axess::limit_key::BearerWorkload>
              RateLimiter<axess::limit_key::ClientAddress>
              RateLimiter<axess::limit_key::Custom<L>>
@@ -190,6 +191,7 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge
              RateLimiter<axess::limit_key::ServiceSecretCaller>
              RateLimiter<axess::limit_key::Tenant>
              RateLimiter<axess::limit_key::User>
+             RateLimiter<axess::limit_key::WorkloadPrincipal>
 note: required by a bound in `axess::MethodGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -210,7 +212,6 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole
    |
    = note: attach a gate whose resource is a path placeholder through `route_gate!`
    = help: the following other types implement trait `RouterWide`:
-             RateLimiter<WorkloadPrincipal>
              RateLimiter<axess::limit_key::BearerWorkload>
              RateLimiter<axess::limit_key::ClientAddress>
              RateLimiter<axess::limit_key::Custom<L>>
@@ -219,6 +220,7 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole
              RateLimiter<axess::limit_key::ServiceSecretCaller>
              RateLimiter<axess::limit_key::Tenant>
              RateLimiter<axess::limit_key::User>
+             RateLimiter<axess::limit_key::WorkloadPrincipal>
 note: required by a bound in `axess::MethodGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -239,7 +241,6 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge
    |
    = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
    = help: the following other types implement trait `IntoGate<L, E, M>`:
-             RateLimiter<WorkloadPrincipal>
              RateLimiter<axess::limit_key::BearerWorkload>
              RateLimiter<axess::limit_key::ClientAddress>
              RateLimiter<axess::limit_key::Custom<L>>
@@ -248,6 +249,7 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge
              RateLimiter<axess::limit_key::ServiceSecretCaller>
              RateLimiter<axess::limit_key::Tenant>
              RateLimiter<axess::limit_key::User>
+             RateLimiter<axess::limit_key::WorkloadPrincipal>
 note: required by a bound in `axess::RouterGates::gate_routes`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -268,7 +270,6 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole
    |
    = note: attach a gate whose resource is a path placeholder through `route_gate!`
    = help: the following other types implement trait `RouterWide`:
-             RateLimiter<WorkloadPrincipal>
              RateLimiter<axess::limit_key::BearerWorkload>
              RateLimiter<axess::limit_key::ClientAddress>
              RateLimiter<axess::limit_key::Custom<L>>
@@ -277,6 +278,7 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole
              RateLimiter<axess::limit_key::ServiceSecretCaller>
              RateLimiter<axess::limit_key::Tenant>
              RateLimiter<axess::limit_key::User>
+             RateLimiter<axess::limit_key::WorkloadPrincipal>
 note: required by a bound in `axess::RouterGates::gate_routes`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -307,7 +309,6 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge
    |
    = note: a gate function takes extractors of the stack's state: the axess extractors its level allows, `GateState<T>` for its own state, and extractors generic over the state; it sees no application state
    = help: the following other types implement trait `IntoGate<L, E, M>`:
-             RateLimiter<WorkloadPrincipal>
              RateLimiter<axess::limit_key::BearerWorkload>
              RateLimiter<axess::limit_key::ClientAddress>
              RateLimiter<axess::limit_key::Custom<L>>
@@ -316,6 +317,7 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate of the level and edge
              RateLimiter<axess::limit_key::ServiceSecretCaller>
              RateLimiter<axess::limit_key::Tenant>
              RateLimiter<axess::limit_key::User>
+             RateLimiter<axess::limit_key::WorkloadPrincipal>
 note: required by a bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
   --> $WORKSPACE/axess-core/src/stack/assembly.rs
    |
@@ -336,7 +338,6 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole
    |
    = note: attach a gate whose resource is a path placeholder through `route_gate!`
    = help: the following other types implement trait `RouterWide`:
-             RateLimiter<WorkloadPrincipal>
              RateLimiter<axess::limit_key::BearerWorkload>
              RateLimiter<axess::limit_key::ClientAddress>
              RateLimiter<axess::limit_key::Custom<L>>
@@ -345,6 +346,7 @@ error[E0277]: `RateLimiter<LoginIdentifier>` is not a gate that may wrap a whole
              RateLimiter<axess::limit_key::ServiceSecretCaller>
              RateLimiter<axess::limit_key::Tenant>
              RateLimiter<axess::limit_key::User>
+             RateLimiter<axess::limit_key::WorkloadPrincipal>
 note: required by a bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
   --> $WORKSPACE/axess-core/src/stack/assembly.rs
    |
@@ -392,5 +394,7 @@ error[E0308]: mismatched types
 note: method defined here
   --> $CARGO/axum-$VERSION/src/routing/mod.rs
    |
+   | impl<S> Router<S>
+...
    |     pub fn route(self, path: &str, method_router: MethodRouter<S>) -> Self {
    |            ^^^^^

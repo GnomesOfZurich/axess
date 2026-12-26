@@ -4,7 +4,18 @@
 #   scripts/mutants-sweep.sh plan [cargo-mutants filter args...]
 #       List the mutants the filter selects (none: the whole workspace) and
 #       print `total=T` and `shards=N`, with N = ceil(T / MUTANTS_PER_SHARD).
-#       Refuses an N above 256, GitHub's cap on one matrix, by name.
+#       Refuses an N above 512, what two matrix jobs of 256 hold (256 is
+#       GitHub's cap on one matrix), by name.
+#
+#   scripts/mutants-sweep.sh split N WIDTH
+#       Deal N shards to the workflow's two shard jobs and print, one
+#       `key=value` line each, `matrix_a`, `count_a`, `width_a`, `matrix_b`,
+#       `count_b` and `width_b`: the JSON list of shards, their count and the
+#       `max-parallel` of each job. Up to 256 shards the first job takes
+#       them all at the whole WIDTH and the second none; past 256 the first
+#       takes the first ceil(N / 2) at ceil(WIDTH / 2) and the second the
+#       rest at the rest of the width, so the two together run WIDTH shards
+#       at a time. Refuses an N above 512, and a WIDTH of 1 for two jobs.
 #
 #   scripts/mutants-sweep.sh shard K N OUT [cargo-mutants filter args...]
 #       Run shard K of N (0-based) into OUT/mutants-shard-K and write the
@@ -32,6 +43,14 @@
 #       included, on the Valkey that VALKEY_URL names. Refuses without
 #       VALKEY_URL. The compiler, the exit status and the exit as for
 #       `shard`.
+#
+# `shard` and `live` run cargo-mutants under the memory watch of
+# scripts/mutants-memory-watch.sh (scripts/lib/mutants_memory.sh;
+# scripts/mutants-baseline.sh runs the unmutated suite under the same
+# watch). A mutant whose test grows without end then has that test killed
+# while the runner still has memory, instead of taking the runner and the
+# shard with it. A system without /proc/meminfo (macOS) is refused before
+# anything runs, unless MUTANTS_MEMORY_WATCH=off.
 #
 # Every command that tests a mutant runs its tests with cargo-nextest
 # (`cargo nextest run`) under the `mutants` profile of .config/nextest.toml,
@@ -67,37 +86,34 @@
 #                           two of them in six hours, on a measured run).
 #   --no-shuffle            the same mutants land in the same shard each week.
 #
-# Sizing. MUTANTS_PER_SHARD is 48, a provisional value for a release that
-# reports the full sweep without requiring it, chosen to fit GitHub's
-# matrix cap: the 0.20.0 workspace has 11771 mutants, which at 48 a shard
-# make 246 shards, where 43 a shard made 274 and the plan refused. 48 was
-# set without the measured per-mutant cost that the refusal in `plan` asks
-# for before the size is raised. The measurements behind 43 stand, taken
-# on ubuntu-latest from the outcomes.json of a full run under `cargo test`,
-# before the sweep tested with cargo-nextest: an axess-core mutant cost
-# about 113 s to build and 300 s to test when caught (its lib test binary
-# ran all 1540 tests before reporting) and about 500 s to test when missed;
-# an axess-factors mutant about 220 s; the small crates seconds. That
-# averaged about 335 s a mutant over the workspace, so 43 a shard was about
-# 4 h of mutants plus setup, against the 5 h the shard step allows and the
-# 6 h a GitHub job allows. In the 0.19.0 sweep (203 shards of 43, under
-# `cargo test`) the shard step took about 216 minutes at the median, 3
-# shards ran into the 5 h step limit, and 23 ran longer than 269 minutes,
-# which is 300 at 48 a shard. At that cost about one shard in nine at 48
-# runs into the step limit, in its run and in its second run, which
-# repeats the same mutants, and the sweep ends red. How much
-# cargo-nextest's stop at the first failing test saves on a caught mutant
-# is not yet measured; the outcomes of the shards that finish give that
-# cost. Before the release workflow requires the sweep, a per-mutant cost
-# measured under cargo-nextest replaces this value.
+# Sizing. MUTANTS_PER_SHARD is 36, set from the full sweep of the 0.20.0
+# workspace under cargo-nextest on ubuntu-latest, read from the
+# outcomes.json of its 241 finished shards of 48 (11546 mutants judged): a
+# mutant cost 196 s on average (caught 197 s, missed 651 s, unviable 29 s),
+# and a shard of 48 ran 152 minutes at the median and 257 at the longest,
+# with 6 minutes of setup outside cargo-mutants. Dealt round-robin again
+# into shards of 36, the same measured mutants make a longest shard of
+# 177 minutes. 0.21.0 has 16% more axess-core tests and 20% more mutants
+# (14080); at 20% more a mutant the longest shard is about 212 minutes,
+# against the 300 the shard step allows and the 330 of its job. At 48 it
+# would be about 309, past the step limit. 14080 mutants at 36 make 392
+# shards, more than one matrix holds, so the workflow runs them as two
+# matrix jobs (`split`), and `plan` takes up to 512 shards: 18432 mutants
+# at 36. Past that, cut the per-mutant cost before raising the size, and
+# measure it from a full sweep's outcomes.json as above.
 
 set -euo pipefail
 
-MUTANTS_PER_SHARD="${MUTANTS_PER_SHARD:-48}"
+MEMORY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/mutants_memory.sh
+. "$MEMORY_DIR/lib/mutants_memory.sh"
+MUTANTS_PER_SHARD="${MUTANTS_PER_SHARD:-36}"
 MUTANTS_TEST_TIMEOUT="${MUTANTS_TEST_TIMEOUT:-1500}"
 MUTANTS_BUILD_TIMEOUT="${MUTANTS_BUILD_TIMEOUT:-900}"
 MUTANTS_BASELINE="${MUTANTS_BASELINE:-skip}"
 MATRIX_CAP=256
+# The shard jobs of mutants.yml, each one matrix of at most MATRIX_CAP.
+MATRIX_JOBS=2
 LIVE_VALKEY_FILES=(axess-core/src/federation/valkey_logout.rs)
 # The package those files are in, and the test selection, as nextest
 # options: the lib tests of that package named `valkey`, ignored ones
@@ -124,7 +140,7 @@ live_files() {
 }
 
 usage() {
-  sed -n '2,34p' "$0" >&2
+  sed -n '2,45p' "$0" >&2
   exit 64
 }
 
@@ -166,14 +182,52 @@ plan() {
     total="$(printf '%s\n' "$list" | wc -l | tr -d ' ')"
   fi
   shards=$(((total + MUTANTS_PER_SHARD - 1) / MUTANTS_PER_SHARD))
-  if [ "$shards" -gt "$MATRIX_CAP" ]; then
+  if [ "$shards" -gt $((MATRIX_CAP * MATRIX_JOBS)) ]; then
     echo "error: $total mutants at $MUTANTS_PER_SHARD a shard need $shards shards," \
-      "over GitHub's matrix cap of $MATRIX_CAP; raise MUTANTS_PER_SHARD only with" \
-      "a measured per-mutant cost that keeps a shard inside its time limit." >&2
+      "over the $((MATRIX_CAP * MATRIX_JOBS)) that two matrix jobs of $MATRIX_CAP hold" \
+      "(GitHub's cap on one matrix); raise MUTANTS_PER_SHARD only with a measured" \
+      "per-mutant cost that keeps a shard inside its time limit." >&2
     exit 1
   fi
   echo "total=$total"
   echo "shards=$shards"
+}
+
+# list FROM TO: the JSON list of the whole numbers FROM to TO-1.
+list() {
+  awk -v from="$1" -v to="$2" 'BEGIN {
+    printf "["
+    for (i = from; i < to; i++) printf "%s%d", (i > from ? "," : ""), i
+    print "]"
+  }'
+}
+
+split_shards() {
+  [ "$#" -eq 2 ] || usage
+  local n="$1" width="$2" half wide
+  case "$n" in "" | *[!0-9]*) n=x ;; esac
+  case "$width" in "" | *[!0-9]* | 0*) n=x ;; esac
+  if [ "$n" = x ]; then
+    echo "error: split takes a shard count and a width, which must be whole numbers (the width above 0); got '$1' and '$2'" >&2
+    exit 64
+  fi
+  if [ "$n" -gt $((MATRIX_CAP * MATRIX_JOBS)) ]; then
+    echo "error: $n shards are more than the $((MATRIX_CAP * MATRIX_JOBS)) that two matrix jobs of $MATRIX_CAP hold" >&2
+    exit 64
+  fi
+  if [ "$n" -le "$MATRIX_CAP" ]; then
+    printf 'matrix_a=%s\ncount_a=%s\nwidth_a=%s\nmatrix_b=[]\ncount_b=0\nwidth_b=0\n' \
+      "$(list 0 "$n")" "$n" "$width"
+    return
+  fi
+  if [ "$width" -lt 2 ]; then
+    echo "error: a width of $width cannot run two matrix jobs; $n shards need both" >&2
+    exit 64
+  fi
+  half=$(((n + 1) / 2))
+  wide=$(((width + 1) / 2))
+  printf 'matrix_a=%s\ncount_a=%s\nwidth_a=%s\nmatrix_b=%s\ncount_b=%s\nwidth_b=%s\n' \
+    "$(list 0 "$half")" "$half" "$wide" "$(list "$half" "$n")" "$((n - half))" "$((width - wide))"
 }
 
 shard() {
@@ -192,6 +246,7 @@ shard() {
   mkdir -p "$out"
   rm -rf "$dest"
   compiler "$out" "$k"
+  memory_watch_start
   set +e
   cargo mutants \
     --shard "$k/$n" \
@@ -205,6 +260,7 @@ shard() {
     "$@"
   status=$?
   set -e
+  memory_watch_stop
   if [ -d "$work/mutants.out" ]; then
     mv "$work/mutants.out" "$dest"
   fi
@@ -248,6 +304,7 @@ live() {
   mkdir -p "$out"
   rm -rf "$dest"
   compiler "$out" 0
+  memory_watch_start
   set +e
   cargo mutants \
     --baseline run \
@@ -262,6 +319,7 @@ live() {
     "${tests[@]}"
   status=$?
   set -e
+  memory_watch_stop
   if [ -d "$work/mutants.out" ]; then
     mv "$work/mutants.out" "$dest"
   fi
@@ -281,6 +339,7 @@ cmd="$1"
 shift
 case "$cmd" in
   plan) plan "$@" ;;
+  split) split_shards "$@" ;;
   shard) shard "$@" ;;
   width) width "$@" ;;
   live-plan) live_plan "$@" ;;

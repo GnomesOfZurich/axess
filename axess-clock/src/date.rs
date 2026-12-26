@@ -124,6 +124,11 @@ impl UtcDate {
         Some(UtcDate::on_day_of_range(days))
     }
 
+    /// Whether the date is the last day of its month.
+    pub(crate) const fn is_last_of_month(self) -> bool {
+        self.day == days_in_month(self.year, self.month)
+    }
+
     /// The date of a day count inside the range. Both callers hold the
     /// count to the range: the checked constructor refuses any other, and
     /// every second of a `Timestamp` falls on a day of it.

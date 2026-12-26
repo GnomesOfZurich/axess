@@ -25,7 +25,9 @@
 //! good for exactly those and until `expires`.
 
 use crate::authn::ids::{DeviceId, TenantId};
-use crate::device_key::{KeyThumbprint, ProvenKey};
+use crate::device_key::{DeviceKeyConfig, KeyThumbprint, ProvenKey};
+use crate::session::cookies::cookie_pairs;
+use crate::session::hmac::{HmacSha256, new_signer};
 use crate::session::id::SessionKey;
 use axess_clock::{Timestamp, Until};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -46,17 +48,29 @@ const PROOF_DOMAIN: &[u8] = b"axess.device-key.proof.v1";
 const OFFER_DOMAIN: &[u8] = b"axess.device-key.offer.v1";
 
 /// The MAC keys of the proof cookie and the offer, under the current signing
-/// key and, during a rotation, the previous one. Zeroed on drop.
-#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+/// key and, during a rotation, the previous one. Each is kept as the HMAC
+/// state keyed with it, which wipes itself on drop (the tests of
+/// `session::hmac` hold it to that): a tag then costs the hash of its message
+/// and not of its key.
+#[derive(Clone)]
 pub(crate) struct KeyCookieKeys {
-    pub(crate) current: [u8; 32],
-    pub(crate) previous: Option<[u8; 32]>,
+    current: HmacSha256,
+    previous: Option<HmacSha256>,
+}
+
+impl KeyCookieKeys {
+    pub(crate) fn new(current: &[u8; 32], previous: Option<&[u8; 32]>) -> Self {
+        Self {
+            current: new_signer(current),
+            previous: previous.map(|key| new_signer(key)),
+        }
+    }
 }
 
 /// HMAC-SHA256 over a domain label and length-prefixed fields, so no two
 /// different field lists share one byte string.
-fn mac(key: &[u8; 32], domain: &[u8], fields: &[&[u8]]) -> [u8; 32] {
-    let mut signer = crate::hmac::new_signer(key);
+fn mac(keyed: &HmacSha256, domain: &[u8], fields: &[&[u8]]) -> [u8; 32] {
+    let mut signer = keyed.clone();
     signer.update(domain);
     for field in fields {
         signer.update(&(field.len() as u64).to_be_bytes());
@@ -68,7 +82,7 @@ fn mac(key: &[u8; 32], domain: &[u8], fields: &[&[u8]]) -> [u8; 32] {
 /// Whether `tag` is the MAC of the fields under the current key or, during a
 /// rotation, the previous one.
 fn mac_holds(keys: &KeyCookieKeys, domain: &[u8], fields: &[&[u8]], tag: &[u8]) -> bool {
-    let under = |key: &[u8; 32]| bool::from(mac(key, domain, fields)[..].ct_eq(tag));
+    let under = |keyed: &HmacSha256| bool::from(mac(keyed, domain, fields)[..].ct_eq(tag));
     // Both are computed when there are two, so the time taken does not say
     // which key a value was minted under.
     let current = under(&keys.current);
@@ -222,7 +236,9 @@ impl<'a> ProofValue<'a> {
     }
 
     /// The key the value proves at `now`, `None` when it is not one this
-    /// layer minted or `now` is at or past its expiry plus `grace`.
+    /// layer minted, when `now` is at or past its expiry plus `grace`, or
+    /// when it expires later than any proof minted at `now` does, on a node
+    /// whose clock is ahead by the allowance.
     fn verify(
         self,
         keys: &KeyCookieKeys,
@@ -245,13 +261,38 @@ impl<'a> ProofValue<'a> {
         // A proof whose end never comes is at no reading past it, grace or
         // none, and neither is one whose grace is too long to hold: the end
         // of the grace is an end like the proof's own.
-        if let Until::At(expires_at) = Until::from_unix_seconds(self.expires_secs)?
+        let expires = Until::from_unix_seconds(self.expires_secs)?;
+        if let Until::At(expires_at) = expires
             && Until::At(now) >= Until::after(expires_at, grace)
         {
             return None;
         }
+        // The longest lifetime any configuration takes, not this one's: a
+        // lifetime an operator shortens signs nobody out. A proof minted for
+        // all of it by a node whose clock is a little ahead expires that
+        // much later, so the difference is allowed for.
+        let longest = DeviceKeyConfig::PROOF_TTL_RANGE
+            .1
+            .saturating_add(DeviceKeyConfig::NODE_CLOCK_ALLOWANCE);
+        if too_far_ahead(expires, longest, now) {
+            return None;
+        }
         Some(self.key)
     }
+}
+
+/// Whether `time` lies further ahead of `now` than `span`.
+///
+/// Nothing this feature dates lies further ahead than the span it is good
+/// for, unless the clock that dated it ran ahead and was set back. What was
+/// dated then would otherwise be good for as long as the clock was wrong.
+/// For what is dated when it is made (a challenge, a login) the span itself
+/// is the allowance, so clocks that differ a little, or are corrected by a
+/// little, refuse nothing. What is dated by its end is ahead by all of its
+/// span from the start, so its caller adds the allowance
+/// ([`DeviceKeyConfig::NODE_CLOCK_ALLOWANCE`]) to the span.
+pub(crate) fn too_far_ahead(time: Until, span: std::time::Duration, now: Timestamp) -> bool {
+    time > Until::after(now, span)
 }
 
 /// The key a proof cookie value proves at `now`, `None` when the value is
@@ -266,16 +307,6 @@ pub(crate) fn read_proof(
     grace: std::time::Duration,
 ) -> Option<ProvenKey> {
     ProofValue::parse(value)?.verify(keys, now, grace)
-}
-
-/// The `(name, value)` pairs of the request's cookies.
-fn cookie_pairs(headers: &axum::http::HeaderMap) -> impl Iterator<Item = (&str, &str)> {
-    headers
-        .get_all(axum::http::header::COOKIE)
-        .iter()
-        .filter_map(|header| header.to_str().ok())
-        .flat_map(|text| text.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
 }
 
 /// Every key the request's proof cookies prove at `now`: the cookies whose

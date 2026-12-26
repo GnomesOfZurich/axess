@@ -18,7 +18,7 @@ use axess::testing::AuthSessionTestExt;
 use axess::{
     AuthSession, MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked, require_authz,
 };
-use axess_core::authz::AuthzError;
+use axess_core::authz::ProviderError;
 use axess_core::authz::audit::DECISION_TARGET;
 use axess_testing::mock_tracing::{CapturedEvent, TracingCapture};
 use axum::Router;
@@ -84,7 +84,7 @@ impl Documents {
 
 /// The provider loads the principal with the session's tenant and the
 /// document with the tenant it is stored under; a document stored nowhere
-/// is an error, which the gate answers as a denial.
+/// is refused by the provider, which the gate answers as a denial.
 struct DocumentProvider(Arc<Documents>);
 
 impl RequestEntityProvider for DocumentProvider {
@@ -95,7 +95,7 @@ impl RequestEntityProvider for DocumentProvider {
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         // The entity set does not depend on the action.
         let _ = action;
@@ -107,31 +107,29 @@ impl RequestEntityProvider for DocumentProvider {
                 .unwrap()
                 .push((resource.type_name().to_string(), id.clone()));
             let Some(owner) = self.0.stored.get(&id) else {
-                return Err(AuthzError::Provider(
-                    "no document is stored under this id".into(),
-                ));
+                return Err(ProviderError::deny("no document is stored under this id"));
             };
             let tenant = session
                 .tenant_id()
                 .await
-                .ok_or(AuthzError::NoPrincipal)?
+                .ok_or_else(|| ProviderError::undecided("a gate admits a session with a tenant"))?
                 .to_string();
             let user = entity(principal, &tenant)?;
             let document = entity(resource, owner)?;
             Entities::from_entities(vec![user, document], None)
-                .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+                .map_err(|e| ProviderError::undecided(format!("{e:?}")))
         })
     }
 }
 
 /// An entity with one attribute, its tenant.
-fn entity(uid: &EntityUid, tenant: &str) -> Result<Entity, AuthzError> {
+fn entity(uid: &EntityUid, tenant: &str) -> Result<Entity, ProviderError> {
     let attributes = HashMap::from([(
         "tenant".to_owned(),
         RestrictedExpression::new_string(tenant.to_owned()),
     )]);
     Entity::new(uid.clone(), attributes, HashSet::new())
-        .map_err(|e| AuthzError::EntityBuild(format!("{e:?}")))
+        .map_err(|e| ProviderError::undecided(format!("{e:?}")))
 }
 
 fn session_layer(clock: &axess::testing::MockClock) -> Sessions<MemorySessionStore> {
@@ -352,7 +350,7 @@ async fn a_document_is_scoped_by_the_tenant_it_is_stored_under() {
     let refused = decisions(&capture);
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(
-        refused[0].message.contains("reason=entity_provider_error"),
+        refused[0].message.contains("reason=entity_provider_denied"),
         "{}",
         refused[0].message
     );

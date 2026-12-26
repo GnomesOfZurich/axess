@@ -255,14 +255,17 @@ async fn an_interval_below_the_floor_does_not_run_at_its_own_rate() {
 }
 
 /// The interval the loop runs at: one below the floor, zero included, is the
-/// floor, and one at or above it is itself.
+/// floor, with a warning, and one at or above it is itself, with none.
 #[test]
 fn an_interval_is_raised_to_the_floor_and_no_further() {
     use std::time::Duration;
     let floor = crate::oidc::MIN_JWKS_REFRESH_INTERVAL;
-    assert_eq!(refresh_interval_at_floor(Duration::ZERO), floor);
-    assert_eq!(refresh_interval_at_floor(Duration::from_millis(1)), floor);
+    let capture = axess_testing::mock_tracing::TracingCapture::install();
     assert_eq!(refresh_interval_at_floor(floor), floor);
     let hour = Duration::from_secs(3600);
     assert_eq!(refresh_interval_at_floor(hour), hour);
+    assert!(capture.events().is_empty(), "{:?}", capture.events());
+    assert_eq!(refresh_interval_at_floor(Duration::ZERO), floor);
+    assert_eq!(refresh_interval_at_floor(Duration::from_millis(1)), floor);
+    assert_eq!(capture.events().len(), 2, "{:?}", capture.events());
 }

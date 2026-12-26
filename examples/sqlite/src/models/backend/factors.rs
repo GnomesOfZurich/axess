@@ -357,7 +357,7 @@ impl FactorStore for OurBackend {
             AuthnScope::System => {
                 // Runtime system auth methods are not supported in this
                 // backend: methods must be materialised per tenant (see
-                // `docs/tenancy.md`). Reject to surface the mistake.
+                // `docs/identity/tenancy.md`). Reject to surface the mistake.
                 return Err(BackendError::InvalidSystemMethod);
             }
         };

@@ -25,42 +25,70 @@
 //!
 //! # The service side
 //!
-//! ```ignore
+//! ```
 //! use axess_example_workload_identity::gitlab::{
 //!     gitlab_mapper, GitLabAllowlist, GitLabClaims,
 //! };
 //! use axess_factors::federation::workload::WorkloadResolver;
 //! use axess::profile::SecurityProfile;
 //! use axess_factors::jwt::verifier::JwtVerifier;
-//! use axess_identity::{Issuer, TrustDomain};
+//! use axess_identity::{IdentityError, Issuer, PrincipalResolver, TrustDomain};
 //! use std::sync::Arc;
 //!
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_token/mod.rs"));
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+//! # let gitlab = ExampleIssuer::new("https://gitlab.example.com");
+//! # let token_of = |ref_protected: &str| {
+//! #     let claims = serde_json::json!({
+//! #         "project_id": "4711", "namespace_id": "1204",
+//! #         "environment": "production", "ref_protected": ref_protected,
+//! #     });
+//! #     gitlab.token("https://axess.example.com", claims)
+//! # };
+//! # let gitlab_jwks_handle = gitlab.jwks();
+//! # let (bearer_token, of_an_unprotected_branch) = (token_of("true"), token_of("false"));
+//! # let acme = axess::testing::tenant("acme");
+//! # let tenants = Arc::new(std::collections::HashMap::from([("1204".to_owned(), acme)]));
 //! // Under the strict profile's clock-skew tolerance. Not
 //! // `access_token_verifier`: these tokens are not access tokens and carry
 //! // no `at+jwt` type.
 //! let verifier = Arc::new(
 //!     SecurityProfile::Strict.values().jwt_leeway_only(
 //!         JwtVerifier::new(gitlab_jwks_handle)
+//! #           .with_clock(clock)
 //!             .with_issuer("https://gitlab.example.com")
 //!             .with_audience("https://axess.example.com"),
 //!     ),
 //! );
-//! let trust_domain = TrustDomain::new("gitlab.ci").unwrap();
+//! let trust_domain = TrustDomain::new("gitlab.ci")?;
+//! let issuer = Issuer::custom("gitlab_ci")?;
+//! let allowlist = GitLabAllowlist::new()
+//!     .namespace_id("1204")
+//!     .project_id("4711")
+//!     .environment("production");
 //!
-//! let resolver = WorkloadResolver::<GitLabClaims, _, _>::new(
-//!     verifier.clone(),
-//!     trust_domain.clone(),
-//!     |namespace_id| tenants.get(namespace_id).copied(), // None refuses the token
-//!     Issuer::custom("gitlab_ci").unwrap(),
-//!     bearer_token,
-//!     gitlab_mapper(
-//!         GitLabAllowlist::new()
-//!             .namespace_id("1204")
-//!             .project_id("4711")
-//!             .environment("production"),
-//!     ),
-//! );
-//! let principal = resolver.resolve().await?;
+//! // Per-request:
+//! let resolver = |bearer_token: String| {
+//!     let tenants = tenants.clone();
+//!     WorkloadResolver::<GitLabClaims, _, _>::new(
+//!         verifier.clone(),
+//!         trust_domain.clone(),
+//!         move |namespace_id: &str| tenants.get(namespace_id).copied(), // None refuses the token
+//!         issuer.clone(),
+//!         bearer_token,
+//!         gitlab_mapper(allowlist.clone()),
+//!     )
+//! };
+//! let principal = resolver(bearer_token).resolve().await?;
+//! assert_eq!(principal.tenant_id(), &tenants["1204"]);
+//!
+//! // The same job on a branch that any developer may push to.
+//! let refused = resolver(of_an_unprotected_branch).resolve().await;
+//! assert!(matches!(refused, Err(IdentityError::InvalidComponent(_))));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Trust is decided by what you do with the claims

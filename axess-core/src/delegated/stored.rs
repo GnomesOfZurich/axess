@@ -10,7 +10,7 @@
 //! returns a fresh bearer string to the caller.
 //!
 //! See [`super`] module docs for the broader OBO concept and the
-//! distinction vs [the exchange module](crate::delegated::exchange).
+//! distinction vs the `exchange` module.
 //!
 //! # Module layout
 //!
@@ -62,5 +62,7 @@ mod registration_tests;
 mod response_tests;
 #[cfg(test)]
 mod revoke_race_tests;
+#[cfg(test)]
+mod test_clients;
 #[cfg(test)]
 mod tests;

@@ -225,20 +225,15 @@ mod repr_tests {
 
     #[test]
     fn clone_heap_shares_buffer() {
-        let r1 = Repr::from_str("auth.login_attempt.v2");
-        let r2 = r1.clone();
-        let r3 = r1.clone();
-        // All three see the same content.
-        assert_eq!(r1.as_str(), "auth.login_attempt.v2");
-        assert_eq!(r2.as_str(), "auth.login_attempt.v2");
-        assert_eq!(r3.as_str(), "auth.login_attempt.v2");
-        // Drop in arbitrary order; invariant 3 must hold.
-        drop(r2);
-        assert_eq!(r1.as_str(), "auth.login_attempt.v2");
-        drop(r1);
-        assert_eq!(r3.as_str(), "auth.login_attempt.v2");
-        drop(r3);
-        // No panic on the final drop ⇒ refcount math is consistent.
+        let text = "spiffe://example.org/reporting-worker/acme";
+        let first = Repr::from_str(text);
+        let second = first.clone();
+        let (Repr::Shared(a), Repr::Shared(b)) = (&first, &second) else {
+            panic!("a text past the inline capacity is shared");
+        };
+        assert!(Arc::ptr_eq(a, b), "a clone copies no bytes");
+        drop(first);
+        assert_eq!(second.as_str(), text);
     }
 
     #[test]

@@ -25,7 +25,8 @@ pub(super) enum Rejection {
     /// A bearer or header secret matched no configured secret.
     BadSecret,
     /// The signature header was absent, unparseable, or carried no tag of
-    /// the scheme this route reads (v2 with an audience, v1 without).
+    /// the scheme this route reads (v3 with an audience, and v2 and
+    /// v1 while their windows are open).
     Malformed,
     /// The timestamp is outside the tolerance.
     StaleStamp,

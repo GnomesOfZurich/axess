@@ -118,6 +118,21 @@ PLANS = [
     },
 ]
 
+# The modules in which the suite answers with something a client must refuse:
+# the login ends without a session. In every other module it ends with one.
+MUST_REFUSE = {
+    "oidcc-client-test-invalid-iss",
+    "oidcc-client-test-missing-sub",
+    "oidcc-client-test-invalid-aud",
+    "oidcc-client-test-missing-iat",
+    "oidcc-client-test-kid-absent-multiple-jwks",
+    "oidcc-client-test-idtoken-sig-none",
+    "oidcc-client-test-invalid-sig-rs256",
+    "oidcc-client-test-userinfo-invalid-sub",
+    "oidcc-client-test-nonce-invalid",
+}
+SIGNED_IN = "(signed in)"
+
 KEY_ID = "axess-conformance-key"
 
 PROVIDER = "suite"
@@ -146,6 +161,11 @@ class Browser:
 
     def request(self, method, url, timeout=20):
         req = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+        if method == "POST":
+            # A browser names its page's origin with every form it posts, and
+            # the example refuses a logout or a refresh that names none.
+            at = urllib.parse.urlsplit(url)
+            req.add_header("Origin", "%s://%s" % (at.scheme, at.netloc))
         try:
             resp = self.opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
@@ -242,6 +262,10 @@ def start_rp(binary, issuer, logfile, key_path=None):
             # The registration's id_token_signed_response_alg: the OpenID
             # Connect default, which the suite's wrong-algorithm test relies on.
             "OAUTH_ID_TOKEN_ALGS": "RS256",
+            # The example starts with no users and the suite's test user has
+            # no verified address: under the defaults no login completes.
+            "OAUTH_PROVISIONING": "just-in-time",
+            "OAUTH_EMAIL_VERIFICATION": "not-required",
             # The cookie jar here is a plain-http client and the suite is
             # reached over loopback http; see the conformance chapter.
             "AXESS_DEV_INSECURE_COOKIES": "1",
@@ -284,7 +308,7 @@ def drive(plan, browser):
     status, body = browser.follow("GET", "%s/auth/login/%s" % (base, PROVIDER))
     note = "login ended with HTTP %d" % status
     if status == 200 and "<h1>Profile</h1>" in body:
-        note += " (signed in)"
+        note += " " + SIGNED_IN
         if plan.get("refresh"):
             status, _ = browser.follow("POST", base + "/auth/refresh")
             note += "; refresh ended with HTTP %d" % status
@@ -294,6 +318,28 @@ def drive(plan, browser):
     else:
         note += " (not signed in)"
     return note
+
+
+def surprises(plan, record):
+    """What is wrong with a module's record, or nothing: a verdict other than
+    the expected one, or a login that ended the other way. The suite's login
+    modules pass on the requests they receive, so a client that signs nobody
+    in passes them too; the client's own account shows it."""
+    name = record["module"]
+    # The module wants client_secret_basic, which a client that signs its
+    # assertion never sends: the suite answers no token, so no login either.
+    wants_a_secret = plan.get("private_key") and name == "oidcc-client-test-client-secret-basic"
+    verdict = record.get("result") or record.get("status") or "none"
+    wanted = ("FAILED" if wants_a_secret else
+              "SKIPPED" if name == "oidcc-client-test-idtoken-sig-none" else "PASSED")
+    found = []
+    if verdict != wanted:
+        found.append("the suite says %s, not %s" % (verdict, wanted))
+    note = record.get("client_note") or "the client was not driven"
+    must_sign_in = name not in MUST_REFUSE and not wants_a_secret
+    if (SIGNED_IN in note) != must_sign_in:
+        found.append("%s, where the login must %s" % (note, "complete" if must_sign_in else "be refused"))
+    return found
 
 
 def summarise_log(entries):
@@ -489,6 +535,7 @@ def main():
     run = {"date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M"),
            "suite_image": args.image, "plans": []}
     against = tree_of(args.root)
+    wrong = []
     key_path, jwk = (make_key(args.out) if any(p.get("private_key") for p in chosen) else (None, None))
     for plan in chosen:
         config = {
@@ -520,6 +567,7 @@ def main():
             rec = run_module(suite, plan, plan_id, module, args.bin, args.out, args.wait, plan_key)
             print("  %-60s %s" % (rec["module"], rec.get("result") or rec.get("status")), flush=True)
             results.append(rec)
+            wrong += ["%s %s: %s" % (plan["key"], rec["module"], why) for why in surprises(plan, rec)]
         export_plan(suite, plan_id, os.path.join(args.out, "%s.export.zip" % plan["alias"]))
         entry = {"key": plan["key"], "plan": plan["name"], "plan_id": plan_id, "variant": plan["variant"],
                  "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M"),
@@ -557,7 +605,9 @@ def main():
         splice(args.splice, fragment)
     else:
         print(fragment)
-    return 0
+    for line in wrong:
+        print("not as expected: " + line, file=sys.stderr)
+    return 1 if wrong else 0
 
 
 if __name__ == "__main__":

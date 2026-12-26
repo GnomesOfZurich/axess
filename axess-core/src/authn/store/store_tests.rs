@@ -149,3 +149,35 @@ fn a_method_that_is_not_complete_begins_with_no_factor() {
     assert_eq!(later_step_empty.first_factor(), None);
     assert_eq!(no_steps.first_factor(), None);
 }
+
+/// A store that does not write `get_user_in_tenant` itself inherits the
+/// tenant guard: its user is found in their own tenant only, and a user of
+/// another tenant reads as one who does not exist. `InMemoryBackend` leaves
+/// the method to the trait; `MockIdentityStore` has its own.
+#[tokio::test]
+async fn the_inherited_tenant_lookup_finds_a_user_in_their_own_tenant_only() {
+    use crate::session::storage::in_memory_backend::InMemoryBackend;
+    let store = InMemoryBackend::new()
+        .with_default_tenant("acme", "Acme")
+        .with_user_password("alice", "acme", "Sample2+");
+    let alice = axess_identity::testing::user("alice");
+    let acme = axess_identity::testing::tenant("acme");
+
+    let own = store
+        .get_user_in_tenant(&alice, &acme)
+        .await
+        .expect("store call succeeds");
+    assert_eq!(own.map(|user| user.id), Some(alice));
+
+    let elsewhere = store
+        .get_user_in_tenant(&alice, &other_tenant_id())
+        .await
+        .expect("store call succeeds");
+    assert!(elsewhere.is_none(), "a user of another tenant was returned");
+
+    let nobody = store
+        .get_user_in_tenant(&fixture_user_id(), &acme)
+        .await
+        .expect("store call succeeds");
+    assert!(nobody.is_none());
+}

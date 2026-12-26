@@ -4,8 +4,11 @@
 //! exchanges the code for OIDC claims, and mints the claim-binding
 //! lock that `complete_oauth_login` will verify.
 
+use super::complete::claim_lock::Finished;
 use super::helpers::{compute_claim_lock, is_valid_pkce_verifier};
 use super::route::OAuthCallbackRoute;
+use super::state::CeremonyTenant;
+use super::tenant::CeremonyProvider;
 use crate::authn::service::RequestAuthnService;
 use crate::authn::{
     event::{AuthEventBuilder, AuthEventType, AuthFailureReason},
@@ -158,12 +161,13 @@ where
         &self,
         route: OAuthCallbackRoute<'_>,
         response: AuthorizationResponse<'_>,
-        resolved: Option<std::sync::Arc<dyn axess_factors::oauth::OAuthProvider>>,
+        resolved: Option<CeremonyProvider>,
         session: &AuthSession,
     ) -> Result<axess_factors::oauth::OAuthClaims, axess_factors::oauth::OAuthError> {
         use crate::validation::MAX_OAUTH_PARAM_BYTES;
         use axess_factors::oauth::OAuthError;
 
+        session.require_checked().await?;
         let AuthorizationResponse {
             code,
             state,
@@ -179,6 +183,9 @@ where
             return Err(OAuthError::InvalidParameter);
         }
 
+        // Read before the exchange: a logout from the provider from here on
+        // is about the login this callback brings.
+        let received_at = self.inner.clock.now();
         let (stored_csrf, stored_nonce, stored_verifier, provider_name) =
             read_stashed_ceremony(session).await?;
         // The state first: until it matches, the callback is a request anyone
@@ -187,13 +194,21 @@ where
         // check that follows still refuses it, and ends the ceremony.
         self.refuse_another_state(state, &stored_csrf, &provider_name, session)
             .await?;
-        self.refuse_another_registrations_callback(route, &provider_name, session)
+        // The tenant that login was begun for, read once: a login begun on
+        // the session from here on is another one, and changes nothing here.
+        let binding = self
+            .ceremony_binding(&stored_csrf, &provider_name, session)
+            .await?;
+        self.refuse_another_registrations_callback(route, &provider_name, binding, session)
             .await?;
         // The provider the ceremony began with, resolved once: the expiry
         // check reads its timeout, the exchange runs against it.
-        let provider = match resolved {
-            Some(provider) => provider,
-            None => self.finish_provider(&provider_name, session).await?,
+        let CeremonyProvider { provider, kind } = match resolved {
+            Some(resolved) => resolved,
+            None => {
+                self.finish_provider(binding, &provider_name, session)
+                    .await?
+            }
         };
         self.refuse_invalid_pkce_verifier(&stored_verifier, &provider_name, session)
             .await?;
@@ -214,6 +229,7 @@ where
 
         // Cycle session ID immediately after successful CSRF/nonce validation
         // to prevent session fixation during the OAuth callback window.
+        self.name_registry(session).await;
         session.regenerate().await;
 
         // Anti-confused-deputy rail: the issuer the begin-side stashed
@@ -243,27 +259,61 @@ where
         // returns the login's nonce for the caller to store.
         claims.nonce.get_or_insert(stored_nonce);
 
-        self.seal_finished_login(&provider_name, &claims, session)
+        let finished = Finished {
+            at: received_at,
+            issuer: provider.issuer().map(str::to_owned),
+            binding,
+            kind,
+        };
+        self.seal_finished_login(&provider_name, &claims, finished, session)
             .await?;
 
         Ok(claims)
     }
 
-    /// The provider the ceremony named, resolved for its tenant binding when
-    /// it has one. A provider that does not resolve (removed since the
-    /// begin, its tenant's store unreachable, its discovery failed, an
-    /// unreadable binding) is recorded and the ceremony cleared, like every
-    /// other failure of the callback.
-    pub(super) async fn finish_provider(
+    /// The tenant the ceremony with `csrf_state` was begun for. A session that
+    /// does not say is refused, recorded and the ceremony cleared: it is never
+    /// taken for a login of no tenant.
+    pub(super) async fn ceremony_binding(
         &self,
+        csrf_state: &str,
         provider_name: &str,
         session: &AuthSession,
-    ) -> Result<
-        std::sync::Arc<dyn axess_factors::oauth::OAuthProvider>,
-        axess_factors::oauth::OAuthError,
-    > {
-        match self.ceremony_provider(session, provider_name).await {
-            Ok(provider) => Ok(provider),
+    ) -> Result<Option<CeremonyTenant>, axess_factors::oauth::OAuthError> {
+        match super::state::ceremony_tenant(csrf_state, session).await {
+            Ok(binding) => Ok(binding),
+            Err(super::state::UnreadableBinding) => {
+                tracing::warn!(
+                    provider = %super::super::logged_provider_name(provider_name),
+                    "the ceremony's tenant binding does not read at the callback"
+                );
+                self.record_oauth_failure_and_clear(
+                    AuthFailureReason::CeremonyTenantUnknown,
+                    provider_name,
+                    session,
+                )
+                .await?;
+                Err(axess_factors::oauth::OAuthError::NoFlow)
+            }
+        }
+    }
+
+    /// The provider the ceremony named, resolved for its tenant binding when
+    /// it has one. A provider that does not resolve (removed since the
+    /// begin, its tenant's store unreachable, its discovery failed) is
+    /// recorded and the ceremony cleared, like every other failure of the
+    /// callback.
+    pub(super) async fn finish_provider(
+        &self,
+        binding: Option<CeremonyTenant>,
+        provider_name: &str,
+        session: &AuthSession,
+    ) -> Result<CeremonyProvider, axess_factors::oauth::OAuthError> {
+        match self
+            .ceremony_provider(binding, provider_name, session)
+            .await
+        {
+            Ok(resolved) => Ok(resolved),
             Err(e) => {
                 tracing::warn!(
                     provider = %super::super::logged_provider_name(provider_name),
@@ -314,32 +364,16 @@ where
     /// RFC 9207 names, where one authorization server sends the browser on
     /// to another and the honest server's code would be exchanged at the
     /// first. Refused before the code is exchanged, recorded as a provider
-    /// mismatch, and the ceremony cleared. A tenant binding that does not
-    /// read is refused as the provider lookup refuses it.
+    /// mismatch, and the ceremony cleared.
     async fn refuse_another_registrations_callback(
         &self,
         route: OAuthCallbackRoute<'_>,
         provider_name: &str,
+        binding: Option<CeremonyTenant>,
         session: &AuthSession,
     ) -> Result<(), axess_factors::oauth::OAuthError> {
         use axess_factors::oauth::OAuthError;
 
-        let binding = match super::state::ceremony_tenant(session).await {
-            Ok(binding) => binding,
-            Err(super::state::UnreadableBinding) => {
-                tracing::warn!(
-                    provider = %super::super::logged_provider_name(provider_name),
-                    "the ceremony's tenant binding does not read at the callback"
-                );
-                self.record_oauth_failure_and_clear(
-                    AuthFailureReason::ProviderUnavailable,
-                    provider_name,
-                    session,
-                )
-                .await?;
-                return Err(OAuthError::NoFlow);
-            }
-        };
         if route.is_route_of(provider_name, binding) {
             return Ok(());
         }
@@ -402,18 +436,27 @@ where
         provider_name: &str,
         session: &AuthSession,
     ) -> Result<Option<axess_factors::oauth::DpopKey>, axess_factors::oauth::OAuthError> {
-        use axess_factors::oauth::{OAuthError, keys as oauth_keys};
+        use axess_factors::oauth::{OAuthError, StoredDpopKeyError, keys as oauth_keys};
 
         // The DPoP key the pushed authorization request named, when the
         // provider binds tokens; the token request must present the same
-        // key. A stash that does not decode is tampering or a bug, like a
-        // malformed verifier, and is refused the same way.
+        // key. A stash that is not read is a ceremony an old release began,
+        // tampering or a bug, and is refused as a malformed verifier is; the
+        // log says which.
         match session.get_custom(oauth_keys::DPOP_KEY).await {
             None => Ok(None),
-            Some(value) => match value.as_str().and_then(super::helpers::decode_dpop_key) {
-                Some(key) => Ok(Some(key)),
-                None => {
-                    tracing::warn!(provider = %super::super::logged_provider_name(provider_name), "stashed DPoP key does not decode");
+            Some(value) => match value
+                .as_str()
+                .ok_or(StoredDpopKeyError::Malformed)
+                .and_then(super::helpers::decode_dpop_key)
+            {
+                Ok(key) => Ok(Some(key)),
+                Err(error) => {
+                    tracing::warn!(
+                        provider = %super::super::logged_provider_name(provider_name),
+                        %error,
+                        "the DPoP key of a login in progress is not read; the login is refused"
+                    );
                     self.record_oauth_failure_and_clear(
                         AuthFailureReason::DpopKeyInvalid,
                         provider_name,
@@ -533,17 +576,16 @@ where
     /// `complete_oauth_login` would accept. A lock that does not fit in the
     /// session's custom data is refused as
     /// [`OAuthError::NoFlow`](axess_factors::oauth::OAuthError::NoFlow):
-    /// the login could not be completed without it.
+    /// the login could not be completed without it. `finished`, what the
+    /// completion has to know of the login, is one value with the lock.
     async fn seal_finished_login(
         &self,
         provider_name: &str,
         claims: &axess_factors::oauth::OAuthClaims,
+        finished: Finished,
         session: &AuthSession,
     ) -> Result<(), axess_factors::oauth::OAuthError> {
         use axess_factors::oauth::{OAuthError, keys as oauth_keys};
-        // Keep the expected-tenant binding: `complete_oauth_login` checks
-        // it against the resolved user and removes it afterwards.
-        self.clear_oauth_state_except_tenant(session).await;
 
         // Attribution: the local user is not resolved until
         // `complete_oauth_login`, whose row names it; the IdP subject is the
@@ -552,11 +594,10 @@ where
         // whatever local user shares that id). The tenant is the one the
         // begin bound the ceremony to, when it did; a row with no tenant is
         // a platform row that every tenant's `include_unscoped` query sees.
-        let binding = super::state::ceremony_tenant(session).await.ok().flatten();
-        let tenant = binding.map(|binding| binding.tenant);
-        let kind = self
-            .ceremony_provider_kind(session, binding, provider_name)
-            .await;
+        let tenant = finished.binding.map(|binding| binding.tenant);
+        let kind = finished.kind.clone();
+        // Tenant and kind go with the ceremony: `finished` holds both.
+        self.clear_oauth_state(session).await;
         self.emit_audit(
             AuthEventBuilder::success(AuthEventType::LoginAttempt)
                 .maybe_attributed_to(None, tenant.as_ref())
@@ -574,9 +615,13 @@ where
         // refuses a missing or different lock, which defeats a handler that
         // skips this method and passes claims of its own making.
         let lock = compute_claim_lock(provider_name, &claims.subject, session).await;
-        if !session
-            .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
+        let finished = finished.to_value(&lock);
+        if session
+            .mutate_custom(move |obj| {
+                obj.insert(oauth_keys::CLAIM_LOCK.into(), finished);
+            })
             .await
+            .is_none()
         {
             tracing::warn!(
                 provider = %super::super::logged_provider_name(provider_name),
@@ -713,6 +758,8 @@ async fn read_stashed_ceremony(
     Ok((stored_csrf, stored_nonce, stored_verifier, provider_name))
 }
 
+#[cfg(test)]
+mod overtaken_tests;
 #[cfg(test)]
 mod seal_tests;
 

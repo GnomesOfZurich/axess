@@ -21,12 +21,14 @@ use crate::session::storage::sql_helpers::serialization::{
     SerializationFailure, retry_serialization_failures,
 };
 
+use super::renew::StoredBindings;
 use super::{
     BindingsCodec, BindingsSwap, DeviceRow, DeviceWrite, GuardedTrustWrite, Reseal,
     SqlDeviceStoreError, SwapPlan, SweepCutoffs, TRANSITION_ATTEMPTS, bindings_update_after_miss,
-    claim_after_miss, decode_optional, note_reseal, parse_stored_trust, plan_bindings_swap,
-    sighting_level, transition_after_miss,
+    claim_after_miss, decode_optional, decode_readable, note_reseal, parse_stored_trust,
+    plan_bindings_swap, sighting_level, transition_after_miss,
 };
+use crate::authn::ids::DeviceId;
 use crate::device::storage::sweep_batches::{SWEEP_BATCH, in_batches};
 use crate::device::store::{BindingsUpdate, OwnerClaim, SweepCounts, TrustTransition};
 use crate::device::types::{Device, DeviceBinding, DeviceTrustLevel};
@@ -113,6 +115,24 @@ pub(crate) trait DeviceSql: Send + Sync + 'static {
         swap: &BindingsSwap,
     ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
 
+    /// At most `limit` of a user's rows that `listed` names, newest sighting
+    /// first, then the smaller id.
+    fn rows_of_user(
+        pool: &Pool<Self::Db>,
+        tenant: &str,
+        user: &str,
+        listed: Listed,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<DeviceRow>, sqlx::Error>> + Send;
+
+    /// The ids of the devices bound to a refresh family, newest sighting
+    /// first, from the family index.
+    fn family_ids(
+        pool: &Pool<Self::Db>,
+        tenant: &str,
+        family: &str,
+    ) -> impl Future<Output = Result<Vec<String>, sqlx::Error>> + Send;
+
     /// The stored `trust_level` of a row.
     fn trust_level(
         pool: &Pool<Self::Db>,
@@ -160,6 +180,14 @@ pub(crate) trait DeviceSql: Send + Sync + 'static {
         reseal: &Reseal,
     ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
 
+    /// At most [`PAGE`](super::renew::PAGE) rows of any tenant, in the order
+    /// of `(tenant_id, id)`, from the first after `(tenant, device_id)`.
+    fn bindings_page(
+        pool: &Pool<Self::Db>,
+        tenant: &str,
+        device_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredBindings>, sqlx::Error>> + Send;
+
     /// Apply one retention stage to at most `batch` of `tenant`'s rows; the
     /// number of rows changed.
     fn sweep_stage(
@@ -169,6 +197,16 @@ pub(crate) trait DeviceSql: Send + Sync + 'static {
         cutoffs: &SweepCutoffs,
         batch: i64,
     ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
+}
+
+/// Which of a user's devices a listing names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// Every one.
+    All,
+    /// Those that are not revoked. The statement leaves the revoked rows out
+    /// before it applies its limit, so they never use the limit up.
+    Active,
 }
 
 /// The stages of the retention sweep, in the order a sweep runs them. Every
@@ -205,6 +243,58 @@ pub(crate) async fn reseal_rows<D: DeviceSql>(
     for r in reseals {
         note_reseal(D::reseal(pool, &r).await, &r);
     }
+}
+
+/// `find_for_user` and `find_active_for_user`: the user's devices that
+/// `listed` names, newest sighting first, `limit` at most. A row that does
+/// not decode is named in a warning and left out, and takes none of the
+/// limit: while too few of the rows read, twice as many are asked for.
+pub(crate) async fn find_for_user<D: DeviceSql>(
+    pool: Pool<D::Db>,
+    codec: BindingsCodec,
+    tenant: String,
+    user: String,
+    listed: Listed,
+    limit: usize,
+) -> Result<Vec<Device>, SqlDeviceStoreError> {
+    let mut fetch = limit;
+    loop {
+        let most = i64::try_from(fetch).unwrap_or(i64::MAX);
+        let rows = D::rows_of_user(&pool, &tenant, &user, listed, most).await?;
+        let exhausted = rows.len() < fetch;
+        let mut read = decode_readable(&codec, rows);
+        if read.devices.len() < limit && !exhausted {
+            fetch = fetch.saturating_mul(2);
+            continue;
+        }
+        for (device, error) in &read.unreadable {
+            tracing::warn!(tenant_id = %tenant, device_id = %device, %error, "a device of a user cannot be read and is left out of the user's devices");
+        }
+        reseal_rows::<D>(&pool, read.reseals).await;
+        read.devices.truncate(limit);
+        return Ok(read.devices);
+    }
+}
+
+/// `find_ids_by_refresh_family`: the ids the family index names. No bindings
+/// are read, so a row that does not decode is named with the rest.
+pub(crate) async fn find_ids_by_refresh_family<D: DeviceSql>(
+    pool: Pool<D::Db>,
+    tenant: String,
+    family: String,
+) -> Result<Vec<DeviceId>, SqlDeviceStoreError> {
+    let mut ids = Vec::new();
+    for id in D::family_ids(&pool, &tenant, &family).await? {
+        match DeviceId::try_new(&id) {
+            Ok(id) => ids.push(id),
+            // No call names such a row, so none can revoke it; the others
+            // still are.
+            Err(error) => {
+                tracing::warn!(tenant_id = %tenant, %error, "a device of a refresh family has an id that is none; it is left out");
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// Current trust level of a device row, `None` when the row is absent.

@@ -89,9 +89,17 @@ where
         self.stats.snapshot()
     }
 
-    /// Reset every counter to zero.
+    /// The counters, each set back to zero in the step that reads it: an
+    /// event counted meanwhile is in this answer or in the next, never lost
+    /// between the two.
+    pub fn take_stats(&self) -> CacheStats {
+        self.stats.take()
+    }
+
+    /// Reset every counter to zero. What it held is lost:
+    /// [`take_stats`](Self::take_stats) answers it.
     pub fn reset_stats(&self) {
-        self.stats.reset();
+        self.stats.take();
     }
 
     /// Look up a key. Returns `None` if absent or expired (and removes
@@ -127,19 +135,10 @@ where
         // entry born expired).
         let expires_at = Until::after(self.clock.now(), self.ttl);
         let mut guard = self.inner.lock_unpoisoned();
-        let len_before = guard.len();
-        let cap = guard.cap().get();
-        guard.put(key, Entry { value, expires_at });
-        // LruMap::put on a full cache evicts the LRU entry to make room.
-        // Detect the eviction by checking that we hit (or were already at)
-        // capacity and the cache size didn't grow. Counts both
-        // "displaced existing key" and "popped LRU" paths; the former
-        // is also useful telemetry (tells you about overwrites under
-        // capacity pressure).
-        let inserted_displaced = len_before >= cap;
+        let evicted = guard.put(key, Entry { value, expires_at });
         drop(guard);
         self.stats.inserts.fetch_add(1, Ordering::Relaxed);
-        if inserted_displaced {
+        if evicted {
             self.stats
                 .capacity_evictions
                 .fetch_add(1, Ordering::Relaxed);

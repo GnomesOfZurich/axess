@@ -564,6 +564,22 @@ where
         store.load(&t, &unowned.id).await.unwrap().unwrap().user_id,
         Some(winner)
     );
+    let loser = if winner == a { b } else { a };
+    assert_eq!(
+        store
+            .claim_owner(&t, &unowned.id, &winner, at(12))
+            .await
+            .unwrap(),
+        OwnerClaim::Claimed,
+        "claiming again as the owner is idempotent"
+    );
+    assert_eq!(
+        store
+            .claim_owner(&t, &unowned.id, &loser, at(12))
+            .await
+            .unwrap(),
+        OwnerClaim::OwnedByOther
+    );
 
     let id = dev_id("race-swap");
     let before = vec![refresh("fam-a")];

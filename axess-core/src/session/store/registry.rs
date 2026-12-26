@@ -8,6 +8,29 @@ use crate::session::id::SessionKey;
 use std::future::Future;
 use std::time::Duration;
 
+/// How old a check lets an entry's stamp grow before it moves it, for a
+/// registry told that a session lives for `ttl` after its last use: an
+/// eighth of it, so that a session in use costs at most eight writes a `ttl`
+/// and not one a request.
+#[cfg(any(test, feature = "memory", feature = "valkey"))]
+pub(crate) fn stamp_due_after(ttl: Duration) -> Duration {
+    ttl / 8
+}
+
+/// How long an entry lives after its stamp, for the same registry: `ttl`,
+/// and as long again as a check leaves the stamp unmoved
+/// ([`stamp_due_after`]).
+///
+/// A request can leave the stamp nearly that old while it writes the
+/// session's row for a whole `ttl` more. An entry that lapsed `ttl` after its
+/// stamp would be gone while the row lives, and the person signed out before
+/// the session's lifetime is over. The surplus is kept small because an
+/// unused session counts toward the per-user cap while its entry lives.
+#[cfg(any(test, feature = "memory", feature = "valkey"))]
+pub(crate) fn entry_lifetime(ttl: Duration) -> Duration {
+    ttl.saturating_add(stamp_due_after(ttl))
+}
+
 /// When the checks that admitted a session ran (the account's status, the
 /// credentials, the refresh token), as [`SessionRegistry::register`] is
 /// told: how long before the registration, measured on the caller's own
@@ -16,7 +39,10 @@ use std::time::Duration;
 /// The registry sets that age back from its own clock to find when the
 /// session was admitted, and refuses the session when the user's sessions
 /// were ended at or after that time
-/// ([`invalidate_user`](SessionRegistry::invalidate_user)). So a sign-in or
+/// ([`invalidate_user`](SessionRegistry::invalidate_user)), or cut off
+/// after it
+/// ([`invalidate_other_sessions`](SessionRegistry::invalidate_other_sessions)).
+/// So a sign-in or
 /// a refresh whose checks passed before an ending cannot register its
 /// session after it, on whichever path it registers. An age is carried
 /// rather than a time, so the caller's clock and the registry's (a Valkey
@@ -81,18 +107,31 @@ pub enum RegisterOutcome {
     /// The registry holds the session for the user.
     Registered,
     /// The user's sessions were ended at or after the time the session was
-    /// admitted ([`Admission`]). Nothing was registered, and the session is
+    /// admitted, or cut off after it ([`Admission`]). Nothing was registered, and the session is
     /// not valid: the caller ends it.
     EndedSince,
+}
+
+/// What [`SessionRegistry::stand`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum StandOutcome {
+    /// The registry holds the session, and it stands: it is listed, and it
+    /// counts towards the session limit.
+    Stands,
+    /// The registry holds no live entry under the key. Nothing was changed.
+    NotHeld,
 }
 
 /// What [`SessionRegistry::move_session`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum MoveOutcome {
-    /// The registry holds the session under `new` and no longer under `old`.
+    /// The registry holds the session under `new` and no longer under `old`:
+    /// this call moved it, or an earlier one had.
     Moved,
-    /// The registry held no live entry under `old`. Nothing was changed.
+    /// The registry held no live entry under `old`. Nothing was changed. A
+    /// registry may answer this to a move that was made already.
     OldGone,
     /// The user holds [`MAX_MOVE_RECORDS_PER_USER`] move records and every
     /// one is the first former key of a live session, so none can be given
@@ -187,6 +226,29 @@ pub const MAX_MOVE_RECORDS_PER_USER: usize = 1024;
 /// record kept under the key it registers: a registered key is not a former
 /// one.
 ///
+/// # How long an entry lives
+///
+/// The session layer ends a session whose entry is gone, so an entry must
+/// not lapse before the session's row does. A registry that lets entries
+/// lapse keeps one for at least the session's lifetime after the last
+/// [`is_valid`](Self::is_valid) that found it. One that moves an entry's
+/// stamp less often than that, to spare writes, adds the longest time it
+/// leaves the stamp unmoved: the shipped registries move it after an
+/// eighth of their `ttl` and keep the entry for nine eighths.
+///
+/// # A login under way
+///
+/// A login is registered before it is known to stand: its session is stored,
+/// and its audit row written, only afterwards, and either can fail. Such an
+/// entry is made with [`register_pending`](Self::register_pending) and is an
+/// entry like any other to every ending, to [`is_valid`](Self::is_valid), to
+/// [`current_key`](Self::current_key) and to a move, which carries it on as
+/// pending. It takes no place among the user's sessions:
+/// [`active_sessions`](Self::active_sessions) leaves it out, so the session
+/// limit neither counts it nor ends another session for it. It takes its
+/// place, as the newest, when the login stands ([`stand`](Self::stand)).
+/// [`register`](Self::register) enters a session that stands at once.
+///
 /// # The ending of all of a user's sessions
 ///
 /// [`invalidate_user`](Self::invalidate_user) records when it ran, on the
@@ -200,6 +262,12 @@ pub const MAX_MOVE_RECORDS_PER_USER: usize = 1024;
 /// a refresh that passed its checks before the ending, and registers after
 /// it, is refused on every path, a caller's own registration included,
 /// whether or not it checks again.
+///
+/// [`invalidate_other_sessions`](Self::invalidate_other_sessions) keeps the
+/// time the same way: a session admitted before the cut-off is refused
+/// after it, and only the session it kept, which it admits again at the
+/// time it ran, stays valid. One admitted at that very time, to the
+/// resolution of the registry's clock, counts as later.
 ///
 /// What a holder of a former key can rely on: the first former key of a
 /// session finds it for as long as the session lives; any other former key
@@ -226,7 +294,9 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     /// When the user's sessions were ended at or after the time the session
     /// was admitted, nothing is registered and the answer is
     /// [`RegisterOutcome::EndedSince`]. A registration of a key the registry
-    /// holds already keeps the time the session was first admitted.
+    /// holds already keeps the time the session was first admitted; one it
+    /// holds as pending stands from now on, as after
+    /// [`stand`](Self::stand).
     ///
     /// The check of the ending and the registration are one step of the
     /// store, as an ending is: a registration either finds the time of an
@@ -240,6 +310,41 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
         session: &SessionKey,
         admission: Admission,
     ) -> impl Future<Output = Result<RegisterOutcome, Self::Error>> + Send;
+
+    /// Register the session of a login that does not stand yet: everything
+    /// [`register`](Self::register) says of the ending of the user's sessions
+    /// and of the one step holds here too, but the entry is pending. It is
+    /// valid, and every ending ends it, while
+    /// [`active_sessions`](Self::active_sessions) leaves it out until
+    /// [`stand`](Self::stand). A key the registry holds already keeps its
+    /// entry as it is, pending or not. An entry whose login never comes to
+    /// stand lapses like any other.
+    ///
+    /// **This method is required**: a registry that entered the session as
+    /// one that stands would let a login that comes to nothing end another
+    /// session under the session limit.
+    fn register_pending(
+        &self,
+        user_id: &UserId,
+        session: &SessionKey,
+        admission: Admission,
+    ) -> impl Future<Output = Result<RegisterOutcome, Self::Error>> + Send;
+
+    /// The login of a pending session stands: from now on
+    /// [`active_sessions`](Self::active_sessions) lists the session, as the
+    /// newest of the user's. One that stands already keeps its place, and the
+    /// answer is [`StandOutcome::Stands`] as well. When the registry holds no
+    /// live entry under `session` (it was ended, or moved to another key),
+    /// nothing changes and the answer is [`StandOutcome::NotHeld`]: an ended
+    /// session is not brought back.
+    ///
+    /// **This method is required**: a registry that did not carry it out
+    /// would leave a session out of the session limit for good.
+    fn stand(
+        &self,
+        user_id: &UserId,
+        session: &SessionKey,
+    ) -> impl Future<Output = Result<StandOutcome, Self::Error>> + Send;
 
     /// Return `true` if the given session is still valid for the user. A
     /// key the session was moved away from is not valid, and neither is an
@@ -276,14 +381,18 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     /// list read a moment earlier, a provider's logout by the key it knows)
     /// ends the session.
     ///
-    /// `Ok` once the session is ended. A registry that tells its watchers
+    /// `Ok` once the session is ended, with the key it was under: `session`, or
+    /// the one a move had taken it to; `None` when no live session was. The
+    /// answer is of the same step as the ending, so whoever signs a session out
+    /// or kicks it knows which row went with the entry, whatever moved it
+    /// meanwhile. A registry that tells its watchers
     /// afterwards and could not logs it and still answers `Ok`: an error
     /// says the session may still be valid.
     fn invalidate_session(
         &self,
         user_id: &UserId,
         session: &SessionKey,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<SessionKey>, Self::Error>> + Send;
 
     /// End every session of a user but `keep`, as one step of the store.
     ///
@@ -319,12 +428,17 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     /// finds a live entry and answers `KeptOne`, whatever the session's
     /// earlier keys were. After a cut-off that answers `KeptOne` or
     /// `KeptNone`, no session of the user that was registered before the
-    /// step remains except, for `KeptOne`, the entry under `keep`.
+    /// step remains except, for `KeptOne`, the entry under `keep`, and no
+    /// session admitted before the step registers after it: the step records
+    /// when it ran as [`invalidate_user`](Self::invalidate_user) does, and
+    /// admits `keep` again at that time. A refresh checks its token and
+    /// registers its session in two steps, and the cut-off may fall between
+    /// them.
     ///
     /// The step is the cut-off of a credential change, so no other registry
     /// call may fall inside it: every session the registry holds for the
     /// user when it runs is ended or kept as above when it returns, and a
-    /// session registered after it is a sign-in that came later. A listing
+    /// session admitted after it is a sign-in that came later. A listing
     /// followed by one invalidation per session does not do: a session that
     /// registers, or moves to a new key, between the listing and its turn
     /// would outlive the cut-off. Take one lock, or run one server-side
@@ -347,7 +461,8 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     ///   oldest-first order of [`active_sessions`](Self::active_sessions)
     ///   (which the session limit evicts by) does not move among sessions
     ///   registered at other times, and is last seen
-    ///   now. A record from `old` to `new` is written, every record that led
+    ///   now. An entry that was pending under `old` is pending under `new`.
+    ///   A record from `old` to `new` is written, every record that led
     ///   to `old` leads to `new`, and no record is kept under `new` as a
     ///   former key. The answer is [`MoveOutcome::Moved`], whether or not
     ///   `new` was registered already: an entry found under `new` takes
@@ -355,7 +470,10 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     /// - When it holds no live entry under `old` (never registered, revoked,
     ///   lapsed), nothing changes, `new` included, and the answer is
     ///   [`MoveOutcome::OldGone`]: a session that was revoked is not brought
-    ///   back by moving it.
+    ///   back by moving it. A registry may answer [`MoveOutcome::Moved`]
+    ///   instead when the record kept under `old` leads to `new` and `new` is
+    ///   live: the move was made already, by a call whose answer was lost
+    ///   with its connection, for one. The registries of this crate do.
     /// - When `old == new`, the answer is `Moved` with the last-seen time
     ///   renewed for a live entry, `OldGone` otherwise, and no record is
     ///   written.
@@ -394,10 +512,19 @@ pub trait SessionRegistry: Send + Sync + Clone + 'static {
     ) -> impl Future<Output = Result<Option<SessionKey>, Self::Error>> + Send;
 
     /// Return the keys of all active sessions of a user, ordered oldest
-    /// first: by the time each was registered, a moved session by the time
-    /// of the key it left. Two sessions registered at the same time, to the
+    /// first: by the time each was registered, or came to stand when it was
+    /// registered as pending, a moved session by the time
+    /// of the key it left. A session that is pending is not among them. Two sessions registered at the same time, to the
     /// resolution of the registry's clock, are equally old and in no
     /// promised order between them.
+    ///
+    /// A registry that holds an entry past the lifetime of a session nobody
+    /// uses, as one that spares stamp writes does, lists the sessions whose
+    /// last recorded use is that lifetime or more ago before all others. The
+    /// session limit ends from the front, so such a session goes before one
+    /// in use. The memory and Valkey registries record a use at most once an
+    /// eighth of their `ttl`, so the last use can be up to an eighth later
+    /// than recorded.
     ///
     /// Used by the concurrent-session-limit enforcement on
     /// [`AuthnServiceBuilder::with_max_sessions_per_user`](crate::authn::service::AuthnServiceBuilder::with_max_sessions_per_user)

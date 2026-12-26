@@ -415,6 +415,27 @@ fn hotp_code_at_max_length_continues_to_verify_with_update() {
     }
 }
 
+/// The right code with spaces after it still verifies, so only the length
+/// limit refuses it: at the limit it is taken, one byte past it is not, and
+/// the counter stays.
+#[test]
+fn hotp_code_past_max_length_is_refused_unchecked() {
+    let cfg = HotpConfig {
+        secret: ZeroizedString::new(RFC_4226_SECRET_B32).into(),
+        ..Default::default()
+    };
+    let now = axess_clock::testing::MockClock::reference_time();
+    let padded = |len: usize| format!("{:<len$}", "755224");
+
+    let (outcome, next) = hotp_after(cfg.clone(), &padded(MAX_OTP_CODE_BYTES + 1), now);
+    assert!(matches!(outcome, VerifyOutcome::Fail));
+    assert_eq!((next.counter, next.attempt_count), (0, 0));
+
+    let (outcome, next) = hotp_after(cfg, &padded(MAX_OTP_CODE_BYTES), now);
+    assert!(matches!(outcome, VerifyOutcome::PassWithUpdate(_)));
+    assert_eq!(next.counter, 1);
+}
+
 // ── verify_credential: Email OTP code-length boundary ────────────
 
 // Kills the mutant `> → ==/>=` on Email OTP code-length guard. At
@@ -466,22 +487,18 @@ fn generate_otp_code_accepts_value_just_under_original_max_fair() {
     assert_eq!(code, "000000");
 }
 
-/// Kills the mutant `<` → `<=` on the rejection-sampling guard.
-///
-/// At `V == max_fair`, the original strict `<` rejects (loops); the
-/// mutated `<=` accepts. Crafting V1 = max_fair gives outputs that
-/// differ:
-/// original "000000" (loops, takes V2=0), mutation "551001" (V1 % 10^6).
+/// The first value past the last whole bucket is drawn again: taken, it
+/// would read "000000", and the value after it reads "000001".
 #[test]
 fn generate_otp_code_rejects_value_equal_to_max_fair() {
     let modulus: u64 = 1_000_000;
     let max_fair: u64 = u64::MAX - (u64::MAX % modulus);
     let rng = FixedBytesRng {
-        sequence: vec![max_fair, 0],
+        sequence: vec![max_fair, 1],
         idx: std::sync::Mutex::new(0),
     };
     let code = generate_otp_code(&rng, 6);
-    assert_eq!(code, "000000");
+    assert_eq!(code, "000001");
 }
 
 #[test]
@@ -514,6 +531,30 @@ fn email_otp_code_at_max_length_continues_to_verify_with_update() {
         }
         _ => panic!("expected FailWithUpdate when continuing through length guard"),
     }
+}
+
+/// One byte past the limit the code is refused before its hash is looked at,
+/// so the guess is not counted against the pending code.
+#[test]
+fn email_otp_code_past_max_length_is_refused_unchecked() {
+    let now = axess_clock::testing::MockClock::reference_time();
+    let cfg = FactorConfig::EmailOtp(EmailOtpConfig {
+        email: "test@example.com".into(),
+        pending_hash: Some(ZeroizedString::new(axess_factors::generate_password_hash(
+            "12345678",
+        ))),
+        pending_until: Some(Until::At(now)),
+        ..Default::default()
+    });
+    let past_max = "1".repeat(MAX_OTP_CODE_BYTES + 1);
+    let outcome = verify_credential(
+        &FactorCredential::OtpCode(Arc::from(past_max.as_str())),
+        &cfg,
+        &FactorKind::EmailOtp,
+        now,
+        &RecoveryPeppers::default(),
+    );
+    assert!(matches!(outcome, VerifyOutcome::Fail));
 }
 
 // ── email OTP burn keeps the cooldown ────────────────────────────
@@ -698,6 +739,23 @@ mod recovery_pepper_rotation {
         assert!(matches!(check(&cfg, &code, &only_b), VerifyOutcome::Fail));
     }
 
+    /// Spaces after a code do not make it another code, so only the length
+    /// limit refuses the longer one.
+    #[test]
+    fn a_code_padded_past_the_length_limit_is_refused() {
+        let (cfg, code) = set_under_a();
+        let same = peppers(Some(pepper(0xA)), None);
+        let padded = |len: usize| format!("{code:<len$}");
+        assert!(matches!(
+            check(&cfg, &padded(MAX_OTP_CODE_BYTES), &same),
+            VerifyOutcome::PassWithUpdate(_)
+        ));
+        assert!(matches!(
+            check(&cfg, &padded(MAX_OTP_CODE_BYTES + 1), &same),
+            VerifyOutcome::Fail
+        ));
+    }
+
     #[test]
     fn the_builder_keeps_both_peppers() {
         use crate::authn::service::AuthnService;
@@ -779,4 +837,36 @@ fn the_otp_attempt_limit_is_floored_and_capped() {
         MAX_OTP_ATTEMPTS
     );
     assert_eq!(effective_max_attempts(u8::MAX), MAX_OTP_ATTEMPTS);
+}
+
+/// Only a check that runs Argon2id is worth a permit of the executor: a
+/// password, an emailed code, and a recovery code while an unspent row is an
+/// Argon2id one. Every other check runs where it is.
+#[test]
+fn only_a_check_that_runs_argon2id_is_sent_to_the_executor() {
+    use crate::authn::factor::{RecoveryCodesConfig, StoredRecoveryCode};
+    let slow_row = StoredRecoveryCode {
+        hash: "$argon2id$v=19$m=8,t=1,p=1$c2FsdHNhbHQ$aGFzaA".into(),
+        used_at: None,
+    };
+    let recovery = |codes| {
+        FactorConfig::RecoveryCodes(RecoveryCodesConfig {
+            codes,
+            ..Default::default()
+        })
+    };
+    let otp = FactorCredential::OtpCode(Arc::from("123456"));
+    let code = FactorCredential::RecoveryCode(Arc::from("ABCDE-FGHJK"));
+    for (credential, config, slow) in [
+        (
+            &otp,
+            FactorConfig::EmailOtp(EmailOtpConfig::default()),
+            true,
+        ),
+        (&otp, FactorConfig::Hotp(HotpConfig::default()), false),
+        (&code, recovery(vec![slow_row]), true),
+        (&code, recovery(Vec::new()), false),
+    ] {
+        assert_eq!(runs_kdf(credential, &config), slow, "{config:?}");
+    }
 }

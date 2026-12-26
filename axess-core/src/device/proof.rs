@@ -41,6 +41,7 @@
 //! device for one account keeps the other accounts' entries. A value with one
 //! entry, which is what earlier releases wrote, reads as it always did.
 
+use crate::session::config::{has_prefix_ignoring_case, is_cookie_token_byte};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -295,6 +296,11 @@ pub fn cookie_value(id: &DeviceId, token: &DeviceToken) -> String {
 /// `SameSite=Strict`, and a lifetime of 400 days, the longest a browser keeps
 /// a cookie. A deployment on plain HTTP in development uses
 /// [`insecure_for_local_development`](Self::insecure_for_local_development).
+///
+/// A cookie a browser would drop is refused where the resolver is built
+/// ([`LifecycleDeviceResolver::with_cookie`](crate::device::LifecycleDeviceResolver::with_cookie)):
+/// a lifetime below one second, a name that is empty or not a valid cookie
+/// name, and a `__Host-` or `__Secure-` name without `Secure`.
 #[derive(Debug, Clone)]
 pub struct DeviceCookieConfig {
     name: Arc<str>,
@@ -333,11 +339,30 @@ impl DeviceCookieConfig {
     }
 
     /// Use another lifetime. The device is re-recognised for as long as the
-    /// browser keeps the cookie, so this is also how long a trusted browser
-    /// stays recognised without a visit.
+    /// browser keeps the cookie. The time counts from the day the device was
+    /// created: a visit does not extend it.
     pub fn with_max_age(mut self, max_age: Duration) -> Self {
         self.max_age = max_age;
         self
+    }
+
+    /// Why a browser would not keep this cookie, if it would not.
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
+        // `Max-Age` counts whole seconds, and zero tells the browser to drop
+        // the cookie.
+        if self.max_age.as_secs() == 0 {
+            return Some("max_age must be one second or more");
+        }
+        if self.name.is_empty() || !self.name.bytes().all(is_cookie_token_byte) {
+            return Some("name must be a cookie name");
+        }
+        let needs_secure = ["__Host-", "__Secure-"]
+            .iter()
+            .any(|prefix| has_prefix_ignoring_case(&self.name, prefix));
+        if needs_secure && !self.secure {
+            return Some("a `__Host-` or `__Secure-` name needs `Secure`");
+        }
+        None
     }
 
     /// The cookie's name.
@@ -392,8 +417,8 @@ impl DeviceCookieConfig {
 /// token to: held by the request's
 /// [`ResolveContext`](crate::device::ResolveContext), from which the session
 /// layer takes it and appends it to the response.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct DeviceCookieSlot(Arc<Mutex<Option<HeaderValue>>>);
+#[derive(Debug, Default)]
+pub(crate) struct DeviceCookieSlot(Mutex<Option<HeaderValue>>);
 
 impl DeviceCookieSlot {
     /// Leave `value` to be sent with the response.
@@ -403,8 +428,17 @@ impl DeviceCookieSlot {
         }
     }
 
-    /// Take the value left, if any.
-    pub(crate) fn take(&self) -> Option<HeaderValue> {
+    /// Take the value left, if any. The session layer holds the slot alone
+    /// by then, so it takes no lock: on macOS the first lock of a mutex
+    /// allocates, and this runs for every request a device is resolved for.
+    pub(crate) fn take(&mut self) -> Option<HeaderValue> {
+        self.0.get_mut().ok().and_then(Option::take)
+    }
+
+    /// [`take`](Self::take) for a test, which reads the slot of a context it
+    /// shares.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn take_shared(&self) -> Option<HeaderValue> {
         self.0.lock().ok().and_then(|mut slot| slot.take())
     }
 }

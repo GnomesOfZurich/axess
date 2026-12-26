@@ -20,9 +20,9 @@
 #                                not published yet, so this watch also reads
 #                                kbkdf's newest stable release and waits
 #                                while it is older.
-#   cedar-policy-core-chrono     RUSTSEC-2026-0543: cedar-policy-core,
-#   oauth2-chrono                oauth2 and openidconnect require chrono,
-#   openidconnect-chrono         which no release fixes. Each watch is a
+#   oauth2-chrono                RUSTSEC-2026-0543: oauth2 and
+#   openidconnect-chrono         openidconnect require chrono, which no
+#                                release fixes. Each watch is a
 #                                hit when its dependent's newest stable
 #                                release no longer depends on chrono, and
 #                                waiting while any requirement on it is

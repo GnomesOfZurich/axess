@@ -11,8 +11,9 @@
 
 use axess_core::authn::ids::TenantId;
 use axess_core::federation::oauth_tenant::{
-    MemoryTenantOAuthProviderStore, OwnershipProofs, StoredTenantOAuthProviders,
-    TenantClientCredential, TenantDpop, TenantOAuthProviderRecord, TokenEndpointProbe,
+    MemoryTenantOAuthProviderStore, OwnershipProofs, ReassignedPair, StoredTenantOAuthProviders,
+    TenantClientCredential, TenantDpop, TenantOAuthProviderRecord, TenantOAuthProviderStore,
+    TenantOAuthProviderStoreError, TokenEndpointProbe,
 };
 use axess_factors::FactorSecret;
 use axess_factors::client_assertion::SignerSpec;
@@ -24,6 +25,7 @@ use axess_testing::oauth_wiremock::{
 use base64::Engine as _;
 use jsonwebtoken::{DecodingKey, Validation};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
@@ -64,13 +66,17 @@ fn secret(text: &str) -> TenantClientCredential {
 type Directory = StoredTenantOAuthProviders<MemoryTenantOAuthProviderStore>;
 
 fn directory(probe: TokenEndpointProbe) -> Directory {
+    directory_over(MemoryTenantOAuthProviderStore::new(), probe)
+}
+
+fn directory_over<S: TenantOAuthProviderStore>(
+    store: S,
+    probe: TokenEndpointProbe,
+) -> StoredTenantOAuthProviders<S> {
     let clock = axess_clock::testing::MockClock::at_reference();
-    StoredTenantOAuthProviders::new_unencrypted(
-        MemoryTenantOAuthProviderStore::new(),
-        OwnershipProofs::accept(probe),
-    )
-    .with_clock(Arc::new(clock.clone()))
-    .with_egress_policy(EgressPolicy::screened_allowing_loopback_http())
+    StoredTenantOAuthProviders::new_unencrypted(store, OwnershipProofs::accept(probe))
+        .with_clock(Arc::new(clock.clone()))
+        .with_egress_policy(EgressPolicy::screened_allowing_loopback_http())
 }
 
 fn oauth_error(status: u16, error: &str) -> ResponseTemplate {
@@ -382,9 +388,55 @@ async fn the_control_assertion_differs_from_a_signature_in_one_bit() {
         .expect("each control is the key's signature with one bit flipped");
 }
 
+/// A memory store that counts the writes asked of it.
+#[derive(Default)]
+struct CountingPuts {
+    inner: MemoryTenantOAuthProviderStore,
+    puts: AtomicUsize,
+}
+
+type Answer<T> = Result<T, TenantOAuthProviderStoreError>;
+
+impl TenantOAuthProviderStore for CountingPuts {
+    async fn get(
+        &self,
+        tenant: &TenantId,
+        name: &str,
+    ) -> Answer<Option<TenantOAuthProviderRecord>> {
+        self.inner.get(tenant, name).await
+    }
+    async fn put(&self, record: TenantOAuthProviderRecord) -> Answer<TenantOAuthProviderRecord> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.inner.put(record).await
+    }
+    async fn put_if_revision(
+        &self,
+        record: TenantOAuthProviderRecord,
+        expected: u64,
+    ) -> Answer<Option<TenantOAuthProviderRecord>> {
+        self.inner.put_if_revision(record, expected).await
+    }
+    async fn reassign_pair(&self, record: TenantOAuthProviderRecord) -> Answer<ReassignedPair> {
+        self.inner.reassign_pair(record).await
+    }
+    async fn delete(&self, tenant: &TenantId, name: &str) -> Answer<bool> {
+        self.inner.delete(tenant, name).await
+    }
+    async fn list_by_issuer(&self, issuer: &str) -> Answer<Vec<TenantOAuthProviderRecord>> {
+        self.inner.list_by_issuer(issuer).await
+    }
+    async fn list(&self, tenant: &TenantId) -> Answer<Vec<TenantOAuthProviderRecord>> {
+        self.inner.list(tenant).await
+    }
+    async fn list_all(&self) -> Answer<Vec<TenantOAuthProviderRecord>> {
+        self.inner.list_all().await
+    }
+}
+
 /// Two tenants that both pass the probe for one pair, registering at the
 /// same moment: the proofs run side by side, and one record is stored while
-/// the other is refused as a held pair.
+/// the other is refused as a held pair. The directory refuses it without
+/// asking the store, whose own refusal of a held pair reads the same.
 #[tokio::test]
 async fn two_registrations_proven_at_once_store_one_record() {
     axess_core::tls::install_default_provider().expect("the default provider is in force");
@@ -420,7 +472,8 @@ async fn two_registrations_proven_at_once_store_one_record() {
         .respond_with(oauth_error(401, "invalid_client"))
         .mount(&server)
         .await;
-    let directory = Arc::new(directory(TokenEndpointProbe::new()));
+    let store = Arc::new(CountingPuts::default());
+    let directory = directory_over(store.clone(), TokenEndpointProbe::new());
     let issuer = server.uri();
 
     let (first, second) = tokio::join!(
@@ -448,4 +501,9 @@ async fn two_registrations_proven_at_once_store_one_record() {
         directory.store().get(&tenant("beta"), "sso").await.unwrap(),
     ];
     assert_eq!(holders.iter().flatten().count(), 1, "one record is stored");
+    assert_eq!(
+        store.puts.load(Ordering::SeqCst),
+        1,
+        "the refused record reached the store"
+    );
 }

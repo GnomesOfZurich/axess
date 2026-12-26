@@ -5,7 +5,7 @@
 
 use axess_core::testing::fixtures as common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axess_clock::Timestamp;
@@ -21,6 +21,7 @@ use axess_core::device_key::{
     DeviceKeyConfig, DeviceKeyService, DeviceProof, KeyBindingPolicy, KeyProof, KeyProofShape,
 };
 use axess_core::metrics::MetricSinks;
+use axess_core::middleware::csrf::{CsrfConfig, CsrfTokenIssuer};
 use axess_core::session::refresh::{
     IssueRequest, Refresh, RefreshError, RefreshTokenConfig, issue_refresh_token,
 };
@@ -31,6 +32,8 @@ use axess_core::session::{
 use axess_core::session::{extractor::AuthSession, layer::Sessions, store::MemorySessionStore};
 use axess_core::stack::{SessionOnly, Stacked};
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
+#[cfg(feature = "oauth")]
+use axess_core::testing::oauth_provider::{BegunFor, FinishedLogin, leave_finished_login};
 use axess_core::testing::{
     AuthSessionTestExt, MemoryRefreshTokenStore, MockRng, RecordingMetrics, test_session,
 };
@@ -42,10 +45,11 @@ use axess_core::{
 use axess_factors::jwt::verifier::{JtiReplayError, JtiReplayStore};
 use axess_factors::key_proof::testing::SoftwareKey;
 use axess_factors::key_proof::{ProofTarget, browser_draft as draft};
+use axess_testing::mock_tracing::TracingCapture;
 use axum::{
     Router,
     body::Body,
-    extract::Path,
+    extract::{Path, RawQuery},
     http::{Request, StatusCode, header},
     routing::get,
 };
@@ -93,6 +97,18 @@ async fn whoami(session: AuthSession) -> &'static str {
         "user"
     } else {
         "guest"
+    }
+}
+
+/// What a gate would make of the request's session.
+async fn judged(session: AuthSession) -> &'static str {
+    match (
+        session.is_authenticated().await,
+        session.is_unverified().await,
+    ) {
+        (true, _) => "user",
+        (false, true) => "unverified",
+        (false, false) => "guest",
     }
 }
 
@@ -382,8 +398,21 @@ fn app_with<D: DeviceStore, S: SessionStore>(
                 }),
             )
             .route("/whoami", get(whoami))
+            .route("/judged", get(judged))
             .route("/proven", get(proven))
             .route("/bound", get(bound))
+            .route(
+                "/missing-proof",
+                get(|session: AuthSession| async move {
+                    match session.missing_key_proof().await {
+                        None => "no".to_string(),
+                        Some(missing) => match missing.refresh_skipped() {
+                            None => "missing".to_string(),
+                            Some(reason) => format!("missing: {reason:?}"),
+                        },
+                    }
+                }),
+            )
             .route(
                 "/key-bound",
                 get(|session: AuthSession| async move { session.key_bound().await.to_string() }),
@@ -412,6 +441,8 @@ struct Client {
     cookies: BTreeMap<String, String>,
     challenge: Option<String>,
     offer: Option<String>,
+    /// The algorithms that offer names, in their parentheses.
+    algorithms: Option<String>,
     identifier: Option<String>,
 }
 
@@ -454,13 +485,10 @@ impl Client {
             self.identifier = quoted.nth(1).map(str::to_string);
         }
         if let Some(value) = response.headers().get(draft::REGISTRATION_HEADER) {
-            // `(ES256);path="<path>";challenge="<offer>"`
-            self.offer = value
-                .to_str()
-                .unwrap()
-                .split('"')
-                .nth(3)
-                .map(str::to_string);
+            // `(<algorithms>);path="<path>";challenge="<offer>"`
+            let text = value.to_str().unwrap();
+            self.algorithms = text.split(';').next().map(str::to_string);
+            self.offer = text.split('"').nth(3).map(str::to_string);
         }
     }
 
@@ -684,11 +712,110 @@ fn key() -> SoftwareKey {
     SoftwareKey::from_seed([7; 32])
 }
 
+/// A world whose key service runs on what `configure` makes of the default.
+fn world_configured(configure: impl FnOnce(DeviceKeyConfig) -> DeviceKeyConfig) -> World {
+    let mut world = world(KeyBindingPolicy::Prefer);
+    world.config = configure(DeviceKeyConfig::new(ORIGIN));
+    world.keys = DeviceKeyService::new(world.devices.clone(), world.config.clone())
+        .expect("an accepted configuration")
+        .with_rng(MockRng::new(80));
+    let resolver = resolver(&world.clock, &world.devices);
+    world.app = app(&world.clock, &world.sessions, world.keys.clone(), resolver);
+    world
+}
+
+/// The JSON of an answer, `None` for an empty body.
+async fn json_of(response: axum::response::Response) -> Option<serde_json::Value> {
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .expect("a body");
+    (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).expect("JSON"))
+}
+
+/// The description a browser is handed at its registration comes again with
+/// each refresh, so a browser that registered before a setting changed takes
+/// the setting over: a site struck from the list can start no refresh after
+/// the next one. Without a site on the list the member is left out. An app
+/// is handed no description at a refresh.
+#[tokio::test]
+async fn the_description_follows_the_configuration_at_each_refresh() {
+    use draft::session as s;
+    for named in [&[][..], &["mail.example.net", "*.example.org"][..]] {
+        let world = world_configured(|config| config.with_refresh_initiators(named));
+        let mut client = world.signed_in().await;
+        let offer = client.offer.clone().expect("an offer");
+        let url = world.config.registration_url(ORIGIN);
+        let jws = World::sign(&key(), KeyProofShape::Browser, &url, &offer, true);
+        let registered = world
+            .post(
+                &mut client,
+                world.config.registration_path(),
+                &[(draft::RESPONSE_HEADER, jws.as_str())],
+            )
+            .await;
+        let set = registered
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|cookie| cookie.to_str().expect("text").to_owned())
+            .find(|cookie| cookie.starts_with(PROOF))
+            .expect("a proof cookie");
+        let described = json_of(registered).await.expect("a description");
+        // The credential is the cookie that is set, by name and attributes:
+        // a browser that finds another one set holds the registration broken.
+        let attributes = |text: &str| -> BTreeSet<String> {
+            text.split("; ")
+                .filter(|attribute| !attribute.starts_with("Max-Age="))
+                .map(str::to_owned)
+                .collect()
+        };
+        let (pair, rest) = set.split_once("; ").expect("attributes");
+        let credential = &described[s::CREDENTIALS][0];
+        assert_eq!(
+            credential[s::CREDENTIAL_NAME].as_str(),
+            pair.split_once('=').map(|(name, _)| name)
+        );
+        let stated = credential[s::CREDENTIAL_ATTRIBUTES].as_str();
+        assert_eq!(attributes(stated.expect("text")), attributes(rest));
+        match named {
+            [] => assert_eq!(described.get(s::ALLOWED_REFRESH_INITIATORS), None),
+            _ => assert_eq!(
+                described[s::ALLOWED_REFRESH_INITIATORS],
+                serde_json::json!(named)
+            ),
+        }
+
+        for shape in [KeyProofShape::Browser, KeyProofShape::App] {
+            let challenge = client.challenge.clone().expect("a challenge");
+            let identifier = client.identifier.clone().expect("an identifier");
+            let url = world.config.refresh_url(ORIGIN);
+            let jws = World::sign(&key(), shape, &url, &challenge, false);
+            let refreshed = world
+                .post(
+                    &mut client,
+                    world.config.refresh_path(),
+                    &[
+                        (draft::SESSION_ID_HEADER, identifier.as_str()),
+                        (World::proof_header(shape), jws.as_str()),
+                    ],
+                )
+                .await;
+            assert_eq!(refreshed.status(), StatusCode::OK);
+            let expected = match shape {
+                KeyProofShape::Browser => Some(described.clone()),
+                KeyProofShape::App => None,
+            };
+            assert_eq!(json_of(refreshed).await, expected);
+        }
+    }
+}
+
 /// A fault of the device store behind the key service in a test: the store
-/// is down, or the inner store failed.
+/// is down, the device's row does not read, or the inner store failed.
 #[derive(Debug)]
 enum Fault {
     Down,
+    Damaged,
     Inner(axess_core::MemoryDeviceStoreError),
 }
 
@@ -696,6 +823,7 @@ impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Down => f.write_str("the device store is down"),
+            Self::Damaged => f.write_str("the device's row does not read"),
             Self::Inner(error) => write!(f, "{error}"),
         }
     }
@@ -704,11 +832,13 @@ impl std::fmt::Display for Fault {
 impl std::error::Error for Fault {}
 
 /// The device store as the key service sees it in a test of faults: it can
-/// be down, and it can lose a number of compare-and-swaps.
+/// be down, its rows can be damaged, and it can lose a number of
+/// compare-and-swaps.
 #[derive(Clone, Default)]
 struct Shaky {
     inner: MemoryDeviceStore,
     down: Arc<std::sync::atomic::AtomicBool>,
+    damaged: bool,
     conflicts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -730,9 +860,20 @@ impl Shaky {
 impl DeviceStore for Shaky {
     type Error = Fault;
 
+    fn is_unreadable_row(error: &Fault) -> bool {
+        match error {
+            Fault::Down => false,
+            Fault::Damaged => true,
+            Fault::Inner(error) => MemoryDeviceStore::is_unreadable_row(error),
+        }
+    }
+
     async fn load_fresh(&self, t: &TenantId, id: &DeviceId) -> Result<Option<Device>, Fault> {
         if self.is_down() {
             return Err(Fault::Down);
+        }
+        if self.damaged {
+            return Err(Fault::Damaged);
         }
         self.inner.load_fresh(t, id).await.map_err(Fault::Inner)
     }
@@ -805,6 +946,14 @@ impl DeviceStore for Shaky {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Device>, Self::Error>> + Send {
         let answer = self.inner.find_for_user(t, u, limit);
+        async move { answer.await.map_err(Fault::Inner) }
+    }
+    fn find_ids_by_refresh_family(
+        &self,
+        t: &TenantId,
+        f: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        let answer = self.inner.find_ids_by_refresh_family(t, f);
         async move { answer.await.map_err(Fault::Inner) }
     }
     fn find_by_refresh_family(
@@ -964,6 +1113,146 @@ async fn a_failing_store_or_a_contended_row_is_answered_503() {
     );
 }
 
+/// A device whose row does not read is over for its browser, as one that is
+/// gone: the refresh ends the registration, where a 503 would have it try for
+/// ever.
+#[tokio::test]
+async fn a_device_whose_row_does_not_read_ends_its_registration() {
+    let mut world = world(KeyBindingPolicy::Prefer);
+    let mut client = world.bound_client(&key(), KeyProofShape::Browser).await;
+    let damaged = Shaky {
+        inner: world.devices.clone(),
+        damaged: true,
+        ..Shaky::default()
+    };
+    let keys = DeviceKeyService::new(damaged, world.config.clone())
+        .expect("the default configuration")
+        .with_rng(MockRng::new(90));
+    let resolver = resolver(&world.clock, &world.devices);
+    world.app = app(&world.clock, &world.sessions, keys, resolver);
+    let challenge = client.challenge.clone().unwrap();
+    let capture = TracingCapture::install();
+    assert_eq!(
+        world
+            .refresh(
+                &mut client,
+                Some(&key()),
+                KeyProofShape::Browser,
+                &challenge
+            )
+            .await,
+        StatusCode::from_u16(draft::ENDED_STATUS).unwrap()
+    );
+    assert!(client.proof_cookie().is_none());
+    assert_a_line_names_the_row(&capture, &client);
+}
+
+/// One line says that the row of `client`'s device does not read, and names
+/// the row: the person who mends the store finds it by that.
+fn assert_a_line_names_the_row(capture: &TracingCapture, client: &Client) {
+    let lines: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.message.contains("cannot be read"))
+        .collect();
+    let [line] = &lines[..] else {
+        panic!("one line about the row: {lines:?}");
+    };
+    for field in [
+        format!("tenant_id={}", tenant()),
+        format!("device_id={}", device_of(client)),
+    ] {
+        assert!(line.message.contains(&field), "{field} not in {line}");
+    }
+}
+
+/// No answer of a key path is stored by a cache, whatever it says: one that
+/// sets a proof cookie or hands out a challenge is for one client, and one
+/// that refuses holds only for the moment it was made.
+#[tokio::test]
+async fn no_answer_of_a_key_path_may_be_stored() {
+    let mut world = world(KeyBindingPolicy::Prefer);
+    let shaky = Shaky {
+        inner: world.devices.clone(),
+        ..Shaky::default()
+    };
+    let keys = DeviceKeyService::new(shaky.clone(), world.config.clone())
+        .expect("the default configuration")
+        .with_rng(MockRng::new(91));
+    world.app = app(
+        &world.clock,
+        &world.sessions,
+        keys,
+        resolver(&world.clock, &world.devices),
+    );
+    let (register, refresh) = (
+        world.config.registration_path().to_string(),
+        world.config.refresh_path().to_string(),
+    );
+    let ended = StatusCode::from_u16(draft::ENDED_STATUS).unwrap();
+    let challenged = StatusCode::from_u16(draft::CHALLENGE_STATUS).unwrap();
+    let refused = StatusCode::from_u16(draft::REFRESH_REFUSED_STATUS).unwrap();
+    let unstored = |response: &axum::response::Response, expected: StatusCode, what: &str| {
+        assert_eq!(response.status(), expected, "{what}");
+        let cache = response.headers().get(header::CACHE_CONTROL);
+        assert_eq!(
+            cache.map(|value| value.to_str().unwrap()),
+            Some("no-store"),
+            "{what}"
+        );
+    };
+
+    for shape in [KeyProofShape::Browser, KeyProofShape::App] {
+        let named = World::proof_header(shape);
+        let mut client = world.signed_in().await;
+        let answer = world.post(&mut client, &register, &[]).await;
+        unstored(&answer, StatusCode::FORBIDDEN, "a registration unproven");
+        let url = world.config.registration_url(ORIGIN);
+        let offer = client.offer.clone().unwrap();
+        let proof = World::sign(&key(), shape, &url, &offer, true);
+        shaky.set_down(true);
+        let answer = world.post(&mut client, &register, &[(named, &proof)]).await;
+        unstored(&answer, StatusCode::SERVICE_UNAVAILABLE, "no store");
+        shaky.set_down(false);
+        let answer = world.post(&mut client, &register, &[(named, &proof)]).await;
+        unstored(&answer, StatusCode::OK, "a registration");
+
+        let identifier = client.identifier.clone().unwrap();
+        let id = (draft::SESSION_ID_HEADER, identifier.as_str());
+        let answer = world.post(&mut client, &refresh, &[]).await;
+        unstored(&answer, refused, "a refresh that names no device");
+        let answer = world.post(&mut client, &refresh, &[id]).await;
+        unstored(&answer, challenged, "a challenge");
+        let url = world.config.refresh_url(ORIGIN);
+        let challenge = client.challenge.clone().unwrap();
+        let proof = World::sign(&key(), shape, &url, &challenge, false);
+        shaky.set_down(true);
+        let answer = world
+            .post(&mut client, &refresh, &[id, (named, &proof)])
+            .await;
+        unstored(&answer, StatusCode::SERVICE_UNAVAILABLE, "no store");
+        shaky.set_down(false);
+        let answer = world
+            .post(&mut client, &refresh, &[id, (named, &proof)])
+            .await;
+        unstored(&answer, StatusCode::OK, "a refresh");
+        assert!(mints_a_proof(&answer));
+
+        world
+            .devices
+            .set_trust_level(
+                &tenant(),
+                &device_of(&client),
+                DeviceTrustLevel::Revoked,
+                world.clock.now(),
+            )
+            .await
+            .unwrap();
+        let answer = world.post(&mut client, &refresh, &[id]).await;
+        unstored(&answer, ended, "a registration that ended");
+    }
+}
+
 /// At the refresh path a device that is gone, one that is revoked and one
 /// that has no key get one and the same answer, so the path tells a caller
 /// who holds nothing but an identifier nothing about the device; and a
@@ -1049,7 +1338,6 @@ async fn off_serves_a_bound_session_and_proves_a_keyed_device_by_its_token() {
 /// are refused before they reach a handler.
 #[tokio::test]
 async fn the_csrf_exemption_covers_the_two_key_paths_and_nothing_else() {
-    use axess_core::middleware::csrf::CsrfConfig;
     let world = world(KeyBindingPolicy::Prefer);
     let client = world.bound_client(&key(), KeyProofShape::Browser).await;
     let identifier = client.identifier.clone().unwrap();
@@ -1588,6 +1876,47 @@ async fn a_browser_that_quotes_its_headers_registers_and_refreshes() {
     assert_ne!(client.challenge, Some(challenge));
 }
 
+/// The offer names the algorithms of both curves, the stronger first, and a
+/// browser that picks `ES384` from it is bound with its P-384 key, is served
+/// only with its proof, and refreshes under the stored key.
+#[tokio::test]
+async fn a_browser_picks_either_curve_from_the_offer() {
+    let world = world(KeyBindingPolicy::Prefer);
+    let mut client = world.signed_in().await;
+    assert_eq!(client.algorithms.as_deref(), Some("(ES384 ES256)"));
+
+    let p384 = SoftwareKey::p384_from_seed([9; 48]);
+    assert_eq!(
+        world
+            .register(&mut client, &p384, KeyProofShape::Browser)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(world.get(&mut client, "/bound", None).await, "bound");
+    let copied: &[&str] = &[SESSION, DEVICE];
+    assert_eq!(
+        world
+            .get(&mut client.clone(), "/whoami", Some(copied))
+            .await,
+        "guest"
+    );
+
+    let challenge = client.challenge.clone().unwrap();
+    for (signer, status) in [(key(), StatusCode::BAD_REQUEST), (p384, StatusCode::OK)] {
+        assert_eq!(
+            world
+                .refresh(
+                    &mut client,
+                    Some(&signer),
+                    KeyProofShape::Browser,
+                    &challenge
+                )
+                .await,
+            status
+        );
+    }
+}
+
 /// The offer is delivered once: the response that gave the session its
 /// device carries it, and no later response inside the window does, to the
 /// owner or to anyone who presents the same cookies.
@@ -1959,6 +2288,41 @@ async fn a_keyless_devices_token_refreshes_whatever_comes_with_it() {
     }
 }
 
+/// A token stored before tokens had families is a family of its own: without
+/// the key it is a token in the wrong hands like any other, and is revoked.
+#[tokio::test]
+async fn a_keyed_devices_token_from_before_families_is_revoked_without_the_key() {
+    use axess_core::session::refresh::RefreshTokenStore as _;
+
+    let world = world(KeyBindingPolicy::Prefer);
+    let client = world.bound_client(&key(), KeyProofShape::App).await;
+    let identifier = client.identifier.clone().unwrap();
+    let device = identifier.split_once('.').unwrap().1.parse().unwrap();
+    let clock = Arc::new(world.clock.clone());
+    let (issued, tokens) = (
+        MemoryRefreshTokenStore::new().with_clock(clock.clone()),
+        MemoryRefreshTokenStore::new().with_clock(clock),
+    );
+    let (config, rng, now) = (
+        RefreshTokenConfig::default(),
+        MockRng::new(6),
+        world.clock.now(),
+    );
+    let token = issue_token(&issued, &config, &rng, device, now).await;
+    let mut row = issued.active_tokens(&uid("u1")).await.unwrap().remove(0);
+    row.family_id = None;
+    tokens.store_token(&row).await.unwrap();
+
+    let stolen = Refresh::new(&token, &tenant(), |_| async { true })
+        .device_key(&world.keys, None)
+        .device_store(&world.devices)
+        .run(&tokens, &config, &rng, now)
+        .await;
+
+    assert!(matches!(stolen, Err(RefreshError::KeyProofInvalid)));
+    assert!(tokens.active_tokens(&uid("u1")).await.unwrap().is_empty());
+}
+
 async fn issue_token(
     tokens: &MemoryRefreshTokenStore,
     config: &RefreshTokenConfig,
@@ -1972,6 +2336,7 @@ async fn issue_token(
         tenant_id: &tenant,
         device_info: None,
         device_id: Some(device),
+        tenant_provider: None,
     };
     issue_refresh_token(request, config, tokens, rng, now)
         .await
@@ -2208,6 +2573,108 @@ async fn an_app_is_recognised_by_its_request_proof_at_the_next_sign_in() {
     assert_eq!(world.get(&mut guest, "/bound", None).await, "unbound");
 }
 
+/// A replay store that never answers.
+#[derive(Clone)]
+struct UnansweringJtis;
+
+impl JtiReplayStore for UnansweringJtis {
+    async fn check_and_record(
+        &self,
+        _: &str,
+        _: &str,
+        _: std::time::Duration,
+    ) -> Result<(), JtiReplayError> {
+        Err(JtiReplayError::Backend("the store did not answer".into()))
+    }
+}
+
+/// What `keys`, in front of the sessions and devices of `world`, makes of the
+/// bound session of `client` on a request that proves its key with `jti`.
+async fn judged_by<D: DeviceStore>(
+    world: &mut World,
+    client: &Client,
+    keys: DeviceKeyService<D>,
+    jti: &str,
+) -> String {
+    let url = format!("{ORIGIN}/judged");
+    let target = ProofTarget {
+        method: "GET",
+        url: &url,
+    };
+    let proof = key().sign_request(target, world.clock.now().unix_seconds(), jti);
+    let resolver = resolver(&world.clock, &world.devices);
+    let over = app(&world.clock, &world.sessions, keys, resolver);
+    let before = std::mem::replace(&mut world.app, over);
+    let headers = [("dpop", proof.as_str())];
+    let answer = world
+        .get_with(&mut client.clone(), "/judged", None, &headers)
+        .await;
+    world.app = before;
+    answer
+}
+
+/// A bound session whose request proof could not be judged, because the
+/// replay store or the device store did not answer, is not served, and is
+/// not called a guest's either: the request is unverified, and the session is
+/// served once the store answers. What the client did, or what no retry can
+/// change, is a guest's: no proof, more proofs than the replay store keeps
+/// for one device, a device whose row does not read.
+#[tokio::test]
+async fn only_a_silent_store_leaves_a_bound_session_unverified() {
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    let mut world = world_with(KeyBindingPolicy::Prefer, true);
+    let client = world.signing_app(&key()).await;
+
+    let silent = world.keys.clone();
+    let silent = silent.with_request_proofs(UnansweringJtis, MINUTE).unwrap();
+    assert_eq!(
+        judged_by(&mut world, &client, silent, "u-1").await,
+        "unverified"
+    );
+
+    let config = world.config.clone();
+    let over = |store: Shaky| {
+        DeviceKeyService::new(store, config.clone())
+            .expect("the default configuration")
+            .with_request_proofs(SeenJtis::default(), MINUTE)
+            .unwrap()
+    };
+    let shaky = Shaky {
+        inner: world.devices.clone(),
+        ..Shaky::default()
+    };
+    shaky.set_down(true);
+    let down = judged_by(&mut world, &client, over(shaky.clone()), "u-2").await;
+    assert_eq!(down, "unverified");
+    shaky.set_down(false);
+    let answering = judged_by(&mut world, &client, over(shaky.clone()), "u-3").await;
+    assert_eq!(answering, "user");
+    let damaged = Shaky {
+        damaged: true,
+        ..shaky
+    };
+    let capture = TracingCapture::install();
+    assert_eq!(
+        judged_by(&mut world, &client, over(damaged), "u-4").await,
+        "guest"
+    );
+    assert_a_line_names_the_row(&capture, &client);
+    drop(capture);
+
+    let one_proof = axess_core::replay::MemoryJtiReplayStore::new()
+        .with_clock(Arc::new(world.clock.clone()))
+        .with_sender_capacity(1);
+    let flooded = world.keys.clone();
+    let flooded = flooded.with_request_proofs(one_proof, MINUTE).unwrap();
+    for (jti, served) in [("u-5", "user"), ("u-6", "guest")] {
+        let answer = judged_by(&mut world, &client, flooded.clone(), jti).await;
+        assert_eq!(answer, served, "{jti}");
+    }
+
+    let unproven = world.get(&mut client.clone(), "/judged", None).await;
+    assert_eq!(unproven, "guest", "no proof");
+}
+
 /// A service that takes no request proofs ignores them.
 #[tokio::test]
 async fn a_request_proof_counts_for_nothing_where_none_are_taken() {
@@ -2411,6 +2878,380 @@ async fn the_layer_reports_to_the_device_key_concern() {
         "guest"
     );
     assert_eq!(recorder.count("bound_session_unproven"), 1);
+}
+
+/// A browser refreshes once its proof ran out, so the refresh is itself a
+/// request without a proof, on a healthy client. It is counted as the
+/// refresh it is and not among the requests a stolen cookie would make.
+#[tokio::test]
+async fn a_refresh_after_the_proof_ran_out_is_not_counted_as_unproven() {
+    let recorder = Arc::new(RecordingMetrics::default());
+    let world = world_metered(recorder.clone());
+    let mut client = world.bound_client(&key(), KeyProofShape::Browser).await;
+    world.clock.advance_secs(world.proof_lifetime());
+    let identifier = client.identifier.clone().unwrap();
+    let skipped = format!("server_error;{}=\"{identifier}\"", draft::SKIPPED_ID_PARAM);
+    let answer = world
+        .post(
+            &mut client,
+            world.config.refresh_path(),
+            &[
+                (draft::SESSION_ID_HEADER, identifier.as_str()),
+                (draft::SKIPPED_HEADER, skipped.as_str()),
+            ],
+        )
+        .await;
+    assert_eq!(answer.status().as_u16(), draft::CHALLENGE_STATUS);
+    let challenge = client.challenge.clone().unwrap();
+    assert_eq!(
+        world
+            .refresh(
+                &mut client,
+                Some(&key()),
+                KeyProofShape::Browser,
+                &challenge
+            )
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(recorder.count("key_proof_challenged"), 1);
+    assert_eq!(recorder.count("key_proof_accepted"), 1);
+    assert_eq!(recorder.count("bound_session_unproven"), 0);
+    assert_eq!(
+        recorder.count("bound_session_refresh_skipped:server_error"),
+        0
+    );
+    // The same cookies anywhere else are counted.
+    client.cookies.retain(|name, _| !name.starts_with(PROOF));
+    let path = format!("{}/more", world.config.refresh_path());
+    world.post(&mut client, &path, &[]).await;
+    assert_eq!(world.get(&mut client, "/whoami", None).await, "guest");
+    assert_eq!(recorder.count("bound_session_unproven"), 2);
+}
+
+/// A request of a bound session without its proof runs as a guest that can
+/// say so, with the reason its browser gives for this session, and every
+/// other request says nothing of the kind.
+#[tokio::test]
+async fn a_guest_in_a_bound_sessions_place_is_told_apart() {
+    let recorder = Arc::new(RecordingMetrics::default());
+    let world = world_metered(recorder.clone());
+    let mut client = world.signed_in().await;
+    let unbound = world.signed_in().await;
+    assert_eq!(
+        world
+            .register(&mut client, &key(), KeyProofShape::Browser)
+            .await,
+        StatusCode::OK
+    );
+    let long_lived: &[&str] = &[SESSION, DEVICE];
+    let identifier = client.identifier.clone().unwrap();
+    let skipped = |token: &str, identifier: &str| {
+        format!("{token};{}=\"{identifier}\"", draft::SKIPPED_ID_PARAM)
+    };
+
+    for (header, says, counted) in [
+        (None, "missing", None),
+        (
+            Some(skipped("quota_exceeded", &identifier)),
+            "missing: QuotaExceeded",
+            Some("bound_session_refresh_skipped:quota_exceeded"),
+        ),
+        (
+            Some(skipped("server_error", &identifier)),
+            "missing: ServerError",
+            Some("bound_session_refresh_skipped:server_error"),
+        ),
+        (
+            Some(skipped("unreachable", &identifier)),
+            "missing: Unreachable",
+            Some("bound_session_refresh_skipped:unreachable"),
+        ),
+        // Another registration's reason is not this session's.
+        (Some(skipped("unreachable", "t.d")), "missing", None),
+        (Some("nonsense".to_string()), "missing", None),
+    ] {
+        let headers: Vec<(&str, &str)> = header
+            .iter()
+            .map(|value| (draft::SKIPPED_HEADER, value.as_str()))
+            .collect();
+        let before = recorder.count("bound_session_unproven");
+        let reason_before = counted.map(|name| recorder.count(name));
+        let mut copy = client.clone();
+        let answer = world
+            .get_with(&mut copy, "/missing-proof", Some(long_lived), &headers)
+            .await;
+        assert_eq!(answer, says, "{headers:?}");
+        // The browser's reason is counted beside the request and never in
+        // its place, so a thief who sends one hides nothing.
+        assert_eq!(recorder.count("bound_session_unproven"), before + 1);
+        assert_eq!(
+            counted.map(|name| recorder.count(name)),
+            reason_before.map(|count| count + 1)
+        );
+        assert_eq!(
+            world
+                .get_with(&mut copy, "/whoami", Some(long_lived), &headers)
+                .await,
+            "guest",
+            "{headers:?}"
+        );
+        assert_eq!(copy.cookies, client.cookies, "the guest sets no cookie");
+    }
+
+    // A session that proves its key, one that has none, and nobody.
+    let skipped = skipped("server_error", &identifier);
+    let headers = [(draft::SKIPPED_HEADER, skipped.as_str())];
+    let counted = recorder.count("bound_session_refresh_skipped:server_error");
+    for (mut client, only) in [
+        (client.clone(), None),
+        (unbound, None),
+        (client, Some(&[DEVICE][..])),
+    ] {
+        assert_eq!(
+            world
+                .get_with(&mut client, "/missing-proof", only, &headers)
+                .await,
+            "no"
+        );
+    }
+    assert_eq!(
+        recorder.count("bound_session_refresh_skipped:server_error"),
+        counted
+    );
+}
+
+/// A handler that may show a form and shows none leaves the bound session's
+/// cookie alone: the guest that runs in its place is stored, and takes over
+/// the cookie, only for a token that is in the page. A guest of its own is
+/// stored as soon as the handler takes the issuer.
+#[tokio::test]
+async fn a_guest_in_a_bound_sessions_place_is_stored_only_for_a_token() {
+    let mut world = world(KeyBindingPolicy::Prefer);
+    let mut client = world.bound_client(&key(), KeyProofShape::Browser).await;
+    let bound_view = |session: AuthSession| async move {
+        match session.data().await.key_binding.is_some() {
+            true => "bound",
+            false => "unbound",
+        }
+    };
+    world.app = axess_core::testing::fixtures::serve_guarded_with_keys(
+        Router::new()
+            .route("/bound", get(bound_view))
+            // A page that shows a form or, with a query, one that does not.
+            .route(
+                "/form",
+                get(
+                    |RawQuery(without): RawQuery, issuer: CsrfTokenIssuer| async move {
+                        match without {
+                            Some(_) => "try again".to_string(),
+                            None => issuer.token().await.into_string(),
+                        }
+                    },
+                ),
+            ),
+        CsrfConfig::new([7; 32]),
+        world.keys.clone(),
+        Sessions::without_registry_insecure(
+            world.sessions.clone(),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
+        )
+        .with_clock(world.clock.clone())
+        .with_rng(MockRng::new(83))
+        .with_device_resolver(resolver(&world.clock, &world.devices)),
+    );
+    // A signed-in client holds a CSRF token of its session's from here on.
+    assert_eq!(world.get(&mut client, "/bound", None).await, "bound");
+    let bound = client.cookies.clone();
+    let unproven = Some(&[SESSION, DEVICE][..]);
+
+    assert_eq!(
+        world.get(&mut client, "/form?without", unproven).await,
+        "try again"
+    );
+    assert_eq!(client.cookies, bound, "nothing is set");
+    assert_eq!(world.get(&mut client, "/bound", None).await, "bound");
+
+    let token = world.get(&mut client, "/form", unproven).await;
+    assert!(!token.is_empty());
+    assert_ne!(client.cookies.get(SESSION), bound.get(SESSION));
+
+    let mut stranger = Client::default();
+    world.get(&mut stranger, "/form?without", None).await;
+    assert!(stranger.cookies.contains_key(SESSION));
+}
+
+/// A sign-out and the end of an impersonation on a request without the proof
+/// end nothing, say so, and leave the client the session's cookie. The same
+/// request ends the session once it proves the key, and one that signed in
+/// itself ends what it signed in to.
+#[tokio::test]
+async fn a_sign_out_without_the_proof_says_that_nothing_was_ended() {
+    type Ending =
+        Result<(), axess_core::authn::AuthnError<axess_core::testing::mock_authn::MockStoreError>>;
+    let said = |ending: Ending| match ending {
+        Ok(()) => "ended",
+        Err(axess_core::authn::AuthnError::BoundSessionNotEnded) => "not ended",
+        Err(axess_core::authn::AuthnError::NoFlow) => "no impersonation",
+        Err(other) => panic!("{other}"),
+    };
+    let mut world = world(KeyBindingPolicy::Prefer);
+    let mut client = world.bound_client(&key(), KeyProofShape::Browser).await;
+    let identity = MockIdentityStore::new().with_clock(world.clock.clone());
+    let service = AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(world.clock.clone())
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let service = Arc::new(service);
+    let (out, end, again) = (service.clone(), service.clone(), service);
+    let clock = world.clock.clone();
+    let extra =
+        Router::new()
+            .route(
+                "/log-out",
+                get(move |session: AuthSession| async move { said(out.logout(&session).await) }),
+            )
+            .route(
+                "/end-impersonation",
+                get(move |session: AuthSession| async move {
+                    said(end.end_impersonation(&session).await)
+                }),
+            )
+            .route(
+                "/in-and-out",
+                get(move |session: AuthSession| async move {
+                    session
+                        .set_authenticated(uid("u2"), tenant(), clock.now())
+                        .await;
+                    said(again.logout(&session).await)
+                }),
+            );
+    world.app = app_with(
+        Wiring {
+            extra,
+            ..Wiring::default()
+        },
+        &world.clock,
+        &world.sessions,
+        world.keys.clone(),
+        resolver(&world.clock, &world.devices),
+    );
+    let bound = client.cookies.clone();
+    let unproven = Some(&[SESSION, DEVICE][..]);
+
+    for path in ["/log-out", "/end-impersonation"] {
+        assert_eq!(world.get(&mut client, path, unproven).await, "not ended");
+        assert_eq!(client.cookies, bound, "{path} sets nothing");
+        assert_eq!(world.get(&mut client, "/bound", None).await, "bound");
+    }
+    let mut signed_in_there = client.clone();
+    assert_eq!(
+        world
+            .get(&mut signed_in_there, "/in-and-out", unproven)
+            .await,
+        "ended"
+    );
+
+    let end = world.get(&mut client, "/end-impersonation", None).await;
+    assert_eq!(end, "no impersonation");
+    let mut copy = client.clone();
+    assert_eq!(world.get(&mut client, "/log-out", None).await, "ended");
+    assert_eq!(world.get(&mut copy, "/whoami", None).await, "guest");
+    let nobody = &mut Client::default();
+    assert_eq!(world.get(nobody, "/log-out", None).await, "ended");
+}
+
+/// An application that mints a CSRF token on every request mints none on the
+/// key paths. A browser refreshes after its proof ran out, so that request
+/// runs as a guest in the bound session's place, and a token minted for the
+/// guest would replace the session's cookie by the very answer that was to
+/// keep it.
+#[tokio::test]
+async fn a_refresh_keeps_its_session_where_a_token_is_minted_on_every_request() {
+    let mut world = world(KeyBindingPolicy::Prefer);
+    world.app = axess_core::testing::fixtures::serve_guarded_with_keys(
+        Router::new()
+            .route("/sign-in", {
+                let clock = world.clock.clone();
+                get(move |session: AuthSession| {
+                    let now = clock.now();
+                    async move {
+                        session.set_authenticated(uid("u1"), tenant(), now).await;
+                        "in"
+                    }
+                })
+            })
+            .route("/whoami", get(whoami))
+            .route(
+                "/bound",
+                get(|session: AuthSession| async move {
+                    match session.data().await.key_binding.is_some() {
+                        true => "bound",
+                        false => "unbound",
+                    }
+                }),
+            ),
+        CsrfConfig::new([7; 32]).mint_on_every_request(true),
+        world.keys.clone(),
+        Sessions::without_registry_insecure(
+            world.sessions.clone(),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
+        )
+        .with_clock(world.clock.clone())
+        .with_rng(MockRng::new(84))
+        .with_device_resolver(resolver(&world.clock, &world.devices)),
+    );
+    for shape in [KeyProofShape::Browser, KeyProofShape::App] {
+        let mut client = world.bound_client(&key(), shape).await;
+        world.clock.advance_secs(world.proof_lifetime());
+        client.cookies.retain(|name, _| !name.starts_with(PROOF));
+        let bound = client.cookies.clone();
+
+        // The challenge first, then the proof over it.
+        assert_eq!(
+            world.refresh(&mut client, None, shape, "").await,
+            StatusCode::from_u16(draft::CHALLENGE_STATUS).unwrap()
+        );
+        assert_eq!(client.cookies, bound, "the challenge sets no cookie");
+        let challenge = client.challenge.clone().unwrap();
+        assert_eq!(
+            world
+                .refresh(&mut client, Some(&key()), shape, &challenge)
+                .await,
+            StatusCode::OK
+        );
+        let mut kept = client.cookies.clone();
+        kept.retain(|name, _| !name.starts_with(PROOF));
+        assert_eq!(kept, bound, "the refresh sets the proof cookie alone");
+        assert_eq!(world.get(&mut client, "/bound", None).await, "bound");
+    }
+}
+
+/// A browser with several registrations says why in a list, which may
+/// arrive as more than one header line.
+#[tokio::test]
+async fn a_skip_reason_is_read_from_every_line_of_its_header() {
+    let world = world(KeyBindingPolicy::Prefer);
+    let mut client = world.bound_client(&key(), KeyProofShape::Browser).await;
+    let own = format!(
+        "quota_exceeded;session_identifier=\"{}\"",
+        client.identifier.clone().unwrap()
+    );
+    let request = Request::get("/missing-proof")
+        .header(header::USER_AGENT, UA)
+        .header(
+            draft::SKIPPED_HEADER,
+            "unreachable;session_identifier=\"t.d\"",
+        )
+        .header(draft::SKIPPED_HEADER, own);
+    assert_eq!(
+        world
+            .get_from(request, &mut client, Some(&[SESSION, DEVICE][..]), &[])
+            .await,
+        "missing: QuotaExceeded"
+    );
 }
 
 // ── A world that signs in through the authentication service ────────────────
@@ -2732,6 +3573,111 @@ impl LoginWorld {
     }
 }
 
+/// What a provider says of Alice.
+#[cfg(feature = "oauth")]
+fn provider_claims() -> axess_factors::oauth::OAuthClaims {
+    axess_factors::oauth::OAuthClaims {
+        provider: "idp".into(),
+        subject: "idp-u1".into(),
+        email: None,
+        email_verified: None,
+        name: None,
+        groups: vec![],
+        roles: vec![],
+        access_token: None,
+        refresh_token: None,
+        oidc_sid: Some("s1".to_owned()),
+        id_token_hint: None,
+        additional_claims: serde_json::Value::Null,
+        nonce: None,
+        dpop_key: None,
+    }
+}
+
+/// A login completed on a proven device that has no owner makes the device
+/// that person's. One the handler gave up signs nobody in and claims nothing.
+#[cfg(feature = "oauth")]
+#[tokio::test(start_paused = true)]
+async fn a_login_given_up_does_not_claim_the_browsers_device() {
+    let mut login = login_world();
+    let service = login.service.clone();
+    login.extra = login.extra.clone().route(
+        "/back-from-the-provider",
+        get(move |session: AuthSession| async move {
+            let service =
+                service.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+            let claims = provider_claims();
+            let finished = FinishedLogin {
+                claims: &claims,
+                at: common::start(),
+                issuer: Some("https://idp.example.org"),
+                kind: axess_core::authn::FederatedProvider::Custom("idp".into()),
+                begun_for: BegunFor::NoTenant,
+            };
+            leave_finished_login(&session, finished).await;
+            let alice = test_user("u1", "alice");
+            let work = service.complete_oauth_login(&alice, &claims, &session);
+            match tokio::time::timeout(std::time::Duration::from_millis(250), work).await {
+                Ok(outcome) => format!("{outcome:?}"),
+                Err(_) => "gave up".to_string(),
+            }
+        }),
+    );
+    let sessions = login.world.sessions.clone();
+    login.serve_on(&sessions);
+    let world = &login.world;
+    let mut client = world.bound_client(&key(), KeyProofShape::Browser).await;
+    assert_eq!(world.get(&mut client, "/sign-out", None).await, "out");
+    let device = device_of(&client);
+    let mut row = world
+        .devices
+        .load_fresh(&tenant(), &device)
+        .await
+        .unwrap()
+        .unwrap();
+    row.user_id = None;
+    world.devices.delete(&tenant(), &device).await.unwrap();
+    world
+        .devices
+        .create_or_find(&row, world.clock.now())
+        .await
+        .unwrap();
+    assert_eq!(world.get(&mut client, "/proven", None).await, "key");
+
+    login.identity.arm_record_event_hang();
+    assert_eq!(
+        world
+            .get(&mut client, "/back-from-the-provider", None)
+            .await,
+        "gave up"
+    );
+    login.identity.disarm_record_event_hang();
+    assert_eq!(world.get(&mut client, "/state", None).await, "guest");
+    let row = world
+        .devices
+        .load_fresh(&tenant(), &device)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.user_id, None, "nobody signed in on the device");
+
+    let signed_in = world
+        .get(&mut client, "/back-from-the-provider", None)
+        .await;
+    assert_eq!(signed_in, "Ok(())");
+    let row = world
+        .devices
+        .load_fresh(&tenant(), &device)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.user_id,
+        Some(uid("u1")),
+        "the completed login claims it"
+    );
+}
+
 /// A step-up on a bound session completes on a request that proved the key
 /// and leaves the binding as it was. Without the proof the request is a
 /// guest's and steps nothing up.
@@ -2935,6 +3881,7 @@ async fn a_family_revoked_for_a_missing_key_reaches_the_device() {
         tenant_id: &tenant,
         device_info: None,
         device_id: Some(device),
+        tenant_provider: None,
     };
     let (token, record) = issue_refresh_token(request, &config, &tokens, &rng, now)
         .await
@@ -3483,15 +4430,16 @@ struct HeldStore {
     inner: MemorySessionStore,
     held: HeldLoads,
     refusing: Arc<std::sync::atomic::AtomicBool>,
+    silent: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// A write the [`HeldStore`] refused.
+/// A read or a write the [`HeldStore`] refused.
 #[derive(Debug)]
 struct Refused;
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the session store refused the write")
+        f.write_str("the session store refused")
     }
 }
 
@@ -3503,7 +4451,14 @@ impl HeldStore {
             inner: inner.clone(),
             held: Arc::default(),
             refusing: Arc::default(),
+            silent: Arc::default(),
         }
+    }
+
+    /// Whether every load fails from here on.
+    fn refuse_loads(&self, silent: bool) {
+        self.silent
+            .store(silent, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The next `loads` loads each wait until all of them have read.
@@ -3528,7 +4483,14 @@ impl HeldStore {
 impl SessionStore for HeldStore {
     type Error = Refused;
 
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
+
     async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Refused> {
+        if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Refused);
+        }
         let barrier = {
             let mut held = self.held.lock().unwrap();
             let barrier = held.as_ref().map(|(barrier, _)| barrier.clone());
@@ -3983,6 +4945,22 @@ async fn a_step_up_is_offered_no_registration() {
     assert_eq!(client.offer, None, "a step-up over two requests");
 }
 
+/// A session that is given its device after its window has passed is offered
+/// nothing: the offer would have expired before it was made.
+#[tokio::test]
+async fn a_device_that_comes_after_the_window_is_offered_no_registration() {
+    let world = world(KeyBindingPolicy::Prefer);
+    for (late, offered) in [(0, true), (1, false)] {
+        let mut client = Client::default();
+        assert_eq!(world.get(&mut client, "/sign-in", None).await, "in");
+        client.offer = None;
+        client.cookies.remove(DEVICE);
+        world.clock.advance_secs(window_secs(&world) + late);
+        assert_eq!(world.get(&mut client, "/whoami", None).await, "user");
+        assert_eq!(client.offer.is_some(), offered, "{late}");
+    }
+}
+
 /// The bind after the handler counts the window from the login too. The
 /// session stepped up late in its window; past the window it proves its
 /// device by a key another session of the same browser registered, and is
@@ -4193,6 +5171,36 @@ async fn a_binding_whose_write_fails_has_no_row() {
     assert!(seen[0].1);
 }
 
+/// A sign-in on a request whose session could not be checked is not stored,
+/// so it takes no device either: one whose row names no owner is still
+/// nobody's afterwards. The sign-in that is stored claims it.
+#[tokio::test]
+async fn a_sign_in_that_is_not_stored_claims_no_device() {
+    let (world, _, store) = world_recording_bindings();
+    let mut client = world.bound_client(&key(), KeyProofShape::Browser).await;
+    let device = device_of(&client);
+    let owner = async || {
+        let row = world.devices.load_fresh(&tenant(), &device).await;
+        row.unwrap().unwrap().user_id
+    };
+    let mut row = world
+        .devices
+        .load_fresh(&tenant(), &device)
+        .await
+        .unwrap()
+        .unwrap();
+    row.user_id = None;
+    world.devices.save(&row, world.clock.now()).await.unwrap();
+
+    store.refuse_loads(true);
+    assert_eq!(world.get(&mut client, "/sign-in", None).await, "in");
+    assert_eq!(owner().await, None, "an unstored sign-in took the device");
+    store.refuse_loads(false);
+    assert_eq!(world.get(&mut client, "/sign-out", None).await, "out");
+    assert_eq!(world.get(&mut client, "/sign-in", None).await, "in");
+    assert_eq!(owner().await, Some(uid("u1")));
+}
+
 /// An app registers with a proof that names the registration URL as the app
 /// writes it: the configured origin with its default port or without, its
 /// host in the case the configuration wrote, or a Unicode name in its IDNA
@@ -4234,4 +5242,70 @@ async fn an_app_registers_at_any_spelling_of_the_configured_origin() {
             "{origin} as {written}: {status}"
         );
     }
+}
+
+#[path = "device_keys/attacks.rs"]
+mod attacks;
+
+/// What a browser or an app saw of a refresh behind CSRF: whether it had to
+/// replace its session cookie, what the refresh answered, and who it is after.
+async fn refresh_behind_csrf(
+    mint: bool,
+    policy: KeyBindingPolicy,
+    shape: KeyProofShape,
+) -> (bool, StatusCode, String) {
+    use axess_core::middleware::csrf::CsrfConfig;
+    let mut world = world(policy);
+    let mut client = world.bound_client(&key(), shape).await;
+    world.app = axess_core::testing::fixtures::serve_guarded_with_keys(
+        Router::new().route("/whoami", get(whoami)),
+        CsrfConfig::new([7; 32]).mint_on_every_request(mint),
+        world.keys.clone(),
+        Sessions::without_registry_insecure(
+            world.sessions.clone(),
+            axess_core::testing::test_signing_key(42),
+            axess_core::session::UnrecordedSessionEnds::insecure(),
+        )
+        .with_clock(world.clock.clone())
+        .with_rng(MockRng::new(83))
+        .with_device_resolver(resolver(&world.clock, &world.devices)),
+    );
+    assert_eq!(world.get(&mut client, "/whoami", None).await, "user");
+
+    // The proof has run out: ask without one, then answer the challenge.
+    world.clock.advance_secs(world.proof_lifetime());
+    let session = client.cookies[SESSION].clone();
+    client.challenge = None;
+    world.refresh(&mut client, None, shape, "").await;
+    let challenge = client.challenge.clone().expect("a challenge to answer");
+    let answer = world
+        .refresh(&mut client, Some(&key()), shape, &challenge)
+        .await;
+    let replaced = client.cookies.get(SESSION) != Some(&session);
+    let who = world.get(&mut client, "/whoami", None).await;
+    (replaced, answer, who)
+}
+
+/// A refresh renews the proof and leaves the session as it is: that is what
+/// it is for, and no setting may change it. The policy, the form of the proof
+/// and CSRF's minting on every request are tried in every combination.
+#[tokio::test]
+async fn a_refresh_keeps_the_session_under_every_pair_of_settings() {
+    let mut wrong = Vec::new();
+    for mint in [false, true] {
+        for policy in [KeyBindingPolicy::Prefer, KeyBindingPolicy::Require] {
+            for shape in [KeyProofShape::Browser, KeyProofShape::App] {
+                let seen = refresh_behind_csrf(mint, policy, shape).await;
+                if seen != (false, StatusCode::OK, "user".to_string()) {
+                    wrong.push(format!(
+                        "mint on every request {mint}, {policy:?}, {shape:?}: {seen:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "(session replaced, answer, who): {wrong:#?}"
+    );
 }

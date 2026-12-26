@@ -262,11 +262,9 @@ async fn dpop_iat_and_jti_come_from_the_service_clock_and_rng() {
 
     // The key takes the first 32 bytes; each proof then takes 16 `jti` bytes.
     let reference = MockRng::new(5);
-    let mut seed = [0u8; 32];
-    reference.fill_bytes(&mut seed);
     assert_eq!(
         key.thumbprint().unwrap(),
-        axess_factors::oauth::DpopKey::from_seed(seed)
+        axess_factors::oauth::DpopKey::generate(&reference)
             .thumbprint()
             .unwrap()
     );
@@ -424,6 +422,9 @@ type Pending<'a, T> =
 impl OAuthProvider for CountingRefreshes {
     fn name(&self) -> &Arc<str> {
         &self.name
+    }
+    fn issuer(&self) -> Option<&str> {
+        Some("https://idp.example.com")
     }
     fn scopes(&self) -> &[String] {
         &[]
@@ -662,4 +663,78 @@ async fn refresh_response_id_token_with_a_rotated_key_verifies() {
         .id_token_claims
         .expect("the response had an ID token");
     assert_eq!(claims.subject, "alice");
+}
+
+/// While the key set has expired and cannot be fetched, a logout token is
+/// neither valid nor invalid: the answer is a retryable 503, and the same
+/// token is acted on once the keys can be read again.
+#[tokio::test]
+async fn a_logout_token_is_retryable_while_the_key_set_cannot_be_fetched() {
+    use axess_core::federation::backchannel_logout::{BackChannelLogoutHandler, LogoutParams};
+    use axess_core::federation::sid_map::SidMap;
+    use axess_core::session::store::{MemorySessionRegistry, SessionRegistryAdapter};
+    use axum::extract::{Form, State};
+
+    axess_core::tls::install_default_provider().expect("the default provider is in force");
+    let server = MockServer::start().await;
+    let (private_der, jwk, kid) = oauth_generate_rsa_keypair();
+    oauth_mount_oidc_endpoints(&server, &jwk).await;
+    let clock = mock_clock();
+    let provider = oauth_discover_provider(&server.uri())
+        .await
+        .with_clock(clock.clone())
+        .build()
+        .expect("build");
+    let providers: Vec<Arc<dyn OAuthProvider>> = vec![Arc::new(provider)];
+    let handler = BackChannelLogoutHandler::new(
+        &providers,
+        Arc::new(SessionRegistryAdapter(
+            MemorySessionRegistry::new().with_clock(clock.clone()),
+        )),
+        SidMap::new(),
+        clock.clone(),
+    )
+    .expect("a provider with an issuer and a client id");
+
+    // Past the key set's maximum age of a day, with the endpoint down.
+    clock.advance_secs(25 * 3600);
+    let now = MOCK_EPOCH + 25 * 3600;
+    let token = sign(
+        &private_der,
+        &kid,
+        &json!({
+            "iss": server.uri(),
+            "aud": "test-client-id",
+            "iat": now,
+            "exp": now + 3600,
+            "jti": "logout-outage",
+            "sub": "user-123",
+            "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+        }),
+    );
+    let post = || {
+        BackChannelLogoutHandler::handle_backchannel_logout(
+            State(handler.clone()),
+            Form(LogoutParams {
+                logout_token: token.clone(),
+            }),
+        )
+    };
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/jwks"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    assert_eq!(post().await.status().as_u16(), 503, "nobody read the keys");
+
+    // The endpoint is back, and the back-off after a failed fetch is over.
+    server.reset().await;
+    oauth_mount_oidc_endpoints(&server, &jwk).await;
+    clock.advance_secs(6);
+    assert_eq!(
+        post().await.status().as_u16(),
+        200,
+        "the resend is acted on"
+    );
 }

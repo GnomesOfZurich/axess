@@ -95,6 +95,8 @@ cargo run -p axess-example-oauth
 
 The server listens on [http://127.0.0.1:3000](http://127.0.0.1:3000). `OAUTH_PROVISIONING` decides what an unlinked identity gets: `linked-only` (the default) refuses it, so only users linked beforehand (`Provisioner::invite`) sign in; `just-in-time` creates the user on first login. Any other value stops the start. To sign in with a personal Google account, set `OAUTH_PROVISIONING=just-in-time`.
 
+`just-in-time` creates a user only when the provider says it verified the e-mail address. For a provider that never says so, `OAUTH_EMAIL_VERIFICATION=not-required` lifts that: this example keeps no address and matches no account on one, and an application that does must leave it at `required` (the default).
+
 **Warning:** `just-in-time` against a public IdP lets anyone who can sign in there sign up here; with Google's issuer, any Google account. Use it only with an internal IdP (a Keycloak realm, an Entra tenant) whose users are already trusted, or add a policy to `TenantPolicy` first (an allowed e-mail domain, a group, an invitation).
 
 ### Running with other providers
@@ -104,6 +106,8 @@ Any OIDC provider works. Set `OAUTH_ISSUER`, `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SE
 ### Testing without an IdP
 
 `cargo test -p axess-example-oauth` drives the application as a browser does, against an in-process OIDC provider (wiremock, RSA-signed tokens). It checks that the first login creates the user and the second finds it, that the same address from a second issuer is a second user, that a linked-only tenant refuses an unlinked identity, and that both logouts end the session.
+
+`tests/attack` tries to break in: two requests of one browser in every order, a session store and registry that fail one call, and a session over its size limit. Copy it to attack your own handlers.
 
 ### Project structure
 
@@ -116,6 +120,7 @@ src/
   provisioning.rs  Claims to a local user: find, or create under the tenant policy
 tests/
   federated_login.rs  The browser-driven tests
+  attack/             Two tenants, two requests at once, failing stores
 ```
 
 ### Not covered
@@ -151,6 +156,11 @@ for providers without it (GitHub user login, Twitter/X, Discord, Reddit,
 Spotify, Strava, …). The
 [`axess_factors::social`](https://docs.rs/axess-factors/latest/axess_factors/social/)
 module docs set out the security model.
+
+This binary ends at the claims: it shows them and signs no one in. For a login
+that ends in a session, `src/social_login.rs` implements `OAuthProvider` over a
+`SocialProvider`, and `tests/social_login.rs` runs it through the same three
+calls as the OIDC login.
 
 ### What it shows
 

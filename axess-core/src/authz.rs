@@ -24,31 +24,53 @@
 //!
 //! # Quick start
 //!
-//! ```rust,ignore
-//! use axess::authz::{AuthzStore, PolicyStore, StandardRequestContext};
+#![cfg_attr(feature = "testing", doc = "```")]
+#![cfg_attr(not(feature = "testing"), doc = "```ignore")]
+//! use axess_core::authz::{AuthzError, AuthzRefusal, AuthzStore, PolicyStore, StandardRequestContext};
 //! use std::sync::Arc;
+//! # use axess_core::testing::mock_policy::MockEntityProvider as MyEntityProvider;
 //!
-//! // At startup, load Cedar policies and configure the store:
-//! let policy_store = Arc::new(PolicyStore::from_text(
-//!     include_str!("../policies/app.cedar"),
-//!     include_str!("../policies/app.cedarschema.json"),
-//! )?);
-//! // try_new catches provider <-> schema mismatches at startup.
-//! let authz = Arc::new(AuthzStore::try_new(
-//!     policy_store,
-//!     Arc::new(MyEntityProvider::new(db)),
-//!     "MyApp",
-//! )?);
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let policies = r#"
+//!     permit (
+//!         principal == MyApp::User::"alice",
+//!         action == MyApp::Action::"PostJournalEntry",
+//!         resource
+//!     ) when { context.mfa_verified };
+//! "#;
+//! # let schema = r#"{ "MyApp": {
+//! #     "entityTypes": { "User": {}, "Resource": {} },
+//! #     "actions": { "PostJournalEntry": { "appliesTo": {
+//! #         "principalTypes": ["User"], "resourceTypes": ["Resource"],
+//! #         "context": { "type": "Record", "attributes": {
+//! #             "mfa_verified": { "type": "Boolean" },
+//! #             "ip_address": { "type": "String", "required": false }
+//! #         } }
+//! #     } } }
+//! # } }"#;
 //!
-//! // In a handler, RBAC/ReBAC check. For policies that read no `context`:
-//! // when they read it, this form answers `AuthzError::ContextRequired`.
-//! let authz_session = state.authz.for_user_id(&user_id)?;
-//! authz_session.require("ViewLedger", &ledger_id).await?;
+//! // At startup, load the Cedar policies and configure the store. `try_new`
+//! // catches a mismatch of provider and schema there.
+//! let policy_store = Arc::new(PolicyStore::from_text(policies, schema)?);
+//! let provider = Arc::new(MyEntityProvider::new("MyApp"));
+//! let authz = Arc::new(AuthzStore::try_new(policy_store, provider, "MyApp")?);
 //!
-//! // With ABAC context (MFA status, IP address):
-//! let ctx = StandardRequestContext::new(mfa_complete, ip_address);
-//! let authz_session = state.authz.for_user_id_with_context(&user_id, ctx)?;
-//! authz_session.require("PostJournalEntry", &ledger_id).await?;
+//! // In a handler, with the request context the policies read (MFA status, IP
+//! // address):
+//! let ledger_id = "main".to_string();
+//! let ctx = StandardRequestContext::new(true, None);
+//! let authz_session = authz.for_user_id_with_context("alice", ctx)?;
+//! assert_eq!(authz_session.require("PostJournalEntry", &ledger_id).await, Ok(()));
+//!
+//! let without_mfa = StandardRequestContext::new(false, None);
+//! let authz_session = authz.for_user_id_with_context("alice", without_mfa)?;
+//! assert_eq!(authz_session.require("PostJournalEntry", &ledger_id).await, Err(AuthzRefusal::Denied));
+//!
+//! // `for_user_id` is for policies that read no `context`.
+//! assert!(matches!(authz.for_user_id("alice"), Err(AuthzError::ContextRequired)));
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Route gates
@@ -57,22 +79,9 @@
 //! handler runs. What its gates decide with is one [`AuthzGates`] handle,
 //! built from the policy store, a [`RequestEntityProvider`], a
 //! [`RequestContextProvider`] when the policies read `context`, the session
-//! validator and the namespace, and handed to the macro by value:
-//!
-//! ```rust,ignore
-//! let gates = AuthzGates::new(
-//!     policy_store.clone(),
-//!     Arc::new(MyRequestEntities::new(db)),
-//!     Some(Arc::new(MyRequestContext::new(clock))),
-//!     authn.session_validator(),
-//!     "MyApp",
-//! )?;
-//! let routes: Router<Stacked<Guarded>> = Router::new()
-//!     .route("/settings", get(settings).gate(require_authz!(gates, "ManageSettings", "Platform:tenant")));
-//! let routes = axess::route_gate!(routes, "/ledgers/{id}",
-//!     get(view_ledger) => axess::require_authz!(gates, "ViewLedger", "Ledger:{id}"),
-//! );
-//! ```
+//! validator and the namespace, and handed to the macro by value. The
+//! examples of [`AuthzGates`] and [`require_authz!`](crate::require_authz)
+//! show both.
 //!
 //! A policy store that reads `context` is refused there without a context
 //! provider, so a router that could not decide is never served, and a gate
@@ -109,6 +118,7 @@ pub mod provider;
 pub mod reload;
 pub mod session;
 pub mod store;
+mod undecided;
 
 // The trusted-proxy primitives live in `crate::client_address`, outside the
 // `authz` feature, though the Cedar request context wants an address: the
@@ -129,3 +139,4 @@ pub use provider::{
 };
 pub use session::{AuthzSession, AuthzStore};
 pub use store::{AuthzDecision, PolicyEvaluator, PolicyStore, validate_policies};
+pub use undecided::{AuthzUndecided, ProviderError};

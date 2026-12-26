@@ -19,7 +19,7 @@
 //! Every production caller passes its own clock to [`verify_jwt`]; the
 //! wall-clock convenience wrapper exists only for this crate's tests.
 
-use jsonwebtoken::jwk::{Jwk, JwkSet};
+use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode_header};
 
 use super::decode;
@@ -107,6 +107,32 @@ pub enum JwtError {
     /// The JWT signature or claim validation failed.
     #[error("JWT verification failed: {0}")]
     VerificationFailed(String),
+
+    /// Everything about the token stands, and whether it was presented
+    /// before is not known: the replay store did not record its `jti`, as it
+    /// did not answer or has no room for the issuer. The token is not
+    /// accepted. It is no refusal of the token: presented again, it may be.
+    #[error("jti replay store: {0}")]
+    ReplayStore(String),
+}
+
+impl JwtError {
+    /// What a workload resolver answers for this error: the token is refused,
+    /// without saying why, or, where nothing refused it, could not be judged.
+    pub(crate) fn into_identity_error(self) -> axess_identity::IdentityError {
+        match self {
+            Self::ReplayStore(_) => axess_identity::IdentityError::Unavailable(self.to_string()),
+            Self::TooLarge { .. }
+            | Self::InvalidHeader(_)
+            | Self::DisallowedAlgorithm(_)
+            | Self::MissingKid
+            | Self::UnknownKid(_)
+            | Self::AlgorithmMismatch { .. }
+            | Self::KeyConstruction(_)
+            | Self::WeakRsaKey { .. }
+            | Self::VerificationFailed(_) => axess_identity::IdentityError::NotAuthenticated,
+        }
+    }
 }
 
 /// The widest clock-skew tolerance [`verify_jwt`] accepts for `exp` and
@@ -331,12 +357,7 @@ pub(crate) fn verify_jwt_choosing(
 
     // The size bound comes first: every later step allocates in proportion
     // to the token.
-    if token.len() > super::claims::MAX_JWT_BYTES {
-        return Err(JwtError::TooLarge {
-            len: token.len(),
-            max: super::claims::MAX_JWT_BYTES,
-        });
-    }
+    check_length(token)?;
 
     // 1. Decode header (no signature check).
     let header = decode_header(token)
@@ -392,10 +413,13 @@ pub(crate) fn verify_jwt_choosing(
 /// an RSA key meets `policy`'s floor.
 fn check_key_for(jwk: &Jwk, alg: Algorithm, policy: &JwsPolicy) -> Result<(), JwtError> {
     // A key published for another use (`enc`) is not a signature key
-    // (RFC 7517 §4.2). An absent `use` is unrestricted and passes.
+    // (RFC 7517 §4.2 and §4.3). An absent `use` or `key_ops` is unrestricted
+    // and passes.
     if !published_for_signatures(jwk) {
         return Err(JwtError::KeyConstruction(
-            "the JWK is not marked for signature use (`use` is not `sig`)".to_string(),
+            "the JWK is not marked for signature use (`use` is not `sig`, or `key_ops` leaves \
+             out `verify`)"
+                .to_string(),
         ));
     }
 
@@ -403,7 +427,7 @@ fn check_key_for(jwk: &Jwk, alg: Algorithm, policy: &JwsPolicy) -> Result<(), Jw
     // `alg` member), require the header's alg to match it. Prevents key
     // confusion attacks across a rotating JWKS that mixes RSA and EC keys.
     if let Some(jwk_alg) = jwk.common.key_algorithm
-        && format!("{jwk_alg}") != format!("{alg:?}")
+        && jwk_alg != KeyAlgorithm::from(alg)
     {
         return Err(JwtError::AlgorithmMismatch {
             header_alg: alg,
@@ -431,13 +455,19 @@ fn check_rsa_floor(jwk: &Jwk, policy: &JwsPolicy) -> Result<(), JwtError> {
     Ok(())
 }
 
-/// Whether `jwk` is published for signatures: its `use` is `sig`, or it has
-/// none, which is unrestricted (RFC 7517 section 4.2).
+/// Whether `jwk` is published for signatures: its `use` is `sig` and its
+/// `key_ops` hold `verify`, each when it has one; one it lacks is
+/// unrestricted (RFC 7517 sections 4.2 and 4.3).
 fn published_for_signatures(jwk: &Jwk) -> bool {
     jwk.common
         .public_key_use
         .as_ref()
         .is_none_or(|key_use| matches!(key_use, jsonwebtoken::jwk::PublicKeyUse::Signature))
+        && jwk
+            .common
+            .key_operations
+            .as_ref()
+            .is_none_or(|ops| ops.contains(&jsonwebtoken::jwk::KeyOperations::Verify))
 }
 
 /// A token without a `kid`, verified against each key of `jwks` that could
@@ -471,7 +501,7 @@ fn decode_with_each_key(
             && jwk
                 .common
                 .key_algorithm
-                .is_none_or(|jwk_alg| format!("{jwk_alg}") == format!("{alg:?}"))
+                .is_none_or(|jwk_alg| jwk_alg == KeyAlgorithm::from(alg))
             && key_type_signs(jwk, alg)
             && check_rsa_floor(jwk, policy).is_ok()
     });
@@ -689,7 +719,23 @@ fn check_time_claims(
     Ok(())
 }
 
+/// Refuse a token longer than [`MAX_JWT_BYTES`](super::claims::MAX_JWT_BYTES),
+/// before any of it is decoded.
+pub(super) fn check_length(token: &str) -> Result<(), JwtError> {
+    if token.len() > super::claims::MAX_JWT_BYTES {
+        return Err(JwtError::TooLarge {
+            len: token.len(),
+            max: super::claims::MAX_JWT_BYTES,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod jwt_validation_tests;
+
+#[cfg(all(test, feature = "jwt-svid"))]
+mod key_type_tests;
+
 #[cfg(test)]
 mod rsa_floor_tests;

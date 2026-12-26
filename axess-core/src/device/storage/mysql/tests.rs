@@ -430,6 +430,7 @@ async fn the_sighting_lookups_read_their_index_without_a_sort() {
 }
 
 mod create_lock;
+mod renew;
 mod reseal;
 mod schema;
 
@@ -448,4 +449,46 @@ async fn init_schema_finishes_a_schema_a_crash_left_partial() {
         || store.init_schema(),
     )
     .await;
+}
+
+/// Devices seen for the first time at one moment are all stored. The index
+/// rewrite of each deletes rows that are not there yet, for which InnoDB
+/// locks the gap the others insert into, so it refuses some of them as a
+/// deadlock; those run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a running MySQL (MYSQL_URL)"]
+async fn devices_first_seen_together_are_all_stored() {
+    const ROUNDS: usize = 12;
+    const TOGETHER: usize = 16;
+    let store = store(16).await;
+    for round in 0..ROUNDS {
+        let mut writes = tokio::task::JoinSet::new();
+        for n in 0..TOGETHER {
+            let name = format!("new-{round}-{n}");
+            let hash = (round * TOGETHER + n) as u8;
+            let mut new = device(&name, hash, DeviceTrustLevel::Seen, at(10));
+            new.bindings = vec![refresh(&name)];
+            let store = store.clone();
+            writes.spawn(async move {
+                if n % 2 == 0 {
+                    store.save(&new, at(10)).await
+                } else {
+                    store.create_or_find(&new, at(10)).await.map(drop)
+                }
+            });
+        }
+        while let Some(outcome) = writes.join_next().await {
+            outcome.unwrap().expect("a first write");
+        }
+    }
+    let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let indexed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_bindings_refresh")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let all = (ROUNDS * TOGETHER) as i64;
+    assert_eq!((devices, indexed), (all, all));
 }

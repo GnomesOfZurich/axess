@@ -68,6 +68,9 @@ impl axess_factors::oauth::OAuthProvider for FapiStubProvider {
     fn name(&self) -> &std::sync::Arc<str> {
         &self.name
     }
+    fn issuer(&self) -> Option<&str> {
+        Some("https://idp.example.com")
+    }
     fn scopes(&self) -> &[String] {
         &self.scopes
     }
@@ -239,9 +242,11 @@ async fn begin_oauth_login_refuses_with_par_inflight_in_future() {
         "expires_at".to_string(),
         serde_json::Value::String(future.to_rfc3339_numeric_offset()),
     );
-    session
-        .set_custom("axess.oauth.par_inflight", serde_json::Value::Object(entry))
-        .await;
+    assert!(
+        session
+            .set_custom("axess.oauth.par_inflight", serde_json::Value::Object(entry))
+            .await
+    );
 
     let result = authn
         .begin_oauth_login("fapi-stub", &OAuthLoginOptions::default(), &session)
@@ -276,9 +281,11 @@ async fn begin_oauth_login_succeeds_with_par_inflight_at_exact_now() {
         "expires_at".to_string(),
         serde_json::Value::String(exactly_now.to_rfc3339_numeric_offset()),
     );
-    session
-        .set_custom("axess.oauth.par_inflight", serde_json::Value::Object(entry))
-        .await;
+    assert!(
+        session
+            .set_custom("axess.oauth.par_inflight", serde_json::Value::Object(entry))
+            .await
+    );
 
     let result = authn
         .begin_oauth_login("fapi-stub-eq", &OAuthLoginOptions::default(), &session)
@@ -419,15 +426,10 @@ async fn build_end_session_url_delegates_to_provider() {
     );
 }
 
-/// `clear_oauth_state` must remove every key the OAuth
-/// ceremony writes, including keys that a fresh `begin_oauth_login`
-/// does NOT overwrite. `EXPECTED_TENANT` is the canary: only
-/// `begin_oauth_login_in_tenant` sets it, so a stale value from a
-/// previous tenant-scoped flow would leak into a subsequent
-/// non-tenant flow if `clear_oauth_state` were a no-op (the
-/// `replace with ()` mutation).
+/// A begin replaces the whole ceremony, the tenant it was for included: one
+/// for no tenant says so, whatever an earlier ceremony left.
 #[tokio::test]
-async fn begin_oauth_login_clears_stale_expected_tenant() {
+async fn begin_oauth_login_states_that_it_is_for_no_tenant() {
     axess_core::tls::install_default_provider().expect("the default provider is in force");
     let clock = common::test_clock();
     let server = MockServer::start().await;
@@ -445,22 +447,25 @@ async fn begin_oauth_login_clears_stale_expected_tenant() {
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
 
-    session
-        .set_custom(
-            "axess.oauth.expected_tenant",
-            serde_json::Value::String("stale-tenant-from-prev-flow".into()),
-        )
-        .await;
-
+    let options = OAuthLoginOptions::default();
+    let tenant = test_tenant().id;
     authn
-        .begin_oauth_login("test", &OAuthLoginOptions::default(), &session)
+        .begin_oauth_login_in_tenant("test", &options, &tenant, &session)
         .await
         .expect("begin should succeed");
 
-    let after = session.get_custom("axess.oauth.expected_tenant").await;
-    assert!(
-        after.is_none(),
-        "clear_oauth_state must wipe stale EXPECTED_TENANT before new ceremony, got {after:?}"
+    authn
+        .begin_oauth_login("test", &options, &session)
+        .await
+        .expect("begin should succeed");
+
+    assert_eq!(
+        session.get_custom("axess.oauth.expected_tenant").await,
+        Some(serde_json::json!({
+            "tenant": null,
+            "provider_from_tenant": false,
+            "state": session.get_custom("axess.oauth.csrf_state").await,
+        })),
     );
 }
 
@@ -784,6 +789,67 @@ async fn a_begin_whose_ceremony_does_not_fit_is_refused() {
     assert_eq!(session.data().await.custom, before);
 }
 
+/// Data stored under a higher cap than the present one is cleared at the
+/// begin, as every write clears it, and refuses no login.
+#[tokio::test]
+async fn a_begin_in_a_session_past_a_lowered_cap_is_not_refused() {
+    use axess_core::session::AuthSession;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt as _;
+    for provider in ["plain", "fapi-stub"] {
+        let clock = common::test_clock();
+        let store = axess_core::session::store::MemorySessionStore::new()
+            .with_clock(std::sync::Arc::new(clock.clone()));
+        let authn = begin_service(&clock, FapiStubProvider::new("fapi-stub"));
+        let app = |cap: usize| {
+            let authn = authn.clone();
+            let routes = axum::Router::new()
+                .route(
+                    "/fill",
+                    axum::routing::get(|s: AuthSession| async move {
+                        let cart = serde_json::json!("c".repeat(9_000));
+                        s.set_custom("cart", cart).await.to_string()
+                    }),
+                )
+                .route(
+                    "/begin",
+                    axum::routing::get(move |s: AuthSession| async move {
+                        let options = OAuthLoginOptions::default();
+                        authn
+                            .begin_oauth_login(provider, &options, &s)
+                            .await
+                            .is_ok()
+                            .to_string()
+                    }),
+                );
+            common::serve_session_only(
+                routes,
+                axess_core::session::Sessions::without_registry_insecure(
+                    store.clone(),
+                    axess_core::testing::test_signing_key(9),
+                    axess_core::session::UnrecordedSessionEnds::insecure(),
+                )
+                .with_clock(clock.clone())
+                .with_max_custom_bytes(cap),
+            )
+        };
+        let filled = app(10_000)
+            .oneshot(Request::get("/fill").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let cookie = filled.headers()[header::SET_COOKIE].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap();
+        let begin = Request::get("/begin").header(header::COOKIE, cookie);
+        let begun = app(4_000)
+            .oneshot(begin.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let said = axum::body::to_bytes(begun.into_body(), 99).await.unwrap();
+        assert_eq!(&said[..], b"true", "{provider}");
+    }
+}
+
 /// Under the FAPI profile a ceremony that does not fit is refused after the
 /// push, and its reservation is released with the data left as it was.
 #[tokio::test]
@@ -816,6 +882,10 @@ struct RefusingStore;
 
 impl axess_core::session::store::SessionStore for RefusingStore {
     type Error = std::io::Error;
+
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
     async fn find_sessions_for_user(
         &self,
         _: &axess_core::authn::ids::UserId,

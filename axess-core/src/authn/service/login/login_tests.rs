@@ -98,7 +98,7 @@ fn build_service_builder(
 async fn check_session_unauthenticated_returns_false() {
     let service = build_service_with_identity(MockIdentityStore::new());
     let session = make_session();
-    assert!(!service.check_session(&session).await);
+    assert!(!service.check_session(&session).await.unwrap());
 }
 
 /// Kills the mutant `-> false`: authenticated session with no
@@ -107,7 +107,7 @@ async fn check_session_unauthenticated_returns_false() {
 async fn check_session_authenticated_no_registry_returns_true() {
     let service = build_service_with_identity(MockIdentityStore::new());
     let session = authenticated_session().await;
-    assert!(service.check_session(&session).await);
+    assert!(service.check_session(&session).await.unwrap());
 }
 
 /// Authenticated session + registry rejection → false. Pins the
@@ -120,7 +120,7 @@ async fn check_session_registry_rejection_returns_false() {
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = authenticated_session().await;
     assert!(
-        !service.check_session(&session).await,
+        !service.check_session(&session).await.unwrap(),
         "registry rejection must invalidate the session"
     );
 }
@@ -144,7 +144,34 @@ async fn check_session_registry_acceptance_returns_true() {
         .with_registry(registry)
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
-    assert!(service.check_session(&session).await);
+    assert!(service.check_session(&session).await.unwrap());
+}
+
+/// A registry that does not answer, and a session the layer could not check,
+/// are neither: a handler that asks does not tell the person that they are
+/// signed out.
+#[tokio::test]
+async fn check_session_without_an_answer_is_unverified() {
+    use crate::authn::SessionUnverified;
+    use crate::testing::registry_double::{RegistryDouble, Step};
+
+    let service = build_service_builder(MockIdentityStore::new())
+        .with_registry(RegistryDouble::new().before(|_, _| async { Step::Fail("down") }))
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let session = authenticated_session().await;
+    assert_eq!(
+        service.check_session(&session).await,
+        Err(SessionUnverified)
+    );
+
+    let service = build_service_with_identity(MockIdentityStore::new());
+    let session = AuthSession::from_handle(SessionHandle::new(SessionInner::detached_unverified()));
+
+    assert_eq!(
+        service.check_session(&session).await,
+        Err(SessionUnverified)
+    );
 }
 
 // ── logout ────────────────────────────────────────────

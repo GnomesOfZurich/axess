@@ -101,8 +101,10 @@ attributes and parents.
 
 **AuthzSession.** Built per request from the store:
 
-- `require(action, resource)` returns `Ok(())` or `Err(AuthzDenied)` (403);
-- `is_permitted(action, resource)` returns a boolean, for UI hints;
+- `require(action, resource)` returns `Ok(())` or an `AuthzRefusal`: a denial
+  (403), or a check that could not be made (503);
+- `is_permitted(action, resource)` returns a boolean, for UI hints, or
+  `AuthzUndecided` when the check could not be made;
 - `batch_check(checks)` evaluates several (action, resource) pairs in one call.
 
 **ABAC context.** On a store whose policies read `context` (here the delete

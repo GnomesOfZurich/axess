@@ -14,7 +14,7 @@ fn cache(clock: &MockClock) -> MemoryJtiCache {
 
 /// A proof for `HTU` signed at `iat` with the given `jti` bytes.
 fn proof(iat: i64, jti: u8) -> String {
-    let key = crate::oauth::DpopKey::from_seed([3; 32]);
+    let key = crate::oauth::DpopKey::p256_of_seed([3; 32].into());
     super::super::super::dpop::generate_dpop_proof(&key, "GET", HTU, None, iat, [jti; 16])
         .expect("a proof")
         .proof_jwt

@@ -338,6 +338,20 @@ mod serde_form {
             );
         }
     }
+
+    /// What a reader wanted is in the error of a record that holds
+    /// something else.
+    #[test]
+    fn the_readers_name_what_they_expect() {
+        use serde::de::Expected;
+        let strict: &dyn Expected = &KeyText(SessionKey::try_from_hex);
+        assert_eq!(strict.to_string(), "a session key");
+        let optional: &dyn Expected = &RecordedOption;
+        assert_eq!(
+            optional.to_string(),
+            "a session key, a session id, or nothing"
+        );
+    }
 }
 
 /// The archive of a key is its 32 bytes, as the archive of an id is its 16.
@@ -349,6 +363,16 @@ fn rkyv_archives_the_32_bytes() {
     assert_eq!(&bytes[..], key.as_bytes());
     let back: SessionKey = rkyv::from_bytes::<SessionKey, rkyv::rancor::Error>(&bytes).unwrap();
     assert_eq!(back, key);
+}
+
+/// A key reads from a text column and is refused from one of numbers.
+#[cfg(feature = "sqlx")]
+#[test]
+fn sqlx_takes_a_key_from_a_text_column_alone() {
+    use sqlx::{Sqlite, Type};
+    let reads = <SessionKey as Type<Sqlite>>::compatible;
+    assert!(reads(&<String as Type<Sqlite>>::type_info()));
+    assert!(!reads(&<i64 as Type<Sqlite>>::type_info()));
 }
 
 /// A key bound into a TEXT column is its 64 characters, and reads back.

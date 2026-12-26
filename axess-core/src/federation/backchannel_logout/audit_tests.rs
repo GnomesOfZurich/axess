@@ -88,7 +88,7 @@ async fn run(fail: bool) -> (Vec<IdpSessionEnded>, bool, StatusCode, [SessionKey
             .register(&user, s, crate::Admission::immediate())
             .await
             .unwrap();
-        sid_map.register_subject_session(ISS, "idp-sub", None, user, *s);
+        sid_map.register_subject_session(ISS, "idp-sub", None, None, user, *s);
     }
 
     // No `sid`: both sessions of the subject end, and both are reported.
@@ -217,7 +217,7 @@ async fn a_logout_sent_through_the_stack_records_no_client() {
         .register(&user, &session, crate::Admission::immediate())
         .await
         .unwrap();
-    sid_map.register_subject_session(ISS, "idp-sub", None, user, session);
+    sid_map.register_subject_session(ISS, "idp-sub", None, None, user, session);
 
     let routes: axum::Router<Stacked<Sessionless>> = axum::Router::new()
         .route(

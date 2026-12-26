@@ -17,7 +17,7 @@
 //!
 //! The impersonated session carries the administrator and the start time in
 //! its authenticated state (`ReadOnlySession::impersonation`). While it is set
-//! the service refuses refresh token issuance and factor enrolment or
+//! the service refuses refresh token issuance and passkey enrolment or
 //! deletion unless built with
 //! `AuthnServiceBuilder::with_impersonated_credential_changes_allowed`, the
 //! audit context of a request under impersonation names the administrator
@@ -36,28 +36,13 @@ use crate::authn::{
     event::{AuthEventBuilder, AuthEventType, AuthFailureReason},
     store::{FactorStore, IdentityStore},
 };
+use crate::session::age::is_within;
 use crate::session::extractor::AuthSession;
-use crate::session::store::{RevocationError, note_revocation};
 
-mod pending;
-use pending::PendingEntries;
-
-/// The error a caller sees when the registry did not confirm the end of the
-/// anchor entry of a failed impersonation: the entry may still be registered
-/// under the administrator, counted against their sessions. It is released
-/// again in the background, a bounded number of times; one that stays lasts
-/// until the registry's lifetime of an entry passes without a request using
-/// it, or until the administrator's sessions are ended, which ends it with
-/// them.
-fn anchor_not_released<E>(error: RevocationError) -> AuthnError<E>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    AuthnError::ExternalService(format!(
-        "the impersonation anchor was not released and may still be registered; it is \
-         released again in the background: {error}"
-    ))
-}
+mod claim;
+mod end;
+mod entries;
+use entries::{anchor_not_released, assume_target};
 
 impl<I, F> RequestAuthnService<I, F>
 where
@@ -95,7 +80,13 @@ where
     /// impersonation is refused with [`AuthnError::Impersonated`]. An
     /// administrator whose own
     /// account is not active is refused with [`AuthnError::NotActive`],
-    /// as a target that is not active is. Every refusal, and a target
+    /// as a target that is not active is. Of two requests that begin one on
+    /// the same session one does; the other is refused with
+    /// [`AuthnError::NoFlow`], or with [`AuthnError::ExternalService`] when
+    /// the session store did not answer, and leaves the administrator's
+    /// session as it was (`session_not_claimed`). An administrator whose
+    /// session was ended since is refused with [`AuthnError::NoFlow`] and the
+    /// same reason, and is signed out. Every refusal, and a target
     /// lookup the store could not make, leaves a failed `Impersonation`
     /// row naming the administrator as actor; the row names the target
     /// only once it was read from the store.
@@ -106,6 +97,7 @@ where
         target_user: &crate::authn::types::User,
         session: &AuthSession,
     ) -> Result<(), AuthnError<I::Error>> {
+        session.require_checked().await?;
         self.impersonate(admin_user_id, None, target_user, session)
             .await
     }
@@ -221,20 +213,17 @@ where
         // How recently the administrator authenticated, when the service was
         // built to ask. Stale authentication is refused before the target is
         // read, so the answer does not depend on which ids exist.
-        if let Some(limit) = self.inner.hardening.impersonation_max_authn_age {
-            let age = self.inner.clock.now().since(admin_snapshot.authn_time);
-            let limit = axess_clock::SignedDuration::try_from(limit)
-                .unwrap_or(axess_clock::SignedDuration::MAX);
-            if age > limit {
-                return Err(self
-                    .refuse_impersonation(
-                        admin_user_id,
-                        None,
-                        AuthFailureReason::AuthnTooOld,
-                        AuthnError::NoFlow,
-                    )
-                    .await);
-            }
+        if let Some(limit) = self.inner.hardening.impersonation_max_authn_age
+            && !is_within(admin_snapshot.authn_time, self.inner.clock.now(), limit)
+        {
+            return Err(self
+                .refuse_impersonation(
+                    admin_user_id,
+                    None,
+                    AuthFailureReason::AuthnTooOld,
+                    AuthnError::NoFlow,
+                )
+                .await);
         }
         // The target is the store's, not the caller's record of it: a
         // `User` struct is whatever the caller built, and its `tenant_id`
@@ -408,75 +397,42 @@ where
         self.require_impersonation_standing(admin_user_id, target_user, now)
             .await?;
 
+        let limit = self
+            .administrators_limit(admin_user_id, target_user, session)
+            .await?;
+
+        self.claim_administrators_session(admin_user_id, target_user, session)
+            .await?;
+
         // The admin's own session ends with this call: its cookie is about
-        // to carry the target's identity. Leaving the admin's sid in the
-        // registry would keep a session alive that nobody can reach.
+        // to carry the target's identity. Its entry becomes the one the
+        // impersonation stands on: at the finish, or, for a session no layer
+        // stands behind, as the impersonation registers.
         let admin_sid = session.registered_key().await;
 
-        // Wipe any custom JSON the admin's session was carrying. Without
-        // this, attacker-pre-seeded keys (OAuth PKCE_VERIFIER, CSRF_STATE,
-        // app-specific flags) would persist into the impersonated identity
-        // and could be used to hijack a subsequent OAuth login or bypass
-        // app-level checks performed under the assumed user.
-        session.clear_custom().await;
-
-        // Set the session to the target user's identity, with the ADMIN's
-        // authentication time. Stamping `now` made an impersonated session
-        // look like a fresh login of the target and satisfied every
-        // recent-authentication check on the strength of nothing the target
-        // did.
-        session
-            .set_authenticated(
-                target_user.id,
-                target_user.tenant_id,
-                admin_snapshot.authn_time,
-            )
-            .await;
-        // The marker `ReadOnlySession::impersonator` reads, part of the
-        // authenticated state: the custom-data cap and `clear_custom` cannot
-        // reach it, and it ends with the state.
-        session.set_impersonator(*admin_user_id, now).await;
-        // The session is still the one the administrator's login created:
-        // its absolute age cap keeps counting from that login.
-        session.keep_signed_in_at(admin_snapshot.signed_in_at).await;
-
-        // Force a session-ID rotation so the impersonating session never
-        // shares its ID with the prior admin session; relevant for any
-        // downstream code that keys things by session ID.
-        session.regenerate().await;
+        assume_target(session, admin_user_id, &admin_snapshot, target_user, now).await;
 
         let sid = session.session_key().await;
         // What is registered from here on is ended if this call is dropped
-        // before it accounts for it (see `pending`).
-        let mut pending = PendingEntries::new(self.inner.registry.clone());
+        // before it accounts for it (see `pending_entries`).
+        let began_on = (*admin_user_id, admin_sid);
+        let mut pending = self
+            .owe_impersonation(session, began_on, &admin_snapshot)
+            .await;
         // Same as complete_signup; refuse to leave an admin in
         // an Authenticated-but-untracked impersonation session.
         if let Some(reg) = &self.inner.registry {
-            // The administrator's old id ends first: the cookie carries the
-            // new identity whether or not the registry takes the new id, so
-            // the old entry must not outlive this call on a refusal.
-            note_revocation(
-                reg.invalidate_session(admin_user_id, &admin_sid).await,
-                "ending an impersonation",
-            );
-            // The administrator's standing is the impersonation's: an entry
-            // under the administrator that the session layer reads on every
-            // request, so ending the administrator's sessions ends this one.
-            let anchored = match session.impersonation().await {
-                Some(imp) => {
-                    let anchor = imp.registry_anchor(&target_user.id);
-                    pending.owe(*admin_user_id, anchor);
-                    reg.register(admin_user_id, &anchor, self.admitted_since(now))
-                        .await
-                }
-                None => false,
-            };
-            pending.owe(target_user.id, sid);
-            if !anchored
-                || !reg
-                    .register(&target_user.id, &sid, self.admitted_since(now))
-                    .await
-            {
+            let stands = self
+                .register_impersonation(
+                    reg.as_ref(),
+                    session,
+                    began_on,
+                    &target_user.id,
+                    limit,
+                    &mut pending,
+                )
+                .await;
+            if !stands {
                 let refusal = self
                     .refuse_unregistered_impersonation(
                         session,
@@ -488,13 +444,12 @@ where
                 pending.settle();
                 return Err(refusal);
             }
-            self.note_registration(reg.as_ref(), session, &target_user.id, sid)
-                .await;
         }
 
         // Record the impersonation event with both principals: the target
         // is the subject, the admin is the actor. An impersonation that
         // cannot be recorded does not stand: the session is ended.
+        session.sign_in_recording(sid).await;
         if let Err(e) = self
             .emit_audit_at(
                 AuthEventBuilder::success(AuthEventType::Impersonation)
@@ -508,8 +463,7 @@ where
             let released = self
                 .release_impersonation_anchor(session, admin_user_id, &target_user.id, &mut pending)
                 .await;
-            self.end_session_after_audit_failure(&target_user.id, session)
-                .await;
+            self.refuse_login(&target_user.id, session).await;
             pending.settle();
             return Err(match released {
                 Ok(()) => e,
@@ -523,6 +477,30 @@ where
             });
         }
 
+        // Past its last refusal, the impersonation is held to the
+        // administrator's session limit by the entry it stands on, where no
+        // layer does so at the finish.
+        let anchor = session
+            .impersonation()
+            .await
+            .map(|imp| imp.registry_anchor(&target_user.id));
+        if let Some(anchor) = anchor
+            && !self
+                .stands_under_limit(&anchor, session, &[], Some(&mut pending))
+                .await
+        {
+            let refusal = self
+                .refuse_unregistered_impersonation(
+                    session,
+                    admin_user_id,
+                    target_user,
+                    &mut pending,
+                )
+                .await;
+            pending.settle();
+            return Err(refusal);
+        }
+        session.sign_in_recorded(sid).await;
         pending.settle();
         tracing::warn!(
             admin = %admin_user_id,
@@ -531,122 +509,6 @@ where
         );
 
         Ok(())
-    }
-
-    /// Refuse an impersonation the registry did not register: end the
-    /// anchor, clear the session and write the failed row. A refusal whose
-    /// anchor is still registered says so, also when its row cannot be
-    /// written: the entry counts against the administrator until it is
-    /// ended, which the caller must learn, and the missing row is logged
-    /// beside it. An anchor whose release failed is left to `pending`, which
-    /// releases it again in the background.
-    async fn refuse_unregistered_impersonation(
-        &self,
-        session: &AuthSession,
-        admin_user_id: &crate::authn::ids::UserId,
-        target_user: &crate::authn::types::User,
-        pending: &mut PendingEntries,
-    ) -> AuthnError<I::Error> {
-        tracing::error!(
-            admin_user_id = %admin_user_id,
-            target_user_id = %target_user.id,
-            "begin_impersonation register failed; clearing session and refusing"
-        );
-        let released = self
-            .release_impersonation_anchor(session, admin_user_id, &target_user.id, pending)
-            .await;
-        session.clear().await;
-        let Err(release) = released else {
-            return self
-                .refuse_impersonation(
-                    admin_user_id,
-                    Some(target_user),
-                    AuthFailureReason::SessionNotRegistered,
-                    AuthnError::NoFlow,
-                )
-                .await;
-        };
-        if let Err(audit_error) = self
-            .record_impersonation_refusal(
-                admin_user_id,
-                Some(target_user),
-                AuthFailureReason::SessionNotRegistered,
-            )
-            .await
-        {
-            tracing::error!(
-                admin = %admin_user_id,
-                error = %audit_error,
-                "the refusal of an impersonation whose anchor may still be registered \
-                 could not be recorded"
-            );
-        }
-        anchor_not_released(release)
-    }
-
-    /// End the entry an impersonation registered under the administrator, for
-    /// an impersonation that did not stand. Read from the session before it
-    /// is cleared; without it the entry would stay in the registry, counted
-    /// against the administrator's sessions, until the registry's lifetime
-    /// of an entry passes or their sessions are ended. The registry's
-    /// refusal is returned, so the caller can say the entry is still
-    /// registered, and the entry is left to `pending`, which releases it
-    /// again in the background.
-    async fn release_impersonation_anchor(
-        &self,
-        session: &AuthSession,
-        admin_user_id: &crate::authn::ids::UserId,
-        target_id: &crate::authn::ids::UserId,
-        pending: &mut PendingEntries,
-    ) -> Result<(), RevocationError> {
-        let (Some(reg), Some(imp)) = (&self.inner.registry, session.impersonation().await) else {
-            return Ok(());
-        };
-        let anchor = imp.registry_anchor(target_id);
-        let released = reg.invalidate_session(admin_user_id, &anchor).await;
-        if released.is_err() {
-            pending.release_later(*admin_user_id, anchor);
-        }
-        released
-    }
-
-    /// End an impersonation: the session and its registry entry are
-    /// cleared and the id rotated, so nothing of the target's identity
-    /// stays on the cookie. The admin signs in again.
-    ///
-    /// Returns [`AuthnError::NoFlow`] for a session that is not
-    /// impersonating. Writes a logout audit row attributed to the target
-    /// with the admin as actor.
-    pub async fn end_impersonation(
-        &self,
-        session: &AuthSession,
-    ) -> Result<(), AuthnError<I::Error>> {
-        let Some(actor) = session.impersonator().await else {
-            return Err(AuthnError::NoFlow);
-        };
-        let target = session.user_id().await;
-        let tenant = session.tenant_id().await;
-        let sid = session.session_key().await;
-        if let (Some(reg), Some(target)) = (&self.inner.registry, &target) {
-            note_revocation(
-                reg.invalidate_session(target, &sid).await,
-                "ending an impersonation",
-            );
-            if let Some(imp) = session.impersonation().await {
-                note_revocation(
-                    reg.invalidate_session(&imp.admin, &imp.registry_anchor(target))
-                        .await,
-                    "ending an impersonation",
-                );
-            }
-        }
-        session.clear().await;
-        session.regenerate().await;
-        let mut builder = AuthEventBuilder::success(AuthEventType::LogoutAttempt)
-            .maybe_attributed_to(target.as_ref(), tenant.as_ref())
-            .with_actor(actor);
-        builder = builder.with_session(sid);
-        self.emit_audit(builder).await
     }
 
     /// Assume the identity of another user of the admin's own tenant.
@@ -665,15 +527,60 @@ where
     /// [`AuthnError::Impersonated`] and a failed row naming the administrator
     /// who holds it; [`end_impersonation`](Self::end_impersonation) first.
     ///
-    /// Pass `admin_user` (not just the id) so the rail can be enforced
-    /// without an extra `get_user` round-trip in the common case where the
-    /// caller already has the admin record loaded.
+    /// Of `admin_user` only the id is used: the administrator's tenant and
+    /// standing are read from the store, as the target's are.
+    ///
+    /// # Example
+    ///
+    /// `session` is the one the administrator signed in on:
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::authn::{AuthnError, AuthnService};
+    /// # use axess_core::authn::{AuditContext, RequestAudit};
+    /// # use axess_core::testing::{
+    /// #     AuthSessionTestExt, MockClock, MockFactorStore, MockIdentityStore, tenant_record_at,
+    /// #     test_session, user_record_at,
+    /// # };
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let (clock, start) = (MockClock::at_reference(), MockClock::reference_time());
+    /// # let admin = user_record_at("admin", "acme", start);
+    /// # let alice = user_record_at("alice", "acme", start);
+    /// # let guest = user_record_at("guest", "example", start);
+    /// # let identity = MockIdentityStore::new()
+    /// #     .with_clock(clock.clone())
+    /// #     .with_tenant(tenant_record_at("acme", start))
+    /// #     .with_tenant(tenant_record_at("example", start))
+    /// #     .with_user(admin.clone())
+    /// #     .with_user(alice.clone())
+    /// #     .with_user(guest.clone());
+    /// # let service = AuthnService::builder(identity, MockFactorStore::new())
+    /// #     .with_clock(clock)
+    /// #     .build()
+    /// #     .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let session = test_session();
+    /// # session.set_authenticated(admin.id, admin.tenant_id, start).await;
+    ///
+    /// // `guest` is a user of another tenant.
+    /// let refused = service.begin_impersonation(&admin, &guest, &session).await;
+    /// assert!(matches!(refused, Err(AuthnError::CrossTenant)));
+    /// assert_eq!(session.user_id().await, Some(admin.id));
+    ///
+    /// service.begin_impersonation(&admin, &alice, &session).await?;
+    /// assert!(session.is_authenticated().await);
+    /// assert_eq!(session.user_id().await, Some(alice.id));
+    /// assert_eq!(session.impersonator().await, Some(admin.id));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn begin_impersonation(
         &self,
         admin_user: &crate::authn::types::User,
         target_user: &crate::authn::types::User,
         session: &AuthSession,
     ) -> Result<(), AuthnError<I::Error>> {
+        session.require_checked().await?;
         // The admin's tenant is the store's, as the target's is: the
         // supplied records only name the principals.
         let stored_admin_tenant = self

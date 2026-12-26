@@ -1,0 +1,6 @@
+@step_up("passkey")
+permit (
+    principal == App::User::"alice",
+    action == App::Action::"View",
+    resource
+) when { principal.age > 17 && principal has name };

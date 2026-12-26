@@ -1,6 +1,6 @@
 """Where a page or a doc comment still teaches a name a release removed.
 
-Read by scripts/check-doc-identifiers.sh for its REMOVED_IN_0_21 set, whose
+Read by scripts/check-doc-identifiers.sh for its REMOVED_RECENTLY set, whose
 entries the CamelCase patterns of that gate cannot all see: a lowercase
 module path (`client_ip::`), a member called with its arguments
 (`KeyEnforcement::of(&parts)`), a macro (`require_authn!`), a lowercase name
@@ -138,7 +138,7 @@ def report(taught, migrating):
     """The lines that report each entry still taught, one per mention."""
     total = sum(len(sites) for sites in taught.values())
     lines = [
-        f"ERROR: {len(taught)} name(s) removed in 0.21.0 are still taught outside "
+        f"ERROR: {len(taught)} removed name(s) are still taught outside "
         f"the migration pages ({total} mention(s)):",
         "",
     ]

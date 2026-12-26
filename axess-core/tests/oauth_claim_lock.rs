@@ -7,6 +7,7 @@ use axess_core::testing::fixtures as common;
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
 use axess_core::authn::service::OAuthCallbackRoute;
+use axess_core::testing::oauth_provider::{BegunFor, FinishedLogin, leave_finished_login};
 use axess_core::testing::registry_double::{RegistryDouble, RegistryOp, Step};
 use axess_core::{
     authn::service::AuthnService,
@@ -15,30 +16,11 @@ use axess_core::{
         test_session,
     },
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::test_tenant;
 
 // These tests exercise `complete_oauth_login` directly, bypassing the HTTP
 // ceremony, so they can drive `verify_oauth_claim_lock` and
 // `register_oauth_session_or_clear` along every branch.
-
-/// Compute the claim-binding lock exactly as `compute_claim_lock` does:
-/// SHA-256 over the provider, the subject and the session key's 32 bytes,
-/// each behind its length, as URL-safe base64.
-async fn test_claim_lock(
-    provider: &str,
-    subject: &str,
-    session: &axess_core::AuthSession,
-) -> String {
-    use sha2::{Digest, Sha256};
-    let key = session.session_key().await;
-    let mut hasher = Sha256::new();
-    for field in [provider.as_bytes(), subject.as_bytes(), key.as_bytes()] {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field);
-    }
-    URL_SAFE_NO_PAD.encode(hasher.finalize())
-}
 
 /// Minimal `OAuthClaims` for claim-lock and registry tests.
 fn test_claims(provider: &str, subject: &str) -> axess_factors::oauth::OAuthClaims {
@@ -57,6 +39,18 @@ fn test_claims(provider: &str, subject: &str) -> axess_factors::oauth::OAuthClai
         additional_claims: serde_json::Value::Null,
         nonce: None,
         dpop_key: None,
+    }
+}
+
+/// A login of `claims` through a provider of no built-in kind, whose callback
+/// arrived at the start of the test's world.
+fn finished(claims: &axess_factors::oauth::OAuthClaims) -> FinishedLogin<'_> {
+    FinishedLogin {
+        claims,
+        at: common::start(),
+        issuer: None,
+        kind: axess_core::authn::FederatedProvider::Custom(claims.provider.to_string()),
+        begun_for: BegunFor::NoTenant,
     }
 }
 
@@ -132,12 +126,7 @@ async fn wrong_claim_lock_returns_no_flow() {
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
 
     let session = test_session();
-    session
-        .set_custom(
-            "axess.oauth.claim_lock",
-            serde_json::Value::String("totally-wrong-lock-value".to_string()),
-        )
-        .await;
+    leave_finished_login(&session, finished(&test_claims("idp2", "another subject"))).await;
 
     let claims = test_claims("idp2", "sub2");
     let result = authn.complete_oauth_login(&user, &claims, &session).await;
@@ -174,10 +163,7 @@ async fn register_failure_returns_no_flow() {
 
     let session = test_session();
     let claims = test_claims("idp3", "sub3");
-    let lock = test_claim_lock("idp3", "sub3", &session).await;
-    session
-        .set_custom("axess.oauth.claim_lock", serde_json::Value::String(lock))
-        .await;
+    leave_finished_login(&session, finished(&claims)).await;
 
     let result = authn.complete_oauth_login(&user, &claims, &session).await;
     assert!(
@@ -215,10 +201,7 @@ async fn active_user_with_working_registry_returns_ok() {
 
     let session = test_session();
     let claims = test_claims("idp4", "sub4");
-    let lock = test_claim_lock("idp4", "sub4", &session).await;
-    session
-        .set_custom("axess.oauth.claim_lock", serde_json::Value::String(lock))
-        .await;
+    leave_finished_login(&session, finished(&claims)).await;
 
     let result = authn.complete_oauth_login(&user, &claims, &session).await;
     assert!(
@@ -266,10 +249,7 @@ async fn suspended_user_post_register_returns_locked() {
 
     let session = test_session();
     let claims = test_claims("idp5", "sub5");
-    let lock = test_claim_lock("idp5", "sub5", &session).await;
-    session
-        .set_custom("axess.oauth.claim_lock", serde_json::Value::String(lock))
-        .await;
+    leave_finished_login(&session, finished(&claims)).await;
 
     let result = authn
         .complete_oauth_login(&suspended_user, &claims, &session)
@@ -313,43 +293,65 @@ async fn verify_provider_issuer_mismatch_returns_csrf_mismatch() {
     // build_auth_url, so we can't use begin_oauth_login here.
     let csrf = "ax028-issuer-csrf-state-1234567890";
     let pkce_verifier = "a".repeat(43); // RFC 7636 §4.1 minimum, unreserved alphabet
-    session
-        .set_custom(
-            "axess.oauth.csrf_state",
-            serde_json::Value::String(csrf.into()),
-        )
-        .await;
-    session
-        .set_custom(
-            "axess.oauth.nonce",
-            serde_json::Value::String("test-nonce".into()),
-        )
-        .await;
-    session
-        .set_custom(
-            "axess.oauth.pkce_verifier",
-            serde_json::Value::String(pkce_verifier),
-        )
-        .await;
-    session
-        .set_custom(
-            "axess.oauth.provider",
-            serde_json::Value::String("idp-issuer-check".into()),
-        )
-        .await;
-    session
-        .set_custom(
-            "axess.oauth.started",
-            serde_json::Value::String(common::start().to_rfc3339_numeric_offset()),
-        )
-        .await;
+    assert!(
+        session
+            .set_custom(
+                "axess.oauth.csrf_state",
+                serde_json::Value::String(csrf.into()),
+            )
+            .await
+    );
+    assert!(
+        session
+            .set_custom(
+                "axess.oauth.expected_tenant",
+                serde_json::json!({
+                    "tenant": null, "provider_from_tenant": false, "state": csrf,
+                }),
+            )
+            .await
+    );
+    assert!(
+        session
+            .set_custom(
+                "axess.oauth.nonce",
+                serde_json::Value::String("test-nonce".into()),
+            )
+            .await
+    );
+    assert!(
+        session
+            .set_custom(
+                "axess.oauth.pkce_verifier",
+                serde_json::Value::String(pkce_verifier),
+            )
+            .await
+    );
+    assert!(
+        session
+            .set_custom(
+                "axess.oauth.provider",
+                serde_json::Value::String("idp-issuer-check".into()),
+            )
+            .await
+    );
+    assert!(
+        session
+            .set_custom(
+                "axess.oauth.started",
+                serde_json::Value::String(common::start().to_rfc3339_numeric_offset()),
+            )
+            .await
+    );
     // Attacker-controlled issuer; does NOT match provider's real issuer.
-    session
-        .set_custom(
-            "axess.oauth.provider_issuer",
-            serde_json::Value::String("https://attacker.example.com".into()),
-        )
-        .await;
+    assert!(
+        session
+            .set_custom(
+                "axess.oauth.provider_issuer",
+                serde_json::Value::String("https://attacker.example.com".into()),
+            )
+            .await
+    );
 
     let result = authn
         .finish_oauth_login(

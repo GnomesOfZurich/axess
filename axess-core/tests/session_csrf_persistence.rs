@@ -31,6 +31,10 @@ struct ForgetfulStore;
 
 impl SessionStore for ForgetfulStore {
     type Error = <MemorySessionStore as SessionStore>::Error;
+
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        MemorySessionStore::is_unreadable_row(error)
+    }
     async fn find_sessions_for_user(
         &self,
         _: &axess_core::authn::ids::UserId,

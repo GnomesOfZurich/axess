@@ -9,11 +9,13 @@ pub enum LifetimeFault {
     /// `max_ttl` is a cap of no time, so no token fits under it.
     #[error("the max-TTL cap is no time")]
     ZeroCap,
-    /// `exp` is not after the IdP clock's now: the token is born expired.
+    /// `exp` is not after the IdP clock's now, in the whole seconds the token
+    /// states: the token is born expired.
     #[error("the token expires at or before now")]
     AlreadyExpired,
-    /// `nbf` is after `exp`: the token is never valid.
-    #[error("not-before is after expiry")]
+    /// `nbf` is at or after `exp`, in the whole seconds the token states: the
+    /// token is never valid.
+    #[error("not-before is at or after expiry")]
     NotBeforeAfterExpiry,
 }
 
@@ -45,8 +47,8 @@ pub enum IssuanceError<KE: std::error::Error + Send + Sync + 'static> {
         max: Duration,
     },
     /// The cap or the claim set cannot produce a usable token: the cap is of
-    /// no time, `exp` is not after the IdP clock's now, or `nbf` is after
-    /// `exp`. The reason says which.
+    /// no time, `exp` is not after the IdP clock's now, or `nbf` is not
+    /// before `exp`. The reason says which.
     #[error("invalid token lifetime: {0}")]
     InvalidLifetime(LifetimeFault),
     /// The claim set names no audience and the IdP was not told to allow

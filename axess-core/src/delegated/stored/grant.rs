@@ -151,6 +151,67 @@ pub fn grant_client(
 /// 32-byte draws, each base64url-encoded without padding (43
 /// characters). The raw bytes are zeroed once encoded. The challenge
 /// is `BASE64URL(SHA-256(verifier))`.
+///
+/// # Example
+///
+/// Both halves of a grant, with [`complete_grant`] in the callback handler:
+///
+/// ```
+/// use axess_core::delegated::stored::{
+///     DelegatedProvider, begin_grant, complete_grant, grant_client,
+/// };
+///
+/// # use axess_core::delegated::error::DelegatedError;
+/// # use wiremock::{Mock, ResponseTemplate, matchers::{body_string_contains, method, path}};
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # axess_core::tls::install_default_provider()?;
+/// # let server = wiremock::MockServer::start().await;
+/// # Mock::given(method("POST"))
+/// #     .and(path("/token"))
+/// #     .and(body_string_contains("code=code-from-the-idp"))
+/// #     .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+/// #         "access_token": "access-1",
+/// #         "refresh_token": "refresh-1",
+/// #         "token_type": "Bearer",
+/// #         "expires_in": 3600,
+/// #         "scope": "mail.read",
+/// #     })))
+/// #     .mount(&server)
+/// #     .await;
+/// # let idp = server.uri();
+/// # let rng = axess_rng::testing::MockRng::new(1);
+/// # let clock = axess_clock::testing::MockClock::at_reference();
+/// let provider = DelegatedProvider::new(
+///     "mail",
+///     format!("{idp}/authorize").parse()?,
+///     format!("{idp}/token").parse()?,
+///     "example-api",
+///     "example-secret",
+///     "https://app.example.org/connect/callback".parse()?,
+/// )
+/// .with_default_scopes(["mail.read", "offline_access"]);
+///
+/// // The user connects their mailbox: redirect the browser to `url`, and keep
+/// // `context` for the callback, in the user's session for one.
+/// let (url, context) = begin_grant(&provider, &[], &rng)?;
+/// assert!(url.as_str().contains("response_type=code"));
+/// assert!(url.as_str().contains("scope=mail.read+offline_access"));
+///
+/// // The provider sends the browser back with a code and the state.
+/// # let (code, state) = ("code-from-the-idp", context.state.clone());
+/// let http = grant_client(|settings| settings)?;
+/// let credential = complete_grant(&provider, &context, code, &state, &http, &clock).await?;
+/// assert_eq!(&*credential.access_token, "access-1");
+/// // The user granted less than was asked for.
+/// assert_eq!(credential.scopes, ["mail.read"]);
+///
+/// // A callback with another state is refused before anything is sent.
+/// let forged = complete_grant(&provider, &context, code, "another", &http, &clock).await;
+/// assert!(matches!(forged, Err(DelegatedError::StateMismatch)));
+/// # Ok(())
+/// # }
+/// ```
 pub fn begin_grant(
     provider: &DelegatedProvider,
     scopes_override: &[String],
@@ -232,6 +293,8 @@ fn random_token(rng: &dyn SecureRng) -> Zeroizing<String> {
 /// Token expiry is measured from `clock`, so a simulated clock gives a
 /// deterministic `expires_at`; use [`complete_grant_at`] to supply the
 /// instant itself.
+///
+/// [`begin_grant`] has an example of both halves.
 pub async fn complete_grant(
     provider: &DelegatedProvider,
     context: &GrantContext,
@@ -356,9 +419,13 @@ enum TokenRequest {
 /// endpoint stated. `scope` is `None` when the response omitted the field,
 /// which RFC 6749 §5.1 and §6 define as "unchanged", so each caller falls
 /// back to the scopes it already knows; `credential.scopes` is empty then.
+/// `token_type` is `None` when the response omitted the type it must state:
+/// `credential.token_type` is `Bearer` then, and a refresh falls back to the
+/// type of the token it replaces.
 pub(super) struct TokenGrant {
     pub(super) credential: StoredDelegation,
     pub(super) scope: Option<Vec<String>>,
+    pub(super) token_type: Option<String>,
 }
 
 /// POST to the IdP's token endpoint with HTTP Basic auth carrying the
@@ -471,11 +538,16 @@ async fn parse_token_response(
             provider: provider.name.clone(),
             registration: Some(GrantRegistration::of(provider)),
             access_token: parsed.access_token,
-            refresh_token: parsed.refresh_token,
+            // An empty one is none: a refresh then keeps the token it has.
+            refresh_token: parsed.refresh_token.filter(|token| !token.is_empty()),
             expires_at,
             scopes: Vec::new(),
-            token_type: parsed.token_type.unwrap_or_else(|| "Bearer".to_string()),
+            token_type: parsed
+                .token_type
+                .clone()
+                .unwrap_or_else(|| "Bearer".to_string()),
         },
         scope,
+        token_type: parsed.token_type,
     })
 }

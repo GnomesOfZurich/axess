@@ -51,7 +51,7 @@ const IAT: i64 = 1_767_225_600;
 const JTI: [u8; 16] = [0xab; 16];
 
 fn key(seed: u8) -> DpopKey {
-    DpopKey::from_seed([seed; 32])
+    DpopKey::p256_of_seed([seed; 32].into())
 }
 
 /// Confirm `BTreeMap`-driven canonical JWK matches the lex-ordered JSON
@@ -122,7 +122,7 @@ fn known_seed_yields_known_thumbprint() {
         0x1f, 0x20,
     ];
     let proof = generate_dpop_proof(
-        &DpopKey::from_seed(seed),
+        &DpopKey::p256_of_seed(seed.into()),
         "GET",
         "https://rs.example.com/",
         None,

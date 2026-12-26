@@ -255,3 +255,19 @@ async fn a_key_under_a_session_id_is_not_read() {
     assert_eq!(left_by_an_earlier_release, [format!("{prefix}:sess:{id}")]);
     remove_all(&client, &prefix).await;
 }
+
+/// What a session accepts as custom data, the store holds, plain and
+/// sealed.
+#[tokio::test]
+#[ignore = "requires a running Valkey (VALKEY_URL)"]
+async fn it_holds_what_a_session_accepts() {
+    let client = connect().await;
+    let sweep = sweep();
+    for (store, _) in stores(&client, &sweep) {
+        crate::session::storage::storable_tests::assert_accepted_is_stored(
+            store,
+            Some(crate::session::storage::session_codec::DEFAULT_MAX_PAYLOAD_BYTES),
+        )
+        .await;
+    }
+}

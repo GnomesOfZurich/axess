@@ -1,6 +1,8 @@
 //! The device-key concern: registrations, proofs, and what the session layer
 //! does with sessions held to a key.
 
+use crate::device_key::RefreshSkipped;
+
 /// Counters for device keys: the key service and the session layer that
 /// enforces it. Fed when the service is given the sinks
 /// (`DeviceKeyService::with_metrics`).
@@ -39,7 +41,9 @@ pub trait DeviceKeyMetrics: Send + Sync + 'static {
 
     /// A proof riding on a request that held a session bound to the device
     /// did not stand (a replayed `jti`, an `iat` outside the accepted span,
-    /// another key, a revoked device, a device with no key).
+    /// another key, a revoked device, a device with no key, a device whose
+    /// row cannot be read, more proofs than the replay store keeps for one
+    /// device).
     fn request_proof_refused(&self) {}
 
     /// A proof riding on a request that held no session bound to the device
@@ -56,8 +60,20 @@ pub trait DeviceKeyMetrics: Send + Sync + 'static {
 
     /// A request of a session bound to a key arrived without a proof of the
     /// key and ran as a guest. A copied session cookie is one; so is a
-    /// client whose proof expired before it refreshed.
+    /// client whose proof expired before it refreshed. The refresh itself and
+    /// a registration are not counted here: a client refreshes when its proof
+    /// has run out, and those paths count their own answers.
     fn bound_session_unproven(&self) {}
+
+    /// One of the requests [`bound_session_unproven`](Self::bound_session_unproven)
+    /// counted said that its browser had chosen to send it without a
+    /// refresh, and why. The caller's claim: a rate of
+    /// [`QuotaExceeded`](RefreshSkipped::QuotaExceeded) says the proof
+    /// lifetime is too short, one of the other two that users are signed
+    /// out by an outage of the refresh path.
+    fn bound_session_refresh_skipped(&self, reason: RefreshSkipped) {
+        let _ = reason;
+    }
 
     /// [`KeyBindingPolicy::Require`](crate::device_key::KeyBindingPolicy::Require)
     /// ended a signed-in session (in a step-up too) that was not bound when

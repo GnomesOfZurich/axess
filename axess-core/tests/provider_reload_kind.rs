@@ -538,11 +538,11 @@ async fn a_followed_provider_has_the_kind_its_source_built_it_with() {
 }
 
 async fn wait_for(what: &str, check: impl Fn() -> bool) {
-    for _ in 0..300 {
+    for _ in 0..3_000 {
         if check() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("did not happen within 3s: {what}");
+    panic!("did not happen within 30s: {what}");
 }

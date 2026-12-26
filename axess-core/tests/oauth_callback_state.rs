@@ -14,6 +14,7 @@ use axess_core::testing::fixtures as common;
 
 use axess_clock::testing::MockClock;
 use axess_core::authn::AuditContext;
+use axess_core::authn::AuthnError;
 use axess_core::authn::RequestAudit;
 use axess_core::authn::event::{AuthEventStatus, AuthEventType, AuthFailureReason};
 use axess_core::authn::factor::FederatedProvider;
@@ -286,6 +287,56 @@ async fn a_callback_whose_audit_row_fails_leaves_no_claim_lock() {
     );
 }
 
+/// A completion that is refused after its callback finished leaves nothing
+/// of the ceremony in the session: neither the tenant it was bound to nor
+/// the kind of its provider, which serves that one completion.
+#[tokio::test]
+async fn a_refused_completion_leaves_nothing_of_the_ceremony() {
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new().with_clock(clock.clone());
+    let svc = service(&clock, &identity, vec![idp(&clock, "idp")]);
+    let session = test_session();
+    svc.begin_oauth_login_in_tenant(
+        "idp",
+        &OAuthLoginOptions::default(),
+        &common::tid("t1"),
+        &session,
+    )
+    .await
+    .expect("begin");
+    let state = session.get_custom(keys::CSRF_STATE).await.expect("state");
+    let claims = svc
+        .finish_oauth_login(
+            OAuthCallbackRoute::global("idp"),
+            "code",
+            state.as_str().expect("text"),
+            None,
+            &session,
+        )
+        .await
+        .expect("the callback finishes");
+    let left = session.get_custom(keys::CLAIM_LOCK).await.expect("a lock");
+    for member in ["tenant", "kind"] {
+        assert!(
+            !left[member].is_null(),
+            "{member} is recorded for the completion"
+        );
+    }
+
+    let other = common::test_user_in_tenant("u1", "alice", "t2");
+    let refused = svc.complete_oauth_login(&other, &claims, &session).await;
+    assert!(
+        matches!(refused, Err(AuthnError::CrossTenant)),
+        "{refused:?}"
+    );
+    assert!(!session.is_authenticated().await);
+    assert!(
+        ceremony(&session).await.iter().all(Option::is_none),
+        "nothing of the ceremony is left"
+    );
+    assert_eq!(session.get_custom(keys::CLAIM_LOCK).await, None);
+}
+
 /// A callback whose session cannot hold the kind of the provider it reached
 /// fails as `NoFlow`, recorded as `provider_unavailable`, returns no claims
 /// and leaves no claim lock: the login could not record what it ran
@@ -491,4 +542,70 @@ async fn an_issuer_with_a_trailing_slash_is_kept_as_configured_and_finishes() {
     )
     .await
     .expect("the same issuer finishes the login");
+}
+
+/// A stored PKCE verifier no login of this service writes (too short, or with
+/// a character RFC 7636 does not allow) is refused before the provider is
+/// asked: the failure is recorded and the ceremony ends.
+#[tokio::test]
+async fn a_stored_verifier_outside_the_rfc_ends_the_ceremony() {
+    for verifier in ["v".repeat(42), format!("{} ", "v".repeat(43))] {
+        let clock = common::test_clock();
+        let identity = MockIdentityStore::new().with_clock(clock.clone());
+        let svc = service(&clock, &identity, vec![idp(&clock, "idp")]);
+        let session = test_session();
+        let state = begin_in(&svc, "idp", &session).await;
+        assert!(
+            session
+                .set_custom(keys::PKCE_VERIFIER, verifier.clone().into())
+                .await
+        );
+
+        let route = OAuthCallbackRoute::global("idp");
+        let refused = svc
+            .finish_oauth_login(route, "code", &state, None, &session)
+            .await;
+
+        assert!(
+            matches!(refused, Err(OAuthError::InvalidParameter)),
+            "{verifier:?}: {refused:?}"
+        );
+        let reason = AuthFailureReason::PkceVerifierInvalid;
+        assert_eq!(failures(&identity, &reason), 1);
+        assert!(ceremony(&session).await.iter().all(Option::is_none));
+    }
+}
+
+/// A provider may set how long a login takes, up to the ten minutes RFC 6749
+/// recommends for an authorization code: a longer one is cut to that, with a
+/// warning, and ten minutes themselves are taken as set.
+#[tokio::test]
+async fn a_providers_login_time_is_cut_to_ten_minutes_with_a_warning() {
+    let secs = std::time::Duration::from_secs;
+    for (configured, allowed, warned) in [(300, 300, false), (600, 600, false), (601, 600, true)] {
+        for (age, admitted) in [(allowed, true), (allowed + 1, false)] {
+            let clock = common::test_clock();
+            let identity = MockIdentityStore::new().with_clock(clock.clone());
+            let slow = idp(&clock, "idp").with_ceremony_timeout(secs(configured));
+            let svc = service(&clock, &identity, vec![slow]);
+            let session = test_session();
+            let state = begin_in(&svc, "idp", &session).await;
+            clock.advance_secs(age);
+            let capture = axess_testing::mock_tracing::TracingCapture::install();
+
+            let route = OAuthCallbackRoute::global("idp");
+            let res = svc
+                .finish_oauth_login(route, "code", &state, None, &session)
+                .await;
+
+            let case = format!("{configured} s configured, {age} s old");
+            match res {
+                Ok(_) => assert!(admitted, "{case}"),
+                Err(OAuthError::Expired) => assert!(!admitted, "{case}"),
+                Err(other) => panic!("{case}: {other:?}"),
+            }
+            let told = capture.contains_at_level(tracing::Level::WARN, "ceremony_timeout exceeds");
+            assert_eq!(told, warned, "{case}: {:?}", capture.events());
+        }
+    }
 }

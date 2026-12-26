@@ -13,14 +13,38 @@
 //! Each store takes a connection pool by value, so the session and device
 //! stores can share one pool:
 //!
-//! ```ignore
+#![cfg_attr(all(feature = "sqlite", feature = "testing"), doc = "```")]
+#![cfg_attr(not(all(feature = "sqlite", feature = "testing")), doc = "```ignore")]
+//! use axess_core::device::{
+//!     CachedDeviceStore, DefaultFingerprintExtractor, DeviceLifecycleService,
+//!     LifecycleDeviceResolver, TenantSource,
+//! };
+//! use axess_core::session::SessionCrypto;
+//! use axess_core::{SessionPrincipals, SqliteDeviceStore, SqliteSessionStore};
+//! use sqlx::SqlitePool;
+//!
+//! # use axess_core::{AuthStack, authn::AuthnService};
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let (db_url, envelope_key) = ("sqlite::memory:", axess_core::testing::test_key(1));
+//! # let (ttl, capacity) = (std::time::Duration::from_secs(30), 4096);
+//! # let clock = axess_core::MockClock::at_reference();
+//! # let per_tenant_pepper: axess_core::device::TenantPepperResolver =
+//! #     std::sync::Arc::new(|_| axess_core::testing::test_key(2));
+//! # let authn = AuthnService::builder_from_backend(axess_core::InMemoryBackend::new())
+//! #     .with_registry(axess_core::MemorySessionRegistry::new())
+//! #     .build();
+//! # let signing_key = axess_core::testing::test_signing_key(3);
+//! # let csrf = axess_core::testing::test_csrf();
+//! # let stack = AuthStack::new((), axess_core::testing::test_edge());
+//! # let routes = axum::Router::new();
 //! // 1. shared persistence
-//! let pool   = SqlitePool::connect(&db_url).await?;
+//! let pool = SqlitePool::connect(db_url).await?;
 //! let crypto = SessionCrypto::new(envelope_key);
 //!
 //! // 2. session + device stores on the same pool
 //! let sessions = SqliteSessionStore::new(pool.clone(), crypto.clone());
-//! let devices  = SqliteDeviceStore::new(pool.clone(), crypto);
+//! let devices = SqliteDeviceStore::new(pool, crypto);
 //! sessions.init_schema().await?;
 //! devices.init_schema().await?;
 //!
@@ -36,13 +60,23 @@
 //! // 5. opt-in: resolver that finds or mints the device per request, in
 //! //    the tenant the session runs in
 //! let extractor = DefaultFingerprintExtractor::new(per_tenant_pepper);
-//! let resolver  =
+//! let resolver =
 //!     LifecycleDeviceResolver::new(extractor, lifecycle, clock, TenantSource::Session);
 //!
-//! // 6. hand the resolver to the session layer
-//! let layer = Sessions::new(sessions, signing_key, registry, authn.session_end_audit())
+//! // 6. hand the resolver to the sessions, and those to the stack's assembly
+//! let sessions = authn
+//!     .sessions(sessions, signing_key)?
 //!     .with_device_resolver(resolver);
-//! router.layer(layer);
+//! let app = stack
+//!     .guarded(routes)
+//!     .csrf(csrf)
+//!     .sessions(sessions, SessionPrincipals::session())?;
+//! # let _: axum::Router = stack
+//! #     .edge(app)
+//! #     .serve()
+//! #     .into_test_router(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)));
+//! # Ok(())
+//! # }
 //! ```
 
 pub mod cache;

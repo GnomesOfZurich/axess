@@ -8,13 +8,17 @@
 use sqlx::{Connection as _, MySql, MySqlConnection, MySqlPool, Transaction};
 
 use crate::device::storage::sql_common::create_lock::create_lock_name;
-use crate::device::storage::sql_common::ops::{DeviceSql, SweepStage};
+use crate::device::storage::sql_common::ops::{DeviceSql, Listed, SweepStage};
+use crate::device::storage::sql_common::renew::{PAGE, StoredBindings};
 use crate::device::storage::sql_common::{
     BindingsSwap, DeviceRow, DeviceWrite, FAMILY_INSERT_CHUNK, GuardedTrustWrite, Reseal,
     SqlDeviceStoreError, SweepCutoffs, bind_device_write, index_follows_write, push_family_rows,
     select_devices,
 };
 use crate::device::types::Device;
+use crate::session::storage::sql_helpers::serialization::{
+    MYSQL_ATTEMPTS, retry_serialization_failures,
+};
 
 /// How long a create waits for the named lock of its key before it fails;
 /// a holder is one short transaction, so a longer wait means a stuck one.
@@ -26,12 +30,15 @@ pub(super) struct MysqlSql;
 impl DeviceSql for MysqlSql {
     type Db = MySql;
 
-    /// One run: InnoDB's `UPDATE`, `DELETE` and `INSERT ... ON DUPLICATE KEY
-    /// UPDATE` lock each row they change and read its latest committed
-    /// version at every isolation level, so a write that waited on a
-    /// concurrent commit checks its condition against the committed row
-    /// instead of being refused.
-    const SERIALIZATION_ATTEMPTS: u32 = 1;
+    /// InnoDB's `UPDATE`, `DELETE` and `INSERT ... ON DUPLICATE KEY UPDATE`
+    /// lock each row they change and read its latest committed version at
+    /// every isolation level, so a write that waited on a concurrent commit
+    /// checks its condition against the committed row instead of being
+    /// refused. What it refuses is a deadlock: the rewrite of a new device's
+    /// family index deletes rows that are not there, which locks the gap
+    /// another new device's rows go into. The transaction it rolled back
+    /// then runs again.
+    const SERIALIZATION_ATTEMPTS: u32 = MYSQL_ATTEMPTS;
 
     async fn begin_write(pool: &MySqlPool) -> Result<Transaction<'static, MySql>, sqlx::Error> {
         pool.begin().await
@@ -194,6 +201,47 @@ impl DeviceSql for MysqlSql {
         .rows_affected())
     }
 
+    async fn rows_of_user(
+        pool: &MySqlPool,
+        tenant: &str,
+        user: &str,
+        listed: Listed,
+        limit: i64,
+    ) -> Result<Vec<DeviceRow>, sqlx::Error> {
+        let query = match listed {
+            Listed::All => super::FIND_FOR_USER,
+            Listed::Active => select_devices!(
+                "WHERE tenant_id = ? AND user_id = ? \
+                   AND trust_level <> 'Revoked' \
+                 ORDER BY last_seen_at DESC, id ASC LIMIT ?"
+            ),
+        };
+        sqlx::query_as(query)
+            .bind(tenant)
+            .bind(user)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+    }
+
+    async fn family_ids(
+        pool: &MySqlPool,
+        tenant: &str,
+        family: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT d.id FROM devices d \
+             INNER JOIN device_bindings_refresh r \
+               ON d.tenant_id = r.tenant_id AND d.id = r.device_id \
+             WHERE r.tenant_id = ? AND r.family_id = ? \
+             ORDER BY d.last_seen_at DESC, d.id ASC",
+        )
+        .bind(tenant)
+        .bind(family)
+        .fetch_all(pool)
+        .await
+    }
+
     async fn trust_level(
         pool: &MySqlPool,
         tenant: &str,
@@ -286,17 +334,40 @@ impl DeviceSql for MysqlSql {
     }
 
     async fn reseal(pool: &MySqlPool, r: &Reseal) -> Result<u64, sqlx::Error> {
-        Ok(sqlx::query(
-            "UPDATE devices SET bindings = ? \
-             WHERE tenant_id = ? AND id = ? AND CAST(bindings AS BINARY) = CAST(? AS BINARY)",
+        // One statement, which has written nothing when the server gives it
+        // up for a transaction it is in a deadlock with.
+        let written = retry_serialization_failures(MYSQL_ATTEMPTS, || {
+            sqlx::query(
+                "UPDATE devices SET bindings = ? \
+                 WHERE tenant_id = ? AND id = ? AND CAST(bindings AS BINARY) = CAST(? AS BINARY)",
+            )
+            .bind(&r.blob)
+            .bind(&r.tenant)
+            .bind(&r.id)
+            .bind(&r.stored)
+            .execute(pool)
+        });
+        Ok(written.await?.rows_affected())
+    }
+
+    async fn bindings_page(
+        pool: &MySqlPool,
+        tenant: &str,
+        device_id: &str,
+    ) -> Result<Vec<StoredBindings>, sqlx::Error> {
+        // Written out column by column: MySQL reads a range of the primary
+        // key for this form, and for a comparison of the pair it does not.
+        sqlx::query_as(
+            "SELECT tenant_id, id, bindings FROM devices \
+             WHERE tenant_id > ? OR (tenant_id = ? AND id > ?) \
+             ORDER BY tenant_id, id LIMIT ?",
         )
-        .bind(&r.blob)
-        .bind(&r.tenant)
-        .bind(&r.id)
-        .bind(&r.stored)
-        .execute(pool)
-        .await?
-        .rows_affected())
+        .bind(tenant)
+        .bind(tenant)
+        .bind(device_id)
+        .bind(PAGE)
+        .fetch_all(pool)
+        .await
     }
 
     async fn sweep_stage(

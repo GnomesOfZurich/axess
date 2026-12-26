@@ -70,20 +70,47 @@ the material a `SessionBinding` reads from the request, HMACs it under a
 sub-key of the session signing key, and stores the digest on the session. No
 binding is configured unless you add one:
 
-```rust,ignore
+```rust
+# use axess::BindingRequest;
 pub trait SessionBinding: Send + Sync + 'static {
     /// The raw binding material. `None` means the signal is absent for
     /// this request: the session is bound to a fixed "no material" value,
     /// so a replay that does present material fails the binding.
     fn extract(&self, request: &BindingRequest<'_>) -> Option<Vec<u8>>;
 }
-
-// The one that ships:
-let sessions = authn.sessions(store, signing_key)?
-    .with_binding(UserAgentBinding);
+# struct OfLibrary<B>(B);
+# struct OfListing<B>(B);
+# impl<B: axess::SessionBinding> SessionBinding for OfLibrary<B> {
+#     fn extract(&self, request: &BindingRequest<'_>) -> Option<Vec<u8>> { self.0.extract(request) }
+# }
+# impl<B: SessionBinding> axess::SessionBinding for OfListing<B> {
+#     fn extract(&self, request: &BindingRequest<'_>) -> Option<Vec<u8>> { self.0.extract(request) }
+# }
 ```
 
-`UserAgentBinding` returns the `User-Agent` header. There is no separate
+The one that ships is `UserAgentBinding`:
+
+```rust
+use axess::UserAgentBinding;
+
+# use axess::{MemorySessionStore, testing::test_signing_key};
+# use axess_check_book::setup::sessions::{Browser, application, backend, routes, serve};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (state, signing_key) = (application(backend()), test_signing_key(1));
+# let (authn, store) = (state.authn.clone(), MemorySessionStore::new());
+let sessions = authn
+    .sessions(store, signing_key)?
+    .with_binding(UserAgentBinding);
+# let mut browser = Browser::new(serve(routes(), state, sessions)?);
+# assert_eq!(browser.get("/sign-in").await?, "signed in");
+# assert_eq!(browser.copied_to("another/1").get("/whoami").await?, "guest");
+# assert_eq!(browser.get("/whoami").await?, "alice");
+# Ok(())
+# }
+```
+
+It returns the `User-Agent` header. There is no separate
 pepper: the signing key is the secret, so an attacker who reads session rows
 cannot recompute a fingerprint. Rotating the signing key changes every
 fingerprint, so during a rotation window the layer accepts the value under
@@ -127,7 +154,8 @@ implement your own `SessionBinding`.
 The fingerprint is compared once per HTTP request, as the request enters the
 session layer. It is set at the first transition out of `Guest`:
 `set_identifying` when the username is submitted, `begin_authenticating` when
-a multi-factor flow starts, `set_authenticated` when authentication completes.
+a multi-factor flow starts, `set_pending_workflow` when a signup workflow
+starts, `set_authenticated` when authentication completes.
 So a session cannot be replayed from another device even before MFA. Once set,
 it is rewritten only during a key rotation: a fingerprint that matched under
 the previous signing key is rewritten under the current one.
@@ -138,8 +166,10 @@ request. That request is trusted, since there is nothing to compare; turn
 binding on before the sessions you care about exist. There is no fail-open
 setting: with binding configured, every request yields a fingerprint.
 
-A WebSocket or an SSE stream is checked at the upgrade and never again. Where
-a long-lived connection matters, re-check on its messages.
+A WebSocket (over HTTP/1.1, or a `CONNECT` over HTTP/2) or an SSE stream is
+checked at the upgrade and never again. Where a long-lived connection matters,
+re-check on its messages; for a WebSocket, `RevocationAwareSocket` closes it
+when its session is revoked or reaches an age cap.
 
 ## Reading the client IP
 
@@ -164,10 +194,17 @@ a forged address in them is evidence written by its subject.
 Require that the request's actual peer is a proxy you trust before believing
 anything it forwarded:
 
-```rust,ignore
+```rust,no_run
 use axess::client_address::TrustedProxies;
 use axess::{AuthStack, Edge};
 
+# use axess::{Sessionless, Stacked};
+# use axess_check_book::setup::sessions::AppState;
+# async fn run(
+#     app_state: AppState,
+#     routes: axum::Router<Stacked<Sessionless, AppState>>,
+#     listener: tokio::net::TcpListener,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 // Addresses, CIDR ranges, or both. `TrustedProxies::loopback_only()`
 // covers a same-pod sidecar like Envoy or NGINX.
 let trusted = TrustedProxies::from_cidrs(["10.0.0.0/8"])?
@@ -176,15 +213,40 @@ let trusted = TrustedProxies::from_cidrs(["10.0.0.0/8"])?
 // Resolve once, outside every route, where the peer is still known.
 let served = AuthStack::new(app_state, Edge::new(trusted)).edge(routes).serve();
 axum::serve(listener, served.into_make_service()).await?;
+# Ok(())
+# }
 ```
 
 Handlers then take a `ClientAddress` and a `RequestAudit`, which reads the resolved address itself:
 
-```rust,ignore
-async fn login_route(session: AuthSession, audit: RequestAudit, address: ClientAddress) {
+```rust
+use axess::client_address::ClientAddress;
+use axess::{App, authn::RequestAudit};
+
+# use axess::{MemorySessionStore, testing::test_signing_key};
+# use axess_check_book::setup::sessions::{AppState, Browser, application, backend, serve};
+# use axum::{Router, body::Body, http::Request, routing::get};
+async fn login_route(
+    App(state): App<AppState>,
+    audit: RequestAudit,
+    address: ClientAddress,
+) -> String {
     let service = state.authn.with_audit_context(audit);
-    // `address.ip()` where a policy or a key needs the address.
+    // ... the login, through `service`; and `address.ip()` where a policy
+    // or a key needs the address.
+    address.ip().to_string()
 }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let state = application(backend());
+# let sessions = state.authn.sessions(MemorySessionStore::new(), test_signing_key(1))?;
+# let app = serve(Router::new().route("/login", get(login_route)), state, sessions)?;
+# let forged = "192.0.2.5, 203.0.113.9"; // the second is what the proxy appended
+# let request = Request::get("/login").header("X-Forwarded-For", forged).body(Body::empty())?;
+# let answer = Browser::new(app).send(request).await?;
+# assert_eq!(axum::body::to_bytes(answer.into_body(), 64).await?, "203.0.113.9");
+# Ok(())
+# }
 ```
 
 An empty `TrustedProxies` trusts nothing and returns the peer: the right
@@ -239,14 +301,56 @@ make the proxy set `X-Forwarded-For`.
 
 An extractor carries the address onto the event, not the route:
 
-```rust,ignore
-async fn login_route(session: AuthSession, audit: RequestAudit, /* ... */) {
+```rust
+# use axess::authn::{FactorOutcome, RequestAudit};
+# use axess::{App, AuthSession, MemorySessionStore, testing::test_signing_key};
+# use axess_check_book::setup::sessions::{AppState, Browser, LoginError, application, backend, serve};
+# use axum::{Form, Router, body::Body, http::{Request, StatusCode}, routing::post};
+# #[derive(serde::Deserialize)]
+# struct LoginForm { username: String, password: String }
+async fn login_route(
+    session: AuthSession,
+    App(state): App<AppState>,
+    audit: RequestAudit,
+    Form(form): Form<LoginForm>,
+) -> Result<StatusCode, LoginError> {
     // The request-scoped handle. Cheap: the collaborators are shared,
     // only the context differs.
     let service = state.authn.with_audit_context(audit);
-    service.begin_login(&identifier, tenant, &session).await?;
-    service.verify_factor(&credential, &session).await?;
+    let login = service
+        .login_with_password(&form.username, "acme", &form.password, &session)
+        .await?;
+    Ok(match login {
+        FactorOutcome::Authenticated => StatusCode::NO_CONTENT,
+        // The page asks for the next factor.
+        FactorOutcome::FactorRequired(_) => StatusCode::ACCEPTED,
+        // The same for an unknown name and a wrong password.
+        _ => StatusCode::UNAUTHORIZED,
+    })
 }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let backend = backend();
+# let state = application(backend.clone());
+# let sessions = state.authn.sessions(MemorySessionStore::new(), test_signing_key(1))?;
+# let app = serve(Router::new().route("/login", post(login_route)), state, sessions)?;
+# for (form, answer) in [
+#     ("username=alice&password=Sample2%2B", StatusCode::NO_CONTENT),
+#     ("username=alice&password=wrong", StatusCode::UNAUTHORIZED),
+#     ("username=nobody&password=wrong", StatusCode::UNAUTHORIZED),
+# ] {
+#     let request = Request::post("/login")
+#         .header("Content-Type", "application/x-www-form-urlencoded")
+#         .header("X-Forwarded-For", "203.0.113.9")
+#         .body(Body::from(form))?;
+#     let status = Browser::new(app.clone()).send(request).await?.status();
+#     assert_eq!(status, answer, "{form}");
+# }
+# let rows = backend.identity_store().events();
+# assert!(!rows.is_empty());
+# assert!(rows.iter().all(|row| row.ip_address == "203.0.113.9".parse().ok()), "{rows:?}");
+# Ok(())
+# }
 ```
 
 `RequestAudit` reads the resolved address, the user agent, the request id and
@@ -255,8 +359,9 @@ the session key from the request, and `record()` gives the stored
 `with_audit_context` takes only a `RequestAudit`; no handler takes an
 `AuditContext`.
 
-`begin_login` and `verify_factor` exist only on `RequestAuthnService`, the type
-`with_audit_context` returns, not on the `AuthnService` in application state.
+`login_with_password`, `begin_login` and `verify_factor` exist only on
+`RequestAuthnService`, the type `with_audit_context` returns, not on the
+`AuthnService` in application state.
 So a handler cannot call `state.authn.verify_factor` and leave the address
 blank on the failed-password rows a brute-force query counts.
 `RequestAuthnService` derefs to the service, so the application-scoped calls
@@ -280,9 +385,11 @@ With a `SessionCrypto` configured, a store keeps each session sealed with
 AES-256-GCM under a key derived for that record. HKDF-Expand turns the
 configured key, under two labels, into the HMAC key the record keys derive
 from and the AES-256-GCM key of `SessionCrypto::encrypt_with_aad`, so no key
-serves as both an AES key and an HMAC key. A row sealed with its record key
-derived under the configured key itself carries its own marker; it still
-opens, and the store re-seals it in the current form.
+serves as both an AES key and an HMAC key. A row 0.20.0 sealed, with its
+record key derived under the configured key itself, carries its own marker and
+is refused as `CryptoError::EarlierForm`; only the store's
+[`reseal_earlier_rows`](../production/operations.md#re-sealing-every-row)
+opens it, to write it in the current form.
 
 The additional authenticated data binds a sealed row to its session's key, so
 a blob copied into another session's row does not open. It binds no revision:
@@ -290,11 +397,13 @@ whoever can write the store can put back an older blob of the same row, or
 the whole row with its revision and expiry, and it opens as that session's
 state.
 
-Login, every step-up and every other state transition (an impersonation's
-start and end, a logout) move the session to a new key and delete the row
-under the old one. The rotation keeps no record of the old key, so it does not
-stop a restore: a writer who puts the old row back makes it open for whoever
-holds a cookie naming that key, such as one stolen before a logout.
+Login, every completed step-up, an impersonation's start and end, and a logout
+move the session to a new key and delete the row under the old one. Under a
+layer without a registry, a rotation of a session that goes on (a step-up, the
+start or end of an impersonation, `rotate_session`) leaves a guest's row there
+instead, which names the new key until its lifetime has passed. Neither stops a
+restore: a writer who puts the old row back makes it open for whoever holds a
+cookie naming that key, such as one stolen before a logout.
 
 The session registry refuses that row. `Sessions` built with a registry check
 every signed-in session against it on every request
@@ -302,7 +411,8 @@ every signed-in session against it on every request
 registry's entry to the new key. A signed-in row put back under a rotated-away
 key, or of a session that signed out, is ended as revoked. A restore then
 returns at most a state the session held under its current key. The check is
-off under `Sessions::without_registry_insecure`, does not cover a session that
+off under `Sessions::without_registry_insecure`, does not run while the
+registry cannot answer under `UnknownLiveness::Accept`, does not cover a session that
 has not signed in, and does not hold against a writer who can also write the
 registry. Beyond that, the store's own controls apply ([Security
 posture](../production/security-posture.md)); [absolute times in the sealed

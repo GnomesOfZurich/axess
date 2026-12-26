@@ -366,8 +366,10 @@ impl RateLimiter<limit_key::Tenant> {
 
 impl RateLimiter<limit_key::Header> {
     /// Keyed on the signed-in user and one of 16 slots the header `name`'s
-    /// value selects, so a header subdivides a user's bucket and never buys
-    /// a caller a bucket of its own. Attached directly at a level inside
+    /// value selects, with one further slot for a request without the header.
+    /// Each slot has the whole limit, so one user who varies the header gets
+    /// up to 17 times it and no more: add [`by_user`](RateLimiter::by_user)
+    /// where the user as a whole needs a limit. Attached directly at a level inside
     /// the session, a caller with no signed-in principal is limited per
     /// client address, also behind a proxy the edge trusts, and an error is
     /// logged once per route, as [`by_user`](RateLimiter::by_user) does.
@@ -380,7 +382,10 @@ impl RateLimiter<limit_key::Header> {
 impl<L: Level> RateLimiter<limit_key::Custom<L>> {
     /// Keyed on what `f` answers for the request at level `L`, under a kind
     /// of its own, so no answer shares a bucket with another key kind. A
-    /// request `f` answers `None` for is limited per client address.
+    /// request `f` answers `None` for is limited per client address. `f` is
+    /// synchronous and every read of the session is not, so it cannot key on
+    /// what the session holds: use [`by_user`](RateLimiter::by_user) or
+    /// [`by_tenant`](RateLimiter::by_tenant) for that.
     pub fn by_key<F>(config: RateLimitConfig, f: F) -> Self
     where
         F: Fn(&KeyRequest<'_, L>) -> Option<String> + Send + Sync + 'static,
@@ -451,7 +456,8 @@ impl<'a, L> KeyRequest<'a, L> {
 
 impl<'a, L: InSession> KeyRequest<'a, L> {
     /// The request's session, read only. `Some` for every request a limiter
-    /// at a level inside the session serves.
+    /// at a level inside the session serves. Every read of it is
+    /// asynchronous, so the synchronous key function cannot await one.
     pub fn session(&self) -> Option<&'a ReadOnlySession> {
         self.session
     }
@@ -594,24 +600,27 @@ keyed_service!(limit_key::ClientAddress, |_, parts| address_target(
 ));
 keyed_service!(limit_key::Peer, |_, parts| peer_target::<P>(parts));
 keyed_service!(limit_key::User, |shared, parts| {
-    match session_of(parts)?.snapshot().await {
+    let session = session_of(parts)?;
+    match session.snapshot().await {
         Some(snapshot) => Ok(keys::user_target(&snapshot.user_id)),
-        None => anonymous(shared, parts),
+        None => nobody(shared, parts, &session).await,
     }
 });
 keyed_service!(limit_key::Tenant, |shared, parts| {
-    match session_of(parts)?.snapshot().await {
+    let session = session_of(parts)?;
+    match session.snapshot().await {
         Some(snapshot) => Ok(keys::tenant_target(&snapshot.tenant_id)),
-        None => anonymous(shared, parts),
+        None => nobody(shared, parts, &session).await,
     }
 });
 keyed_service!(limit_key::Header, |shared, parts| {
-    match session_of(parts)?.snapshot().await {
+    let session = session_of(parts)?;
+    match session.snapshot().await {
         Some(snapshot) => Ok(keys::header_target(
             &snapshot.user_id,
             parts.headers.get(shared.key()),
         )),
-        None => anonymous(shared, parts),
+        None => nobody(shared, parts, &session).await,
     }
 });
 keyed_service!(limit_key::Custom<L>, |shared, parts| {
@@ -659,6 +668,20 @@ pub(super) async fn custom_target<L: Level>(
         Some(key) => Ok(keys::custom_target(&key)),
         None => Ok(Target::address(resolved.ip, resolved.grouping, "anon:")),
     }
+}
+
+/// The bucket of a caller a user, tenant or header key finds no principal
+/// for: a session that could not be checked is limited per client address and
+/// says nothing of how the limiter is attached.
+async fn nobody<K>(
+    shared: &Shared<K>,
+    parts: &Parts,
+    session: &AuthSession,
+) -> Result<Target, Refused> {
+    if session.is_unverified().await {
+        return per_peer(parts);
+    }
+    anonymous(shared, parts)
 }
 
 /// The bucket of a caller a directly attached user, tenant or header key

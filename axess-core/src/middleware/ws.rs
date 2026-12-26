@@ -31,12 +31,20 @@
 //! interval on every backend, and after a subscriber outage on Valkey. The
 //! poll fails closed by default ([`WatchOptions::fail_closed`](crate::middleware::ws::WatchOptions::fail_closed)):
 //! a registry that cannot answer closes the socket at the next poll, as the
-//! HTTP path refuses a request it cannot check. A connection has a maximum
+//! HTTP path refuses a request it cannot check, and so does one that has not
+//! answered a poll within one more interval, five seconds at least. A `ValkeySessionRegistry` whose
+//! server is down answers nothing until then unless its `fred` client has a
+//! `default_command_timeout` in its `PerformanceConfig`, which `fred` does
+//! not set by default. A connection has a maximum
 //! lifetime of one day by default ([`WatchOptions::max_lifetime`](crate::middleware::ws::WatchOptions::max_lifetime),
 //! [`DEFAULT_MAX_LIFETIME`]); the client reconnects and the upgrade runs
 //! through the session layer's checks again. Both can be turned off, and a
 //! deployment that does so has decided that a socket may outlive the
 //! library's ability to check its session.
+//!
+//! The session layer ends a session at its age caps on a request, and an open
+//! socket makes none, so the wrapper closes the socket when the first cap is
+//! reached ([`AuthSnapshot::remaining`]), however long its own lifetime is.
 //!
 //! # Rotations
 //!
@@ -50,13 +58,22 @@
 //! channel. The socket closes when the rotated session ends, by the push on
 //! its new key, or at the next poll when it ended before the poll found it.
 //!
+//! # Impersonations
+//!
+//! A socket opened while an administrator impersonates the user stands on the
+//! administrator as well, as the session does: it closes as revoked when
+//! their sessions end (a suspension, a deletion, a forced logout). The
+//! wrapper takes the session's [`AuthSnapshot`] and reads the impersonation
+//! from it, so a handler cannot leave it out.
+//!
 //! # Cross-site upgrades
 //!
 //! A page on any site can open a WebSocket to this server, and the browser
 //! sends the session cookie with the upgrade: the CSRF token never travels
 //! on it. The gate is the `Origin` header, which the
 //! [`Sessions`](crate::session::Sessions) checks on every upgrade it
-//! sees, before it reads the session: against the allow-list
+//! sees, over HTTP/1.1 and as the `CONNECT` of HTTP/2, before it reads the
+//! session: against the allow-list
 //! ([`Sessions::with_websocket_origins`](crate::session::Sessions::with_websocket_origins))
 //! when one is configured, and otherwise against the request's own `Host`
 //! and scheme. A socket route is covered under every session assembly,
@@ -64,29 +81,39 @@
 //! to the upgrades it sees (its own allow-list, from
 //! [`CsrfConfig::require_origin`](crate::middleware::csrf::CsrfConfig::require_origin)).
 //! When the page that opens the socket is on another host than the socket,
-//! name its origin on the sessions.
+//! name its origin on the sessions, and under the guarded assembly on the
+//! CSRF configuration as well: the two lists are read apart.
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```no_run
+//! use axess_core::authn::SessionUnverified;
+//! use axess_core::middleware::ws::RevocationAwareSocket;
+//! use axess_core::stack::App;
+//! use axess_core::{ReadOnlySession, SessionRegistry};
 //! use axum::extract::ws::WebSocketUpgrade;
-//! use axess_core::ws::RevocationAwareSocket;
+//! use axum::http::StatusCode;
+//! use axum::response::{IntoResponse, Response};
 //!
 //! // A handler of a session assembly's routes: `ReadOnlySession` is read
-//! // at every level inside the session.
-//! async fn ws_handler(
+//! // at every level inside the session. `R` is the registry the application
+//! // keeps in its state, the one its service was built with.
+//! async fn ws_handler<R: SessionRegistry>(
 //!     ws: WebSocketUpgrade,
-//!     auth: axess_core::ReadOnlySession,
-//!     Extension(registry): Extension<MyRegistry>,
-//! ) -> impl IntoResponse {
+//!     auth: ReadOnlySession,
+//!     App(registry): App<R>,
+//! ) -> Response {
+//!     // No store could say whose session this is: nobody is told that they
+//!     // are signed out.
+//!     if auth.is_unverified().await {
+//!         return SessionUnverified.into_response();
+//!     }
 //!     // `snapshot` is `None` unless the session is fully authenticated.
 //!     let Some(who) = auth.snapshot().await else {
 //!         return StatusCode::UNAUTHORIZED.into_response();
 //!     };
-//!     let (user_id, session) = (who.user_id, who.session_key);
 //!     ws.on_upgrade(move |socket| async move {
-//!         let mut socket = RevocationAwareSocket::new(
-//!             socket, registry, user_id, session);
+//!         let mut socket = RevocationAwareSocket::new(socket, registry, &who);
 //!         while let Some(Ok(msg)) = socket.recv().await {
 //!             // handle msg as usual
 //!         }
@@ -94,6 +121,11 @@
 //!         // Either way, the connection is over.
 //!     })
 //! }
+//! # fn route<R: SessionRegistry>() -> axum::routing::MethodRouter<
+//! #     axess_core::stack::Stacked<axess_core::stack::SessionOnly, R>,
+//! # > {
+//! #     axum::routing::get(ws_handler::<R>)
+//! # }
 //! ```
 
 use std::time::Duration;
@@ -103,6 +135,7 @@ use tokio::sync::mpsc;
 
 use crate::authn::ids::UserId;
 use crate::session::SessionKey;
+use crate::session::extractor::AuthSnapshot;
 use crate::session::store::SessionRegistry;
 
 /// WebSocket close code for session-revocation. Application-defined range
@@ -114,8 +147,10 @@ pub const SESSION_REVOKED_CLOSE_CODE: u16 = 4001;
 pub const SESSION_REVOKED_CLOSE_REASON: &str = "session_revoked";
 
 /// WebSocket close code for a socket that reached its
-/// [`max_lifetime`](WatchOptions::max_lifetime) while its session stayed
-/// valid. The client may reconnect at once; the session is not revoked.
+/// [`max_lifetime`](WatchOptions::max_lifetime), or whose session reached one
+/// of its age caps. The client may reconnect at once: after a lifetime the
+/// session is still valid, and after a cap the upgrade is refused until the
+/// person signs in again.
 pub const LIFETIME_REACHED_CLOSE_CODE: u16 = 4002;
 
 /// Reason string accompanying a [`LIFETIME_REACHED_CLOSE_CODE`] close frame.
@@ -135,14 +170,25 @@ pub const SESSION_UNVERIFIED_CLOSE_REASON: &str = "session_unverified";
 /// layer's checks again.
 pub const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long the close frame may take to leave. A client that has stopped
+/// reading takes none, and the socket of an ended session must not wait for
+/// it.
+const CLOSE_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The least time the registry has to answer one poll; a longer poll interval
+/// gives it as long as that. After a push, all the time it has to say where
+/// the session is now.
+const MIN_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How a [`RevocationAwareSocket`] supervises its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WatchOptions {
     /// How often the registry is asked whether the session is still valid,
     /// in addition to the push channel. Zero is treated as one second.
     pub poll_interval: Duration,
-    /// Close the socket when the registry cannot be asked (a store error),
-    /// instead of keeping it open until the next successful answer. On by
+    /// Close the socket when the registry cannot be asked (a store error, or
+    /// no answer within the poll interval, five seconds at least), instead of
+    /// keeping it open until the next successful answer. On by
     /// default: the HTTP path refuses a request whose session it cannot
     /// check, and a socket kept open through an outage would be the one
     /// place a revoked session stays usable. `false` keeps the socket open
@@ -150,7 +196,10 @@ pub struct WatchOptions {
     pub fail_closed: bool,
     /// Close the socket after this long even if the session stays valid.
     /// [`DEFAULT_MAX_LIFETIME`] (one day) by default; `None` lets a socket
-    /// live as long as the session.
+    /// live until its session is ended or reaches an age cap. A socket closes
+    /// at an age cap of its session ([`AuthSnapshot::remaining`]) when that
+    /// comes first. It does not close because no request used the session for
+    /// its `ttl`: each poll keeps the registry entry.
     pub max_lifetime: Option<Duration>,
 }
 
@@ -272,6 +321,47 @@ async fn after_push<R: SessionRegistry>(
     }
 }
 
+/// The registry entry an impersonation stands on: the administrator, and the
+/// key [`Impersonation::registry_anchor`](crate::session::Impersonation::registry_anchor)
+/// names. It is never moved, so an entry that is gone has ended.
+#[derive(Clone, Copy)]
+struct Anchor {
+    admin: UserId,
+    key: SessionKey,
+}
+
+impl Anchor {
+    fn of(who: &AuthSnapshot) -> Option<Self> {
+        who.impersonation.as_ref().map(|begun| Self {
+            admin: begun.admin,
+            key: begun.registry_anchor(&who.user_id),
+        })
+    }
+}
+
+/// [`poll`], and for an impersonation the administrator's entry as well once
+/// the session's own is live.
+async fn poll_standing<R: SessionRegistry>(
+    registry: &R,
+    user_id: &UserId,
+    watched: &SessionKey,
+    anchor: Option<&Anchor>,
+    options: WatchOptions,
+) -> Check {
+    let own = poll(registry, user_id, watched, options).await;
+    let (Check::LiveUnder(_), Some(anchor)) = (own, anchor) else {
+        return own;
+    };
+    match registry.is_valid(&anchor.admin, &anchor.key).await {
+        Ok(true) => own,
+        Ok(false) => Check::Ends(Ending::Revoked),
+        Err(err) => match unanswered(&err, watched, options) {
+            Check::LiveUnder(_) => own,
+            ends => ends,
+        },
+    }
+}
+
 /// The push channel of the registry for one key. The future owns its key, so
 /// a watch can be replaced by one for another key while the supervisor runs.
 async fn watch_key<R: SessionRegistry>(registry: &R, user_id: &UserId, key: SessionKey) {
@@ -290,15 +380,26 @@ async fn watch_key<R: SessionRegistry>(registry: &R, user_id: &UserId, key: Sess
 /// so the poll is what finds a rotation; from then on the push channel
 /// listens on the new key. An ending of the rotated session before the poll
 /// found it is caught by that poll, which then finds the session nowhere.
+///
+/// An impersonation also ends with its `anchor`, by the poll or by the push
+/// channel on that entry.
 async fn supervise<R: SessionRegistry>(
     registry: &R,
     user_id: &UserId,
     session: &SessionKey,
+    anchor: Option<&Anchor>,
     options: WatchOptions,
 ) -> Ending {
     let every = options.poll_interval.max(Duration::from_secs(1));
+    let patience = every.max(MIN_ANSWER_TIMEOUT);
     let mut watched = *session;
     let mut watch = std::pin::pin!(watch_key(registry, user_id, watched));
+    let mut anchor_ended = std::pin::pin!(async {
+        match anchor {
+            Some(anchor) => watch_key(registry, &anchor.admin, anchor.key).await,
+            None => std::future::pending().await,
+        }
+    });
     let mut lifetime = std::pin::pin!(async {
         match options.max_lifetime {
             Some(limit) => tokio::time::sleep(limit).await,
@@ -306,13 +407,31 @@ async fn supervise<R: SessionRegistry>(
         }
     });
     loop {
-        // A push is acted on at once; `after_push` never answers the watched
-        // key, so a completed watch is always replaced before it is polled
-        // again.
-        let check = tokio::select! {
-            () = watch.as_mut() => after_push(registry, user_id, &watched).await,
-            () = tokio::time::sleep(every) => poll(registry, user_id, &watched, options).await,
+        // The registry's answer is waited for so long and no longer: a call
+        // that never returns is no answer. A push is acted on at once, a poll
+        // under way included. `after_push` never answers the watched key, so
+        // a completed watch is always replaced before it is polled again.
+        let polled = async {
+            tokio::time::sleep(every).await;
+            let poll = poll_standing(registry, user_id, &watched, anchor, options);
+            tokio::time::timeout(patience, poll)
+                .await
+                .unwrap_or_else(|late| unanswered(&late, &watched, options))
+        };
+        let found = tokio::select! {
+            () = watch.as_mut() => None,
+            check = polled => Some(check),
+            () = anchor_ended.as_mut() => return Ending::Revoked,
             () = lifetime.as_mut() => return Ending::LifetimeReached,
+        };
+        let check = match found {
+            Some(check) => check,
+            None => tokio::select! {
+                check = tokio::time::timeout(MIN_ANSWER_TIMEOUT, after_push(registry, user_id, &watched)) => {
+                    check.unwrap_or(Check::Ends(Ending::Revoked))
+                }
+                () = lifetime.as_mut() => return Ending::LifetimeReached,
+            },
         };
         match check {
             Check::Ends(ending) => return ending,
@@ -344,7 +463,7 @@ pub struct RevocationAwareSocket {
     revoke_rx: mpsc::Receiver<Ending>,
     closed: bool,
     /// Held to keep the watch task alive for the wrapper's lifetime.
-    /// Dropping this aborts the task (via `JoinHandle`'s Drop), preventing
+    /// Dropping this aborts the task ([`AbortOnDrop`]), preventing
     /// a leaked future when the wrapper is dropped before revocation fires.
     /// Field is intentionally not consumed elsewhere; its purpose is the
     /// Drop side effect.
@@ -395,22 +514,22 @@ fn watcher_signalled(rx: &mut mpsc::Receiver<Ending>) -> Option<Ending> {
 impl RevocationAwareSocket {
     /// Wrap a `WebSocket` with revocation supervision.
     ///
-    /// The provided `registry`, `user_id`, and `session` (the session's key,
-    /// [`ReadOnlySession::session_key`](crate::session::ReadOnlySession::session_key))
-    /// are moved into
-    /// a background task that awaits `registry.watch_revocation`. The
-    /// task is cancelled when the wrapper is dropped.
+    /// `who` is the session the socket was opened under
+    /// ([`ReadOnlySession::snapshot`](crate::session::ReadOnlySession::snapshot)).
+    /// Its user and key, and under an impersonation the administrator's entry
+    /// too, are watched in `registry` by a background task, which is
+    /// cancelled when the wrapper is dropped.
     ///
     /// # Panics
     ///
     /// Panics when called outside a Tokio runtime, because the watcher is
     /// started with `tokio::spawn`. A WebSocket upgrade handler always runs
     /// inside one.
-    pub fn new<R>(socket: WebSocket, registry: R, user_id: UserId, session: SessionKey) -> Self
+    pub fn new<R>(socket: WebSocket, registry: R, who: &AuthSnapshot) -> Self
     where
         R: SessionRegistry,
     {
-        Self::with_options(socket, registry, user_id, session, WatchOptions::default())
+        Self::with_options(socket, registry, who, WatchOptions::default())
     }
 
     /// Like [`new`](Self::new), with explicit [`WatchOptions`].
@@ -421,16 +540,20 @@ impl RevocationAwareSocket {
     pub fn with_options<R>(
         socket: WebSocket,
         registry: R,
-        user_id: UserId,
-        session: SessionKey,
+        who: &AuthSnapshot,
         options: WatchOptions,
     ) -> Self
     where
         R: SessionRegistry,
     {
         let (tx, rx) = mpsc::channel(1);
+        let options = WatchOptions {
+            max_lifetime: options.max_lifetime.into_iter().chain(who.remaining).min(),
+            ..options
+        };
+        let (user_id, session, anchor) = (who.user_id, who.session_key, Anchor::of(who));
         let watch_task = tokio::spawn(async move {
-            let ending = supervise(&registry, &user_id, &session, options).await;
+            let ending = supervise(&registry, &user_id, &session, anchor.as_ref(), options).await;
             if let Err(err) = tx.send(ending).await {
                 tracing::trace!(
                     target: "axess::ws",
@@ -456,7 +579,9 @@ impl RevocationAwareSocket {
     /// `while let Some(msg) = socket.recv().await` exit cleanly.
     ///
     /// After that close, subsequent calls return `None` immediately without
-    /// doing further work.
+    /// doing further work. A client that has stopped reading does not hold
+    /// the call: the close frame has five seconds to leave, and the
+    /// connection ends when the handler drops the socket.
     pub async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
         if self.closed {
             return None;
@@ -480,43 +605,58 @@ impl RevocationAwareSocket {
     /// If the supervisor has ended the session since the last call, its
     /// close frame is sent instead (as in [`recv`](Self::recv)) and an error
     /// is returned, so a handler that only ever sends (a push stream) stops
-    /// delivering to a revoked session. After that close, every call returns
-    /// an error.
+    /// delivering to a revoked session. A session that ends while the send
+    /// waits for a client that does not read ends the send the same way.
+    /// After that close, every call returns an error.
     ///
     /// # Errors
     ///
     /// Returns the underlying socket's error, or a closed-connection error
     /// when the session was revoked.
     pub async fn send(&mut self, msg: Message) -> Result<(), axum::Error> {
-        if !self.closed
-            && let Some(ending) = watcher_signalled(&mut self.revoke_rx)
-        {
-            self.close_supervised(ending).await;
-        }
         if self.closed {
             return Err(axum::Error::new(RevokedError));
         }
-        self.socket.send(msg).await
+        // A session that has already ended sends nothing more. One that ends
+        // while the send waits, for as long as the client does not read, ends
+        // the wait. `None`: the watcher ended without a word; fail closed.
+        let ending = match watcher_signalled(&mut self.revoke_rx) {
+            Some(ending) => ending,
+            None => tokio::select! {
+                biased;
+                ending = self.revoke_rx.recv() => ending.unwrap_or(Ending::Unverified),
+                sent = self.socket.send(msg) => return sent,
+            },
+        };
+        self.close_supervised(ending).await;
+        Err(axum::Error::new(RevokedError))
     }
 
     /// Whether the supervisor closed the socket: the session was revoked,
     /// could not be verified while failing closed, or the socket reached its
-    /// maximum lifetime. The close frame sent to the client says which.
+    /// maximum lifetime or the session its age cap. The close frame sent to the client says which.
     pub fn is_closed(&self) -> bool {
         self.closed
     }
 
-    /// Send the close frame for `ending` and mark the socket closed.
+    /// Mark the socket closed and send the close frame for `ending`, within
+    /// [`CLOSE_FRAME_TIMEOUT`].
     async fn close_supervised(&mut self, ending: Ending) {
         self.closed = true;
         let close = Message::Close(Some(ending.close_frame()));
-        if let Err(err) = self.socket.send(close).await {
-            tracing::warn!(
+        match tokio::time::timeout(CLOSE_FRAME_TIMEOUT, self.socket.send(close)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(
                 target: "axess::ws",
                 %err,
                 ?ending,
                 "ws supervisor: failed to send Close frame to client",
-            );
+            ),
+            Err(_) => tracing::warn!(
+                target: "axess::ws",
+                ?ending,
+                "ws supervisor: the client reads nothing, so the Close frame did not leave",
+            ),
         }
     }
 
@@ -588,6 +728,12 @@ mod recv_tests;
 mod follow_tests;
 
 #[cfg(all(test, feature = "memory"))]
+mod socket_tests;
+
+#[cfg(all(test, feature = "memory"))]
+mod stalled_tests;
+
+#[cfg(all(test, feature = "memory"))]
 mod supervise_tests {
     use super::*;
     use crate::session::store::MemorySessionRegistry;
@@ -617,7 +763,7 @@ mod supervise_tests {
         let watcher = {
             let registry = registry.clone();
             let (user, session) = (user, session);
-            tokio::spawn(async move { supervise(&registry, &user, &session, options).await })
+            tokio::spawn(async move { supervise(&registry, &user, &session, None, options).await })
         };
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(!watcher.is_finished(), "a valid session stays open");
@@ -645,6 +791,7 @@ mod supervise_tests {
             Some(DEFAULT_MAX_LIFETIME),
             "a socket is re-handshaken within a day"
         );
+        assert_eq!(DEFAULT_MAX_LIFETIME.as_secs(), 86_400, "one day");
         assert_eq!(defaults.poll_interval, Duration::from_secs(30));
     }
 
@@ -654,7 +801,14 @@ mod supervise_tests {
     async fn an_unreachable_registry_closes_the_socket_under_the_defaults() {
         let (user, session) = ids();
         let watcher = tokio::spawn(async move {
-            supervise(&unreachable(), &user, &session, WatchOptions::default()).await
+            supervise(
+                &unreachable(),
+                &user,
+                &session,
+                None,
+                WatchOptions::default(),
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_secs(29)).await;
         assert!(
@@ -683,7 +837,7 @@ mod supervise_tests {
             ..WatchOptions::default()
         };
         let watcher =
-            tokio::spawn(async move { supervise(&registry, &user, &session, options).await });
+            tokio::spawn(async move { supervise(&registry, &user, &session, None, options).await });
         tokio::time::sleep(Duration::from_secs(59)).await;
         assert!(!watcher.is_finished());
         tokio::time::sleep(Duration::from_secs(2)).await;

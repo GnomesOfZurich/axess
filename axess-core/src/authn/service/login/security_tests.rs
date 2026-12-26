@@ -240,6 +240,45 @@ async fn a_revealed_lockout_names_its_end() {
     assert_eq!(locked_rows(&observer), 1);
 }
 
+/// The lock the failure counter imposes names its end as a stored one does;
+/// a lock that lasts until an administrator lifts it names none.
+#[tokio::test]
+async fn a_revealed_counter_lockout_names_its_end() {
+    let start = axess_clock::testing::MockClock::reference_time();
+    let end = start.plus(axess_clock::SignedDuration::minutes(15));
+    for (duration, expected) in [
+        (
+            Some(std::time::Duration::from_secs(15 * 60)),
+            Some(axess_clock::Until::At(end)),
+        ),
+        (None, None),
+    ] {
+        let policy = LockoutPolicy {
+            max_attempts: 3,
+            duration,
+            ..LockoutPolicy::default()
+        };
+        let clock = axess_clock::testing::MockClock::at_reference();
+        let id = identity(EntityState::Active, EntityState::Active)
+            .with_clock(clock.clone())
+            .with_lockout_policy(policy.clone());
+        for _ in 0..3 {
+            id.record_failed_attempt(&uid(), &policy).await.unwrap();
+        }
+        let outcome = AuthnService::builder(id, MockFactorStore::new())
+            .with_clock(clock)
+            .with_lockout_revealed_on_begin()
+            .build()
+            .with_audit_context(RequestAudit::for_test(AuditContext::default()))
+            .begin_login("alice", "acme", &session())
+            .await;
+        assert!(
+            matches!(outcome, Ok(LoginOutcome::Locked { until }) if until == expected),
+            "{outcome:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_revealed_lockout_does_not_reveal_an_administrative_suspension() {
     // The opt-in shows a lockout's end to the caller. An operator's hold is

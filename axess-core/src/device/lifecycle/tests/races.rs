@@ -42,6 +42,8 @@ pub(crate) struct AfterLoad<S: DeviceStore> {
     reversed_windows: Arc<AtomicBool>,
     /// The error the next `delete` answers with, in place of deleting.
     refused_delete: Arc<Mutex<Option<S::Error>>>,
+    /// The error the next `load` answers with, in place of reading.
+    refused_load: Arc<Mutex<Option<S::Error>>>,
 }
 
 /// Written out because a derive would require `S::Error: Clone`: every
@@ -57,6 +59,7 @@ impl<S: DeviceStore> Clone for AfterLoad<S> {
             loads: Arc::clone(&self.loads),
             reversed_windows: Arc::clone(&self.reversed_windows),
             refused_delete: Arc::clone(&self.refused_delete),
+            refused_load: Arc::clone(&self.refused_load),
         }
     }
 }
@@ -71,12 +74,18 @@ impl<S: DeviceStore> AfterLoad<S> {
             loads: Arc::new(AtomicUsize::new(0)),
             reversed_windows: Arc::new(AtomicBool::new(false)),
             refused_delete: Arc::new(Mutex::new(None)),
+            refused_load: Arc::new(Mutex::new(None)),
         }
     }
 
     /// The next `delete` deletes nothing and answers `error`.
     pub(crate) fn refuse_next_delete(&self, error: S::Error) {
         *self.refused_delete.lock().unwrap() = Some(error);
+    }
+
+    /// The next `load` reads nothing and answers `error`.
+    pub(crate) fn refuse_next_load(&self, error: S::Error) {
+        *self.refused_load.lock().unwrap() = Some(error);
     }
 
     /// From now on `find_for_user` answers oldest-sighted first: a store
@@ -149,12 +158,20 @@ impl<S: DeviceStore> AfterLoad<S> {
 impl<S: DeviceStore> DeviceStore for AfterLoad<S> {
     type Error = S::Error;
 
+    fn is_unreadable_row(error: &Self::Error) -> bool {
+        S::is_unreadable_row(error)
+    }
+
     async fn load_fresh(&self, t: &TenantId, id: &DeviceId) -> Result<Option<Device>, Self::Error> {
         self.inner.load_fresh(t, id).await
     }
 
     async fn load(&self, t: &TenantId, id: &DeviceId) -> Result<Option<Device>, Self::Error> {
         self.loads.fetch_add(1, Ordering::SeqCst);
+        let refused = self.refused_load.lock().unwrap().take();
+        if let Some(error) = refused {
+            return Err(error);
+        }
         let row = self.inner.load(t, id).await?;
         let hook = self.hook.lock().unwrap().take();
         if let Some(h) = hook {
@@ -198,6 +215,13 @@ impl<S: DeviceStore> DeviceStore for AfterLoad<S> {
             rows.reverse();
         }
         Ok(rows)
+    }
+    fn find_ids_by_refresh_family(
+        &self,
+        t: &TenantId,
+        f: &str,
+    ) -> impl Future<Output = Result<Vec<DeviceId>, Self::Error>> + Send {
+        self.inner.find_ids_by_refresh_family(t, f)
     }
     fn find_by_refresh_family(
         &self,
@@ -563,4 +587,126 @@ async fn writes_carry_the_callers_now() {
 
 fn device_id_fn() -> DeviceId {
     device_id()
+}
+
+/// A hook that adds one binding to the test device and arms itself for the
+/// next load, until it has made `edits` edits: a rival that writes between
+/// every read and write of the caller.
+#[cfg(feature = "fido2")]
+fn edit_after_each_load(store: AfterLoad<MemoryDeviceStore>, edits: usize) -> Hook {
+    Box::new(move || {
+        Box::pin(async move {
+            let row = store.inner.load(&tenant(), &device_id()).await.unwrap();
+            let before = row.unwrap().bindings;
+            let mut bindings = before.clone();
+            bindings.push(DeviceBinding::Refresh {
+                family_id: format!("fam-{edits}"),
+                issued_at: at(),
+                last_used_at: at(),
+            });
+            let done = store
+                .inner
+                .replace_bindings(&tenant(), &device_id(), &before, &bindings, at())
+                .await
+                .unwrap();
+            assert_eq!(done, BindingsUpdate::Written);
+            if edits > 1 {
+                let next = edit_after_each_load(store.clone(), edits - 1);
+                *store.hook.lock().unwrap() = Some(next);
+            }
+        })
+    })
+}
+
+/// A binding whose every write loses to another editor is tried once and
+/// then as often as the bound allows, and no more: the call ends, answers
+/// that nothing was added, and has added nothing.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn a_binding_that_keeps_losing_is_given_up_at_the_bound() {
+    use crate::device::types::AttestationClass;
+    let racing = AfterLoad::new(MemoryDeviceStore::new());
+    unknown_device(&racing).await;
+    // More edits than the bound has tries, so only the bound ends the loop
+    // with nothing added.
+    let first = edit_after_each_load(racing.clone(), 3 * BINDINGS_RETRIES);
+    *racing.hook.lock().unwrap() = Some(first);
+
+    let added = DeviceLifecycleService::new(racing.clone())
+        .bind_webauthn_credential(
+            &owned(device_id()),
+            "cred-1".into(),
+            AttestationClass::None,
+            at(),
+        )
+        .await
+        .unwrap();
+
+    assert!(!added, "the binding was given up");
+    let writes = racing
+        .write_times
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(operation, _)| *operation == "replace_bindings")
+        .count();
+    assert_eq!(
+        writes,
+        BINDINGS_RETRIES + 1,
+        "the first try and the retries"
+    );
+    let row = racing.inner.load(&tenant(), &device_id()).await.unwrap();
+    assert!(
+        !row.unwrap()
+            .bindings
+            .iter()
+            .any(|binding| matches!(binding, DeviceBinding::WebAuthn { .. })),
+        "no credential is bound"
+    );
+}
+
+/// The use of a credential recorded while another editor changes the
+/// device's bindings is written to the bindings as they are then: neither
+/// the use nor the other edit is lost.
+#[cfg(feature = "fido2")]
+#[tokio::test]
+async fn a_credential_use_beside_a_bindings_edit_is_recorded() {
+    use crate::device::types::AttestationClass;
+    let racing = AfterLoad::new(MemoryDeviceStore::new());
+    unknown_device(&racing).await;
+    let svc = DeviceLifecycleService::new(racing.clone());
+    assert!(
+        svc.bind_webauthn_credential(
+            &owned(device_id()),
+            "cred-1".into(),
+            AttestationClass::None,
+            at(),
+        )
+        .await
+        .unwrap()
+    );
+    let other = DeviceBinding::Refresh {
+        family_id: "fam-other".into(),
+        issued_at: at(),
+        last_used_at: at(),
+    };
+    racing.add_binding_after_next_load(tenant(), device_id(), other.clone());
+
+    let used_at = at().plus(axess_clock::SignedDuration::minutes(9));
+    svc.record_webauthn_usage(&owned(device_id()), "cred-1", used_at)
+        .await
+        .unwrap();
+
+    let row = racing
+        .inner
+        .load(&tenant(), &device_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.bindings.contains(&other), "the other edit stands");
+    let recorded = row.bindings.iter().find_map(|binding| match binding {
+        DeviceBinding::WebAuthn { last_used_at, .. } => Some(*last_used_at),
+        _ => None,
+    });
+    assert_eq!(recorded, Some(used_at), "the use is recorded");
 }

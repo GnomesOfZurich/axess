@@ -148,11 +148,11 @@ note: required by a bound in `axess::RouterGates::gate`
    |         G: IntoGate<L, E, M> + RouterWide;
    |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`
 
-error[E0277]: `Workload` is not the level of a service-secret check
+error[E0277]: `axess::level::Workload` is not the level of a service-secret check
   --> tests/ui/sealed_level_limiters_attach_at_their_level.rs:33:28
    |
 33 |         Router::new().gate(RateLimiter::by_service_caller(cfg()));
-   |                       ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `HasServiceCaller` is not implemented for `Workload`
+   |                       ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `HasServiceCaller` is not implemented for `axess::level::Workload`
    |                       |
    |                       required by a bound introduced by this call
    |
@@ -162,7 +162,7 @@ help: the trait `HasServiceCaller` is implemented for `axess::level::ServiceSecr
    |
    | impl HasServiceCaller for level::ServiceSecret {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<axess::limit_key::ServiceSecretCaller>` to implement `IntoGate<Workload, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::ServiceSecretCaller>` to implement `IntoGate<axess::level::Workload, Edge, ()>`
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -323,11 +323,11 @@ note: required by a bound in `axess::RouterGates::gate`
    |         G: IntoGate<L, E, M> + RouterWide;
    |            ^^^^^^^^^^^^^^^^^ required by this bound in `RouterGates::gate`
 
-error[E0277]: `Workload` is not the level of a bearer-token check
+error[E0277]: `axess::level::Workload` is not the level of a bearer-token check
   --> tests/ui/sealed_level_limiters_attach_at_their_level.rs:49:28
    |
 49 |         Router::new().gate(RateLimiter::by_bearer_workload(cfg()));
-   |                       ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `HasBearer` is not implemented for `Workload`
+   |                       ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `HasBearer` is not implemented for `axess::level::Workload`
    |                       |
    |                       required by a bound introduced by this call
    |
@@ -337,7 +337,7 @@ help: the trait `HasBearer` is implemented for `Bearer`
    |
    | impl HasBearer for level::Bearer {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<axess::limit_key::BearerWorkload>` to implement `IntoGate<Workload, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::BearerWorkload>` to implement `IntoGate<axess::level::Workload, Edge, ()>`
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -357,12 +357,12 @@ error[E0277]: `Sessionless` is not the level of a workload check
    |                                                         required by a bound introduced by this call
    |
    = note: a limiter keyed on the workload attaches under the routes of `workloads(..)`; at a level inside the session a principal may be a person, so key on it with `by_user`
-help: the trait `HasWorkloadSteps` is implemented for `Workload`
+help: the trait `HasWorkloadSteps` is implemented for `axess::level::Workload`
   --> $WORKSPACE/axess-core/src/stack.rs
    |
    | impl HasWorkloadSteps for level::Workload {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<WorkloadPrincipal>` to implement `IntoGate<Sessionless, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::WorkloadPrincipal>` to implement `IntoGate<Sessionless, Edge, ()>`
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -382,12 +382,12 @@ error[E0277]: `Sessionless` is not the level of a workload check
    |          required by a bound introduced by this call
    |
    = note: a limiter keyed on the workload attaches under the routes of `workloads(..)`; at a level inside the session a principal may be a person, so key on it with `by_user`
-help: the trait `HasWorkloadSteps` is implemented for `Workload`
+help: the trait `HasWorkloadSteps` is implemented for `axess::level::Workload`
   --> $WORKSPACE/axess-core/src/stack.rs
    |
    | impl HasWorkloadSteps for level::Workload {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<WorkloadPrincipal>` to implement `IntoGate<Sessionless, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::WorkloadPrincipal>` to implement `IntoGate<Sessionless, Edge, ()>`
 note: required by a bound in `EdgeAssembly::<A, E>::gate`
   --> $WORKSPACE/axess-core/src/stack.rs
    |
@@ -407,12 +407,12 @@ error[E0277]: `BeforeCsrf` is not the level of a workload check
    |          required by a bound introduced by this call
    |
    = note: a limiter keyed on the workload attaches under the routes of `workloads(..)`; at a level inside the session a principal may be a person, so key on it with `by_user`
-help: the trait `HasWorkloadSteps` is implemented for `Workload`
+help: the trait `HasWorkloadSteps` is implemented for `axess::level::Workload`
   --> $WORKSPACE/axess-core/src/stack.rs
    |
    | impl HasWorkloadSteps for level::Workload {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<WorkloadPrincipal>` to implement `IntoGate<BeforeCsrf, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::WorkloadPrincipal>` to implement `IntoGate<BeforeCsrf, Edge, ()>`
 note: required by a bound in `GuardedAssembly::<A, E, CsrfApplied, K>::gate`
   --> $WORKSPACE/axess-core/src/stack/assembly.rs
    |
@@ -432,12 +432,12 @@ error[E0277]: `SessionOnly` is not the level of a workload check
    |                                                         required by a bound introduced by this call
    |
    = note: a limiter keyed on the workload attaches under the routes of `workloads(..)`; at a level inside the session a principal may be a person, so key on it with `by_user`
-help: the trait `HasWorkloadSteps` is implemented for `Workload`
+help: the trait `HasWorkloadSteps` is implemented for `axess::level::Workload`
   --> $WORKSPACE/axess-core/src/stack.rs
    |
    | impl HasWorkloadSteps for level::Workload {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<WorkloadPrincipal>` to implement `IntoGate<SessionOnly, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::WorkloadPrincipal>` to implement `IntoGate<SessionOnly, Edge, ()>`
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -457,12 +457,12 @@ error[E0277]: `Guarded` is not the level of a workload check
    |                                                     required by a bound introduced by this call
    |
    = note: a limiter keyed on the workload attaches under the routes of `workloads(..)`; at a level inside the session a principal may be a person, so key on it with `by_user`
-help: the trait `HasWorkloadSteps` is implemented for `Workload`
+help: the trait `HasWorkloadSteps` is implemented for `axess::level::Workload`
   --> $WORKSPACE/axess-core/src/stack.rs
    |
    | impl HasWorkloadSteps for level::Workload {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<WorkloadPrincipal>` to implement `IntoGate<Guarded, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::WorkloadPrincipal>` to implement `IntoGate<Guarded, Edge, ()>`
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -482,12 +482,12 @@ error[E0277]: `axess::level::ServiceSecret` is not the level of a workload check
    |                       required by a bound introduced by this call
    |
    = note: a limiter keyed on the workload attaches under the routes of `workloads(..)`; at a level inside the session a principal may be a person, so key on it with `by_user`
-help: the trait `HasWorkloadSteps` is implemented for `Workload`
+help: the trait `HasWorkloadSteps` is implemented for `axess::level::Workload`
   --> $WORKSPACE/axess-core/src/stack.rs
    |
    | impl HasWorkloadSteps for level::Workload {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<WorkloadPrincipal>` to implement `IntoGate<axess::level::ServiceSecret, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::WorkloadPrincipal>` to implement `IntoGate<axess::level::ServiceSecret, Edge, ()>`
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -507,12 +507,12 @@ error[E0277]: `Bearer` is not the level of a workload check
    |                                                           required by a bound introduced by this call
    |
    = note: a limiter keyed on the workload attaches under the routes of `workloads(..)`; at a level inside the session a principal may be a person, so key on it with `by_user`
-help: the trait `HasWorkloadSteps` is implemented for `Workload`
+help: the trait `HasWorkloadSteps` is implemented for `axess::level::Workload`
   --> $WORKSPACE/axess-core/src/stack.rs
    |
    | impl HasWorkloadSteps for level::Workload {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `RateLimiter<WorkloadPrincipal>` to implement `IntoGate<Bearer, Edge, ()>`
+   = note: required for `RateLimiter<axess::limit_key::WorkloadPrincipal>` to implement `IntoGate<Bearer, Edge, ()>`
 note: required by a bound in `axess::RouterGates::gate`
   --> $WORKSPACE/axess-core/src/stack/gate.rs
    |
@@ -571,11 +571,11 @@ note: required by a bound in `AuthGate::<PATH>::then`
    |     pub fn then<Key: crate::middleware::ratelimit::limit_key::InsideGate>(
    |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `AuthGate::<PATH>::then`
 
-error[E0277]: `WorkloadPrincipal` is not a key a limiter may have inside a session gate
+error[E0277]: `axess::limit_key::WorkloadPrincipal` is not a key a limiter may have inside a session gate
   --> tests/ui/sealed_level_limiters_attach_at_their_level.rs:67:44
    |
 67 |     let _ = AuthGate::authenticated().then(RateLimiter::by_workload(cfg()));
-   |                                       ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `InsideGate` is not implemented for `WorkloadPrincipal`
+   |                                       ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `InsideGate` is not implemented for `axess::limit_key::WorkloadPrincipal`
    |                                       |
    |                                       required by a bound introduced by this call
    |

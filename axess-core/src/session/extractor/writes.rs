@@ -5,8 +5,10 @@ use super::{AuthSession, ReadOnlySession, SessionMissing};
 use crate::authn::factor::FactorStep;
 use crate::authn::ids::{TenantId, UserId};
 use crate::session::{
-    data::{AdvanceOutcome, SessionData, WorkflowState},
-    layer::SessionHandle,
+    UncheckedSession,
+    data::{AdvanceOutcome, WorkflowState},
+    id::SessionKey,
+    layer::{SessionHandle, SessionInner, handle::SignIn},
 };
 use axess_clock::Timestamp;
 use axum::http::request::Parts;
@@ -79,7 +81,8 @@ impl AuthSession {
 
     /// [`set_authenticated`](Self::set_authenticated) that records `proof`,
     /// what the transition itself verified (a federated login), and carries
-    /// the custom keys in `preserved` across the transition.
+    /// the custom keys in `preserved` across the transition. The caller says
+    /// when the login is recorded ([`sign_in_recorded`](Self::sign_in_recorded)).
     pub(crate) async fn set_authenticated_keeping(
         &self,
         user_id: UserId,
@@ -96,14 +99,11 @@ impl AuthSession {
             .data
             .auth_state
             .set_authenticated_with(user_id, tenant_id, authn_time, proof);
+        guard.sign_in = SignIn::Unrecorded;
         crate::session::data::retain_across_login(&mut guard.data.custom, preserved);
         // Bind the session fingerprint immediately so it's set before the
         // response leaves the server (prevents hijack-before-binding window).
-        if guard.data.fingerprint.is_none()
-            && let Some(fp) = guard.pending_fingerprint.take()
-        {
-            guard.data.fingerprint = Some(fp);
-        }
+        guard.bind_fingerprint();
         guard.modified = true;
         guard.rotate_id();
     }
@@ -124,22 +124,16 @@ impl AuthSession {
             .data
             .auth_state
             .begin_authenticating(user_id, tenant_id, method_name, steps);
-        // A ceremony an abandoned step-up chose is not this login's, and
-        // neither is a factor an abandoned login picked.
-        if let Some(custom) = guard.data.custom.as_object_mut() {
-            custom.remove(crate::session::data::STEP_UP_CEREMONY_KEY);
-            custom.remove(crate::session::data::CHOSEN_FACTOR_KEY);
-        }
+        // Nothing an abandoned login or step-up left for its step is this
+        // login's: not the challenge it issued, the factor it picked nor the
+        // ceremony it chose.
+        crate::session::data::drop_step_state(&mut guard.data.custom);
         // The id the visitor arrived with may have been planted: the partial
         // login lives under a fresh one.
         guard.rotate_id();
         // Bind fingerprint early; during Authenticating state; so that
         // mid-MFA sessions are also protected against hijacking.
-        if guard.data.fingerprint.is_none()
-            && let Some(fp) = guard.pending_fingerprint.take()
-        {
-            guard.data.fingerprint = Some(fp);
-        }
+        guard.bind_fingerprint();
         guard.modified = true;
     }
 
@@ -147,7 +141,12 @@ impl AuthSession {
     /// remaining list and recording what it proved.
     ///
     /// If `remaining` becomes empty after removal, transitions to
-    /// [`AuthState::Authenticated`](crate::session::AuthState::Authenticated) automatically.
+    /// [`AuthState::Authenticated`](crate::session::AuthState::Authenticated) automatically,
+    /// and the caller says when the login is recorded
+    /// ([`sign_in_recorded`](Self::sign_in_recorded)).
+    /// A completed login clears the custom data but the keys in `preserved`;
+    /// a completed step-up, of a session that was signed in all along,
+    /// keeps it.
     pub(crate) async fn advance_factor(
         &self,
         proof: crate::authn::assurance::FactorAssurance,
@@ -157,15 +156,20 @@ impl AuthSession {
         // Pure state transition lives on AuthState; session-level
         // orchestration (fingerprint binding, id rotation, dirty flag) is
         // dispatched on the outcome.
+        let stepping_up = guard.data.auth_state.signed_in().is_some();
         match guard.data.auth_state.advance_factor(proof) {
             AdvanceOutcome::Completed => {
-                crate::session::data::retain_across_login(&mut guard.data.custom, preserved);
-                // Bind fingerprint immediately on auth completion.
-                if guard.data.fingerprint.is_none()
-                    && let Some(fp) = guard.pending_fingerprint.take()
-                {
-                    guard.data.fingerprint = Some(fp);
+                guard.sign_in = SignIn::Unrecorded;
+                let custom = &mut guard.data.custom;
+                if stepping_up {
+                    // The session was signed in when the step-up began, so
+                    // what it holds is the same person's, not a visitor's.
+                    crate::session::data::drop_step_state(custom);
+                } else {
+                    crate::session::data::retain_across_login(custom, preserved);
                 }
+                // Bind fingerprint immediately on auth completion.
+                guard.bind_fingerprint();
                 // Cycle the id NOW so handler code that runs after
                 // advance_factor (e.g. `complete_factor_step` →
                 // `reg.register(user, sid)`) sees the post-rotation id.
@@ -214,11 +218,7 @@ impl AuthSession {
         guard.rotate_id();
         // Bind fingerprint as early as possible (during Identifying state)
         // so a stolen session cookie cannot be replayed from a different device.
-        if guard.data.fingerprint.is_none()
-            && let Some(fp) = guard.pending_fingerprint.take()
-        {
-            guard.data.fingerprint = Some(fp);
-        }
+        guard.bind_fingerprint();
         guard.modified = true;
     }
 
@@ -239,11 +239,7 @@ impl AuthSession {
         guard.rotate_id();
         // Bind the fingerprint, as the other partial-login setters do, so the
         // pending-workflow cookie cannot be replayed from another client.
-        if guard.data.fingerprint.is_none()
-            && let Some(fp) = guard.pending_fingerprint.take()
-        {
-            guard.data.fingerprint = Some(fp);
-        }
+        guard.bind_fingerprint();
         guard.modified = true;
     }
 
@@ -251,11 +247,91 @@ impl AuthSession {
     /// modified and cycles the session id, so the identifier that carried the
     /// authenticated session is retired with it and cannot be replayed or
     /// fixed by an attacker who knew it.
+    ///
+    /// On a session that could not be checked
+    /// ([`ReadOnlySession::is_unverified`]) it takes the cookie from the
+    /// browser and ends nothing at the server, and it cannot say so: a
+    /// sign-out calls
+    /// [`logout`](crate::authn::service::RequestAuthnService::logout), whose
+    /// error does. Neither can it on a request without the proof of its
+    /// session's device key ([`ReadOnlySession::missing_key_proof`]): the
+    /// browser is given a guest's cookie in place of the session's, which
+    /// stays at the server.
+    ///
+    /// The session it ends is the one the request arrived with. Where another
+    /// request rotated it meanwhile, its registry entry ends, which refuses it
+    /// under its new key too. That takes an entry the registry held under the
+    /// key the request came with, so a session another request moved stays
+    /// signed in in two cases:
+    ///
+    /// - The request came with a guest or with a login in progress, and another
+    ///   request finished the login meanwhile.
+    /// - The registry does not hold the session, which is let through unlisted
+    ///   under
+    ///   [`UnknownLiveness::Accept`](crate::session::UnknownLiveness::Accept).
+    ///
+    /// After a login that was refused because another request of the same
+    /// session finishes it, or because the session store did not answer when it
+    /// was claimed, there is nothing to clear: this does nothing.
     pub async fn clear(&self) {
+        self.give_up_unverified().await;
+        self.reset().await;
+    }
+
+    /// Take the cookie of a session that could not be checked from the
+    /// browser, and answer that session; `None`, and nothing done, for every
+    /// other one.
+    pub(crate) async fn give_up_unverified(&self) -> Option<UncheckedSession> {
+        let unverified = self.handle().0.read().await.unverified;
+        if unverified.is_some() {
+            self.handle().drop_client_cookie();
+        }
+        unverified
+    }
+
+    /// [`clear`](Self::clear) for a sign-out that has already dealt with a
+    /// session that could not be checked, or found that there is none: that
+    /// session is not given up here.
+    pub(crate) async fn reset(&self) {
         let mut guard = self.handle().0.write().await;
-        guard.data = SessionData::default();
-        guard.modified = true;
-        guard.rotate_id();
+        if guard.has_none() {
+            return;
+        }
+        guard.become_guest();
+        guard.entries.sign_out();
+    }
+
+    /// Say that the audit row of the sign-in this request made is about to be
+    /// written, under `key`: from here until
+    /// [`sign_in_recorded`](Self::sign_in_recorded) a login whose future is
+    /// dropped leaves a guest, and the record of an ending for the row that may
+    /// have been written.
+    pub(crate) async fn sign_in_recording(&self, key: SessionKey) {
+        self.handle().0.write().await.sign_in = SignIn::Recording(key);
+    }
+
+    /// Say that the audit row of the sign-in this request made is written,
+    /// under `key`: the session is stored as signed in from here on. Until
+    /// then a login whose future is dropped, by a timeout of the handler's own,
+    /// leaves a guest, as one whose row the store refuses does.
+    pub(crate) async fn sign_in_recorded(&self, key: SessionKey) {
+        self.handle().0.write().await.sign_in = SignIn::Recorded(key);
+    }
+
+    /// Whether [`set_custom`](Self::set_custom) would store `value` under
+    /// `key`. Changes nothing.
+    pub(crate) async fn has_room_for(&self, key: &str, value: &serde_json::Value) -> bool {
+        self.handle().0.read().await.has_room_for(key, value)
+    }
+
+    /// Leave a guest in place of a login that was refused. Unlike
+    /// [`clear`](Self::clear) it is no sign-out: a session that another
+    /// request moved or holds goes on.
+    pub(crate) async fn clear_refused(&self) {
+        let mut guard = self.handle().0.write().await;
+        if !guard.has_none() {
+            guard.become_guest();
+        }
     }
 
     /// Cycle the session ID immediately.
@@ -309,17 +385,29 @@ impl AuthSession {
     /// app-controlled custom data must not leak into the assumed identity:
     /// pre-seeded OAuth ceremony state in `custom` could otherwise be used
     /// to hijack a subsequent OAuth flow under the new principal.
+    ///
+    /// The library's record of the tenant provider the session logged in
+    /// through stays: it goes with the login, at the next one and at
+    /// [`clear`](Self::clear).
     pub async fn clear_custom(&self) {
         let mut guard = self.handle().0.write().await;
-        guard.data.custom = serde_json::Value::Object(serde_json::Map::new());
+        crate::session::data::keeping_records(&mut guard.data.custom, |custom| {
+            *custom = serde_json::Value::Object(serde_json::Map::new());
+        });
         guard.modified = true;
     }
 
     /// Remove a key from the custom JSON bag. Returns `true` if a key was
     /// removed. Use this rather than `set_custom(k, Value::Null)` so the
     /// JSON object stays compact; repeated nulled-out keys would otherwise
-    /// monotonically grow until the size cap clears the whole bag.
+    /// monotonically grow until the size cap refuses the next edit.
+    ///
+    /// Answers `false` for a key under which the library keeps a record of the
+    /// login ([`set_custom`](Self::set_custom) names them), and leaves it.
     pub async fn remove_custom(&self, key: &str) -> bool {
+        if refuses_kept_record(key) {
+            return false;
+        }
         let mut guard = self.handle().0.write().await;
         let removed = guard
             .data
@@ -345,10 +433,37 @@ impl AuthSession {
     /// `f` runs while the write lock is held; do not `await` inside it
     /// on something that needs the same lock.
     ///
-    /// Unlike [`set_custom`](Self::set_custom), the edit is not held to
-    /// `max_custom_bytes` here: a bag that `f` leaves past the cap is
-    /// cleared whole when the session is written.
-    pub async fn mutate_custom<F, T>(&self, f: F) -> T
+    /// The bag `f` sees leaves out the library's record of the tenant
+    /// provider the session logged in through, which stays whatever `f`
+    /// clears and takes none of the room. What `f` writes under a key of the
+    /// library's own records ([`set_custom`](Self::set_custom) names them) is
+    /// dropped.
+    ///
+    /// # What it accepts is stored
+    ///
+    /// The edit is held to the limits [`set_custom`](Self::set_custom) is
+    /// held to, as one: `None` when the bag `f` leaves could not be stored
+    /// (it would pass `max_custom_bytes`, or not fit in the session store's
+    /// row), and the bag is then as it was before the call. What `f`
+    /// returned is dropped with it, so a value `f` took out of the bag is
+    /// handed on only when it is gone from it. An edit of a bag stored under
+    /// a higher limit is accepted when it brings the bag within the present
+    /// one; [`remove_custom`](Self::remove_custom),
+    /// [`take_custom`](Self::take_custom) and
+    /// [`clear_custom`](Self::clear_custom) are never refused for room.
+    #[must_use = "`None` says the edit was refused and the session is as it was"]
+    pub async fn mutate_custom<F, T>(&self, f: F) -> Option<T>
+    where
+        F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T,
+    {
+        self.handle().0.write().await.edit_custom(f)
+    }
+
+    /// [`mutate_custom`](Self::mutate_custom) without its refusal, for an
+    /// edit that must happen whatever the bag's size: one that removes keys
+    /// of the library's own, or puts back what the bag held before.
+    #[cfg(feature = "oauth")]
+    pub(crate) async fn prune_custom<F, T>(&self, f: F) -> T
     where
         F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T,
     {
@@ -360,33 +475,15 @@ impl AuthSession {
         result
     }
 
-    /// [`mutate_custom`](Self::mutate_custom) held to `max_custom_bytes`,
-    /// as [`set_custom`](Self::set_custom) is: when the bag `f` leaves
-    /// would pass the cap, the bag is put back as it was and the answer is
-    /// `None`. So keys that belong together are in the session whole or not
-    /// at all, and never cleared with the rest of the bag at the write.
+    /// Record which tenant's provider the login that just signed the session
+    /// in came through, in place of any earlier record, whatever room the
+    /// custom data has: a session without the record reads as one of the
+    /// global registration.
     #[cfg(feature = "oauth")]
-    pub(crate) async fn mutate_custom_within_cap<F, T>(&self, f: F) -> Option<T>
-    where
-        F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T,
-    {
+    pub(crate) async fn set_login_tenant(&self, record: serde_json::Value) {
         let mut guard = self.handle().0.write().await;
-        let (result, before) = edit_custom(&mut guard.data.custom, f);
-        let limit = guard.max_custom_bytes;
-        let size = crate::session::data::json_byte_len(&guard.data.custom);
-        if limit > 0 && size > limit {
-            guard.data.custom = before;
-            tracing::warn!(
-                size,
-                max = limit,
-                "a custom-data edit was rejected; it would exceed max_custom_bytes"
-            );
-            return None;
-        }
-        if guard.data.custom != before {
-            guard.modified = true;
-        }
-        Some(result)
+        crate::session::data::set_login_tenant(&mut guard.data.custom, record);
+        guard.modified = true;
     }
 
     /// Atomically read **and remove** a key from the custom JSON bag.
@@ -407,7 +504,13 @@ impl AuthSession {
     /// the value was taken does not put it back when it saves: its write
     /// finds the row changed and merges its own changes onto the stored row,
     /// in which the value is gone.
+    ///
+    /// Gives `None` for a key under which the library keeps a record of the
+    /// login ([`set_custom`](Self::set_custom) names them), and leaves it.
     pub async fn take_custom(&self, key: &str) -> Option<serde_json::Value> {
+        if refuses_kept_record(key) {
+            return None;
+        }
         self.handle().0.write().await.consume_custom(key).await
     }
 
@@ -415,10 +518,18 @@ impl AuthSession {
     ///
     /// When the session layer cannot store it so (the store fails the
     /// write, concurrent requests keep writing the session, the session was
-    /// ended while the request ran, or the custom data passes
-    /// `max_custom_bytes` and is cleared), the response is a 500 in place
-    /// of the handler's, logged at `error`. A request that arrived without a
+    /// ended or given a new id by another request while this one ran, or the
+    /// custom data it set does not fit beside what a concurrent request
+    /// stored), the response is a 500 in place of the handler's, logged at
+    /// `error`. A request whose session could not be checked
+    /// ([`ReadOnlySession::is_unverified`]) stores nothing, and is answered
+    /// 503 with a `Retry-After`. A request that arrived without a
     /// session stores one.
+    ///
+    /// Only what the request writes is checked. A request that changes nothing
+    /// in a stored session writes nothing, and does not learn that the session
+    /// was ended meanwhile; nor does one that keeps the session's id learn
+    /// that the session registry revoked it. The next request does.
     ///
     /// For a handler whose response is only good with the session behind
     /// it, such as a redirect whose return reads what the handler put in
@@ -429,13 +540,93 @@ impl AuthSession {
         self.handle().require_persisted().await;
     }
 
+    /// Clear custom data past the cap, which an earlier configuration
+    /// stored, as every write of the session clears it: for a flow that has
+    /// to put a record of its own into the session.
+    pub(crate) async fn clear_custom_past_cap(&self) {
+        let mut guard = self.handle().0.write().await;
+        let limits = guard.custom_limits;
+        if limits.clear_past_cap(&mut guard.data.custom) {
+            guard.modified = true;
+        }
+    }
+
+    /// Whether the session holds any custom data.
+    pub(crate) async fn has_custom(&self) -> bool {
+        match &self.handle().0.read().await.data.custom {
+            serde_json::Value::Null => false,
+            serde_json::Value::Object(map) => !map.is_empty(),
+            _ => true,
+        }
+    }
+
     /// Store a value in the custom JSON bag.
     ///
-    /// Returns `false` if the write would exceed the configured
-    /// `max_custom_bytes` limit; the value is not stored in that case.
+    /// Returns `false`, with the session as it was, when the session could
+    /// not be stored with the value: the custom data would pass
+    /// `max_custom_bytes`, not fit in the session store's row, or nest
+    /// deeper than a stored row is read. A `true` is stored with the
+    /// response, unless the store fails, the session is ended meanwhile, or
+    /// concurrent requests filled the session first; a handler whose answer
+    /// depends on it calls [`must_persist`](Self::must_persist).
+    ///
+    /// Up to 1,022 levels of nesting are accepted. A build without
+    /// optimization reads a value nested past some 400 levels only on a
+    /// thread with more than the 2 MiB of stack that is the usual default.
+    ///
+    /// Two keys hold records the library keeps for the login itself, and are
+    /// refused: `axess.login.claim`, and with the `oauth` feature
+    /// `axess.oauth.login_tenant`. The other names that begin with `axess.`
+    /// hold the state of ceremonies under way; keep the application's own data
+    /// under other names.
+    #[must_use = "`false` says the value was refused and the session is as it was"]
     pub async fn set_custom(&self, key: impl Into<String>, value: serde_json::Value) -> bool {
+        let key = key.into();
+        if refuses_kept_record(&key) {
+            return false;
+        }
         let mut guard = self.handle().0.write().await;
-        guard.set_custom_value(key.into(), value)
+        guard.set_custom_value(key, value)
+    }
+}
+
+/// Whether an edit by `key` is refused, since the library keeps a record of
+/// the login under it.
+fn refuses_kept_record(key: &str) -> bool {
+    let kept = crate::session::data::is_kept_record(key);
+    if kept {
+        tracing::warn!(
+            key,
+            "a custom-data edit was refused; the library keeps a record of its own under this key"
+        );
+    }
+    kept
+}
+
+impl SessionInner {
+    /// [`AuthSession::mutate_custom`] for a caller that already holds the
+    /// session's write lock, so the edit lands in the same critical section
+    /// as a state change it belongs with.
+    pub(crate) fn edit_custom<F, T>(&mut self, f: F) -> Option<T>
+    where
+        F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T,
+    {
+        let (result, before) = edit_custom(&mut self.data.custom, f);
+        if self.data.custom == before {
+            return Some(result);
+        }
+        if let Some(past) = self.custom_limits.refusal(&self.data) {
+            self.data.custom = before;
+            tracing::warn!(
+                measure = past.measure,
+                size = past.size,
+                max = past.max,
+                "a custom-data edit was rejected; the session could not be stored with it"
+            );
+            return None;
+        }
+        self.modified = true;
+        Some(result)
     }
 }
 
@@ -444,7 +635,8 @@ impl AuthSession {
 /// the bag as it was before `f` ran. The two are compared by value, not by
 /// serialized length: a nonce rotated to one of the same length, or an OAuth
 /// state swapped for another, changes nothing in the length and everything
-/// in the bag.
+/// in the bag. The library's own records are out of the reach of `f`
+/// ([`keeping_records`](crate::session::data::keeping_records)).
 fn edit_custom<F, T>(custom: &mut serde_json::Value, f: F) -> (T, serde_json::Value)
 where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> T,
@@ -453,8 +645,11 @@ where
         *custom = serde_json::Value::Object(serde_json::Map::new());
     }
     let before = custom.clone();
-    let obj = custom
-        .as_object_mut()
-        .expect("custom forced to object above");
-    (f(obj), before)
+    let result = crate::session::data::keeping_records(custom, |custom| {
+        let obj = custom
+            .as_object_mut()
+            .expect("custom forced to object above");
+        f(obj)
+    });
+    (result, before)
 }

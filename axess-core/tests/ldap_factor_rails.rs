@@ -3,6 +3,7 @@
 //! override holding a character outside the DN set, a password over the cap
 //! and a credential that is not a password. Each is refused against a
 //! directory that would accept the bind, and the directory is never asked.
+//! Each leaves the failed row a bind the directory refuses leaves.
 //! A DN override exactly as long as the cap is the longest one that binds.
 
 use axess_core::testing::fixtures as common;
@@ -10,6 +11,7 @@ use axess_core::testing::fixtures as common;
 use axess_core::authn::AuditContext;
 use axess_core::authn::RequestAudit;
 use axess_core::authn::RequestAuthnService;
+use axess_core::authn::event::{AuthEventStatus, AuthEventType};
 use axess_core::authn::factor::LdapBindFactorConfig;
 use axess_core::authn::factor::{FactorConfig, FactorCredential, FactorKind, ZeroizedString};
 use axess_core::authn::service::{AuthnService, FactorOutcome};
@@ -67,6 +69,7 @@ impl LdapProvider for AcceptsAnyBind {
 }
 
 struct Rig {
+    identity: MockIdentityStore,
     svc: RequestAuthnService<MockIdentityStore, MockFactorStore>,
     directory: AcceptsAnyBind,
     session: AuthSession,
@@ -92,7 +95,7 @@ async fn at_the_ldap_step(bind_dn: &str) -> Rig {
             AuthMethod::sequential("ldap", vec![FactorKind::LdapBind], user_scope()),
         );
     let directory = AcceptsAnyBind::default();
-    let svc = AuthnService::builder(identity, factors)
+    let svc = AuthnService::builder(identity.clone(), factors)
         .with_clock(clock.clone())
         .with_ldap(directory.clone())
         .build()
@@ -100,6 +103,7 @@ async fn at_the_ldap_step(bind_dn: &str) -> Rig {
     let session = test_session();
     svc.begin_login("alice", "default", &session).await.unwrap();
     Rig {
+        identity,
         svc,
         directory,
         session,
@@ -119,6 +123,16 @@ async fn assert_refused_before_the_bind(rig: &Rig, credential: &FactorCredential
         Vec::<String>::new(),
         "{what}: the directory is not asked"
     );
+    let rows = rig.identity.events();
+    let refused: Vec<_> = rows
+        .iter()
+        .filter(|row| row.event_type == AuthEventType::FactorVerified)
+        .collect();
+    assert_eq!(refused.len(), 1, "{what}: {rows:?}");
+    assert_eq!(refused[0].event_status, AuthEventStatus::Failure, "{what}");
+    assert_eq!(refused[0].factor_kind, Some(FactorKind::LdapBind), "{what}");
+    assert_eq!(refused[0].user_id, Some(uid("u1")), "{what}");
+    assert_eq!(rig.identity.failed_attempts_for("u1"), 1, "{what}");
 }
 
 fn password(text: &str) -> FactorCredential {
@@ -163,6 +177,15 @@ async fn a_bind_dn_with_a_character_outside_the_dn_set_is_refused() {
         let rig = at_the_ldap_step(dn).await;
         assert_refused_before_the_bind(&rig, &password("anything"), &format!("{dn:?}")).await;
     }
+}
+
+/// An empty password, which many directories take for a bind of nobody and
+/// answer with success, is refused.
+#[tokio::test]
+async fn an_empty_password_is_refused() {
+    let rig = at_the_ldap_step("uid=alice,ou=people,dc=example,dc=com").await;
+
+    assert_refused_before_the_bind(&rig, &password(""), "an empty password").await;
 }
 
 /// A password one byte over the cap is refused.

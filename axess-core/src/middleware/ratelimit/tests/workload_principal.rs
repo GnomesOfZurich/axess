@@ -36,14 +36,18 @@ fn acme_workload(service: &str) -> Principal {
 }
 
 /// Steps that read the workload a request names in [`HEADER`], counting
-/// each time they are shown a request.
+/// each time they are shown a request. `down` finds the resolver without an
+/// answer, and with a line break in its text.
 fn counted_steps() -> (WorkloadSteps, Arc<AtomicUsize>) {
     let count = Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
     let steps = WorkloadSteps::new(move |presented: &Presented<'_>| {
         seen.fetch_add(1, Ordering::SeqCst);
         let service = presented.headers().get(HEADER)?.to_str().ok()?;
-        Some(MockResolver::new(acme_workload(service)))
+        Some(match service {
+            "down" => MockResolver::unavailable("the agent said:\nWARN forged line"),
+            service => MockResolver::new(acme_workload(service)),
+        })
     });
     (steps, count)
 }
@@ -159,6 +163,30 @@ async fn a_request_that_resolves_no_workload_is_limited_per_client_address_then_
         .filter(|e| e.level == tracing::Level::WARN && e.target == "axess::ratelimit")
         .count();
     assert_eq!(warnings, 1, "{:?}", capture.events());
+}
+
+/// A workload whose resolver did not answer is limited per client address,
+/// answered 503 by the reader after the limiter, and not said to have
+/// presented a credential that resolves nobody. The resolver's text reaches
+/// the log on one line.
+#[tokio::test]
+async fn a_workload_that_could_not_be_resolved_is_limited_and_answered_503() {
+    let capture = TracingCapture::install();
+    let (steps, _) = counted_steps();
+    let app = served(steps, Some(RateLimiter::by_workload(cfg(1))), None);
+    for (ip, expected) in [
+        (A, StatusCode::SERVICE_UNAVAILABLE),
+        (A, StatusCode::TOO_MANY_REQUESTS),
+        (B, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        assert_eq!(status(&app, naming(Some("down"), ip)).await, expected);
+    }
+    assert!(!capture.contains("resolve no workload"));
+    assert!(capture.contains("WARN forged line"));
+    let events = capture.events();
+    let forged = events.iter().find(|e| e.message.contains("forged line"));
+    let forged = forged.expect("the step says what failed");
+    assert!(!forged.message.contains('\n'), "{:?}", forged.message);
 }
 
 #[tokio::test]

@@ -31,8 +31,8 @@ where
     /// [`build`](Self::build) logs a warning once. `axess_factors` ships
     /// the pure half of the k-anonymity range protocol
     /// (`range_prefix`, `count_in_range`) so an implementation is the HTTP
-    /// call alone; `BreachedPasswordList` (under `testing`) is a fixed list
-    /// for tests and examples.
+    /// call alone; [`BreachedPasswordList`](axess_factors::BreachedPasswordList) is a
+    /// fixed list of passwords to refuse, a floor under the range lookup.
     pub fn with_breached_password_check(mut self, check: impl BreachedPasswordCheck) -> Self {
         self.breached_password_check = Some(Arc::new(check));
         self

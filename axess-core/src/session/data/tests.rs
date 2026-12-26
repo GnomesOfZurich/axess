@@ -970,3 +970,63 @@ fn an_impersonations_registry_anchor_is_a_fixed_key_of_its_own() {
     );
     assert_ne!(anchor, of_the_earlier_id);
 }
+
+/// A pending signup is compared by the account it creates and the password
+/// it sets: the merge of two writes keeps a request's signup only when it
+/// differs from the one the request loaded.
+#[test]
+fn a_pending_signup_differs_by_each_thing_it_creates() {
+    use super::workflow::{PendingPassword, PendingSignup};
+    use axess_factors::PasswordRules;
+
+    type Change = fn(&mut PendingSignup);
+
+    let signup = |change: Change| {
+        let mut signup = PendingSignup {
+            user: crate::authn::types::User::new(
+                crate::authn::ids::testing::user("u").to_string(),
+                crate::authn::ids::testing::tenant("t").to_string(),
+                "alice",
+                "Alice",
+                crate::authn::types::EntityState::Active,
+                crate::authn::ids::testing::user("u"),
+                axess_clock::testing::MockClock::reference_time(),
+            )
+            .expect("a user"),
+            password: Some(PendingPassword {
+                hash: axess_factors::ZeroizedString::new("hash"),
+                rules: PasswordRules::default(),
+            }),
+        };
+        change(&mut signup);
+        signup
+    };
+    let as_begun = signup(|_| {});
+    assert_eq!(as_begun, signup(|_| {}));
+    let without_password = signup(|s| s.password = None);
+    assert_eq!(without_password, signup(|s| s.password = None));
+
+    let changes: [(&str, Change); 8] = [
+        ("user", |s| {
+            s.user.id = crate::authn::ids::testing::user("v")
+        }),
+        ("tenant", |s| {
+            s.user.tenant_id = crate::authn::ids::testing::tenant("other");
+        }),
+        ("identifier", |s| s.user.identifier = "bob".into()),
+        ("display name", |s| s.user.display_name = "Bob".into()),
+        ("passkey handle", |s| {
+            s.user.webauthn_id = Some(uuid::Uuid::from_u128(1));
+        }),
+        ("no password", |s| s.password = None),
+        ("hash", |s| {
+            s.password.as_mut().expect("set").hash = axess_factors::ZeroizedString::new("other");
+        }),
+        ("rules", |s| {
+            s.password.as_mut().expect("set").rules.min_length += 1;
+        }),
+    ];
+    for (what, change) in changes {
+        assert_ne!(as_begun, signup(change), "{what}");
+    }
+}

@@ -13,6 +13,14 @@ use super::*;
 /// dual-stack listener reports it) is judged as the IPv4 address it carries,
 /// so an IPv4 entry covers it and the mapped form cannot step around one; an
 /// IPv6 entry wide enough to cover the mapped range covers IPv4 clients too.
+///
+/// A client that arrives through a NAT64 translator (`64:ff9b::/96`) is
+/// covered by a deny entry for its IPv4 address and by one for the IPv6
+/// address. An allow entry for the IPv4 address does not admit it: name the
+/// translator's prefix there. Under the locally used prefix
+/// (`64:ff9b:1::/48`) the place of the IPv4 address is the operator's choice,
+/// so such an address is judged as the IPv6 address alone.
+///
 /// An entry that does not parse denies everything in a deny list and matches
 /// nothing in an allow list. See [`is_allowed`](Self::is_allowed).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,7 +61,7 @@ impl IpPolicy {
     /// allow entry that does not parse matches nothing.
     pub fn is_allowed(&self, ip: std::net::IpAddr) -> bool {
         let ip = canonical_ip(ip);
-        let matches = |entry: &Arc<str>| {
+        let matches = |entry: &Arc<str>, ip: std::net::IpAddr| {
             parse_entry(entry).map(|(net, len)| match (net, ip) {
                 // An IPv6 network wider than the mapped prefix covers the
                 // IPv4 clients too, as `::ffff:a.b.c.d`.
@@ -65,12 +73,20 @@ impl IpPolicy {
         };
         if !self.allow.is_empty() {
             // Allowlist mode: IP must match at least one entry.
-            return self.allow.iter().any(|entry| matches(entry) == Some(true));
+            return self
+                .allow
+                .iter()
+                .any(|entry| matches(entry, ip) == Some(true));
         }
         if !self.deny.is_empty() {
             // Denylist mode: IP must not match any entry, and every entry
-            // must be readable.
-            return self.deny.iter().all(|entry| matches(entry) == Some(false));
+            // must be readable. A client behind a NAT64 translator is looked
+            // up under both of its addresses.
+            return std::iter::once(ip).chain(behind_nat64(ip)).all(|ip| {
+                self.deny
+                    .iter()
+                    .all(|entry| matches(entry, ip) == Some(false))
+            });
         }
         // No restrictions.
         true
@@ -85,6 +101,19 @@ fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
             .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
         v4 => v4,
     }
+}
+
+/// The IPv4 address of a client behind the well-known NAT64 prefix
+/// (`64:ff9b::/96`, RFC 6052), which holds it in its last 32 bits.
+fn behind_nat64(ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    let std::net::IpAddr::V6(v6) = ip else {
+        return None;
+    };
+    let [0x0064, 0xff9b, 0, 0, 0, 0, high, low] = v6.segments() else {
+        return None;
+    };
+    let v4 = (u32::from(high) << 16) | u32::from(low);
+    Some(std::net::IpAddr::V4(v4.into()))
 }
 
 /// Parse a policy entry (`"10.0.0.0/8"` or a bare address) into a canonical
@@ -173,6 +202,37 @@ mod ip_policy_tests {
             deny: vec!["2001:db8::/32".into()],
         };
         assert!(narrow.is_allowed("1.2.3.4".parse().unwrap()));
+    }
+
+    /// A deny entry covers a client behind a NAT64 translator under either of
+    /// its addresses. An allow entry for the IPv4 address does not admit it,
+    /// and an address under another prefix is not read so.
+    #[test]
+    fn a_deny_entry_covers_the_client_behind_a_nat64_translator() {
+        let behind = |v6: &str| v6.parse().unwrap();
+        for deny in ["203.0.113.0/24", "203.0.113.5", "64:ff9b::/96"] {
+            let policy = IpPolicy {
+                allow: vec![],
+                deny: vec![deny.into()],
+            };
+            assert!(!policy.is_allowed(behind("64:ff9b::cb00:7105")), "{deny}");
+        }
+        let policy = IpPolicy {
+            allow: vec![],
+            deny: vec!["203.0.113.0/24".into()],
+        };
+        for other in [
+            "64:ff9b::cb00:7205",
+            "64:ff9b:1::cb00:7105",
+            "2001:db8::cb00:7105",
+        ] {
+            assert!(policy.is_allowed(behind(other)), "{other}");
+        }
+        let policy = IpPolicy {
+            allow: vec!["203.0.113.0/24".into()],
+            deny: vec![],
+        };
+        assert!(!policy.is_allowed(behind("64:ff9b::cb00:7105")));
     }
 
     #[test]

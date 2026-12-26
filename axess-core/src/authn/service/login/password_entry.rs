@@ -83,18 +83,20 @@ where
         password: &str,
         session: &AuthSession,
     ) -> Result<FactorOutcome, AuthnError<I::Error>> {
+        session.require_checked().await?;
         let outcome = self
             .verify_password_entry(identifier, tenant_identifier, password, session)
             .await;
         // The login this call began is this call's to end. Only an answer
         // that continues it keeps the session; every other one leaves the
-        // same fresh guest, whichever path refused.
+        // same fresh guest, whichever path refused, but for the right password
+        // of a login that another request of the session finishes.
         let continues = matches!(
             outcome,
             Ok(FactorOutcome::Authenticated | FactorOutcome::FactorRequired(_))
         );
         if !continues {
-            session.clear().await;
+            self.leave_guest(session).await;
         }
         outcome
     }
@@ -109,10 +111,20 @@ where
         password: &str,
         session: &AuthSession,
     ) -> Result<FactorOutcome, AuthnError<I::Error>> {
-        match self
+        let begun = match self
             .begin_login(identifier, tenant_identifier, session)
-            .await?
+            .await
         {
+            // The session has no room for the login's stamp, whoever the name
+            // is: the answer is that of a wrong password, and the session is
+            // cleared after it, so that the next attempt has the room.
+            Err(AuthnError::NoFlow) => {
+                self.burn_password_check(password).await?;
+                return Ok(FactorOutcome::InvalidCredential);
+            }
+            begun => begun?,
+        };
+        match begun {
             LoginOutcome::FactorRequired(FactorKind::Password) => {
                 let credential =
                     FactorCredential::Password(crate::authn::factor::ZeroizedString::new(password));

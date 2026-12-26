@@ -1,0 +1,96 @@
+# The Rust blocks of the book as doctests.
+#
+# `mdbook test` hands rustdoc a search path and no crate names, so a block
+# that writes `use axess::..` does not resolve there. Here a block sees what
+# an application sees: the facade with the features the chapter names, and
+# the crates an application uses beside it, each under its own name.
+#
+#   cargo test -p axess-check-book --doc
+#
+# scripts/book-test.sh runs it, for CI's "Test book code", the Docs workflow
+# and the release preflight.
+[package]
+name = "axess-check-book"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+
+# What only the blocks use, which doctests compile and cargo-udeps
+# (scripts/unused-dependencies.sh) does not read.
+[package.metadata.cargo-udeps.ignore]
+development = [
+    "arc-swap", "axess-core", "axess-example-workload-identity", "fred",
+    "percent-encoding", "reqwest", "rkyv", "rustls-pki-types", "tempfile",
+    "tracing", "x509-parser", "zeroize",
+]
+
+[lints]
+workspace = true
+
+[lib]
+doctest = true
+
+[dependencies]
+# Every feature a chapter documents. `testing` for the in-memory backend,
+# the mock clock and the mock providers the hidden lines build on.
+axess = { path = "../../axess", version = "=0.22.0", features = [
+    "audit-archive-fs", "aws-sts", "azure-fic", "bearer", "cloud-sts",
+    "delegated-exchange", "delegated-stored-encrypted", "device-keys", "fapi",
+    "fido2", "gcp-wif", "jwt-aws-lc", "jwt-svid", "ldap", "local-idp", "memory",
+    "mtls", "mysql", "oauth", "outbound-mtls", "outbound-oauth", "postgres",
+    "request-id", "rkyv", "service-secret", "social", "spire", "sqlite", "testing",
+    "trace-context", "valkey", "valkey-cache", "workload-id", "ws",
+] }
+
+# What the blocks themselves use, as an application would, and `setup` with
+# them.
+axum = { version = "0.8.9", features = ["macros"] }
+# The code of an authenticator app, and a passkey authenticator in software.
+base32 = { workspace = true }
+base64 = { workspace = true }
+cedar-policy = "4.16.0"
+hmac = { workspace = true }
+# `JwkSet`, which axess takes as it is. No backend of its
+# own: the facade's feature chose one, and a second makes the crate refuse to
+# choose.
+jsonwebtoken = { version = "12.0.0", default-features = false }
+# On aws-lc-rs, as every TLS connection of axess is: the default features
+# bring in ring, which deny-production.toml keeps out of every graph without
+# dev-dependencies.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "mysql"] }
+tokio = { workspace = true, features = ["full"] }
+# The TLS server the mTLS chapters call.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tower = { version = "0.5.3", features = ["util"] }
+webauthn-rs = "0.6.3"
+
+# What only the blocks use.
+[dev-dependencies]
+# The map of tenants a login limit reads, replaced while the application runs.
+arc-swap = "1.9.3"
+# For `axess_core::testing::fixtures`, the world a test of this repository
+# starts in, which the contributing guide shows.
+axess-core = { path = "../../axess-core", version = "=0.22.0" }
+# The recipes the federation chapter shows, as a reader who copied them has
+# them.
+axess-example-workload-identity = { path = "../../examples/workload-identity", version = "=0.22.0" }
+fred = { version = "10.1.0", default-features = false }
+# As the library builds it: the provider the process installs, no roots of
+# its own.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+# The certificate a terminator passes in a header, and what it names.
+percent-encoding = "2.3.2"
+# What a sink writes an analytics event with, under the feature of that name.
+rkyv = { workspace = true }
+rustls-pki-types = "1.15.1"
+tempfile = "3.27.0"
+tracing = { workspace = true }
+x509-parser = { workspace = true }
+zeroize = { workspace = true }

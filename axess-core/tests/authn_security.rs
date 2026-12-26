@@ -94,11 +94,11 @@ async fn check_session_rejects_unauthenticated() {
     let session = test_session();
 
     // Not logged in at all.
-    assert!(!service.check_session(&session).await);
+    assert!(!service.check_session(&session).await.unwrap());
 
     // Partially logged in (mid-MFA).
     service.begin_login("alice", "t1", &session).await.unwrap();
-    assert!(!service.check_session(&session).await);
+    assert!(!service.check_session(&session).await.unwrap());
 }
 
 /// Suspended users are force-logged-out when using a session registry.
@@ -131,7 +131,7 @@ async fn suspend_invalidates_registry_sessions() {
         )
         .await
         .unwrap();
-    assert!(service.check_session(&session).await);
+    assert!(service.check_session(&session).await.unwrap());
 
     // Suspend the user: session should be invalidated via registry.
     service
@@ -143,7 +143,7 @@ async fn suspend_invalidates_registry_sessions() {
         .await
         .unwrap();
 
-    assert!(!service.check_session(&session).await);
+    assert!(!service.check_session(&session).await.unwrap());
 }
 
 /// Refresh token rotation: using the old plaintext after rotation fails.
@@ -170,6 +170,7 @@ async fn refresh_token_reuse_after_rotation_rejected() {
             tenant_id: &tenant,
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &config,
         &store,

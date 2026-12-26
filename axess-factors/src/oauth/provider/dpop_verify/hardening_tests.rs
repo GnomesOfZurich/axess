@@ -72,7 +72,7 @@ fn at_skew_zero_a_proof_cannot_replay_within_its_second() {
     let t = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
     let clock = Arc::new(MockClock::at(t));
     let cache = MemoryJtiCache::new().with_clock(clock.clone());
-    let key = DpopKey::from_seed([5; 32]);
+    let key = DpopKey::p256_of_seed([5; 32].into());
     let proof = proof_over(&key, &claims(t.unix_seconds(), "jti-1"));
 
     clock.set(t.plus(SignedDuration::milliseconds(200)));
@@ -97,7 +97,7 @@ impl DpopJtiCache for Counting {
 #[test]
 fn oversized_proofs_and_jtis_are_refused_before_the_cache() {
     let now = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let key = DpopKey::from_seed([6; 32]);
+    let key = DpopKey::p256_of_seed([6; 32].into());
     let cache = Counting(AtomicUsize::new(0));
 
     let long_jti = "j".repeat(300);
@@ -164,7 +164,7 @@ fn proof_with_jwk(key: &DpopKey, jwk: &serde_json::Value, claims: &serde_json::V
 
 fn refusal_of(jwk: serde_json::Value) -> String {
     let t = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let key = DpopKey::from_seed([6; 32]);
+    let key = DpopKey::p256_of_seed([6; 32].into());
     let proof = proof_with_jwk(&key, &jwk, &claims(t.unix_seconds(), "jti-key"));
     let cache = MemoryJtiCache::new();
     verify(&proof, &cache, 60, t)
@@ -177,7 +177,7 @@ fn refusal_of(jwk: serde_json::Value) -> String {
 /// from it.
 #[test]
 fn a_key_that_is_no_ec_key_of_a_named_curve_is_refused_by_name() {
-    let key = DpopKey::from_seed([6; 32]);
+    let key = DpopKey::p256_of_seed([6; 32].into());
     let (x, y) = coordinates(&key);
     let short = URL_SAFE_NO_PAD.encode([7u8; 31]);
     let long = URL_SAFE_NO_PAD.encode([7u8; 33]);
@@ -236,7 +236,7 @@ fn a_key_that_is_no_ec_key_of_a_named_curve_is_refused_by_name() {
 fn the_thumbprint_is_the_rfc_7638_digest_whatever_else_the_jwk_carries() {
     use sha2::{Digest, Sha256};
     let t = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let key = DpopKey::from_seed([8; 32]);
+    let key = DpopKey::p256_of_seed([8; 32].into());
     let (x, y) = coordinates(&key);
     let canonical = serde_json::to_string(&serde_json::json!({
         "crv": "P-256", "kty": "EC", "x": x, "y": y,
@@ -290,7 +290,7 @@ fn proof_with_header(key: &DpopKey, edit: impl FnOnce(&mut serde_json::Value)) -
 #[test]
 fn a_long_header_value_is_quoted_cut() {
     let t = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let key = DpopKey::from_seed([6; 32]);
+    let key = DpopKey::p256_of_seed([6; 32].into());
     let long = "A".repeat(3000);
     // The header member the long value goes in, and the key member within
     // it for `jwk`.
@@ -330,7 +330,7 @@ fn proof_claiming(key: &DpopKey, htm: &str, htu: &str) -> String {
 #[test]
 fn a_mismatched_htm_or_htu_is_quoted_cut_and_escaped() {
     let t = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let key = DpopKey::from_seed([7; 32]);
+    let key = DpopKey::p256_of_seed([7; 32].into());
     let forged = format!(
         "GET\nWARN forged line\r\u{1b}[31m\u{2028}{}",
         "A".repeat(3000)
@@ -361,7 +361,7 @@ fn a_mismatched_htm_or_htu_is_quoted_cut_and_escaped() {
 #[test]
 fn the_request_side_of_a_mismatch_is_quoted_cut_and_escaped() {
     let t = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
-    let key = DpopKey::from_seed([8; 32]);
+    let key = DpopKey::p256_of_seed([8; 32].into());
     let proof = proof_claiming(&key, "POST", HTU);
     let long_url = format!("https://rs.example/x\n{}", "B".repeat(3000));
     let long_method = format!("PO\rST\u{2028}{}", "B".repeat(3000));
@@ -398,4 +398,40 @@ fn the_request_side_of_a_mismatch_is_quoted_cut_and_escaped() {
             "{err:?}"
         );
     }
+}
+
+/// Each bound is itself allowed and the next value is not: a skew of one
+/// day, a `jti` of 256 bytes, a proof of 8192 bytes.
+#[test]
+fn a_proof_at_each_bound_verifies_and_one_past_it_does_not() {
+    let now = Timestamp::from_unix_seconds(1_700_000_000).unwrap();
+    let key = DpopKey::generate(&axess_rng::testing::MockRng::new(9));
+    let cache = || MemoryJtiCache::new().with_clock(Arc::new(MockClock::at(now)));
+
+    let day_old = proof_over(&key, &claims(now.unix_seconds() - 86_400, "a"));
+    assert!(verify(&day_old, &cache(), 86_400, now).is_ok());
+    assert!(verify(&day_old, &cache(), 86_401, now).is_err());
+
+    for (bytes, taken) in [(256, true), (257, false)] {
+        let proof = proof_over(&key, &claims(now.unix_seconds(), &"j".repeat(bytes)));
+        assert_eq!(verify(&proof, &cache(), 60, now).is_ok(), taken, "{bytes}");
+    }
+
+    // Three bytes of padding are four of the proof, so the search starts just
+    // under the padding that fills it.
+    let padded = |pad: usize| {
+        let mut claims = claims(now.unix_seconds(), "padded");
+        claims["pad"] = serde_json::json!("p".repeat(pad));
+        proof_over(&key, &claims)
+    };
+    let nearly = (8192 - padded(0).len()) / 4 * 3 - 4;
+    let pad = (nearly..nearly + 8)
+        .find(|pad| padded(*pad).len() >= 8192)
+        .expect("some padding reaches the bound");
+    let at_bound = padded(pad);
+    assert_eq!(at_bound.len(), 8192);
+    assert!(verify(&at_bound, &cache(), 60, now).is_ok());
+    let past = padded(pad + 1);
+    assert!(past.len() > 8192);
+    assert!(verify(&past, &cache(), 60, now).is_err());
 }

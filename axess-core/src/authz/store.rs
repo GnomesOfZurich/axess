@@ -12,14 +12,15 @@
 
 use arc_swap::ArcSwapOption;
 use cedar_policy::{
-    Authorizer, Context, Decision, Entities, Entity, EntityTypeName, EntityUid, ParseErrors,
-    PolicySet, Request, Schema, ValidationMode, Validator,
+    Authorizer, Context, Decision, Entities, EntityTypeName, EntityUid, ParseErrors, PolicySet,
+    Request, Schema, ValidationMode, Validator,
 };
 use miette::Diagnostic;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::error::AuthzError;
+use by_action::PoliciesByAction;
 
 // ── validate_policies ────────────────────────────────────────────────────────
 
@@ -258,7 +259,7 @@ pub trait PolicyEvaluator: Send + Sync {
 /// that the schema does not declare) denies the request, see
 /// [`PolicyEvaluator::is_authorized`].
 pub struct PolicyStore {
-    policy_set: PolicySet,
+    policies: PoliciesByAction,
     schema: Schema,
     authorizer: Authorizer,
     /// The schema's action entities with their group membership.
@@ -320,18 +321,18 @@ impl PolicyStore {
     /// `principal in [Role::"a", Role::"b", Role::"c"]` stays a few levels
     /// deep however many roles it names.
     ///
-    /// The value is measured, in a debug build of cedar-policy 4.15.0 on
+    /// The value is measured, in a debug build of cedar-policy 4.16.0 on
     /// aarch64 macOS: a policy at the limit nested in the costliest ways
-    /// measured (attribute access, records, sets, conditionals or
-    /// parentheses, each inside itself, as shapes mixed inside one another
-    /// cost less) loads in at most 1489 KiB of stack, and loads and decides in
-    /// at most 1668 KiB, and each level more costs up to about 64 KiB. The
-    /// tests load and decide such policies on a stack 256 KiB smaller than
-    /// 2 MiB, a Tokio worker's default, so on every platform they run on a
-    /// policy at the limit leaves at least 256 KiB of a worker's stack for its
-    /// caller's frames. The limit is well above the deepest policy in
-    /// axess's examples and documentation, and leaves room for a chain of
-    /// twenty alternatives beside a tenant check.
+    /// measured (attribute access, records, sets, method calls,
+    /// conditionals or parentheses, each inside itself) loads in at most
+    /// 1329 KiB of stack, and loads and decides in at most 1505 KiB, and
+    /// each level more costs up to about 52 KiB. The tests load and decide
+    /// such policies on a stack 256 KiB smaller than 2 MiB, a Tokio
+    /// worker's default, so on every platform they run on a policy at the
+    /// limit leaves at least 256 KiB of a worker's stack for its caller's
+    /// frames. The limit is well above the deepest policy in axess's
+    /// examples and documentation, and leaves room for a chain of twenty
+    /// alternatives beside a tenant check.
     pub const POLICY_DEPTH_LIMIT: usize = 28;
 
     /// The deepest type a schema may hold for [`from_text`](Self::from_text),
@@ -351,11 +352,11 @@ impl PolicyStore {
     /// Cedar reads a schema with a JSON parser that refuses values nested
     /// more than 128 deep, so a type written out in full, with no reference,
     /// stays under the limit: only common types take a type past it. In a
-    /// debug build of cedar-policy 4.15.0 on aarch64 macOS, a chain of 128
-    /// records, twice what the limit lets through, loads in 163 KiB of stack,
-    /// where a chain of about 1,540 exhausted a 2 MiB stack, and types
-    /// written out in full as deep as the JSON parser allows load in at most
-    /// about 1 MiB.
+    /// debug build of cedar-policy 4.16.0 on aarch64 macOS, a chain of 128
+    /// records, twice what the limit lets through, is read in 161 KiB of
+    /// stack, where a chain of about 1,550 exhausts a 2 MiB stack, and sets
+    /// written out in full as deep as the JSON parser allows are read in 929
+    /// KiB.
     pub const SCHEMA_DEPTH_LIMIT: usize = 128;
 
     /// Compile a policy store from Cedar policy text and a JSON schema string.
@@ -390,7 +391,7 @@ impl PolicyStore {
         let step_ups = step_up::annotated_step_ups(&policy_set)?;
 
         Ok(Self {
-            policy_set,
+            policies: PoliciesByAction::new(policy_set, &action_entities),
             mentions_context,
             step_ups,
             digest: policy_set_digest(policy_text, schema_json),
@@ -455,6 +456,7 @@ impl PolicyStore {
         &self,
         entities: &'a Entities,
     ) -> Result<Cow<'a, Entities>, ActionEntitiesError> {
+        let mut absent = self.action_entities.len();
         for supplied in entities
             .iter()
             .filter(|entity| self.action_types.contains(entity.uid().type_name()))
@@ -467,19 +469,28 @@ impl PolicyStore {
             if !matches_schema {
                 return Err(ActionEntitiesError::Conflict(uid));
             }
+            absent -= 1;
         }
-        let missing: Vec<Entity> = self
-            .action_entities
-            .iter()
-            .filter(|action| entities.get(&action.uid()).is_none())
-            .cloned()
-            .collect();
-        if missing.is_empty() {
+        if absent == 0 {
             return Ok(Cow::Borrowed(entities));
         }
-        entities
-            .clone()
-            .add_entities(missing, None)
+        // The merge is the union of the two whichever is added to the other,
+        // and costs what is added: so the smaller is.
+        let merged = if entities.len() < absent {
+            let supplied = entities
+                .iter()
+                .filter(|entity| self.action_entities.get(&entity.uid()).is_none());
+            self.action_entities
+                .clone()
+                .add_entities(supplied.cloned(), None)
+        } else {
+            let missing = self
+                .action_entities
+                .iter()
+                .filter(|action| entities.get(&action.uid()).is_none());
+            entities.clone().add_entities(missing.cloned(), None)
+        };
+        merged
             .map(Cow::Owned)
             .map_err(|e| ActionEntitiesError::Merge(Box::new(e)))
     }
@@ -642,13 +653,16 @@ impl PolicyStore {
             }
         };
 
+        let policies = self.policies.of(cedar_req.action());
         let response = self
             .authorizer
-            .is_authorized(&cedar_req, &self.policy_set, &entities);
+            .is_authorized(&cedar_req, policies, &entities);
 
         // Log diagnostics server-side for debugging (never in API response)
         let diagnostics = response.diagnostics();
-        let reasons: Vec<String> = diagnostics.reason().map(|p| p.to_string()).collect();
+        // Read only when a subscriber listens: the log macros evaluate their
+        // fields then alone.
+        let reasons = || -> Vec<String> { diagnostics.reason().map(ToString::to_string).collect() };
         let errors: Vec<String> = diagnostics.errors().map(|e| e.to_string()).collect();
 
         let latency_us = started.elapsed().as_micros() as u64;
@@ -679,7 +693,7 @@ impl PolicyStore {
 
         match response.decision() {
             Decision::Allow => {
-                tracing::trace!(reasons = ?reasons, "Cedar: allowed");
+                tracing::trace!(reasons = ?reasons(), "Cedar: allowed");
                 // Structured audit event; see `axess::authz::audit` module
                 // docs for the documented schema and target.
                 if let Some(subject) = &subject {
@@ -689,14 +703,14 @@ impl PolicyStore {
                         action = %subject.action,
                         resource = %subject.resource,
                         decision = "allow",
-                        reasons = ?reasons,
+                        reasons = ?reasons(),
                         latency_us = latency_us,
                     );
                 }
                 AuthzDecision::Allow
             }
             Decision::Deny => {
-                tracing::debug!(reasons = ?reasons, "Cedar: denied");
+                tracing::debug!(reasons = ?reasons(), "Cedar: denied");
                 if let Some(subject) = &subject {
                     tracing::info!(
                         target: "axess::authz::decision",
@@ -704,7 +718,7 @@ impl PolicyStore {
                         action = %subject.action,
                         resource = %subject.resource,
                         decision = "deny",
-                        reasons = ?reasons,
+                        reasons = ?reasons(),
                         latency_us = latency_us,
                     );
                 }
@@ -739,6 +753,7 @@ mod sealed {
     pub struct Token(pub(super) ());
 }
 
+mod by_action;
 mod context_use;
 mod interlock;
 mod schema_depth;
@@ -747,6 +762,9 @@ mod step_up;
 
 pub(crate) use interlock::policy_store_of;
 pub(crate) use snapshot::Snapshot;
+
+#[cfg(test)]
+mod by_action_tests;
 
 #[cfg(test)]
 mod decision_log;

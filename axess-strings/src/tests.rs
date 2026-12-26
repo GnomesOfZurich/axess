@@ -152,6 +152,17 @@ fn serde_handles_empty_string() {
     assert!(back.is_empty());
 }
 
+/// A format that hands over an owned `String` gives the same value, and one
+/// that holds no string is told what was wanted.
+#[cfg(feature = "serde")]
+#[test]
+fn serde_reads_an_owned_string_and_names_what_it_expects() {
+    let back: ShortString = serde_json::from_value(serde_json::json!("owned")).unwrap();
+    assert_eq!(back, "owned");
+    let refusal = serde_json::from_str::<ShortString>("5").unwrap_err();
+    assert!(refusal.to_string().contains("expected a string"));
+}
+
 #[cfg(feature = "rkyv")]
 #[test]
 fn rkyv_round_trips() {

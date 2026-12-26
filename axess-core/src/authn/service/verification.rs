@@ -152,26 +152,9 @@ pub(crate) fn verify_credential(
             FactorConfig::RecoveryCodes(cfg),
             FactorKind::RecoveryCode,
         ) => verify_recovery_code_factor(code.as_ref(), cfg, now, peppers),
-        (FactorCredential::Fido2Assertion(_), FactorConfig::Fido2(_), FactorKind::Fido2) => {
-            // Defensive fail-closed for `#[cfg(not(feature = "fido2"))]` builds.
-            //
-            // With the `fido2` feature ON, this arm is unreachable in normal
-            // flows: `service::login::verify_factor` short-circuits
-            // `FactorKind::Fido2` to `verify_fido2_factor` BEFORE ever calling
-            // `verify_credential`. See `service/login.rs`: the
-            // `#[cfg(feature = "fido2")]` branch dispatches to
-            // `Fido2Service::verify_fido2_factor` and returns.
-            //
-            // With the feature OFF, that short-circuit is compiled out, but
-            // `FactorKind::Fido2` / `FactorConfig::Fido2` /
-            // `FactorCredential::Fido2Assertion` variants still exist (they
-            // are not feature-gated on the enum surface). A caller who
-            // constructs one and dispatches through `verify_credential`
-            // reaches this arm; `Fail` is the correct answer because no
-            // WebAuthn verifier is available in the build.
-            VerifyOutcome::Fail
-        }
-
+        // A FIDO2 assertion is never verified here: with the `fido2` feature
+        // the login hands it to the FIDO2 service before this function is
+        // reached, and without it no verifier is in the build.
         _ => VerifyOutcome::Fail,
     }
 }

@@ -10,10 +10,11 @@
 //! [`RequestEntityProvider`](super::RequestEntityProvider) in a caching
 //! layer. They are themselves `RequestEntityProvider` implementations,
 //! so they compose: stack the in-process cache over a valkey-backed
-//! cache over your concrete provider, and the consumer
-//! (the `require_authz!` gates,
-//! [`AuthzStore`](super::session::AuthzStore)) sees a single provider
-//! whose `entities_for` is now multi-tier cached.
+//! cache over your concrete provider, and the `require_authz!` gates see a
+//! single provider whose `entities_for` is now multi-tier cached. An
+//! [`AuthzStore`](super::session::AuthzStore) takes an
+//! [`AuthzEntityProvider`](super::AuthzEntityProvider) and asks it once for
+//! each distinct check of a session.
 //!
 //! # Caching contract
 //!
@@ -28,7 +29,11 @@
 //! context, which is never cached.
 //!
 //! An invalidation also stops a load that was already running from
-//! repopulating the entry it just removed.
+//! repopulating the entry it just removed. It reaches the cache it is called
+//! on and no other: where one cache wraps another, invalidate the wrapped one
+//! first (`outer.inner()`), then the outer. In the other order, or without
+//! the wrapped one, the next check fills the outer cache with the old entry
+//! of the wrapped one.
 //!
 //! # Why decorators (and not a separate trait)
 //!

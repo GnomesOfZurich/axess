@@ -48,7 +48,7 @@ use crate::locked::lock;
 use crate::session::id::SessionKey;
 use crate::session::store::{
     Admission, CutOff, MemoryRegistryError, MemorySessionRegistry, MissedNotice, MoveOutcome,
-    RegisterOutcome, SessionRegistry, SessionRegistryAdapter, SessionRegistryHandle,
+    RegisterOutcome, SessionRegistry, SessionRegistryAdapter, SessionRegistryHandle, StandOutcome,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -57,7 +57,8 @@ use std::sync::{Arc, Mutex};
 /// One call on a registry, as the double saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryCall {
-    /// [`SessionRegistry::register`].
+    /// [`SessionRegistry::register`], or
+    /// [`SessionRegistry::register_pending`].
     Register {
         /// The user the session is registered under.
         user: UserId,
@@ -65,6 +66,16 @@ pub enum RegistryCall {
         session: SessionKey,
         /// When the checks that admitted the session ran.
         admission: Admission,
+        /// The session was registered as pending: its login does not stand
+        /// yet.
+        pending: bool,
+    },
+    /// [`SessionRegistry::stand`].
+    Stand {
+        /// The user the session belongs to.
+        user: UserId,
+        /// The session that stands.
+        session: SessionKey,
     },
     /// [`SessionRegistry::is_valid`].
     IsValid {
@@ -120,6 +131,7 @@ impl RegistryCall {
     pub fn op(&self) -> RegistryOp {
         match self {
             Self::Register { .. } => RegistryOp::Register,
+            Self::Stand { .. } => RegistryOp::Stand,
             Self::IsValid { .. } => RegistryOp::IsValid,
             Self::InvalidateUser { .. } => RegistryOp::InvalidateUser,
             Self::InvalidateSession { .. } => RegistryOp::InvalidateSession,
@@ -134,6 +146,7 @@ impl RegistryCall {
     pub fn user(&self) -> &UserId {
         match self {
             Self::Register { user, .. }
+            | Self::Stand { user, .. }
             | Self::IsValid { user, .. }
             | Self::InvalidateUser { user }
             | Self::InvalidateSession { user, .. }
@@ -151,6 +164,7 @@ impl RegistryCall {
     pub fn session(&self) -> Option<&SessionKey> {
         match self {
             Self::Register { session, .. }
+            | Self::Stand { session, .. }
             | Self::IsValid { session, .. }
             | Self::InvalidateSession { session, .. }
             | Self::CurrentKey { session, .. } => Some(session),
@@ -164,7 +178,8 @@ impl RegistryCall {
 /// Which method a call is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RegistryOp {
-    /// [`SessionRegistry::register`].
+    /// [`SessionRegistry::register`] and
+    /// [`SessionRegistry::register_pending`].
     Register,
     /// [`SessionRegistry::is_valid`].
     IsValid,
@@ -180,6 +195,8 @@ pub enum RegistryOp {
     MoveSession,
     /// [`SessionRegistry::current_key`].
     CurrentKey,
+    /// [`SessionRegistry::stand`].
+    Stand,
 }
 
 /// What the double does with a call.
@@ -371,10 +388,45 @@ impl SessionRegistry for RegistryDouble {
             user: *user,
             session: *session,
             admission,
+            pending: false,
         };
         self.run(call, |inner| async move {
             inner.register(user, session, admission).await
         })
+        .await
+    }
+
+    async fn register_pending(
+        &self,
+        user: &UserId,
+        session: &SessionKey,
+        admission: Admission,
+    ) -> Result<RegisterOutcome, Self::Error> {
+        let call = RegistryCall::Register {
+            user: *user,
+            session: *session,
+            admission,
+            pending: true,
+        };
+        self.run(call, |inner| async move {
+            inner.register_pending(user, session, admission).await
+        })
+        .await
+    }
+
+    async fn stand(
+        &self,
+        user: &UserId,
+        session: &SessionKey,
+    ) -> Result<StandOutcome, Self::Error> {
+        let call = RegistryCall::Stand {
+            user: *user,
+            session: *session,
+        };
+        self.run(
+            call,
+            |inner| async move { inner.stand(user, session).await },
+        )
         .await
     }
 
@@ -403,7 +455,7 @@ impl SessionRegistry for RegistryDouble {
         &self,
         user: &UserId,
         session: &SessionKey,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<Option<SessionKey>, Self::Error> {
         let call = RegistryCall::InvalidateSession {
             user: *user,
             session: *session,

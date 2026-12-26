@@ -686,3 +686,32 @@ async fn a_v2_row_is_read_by_default_and_a_save_writes_the_current_version() {
         .await
         .expect_err("the saved row binds expires_at");
 }
+
+/// The key id only says which key to ask for; the key itself is what opens
+/// a row. A store holding another key under the same id does not open it.
+#[tokio::test]
+async fn a_row_does_not_open_under_another_key_of_the_same_id() {
+    let (tenant, user) = (sample_tenant(), sample_user());
+    let writer = store_with_key(test_key(21));
+    writer
+        .save(&tenant, &user, sample_credential())
+        .await
+        .expect("save");
+    let sealed = writer
+        .inner()
+        .load(&tenant, &user, "gmail")
+        .await
+        .expect("inner load")
+        .expect("present");
+
+    for (seed, opens) in [(21, true), (22, false)] {
+        let reader = store_with_key(test_key(seed));
+        reader
+            .inner()
+            .save(&tenant, &user, sealed.clone())
+            .await
+            .expect("inner save");
+        let loaded = reader.load(&tenant, &user, "gmail").await;
+        assert_eq!(loaded.is_ok(), opens, "key of seed {seed}: {loaded:?}");
+    }
+}

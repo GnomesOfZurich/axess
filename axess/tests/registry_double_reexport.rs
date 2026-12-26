@@ -25,6 +25,7 @@ async fn the_facade_builds_the_registry_double_and_reads_its_calls() {
             user,
             session,
             admission: axess::Admission::immediate(),
+            pending: false,
         }]
     );
     assert_eq!(registry.count(RegistryOp::Register), 1);

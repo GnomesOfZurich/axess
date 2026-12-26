@@ -73,8 +73,8 @@ case_ "a facade feature a crate beneath it turns on is refused, a repeat mark af
 axess-core feature \"device\" (*)"
 case_ "an optional dependency of a facade feature in the tree is refused" 1 \
   'cedar-policy is in the tree, an optional dependency the facade'"'"'s feature `authz` turns on' "$FACADE" "$TREE
-cedar-policy v4.15.0
-cedar-policy-core v4.15.0"
+cedar-policy v4.16.0
+cedar-policy-core v4.16.0"
 case_ "a feature two facade features name is refused with both" 1 \
   'axess-core/testing is on, which the facade'"'"'s features `memory` and `testing` turn on' \
   "$(manifest "$DEPS" '{"testing":["axess-core/testing"],"memory":["axess-core/testing"]}')" "$TREE

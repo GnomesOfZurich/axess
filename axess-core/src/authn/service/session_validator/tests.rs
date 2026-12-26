@@ -93,7 +93,7 @@ async fn unauthenticated_session_returns_false() {
     };
     let session = make_session();
     assert!(
-        !validator.is_valid(&session).await,
+        !validator.is_valid(&session).await.unwrap(),
         "unauthenticated session must be invalid"
     );
 }
@@ -109,7 +109,7 @@ async fn authenticated_session_no_registry_no_identity_returns_true() {
     };
     let session = authenticated_session().await;
     assert!(
-        validator.is_valid(&session).await,
+        validator.is_valid(&session).await.unwrap(),
         "authenticated session with no extra gates must be valid"
     );
 }
@@ -125,7 +125,7 @@ async fn registry_rejection_returns_false() {
     };
     let session = authenticated_session().await;
     assert!(
-        !validator.is_valid(&session).await,
+        !validator.is_valid(&session).await.unwrap(),
         "registry rejection must invalidate the session"
     );
 }
@@ -148,7 +148,7 @@ async fn registry_acceptance_returns_true() {
         audit: std::sync::Arc::new(crate::session::UnrecordedSessionEnds::quiet()),
     };
     assert!(
-        validator.is_valid(&session).await,
+        validator.is_valid(&session).await.unwrap(),
         "registered session must be valid"
     );
 }
@@ -170,7 +170,7 @@ async fn identity_check_tenant_matches_returns_true() {
     };
     let session = authenticated_session().await;
     assert!(
-        validator.is_valid(&session).await,
+        validator.is_valid(&session).await.unwrap(),
         "tenant cross-check must pass when user.tenant_id == session.tenant_id"
     );
 }
@@ -201,7 +201,7 @@ async fn identity_check_tenant_mismatch_returns_false() {
         )
         .await;
     assert!(
-        !validator.is_valid(&session).await,
+        !validator.is_valid(&session).await.unwrap(),
         "tenant-mismatch must invalidate the session"
     );
 }
@@ -219,7 +219,7 @@ async fn identity_check_user_not_found_returns_false() {
     };
     let session = authenticated_session().await;
     assert!(
-        !validator.is_valid(&session).await,
+        !validator.is_valid(&session).await.unwrap(),
         "unknown user must invalidate the session"
     );
 }
@@ -254,10 +254,19 @@ fn oauth_providers_accessor_returns_configured_registry() {
         "registry must contain the registered provider; names={:?}",
         names
     );
+
+    // The providers themselves, in the order of their names.
+    let service = AuthnService::builder(MockIdentityStore::new(), MockFactorStore::new())
+        .with_oauth_provider(MockOAuthProvider::new("second"))
+        .with_oauth_provider(MockOAuthProvider::new("first"))
+        .build();
+    let providers = service.oauth_providers().providers();
+    let names: Vec<&str> = providers.iter().map(|p| &**p.name()).collect();
+    assert_eq!(names, ["first", "second"]);
 }
 
 /// The registry and the identity store are asked together: with each taking
-/// 100 ms the check takes about 100 ms, not 200, and a failure of either
+/// 100 ms the check takes about 100 ms, not 200, and a refusal of either
 /// still fails the session.
 #[tokio::test(start_paused = true)]
 async fn the_registry_and_identity_checks_overlap() {
@@ -279,11 +288,11 @@ async fn the_registry_and_identity_checks_overlap() {
         fn get_user_tenant<'a>(
             &'a self,
             _: &'a crate::authn::ids::UserId,
-        ) -> Pin<Box<dyn Future<Output = Option<crate::authn::ids::TenantId>> + Send + 'a>>
+        ) -> Pin<Box<dyn Future<Output = Result<Option<TenantId>, Unanswered>> + Send + 'a>>
         {
             Box::pin(async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                Some(fixture_tenant_id())
+                Ok(Some(fixture_tenant_id()))
             })
         }
     }
@@ -306,8 +315,8 @@ async fn the_registry_and_identity_checks_overlap() {
         .unwrap();
 
     let started = axess_testing::stopwatch::Stopwatch::start();
-    assert!(validator(holding).is_valid(&session).await);
+    assert!(validator(holding).is_valid(&session).await.unwrap());
     assert_eq!(started.elapsed(), Duration::from_millis(100));
 
-    assert!(!validator(slow()).is_valid(&session).await);
+    assert!(!validator(slow()).is_valid(&session).await.unwrap());
 }

@@ -166,7 +166,7 @@ ruleset edit in the same release.
 
 The matrix rows (Build Check, Feature Isolation, Factor Isolation and
 Crate Feature Sets) are required through Release Gate rather than one by
-one, so a row added to the matrix is required the moment it exists. Four
+one, so a row added to the matrix is required the moment it exists. Five
 jobs outside the matrices are required the same way:
 
 | Job | What it runs | What it prevents |
@@ -174,6 +174,7 @@ jobs outside the matrices are required the same way:
 | Docs.rs Build | every published crate's documentation built as docs.rs builds it, on the nightly `nightly-toolchain.toml` names, with the features of the crate's `[package.metadata.docs.rs]` table and `--cfg docsrs`, warnings denied (`scripts/check-docsrs-build.sh`), and the crafted cases of that check | documentation that fails or loses a link on docs.rs alone: a `doc(cfg(..))` without `doc_cfg` switched on in the crate's root, or a link the nightly cannot resolve or reports as redundant where stable does not |
 | Validation Without Dev-Dependencies | every helper of `axess_core::validation`, run in a build of axess-core with no feature on and no dev-dependency beside it | a helper that works only because a dev-dependency turns on a feature the library needs |
 | Shell Scripts | every shell script the repository tracks read by the ShellCheck `scripts/install-shellcheck.sh` pins (`scripts/check-shellcheck.sh`), and the crafted cases of that check | a directive ShellCheck cannot parse, which hides every later finding in its file; a finding at warning or above; a sourced file ShellCheck cannot find |
+| Device Keys In A Browser | the browser front-end of the device keys, run by the Chrome of the runner image | a front-end that signs or reads the headers as this repository does and as a browser does not |
 | SPIRE Workload API | `scripts/spire-live.sh`: the ignored tests of the Workload API client against a SPIRE server and agent started on the runner | a client that a real agent's SVIDs, bundles, rotation or withdrawal break |
 
 A Factor Isolation row builds axess-factors with one factor set alone:
@@ -195,6 +196,10 @@ the beta channel on the same pull requests and pushes, and weekly. It may
 fail: neither Release Gate nor any required check needs it, and a red
 there is a lint the next stable release brings, to be fixed before that
 release reaches Clippy Lints.
+
+[`session-orders.yml`](../../.github/workflows/session-orders.yml) walks every
+order of two and three requests on the session layer, weekly and on demand. No
+check needs it; the release preflight runs the same script.
 
 A pull request into `release/next` or `release/X.Y.x` runs the same
 jobs. Only Release Version differs: it runs with `--allow-unreleased`,
@@ -357,8 +362,8 @@ the same workflow. In order:
    release's gates run.
 4. **Package the crates and the SBOM** runs `cargo package --workspace
    --locked` from the tagged tree, with each member that sets
-   `publish = false` excluded (the examples and
-   `axess-check-validation-no-dev-deps`), records the SHA-256 of every
+   `publish = false` excluded (the examples and the
+   check crates, `axess-check-*`), records the SHA-256 of every
    `.crate` and generates the CycloneDX SBOM from the same tree with a
    version-pinned `cargo-cyclonedx --locked`. It holds no secret and no
    OIDC permission, and restores no cache.

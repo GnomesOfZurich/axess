@@ -18,10 +18,12 @@ use axess_core::authn::{
     factor::BreachedPasswordCheck,
     types::{EntityState, User},
 };
+use axess_core::blocking::KdfError;
 use axess_core::testing::mock_authn::{MockFactorStore, MockIdentityStore};
 use axess_core::{BreachCheckOutage, BreachedPasswordList};
 use axess_testing::mock_tracing::TracingCapture;
 use common::{test_tenant, tid, uid};
+use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -300,6 +302,8 @@ async fn check_chosen_password_refuses_a_breached_password_by_name() {
         svc.check_chosen_password("short1A", &rules).await,
         Err(NewPasswordError::RulesNotMet)
     );
+    let longest = format!("Aa1{}", "x".repeat(axess_factors::MAX_PASSWORD_BYTES - 3));
+    assert_eq!(svc.check_chosen_password(&longest, &rules).await, Ok(()));
     let long = format!("Aa1{}", "x".repeat(axess_factors::MAX_PASSWORD_BYTES - 2));
     assert_eq!(
         svc.check_chosen_password(&long, &rules).await,
@@ -374,6 +378,30 @@ async fn hash_chosen_password_hashes_an_admitted_password_and_refuses_the_rest()
         Err(ChosenPasswordError::Refused(NewPasswordError::Breached)) => {}
         other => panic!("expected a breached refusal, got {other:?}"),
     }
+}
+
+/// The sentence for the person is the refusal's own, and the cause stays
+/// reachable for a handler that maps errors by their source.
+#[test]
+fn a_chosen_password_error_says_why_and_keeps_its_cause() {
+    let refused = ChosenPasswordError::from(NewPasswordError::Breached);
+    assert_eq!(refused.to_string(), NewPasswordError::Breached.to_string());
+    let cause = refused.source().expect("a refusal is a cause");
+    assert_eq!(
+        cause.downcast_ref::<NewPasswordError>(),
+        Some(&NewPasswordError::Breached)
+    );
+
+    let busy = ChosenPasswordError::from(KdfError::Busy);
+    assert_eq!(
+        busy.to_string(),
+        "password hashing did not run: blocking executor is busy"
+    );
+    let cause = busy.source().expect("an executor error is a cause");
+    assert!(matches!(
+        cause.downcast_ref::<KdfError>(),
+        Some(KdfError::Busy)
+    ));
 }
 
 // ── the builder's warning ───────────────────────────────────────────────────

@@ -57,6 +57,17 @@ fn a_login_is_opened_as_a_login_and_a_step_up_as_a_step_up() {
     );
 }
 
+#[test]
+fn only_a_login_is_a_login() {
+    assert!(AuthFlow::Login.is_login());
+    assert!(
+        !AuthFlow::StepUp {
+            signed_in_at: at_reference()
+        }
+        .is_login()
+    );
+}
+
 /// The name a method carries decides nothing: a login under a method named
 /// as a step-up is labelled is a login.
 #[test]
@@ -123,4 +134,37 @@ fn a_current_row_is_kept_whatever_its_method_is_called() {
         let read: SessionData = serde_json::from_value(row).unwrap();
         assert_eq!(read.auth_state, state);
     }
+}
+
+/// A session that steps up again and again keeps one entry a factor, the
+/// latest, in the order they were last completed: its row does not grow with
+/// the number of step-ups.
+#[test]
+fn a_session_that_steps_up_often_keeps_one_entry_a_factor() {
+    use crate::authn::assurance::FactorAssurance;
+    use axess_clock::testing::Shift as _;
+    let hour = |n: i32| at_reference().plus(axess_clock::SignedDuration::hours(n));
+    let mut state = login_under("password");
+    state.advance_factor(FactorAssurance::for_kind(FactorKind::Password, hour(0)));
+    for n in 1..=50 {
+        let kind = if n % 2 == 0 {
+            FactorKind::Totp
+        } else {
+            FactorKind::Hotp
+        };
+        assert!(state.begin_step_up(vec![FactorStep::Required(kind.clone())]));
+        state.advance_factor(FactorAssurance::for_kind(kind, hour(n)));
+    }
+    assert!(state.begin_step_up(vec![FactorStep::Required(FactorKind::Totp)]));
+    let AuthState::Authenticating { completed, .. } = &state else {
+        panic!("a step-up is under way: {state:?}");
+    };
+    assert_eq!(
+        *completed,
+        vec![
+            (FactorKind::Password, hour(0)),
+            (FactorKind::Hotp, hour(49)),
+            (FactorKind::Totp, hour(50)),
+        ]
+    );
 }

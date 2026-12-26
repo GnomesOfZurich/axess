@@ -1,5 +1,7 @@
-//! The [`Clock`] trait, the system clock and the helpers over a clock.
+//! The [`Clock`] trait, the system clock, a clock that stands still and the
+//! helpers over a clock.
 
+use crate::error::TimeError;
 use crate::timestamp::Timestamp;
 use std::time::SystemTime;
 
@@ -33,6 +35,44 @@ impl Clock for SystemClock {
     }
 }
 
+/// A [`Clock`] that always reads the one [`Timestamp`] it was made at.
+///
+/// For code that judges a value as of a stated reading rather than the
+/// present: a stored token checked as of the time of the request it came
+/// with, an audit row examined again, an example or a fuzz target whose
+/// every run must be the same. It reads no system clock and never moves; a
+/// test that moves time by hand uses `testing::MockClock`.
+///
+/// A service that runs on one never sees anything expire, so production
+/// code that serves requests takes [`SystemClock`].
+///
+/// ```
+/// use axess_clock::{Clock, FixedClock, Timestamp};
+///
+/// const NEW_YEAR: Timestamp = Timestamp::from_utc(2026, 1, 1, 0, 0, 0).unwrap();
+/// const AS_OF: FixedClock = FixedClock::at(NEW_YEAR);
+///
+/// assert_eq!(AS_OF.now(), NEW_YEAR);
+/// assert_eq!(AS_OF.now(), NEW_YEAR);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedClock {
+    reading: Timestamp,
+}
+
+impl FixedClock {
+    /// The clock that always reads `reading`.
+    pub const fn at(reading: Timestamp) -> FixedClock {
+        FixedClock { reading }
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        self.reading
+    }
+}
+
 /// Return the current time as RFC 3339 text in UTC with the numeric offset
 /// `+00:00` ([`Timestamp::to_rfc3339_numeric_offset`]).
 pub fn now_rfc3339<C: Clock>(clock: &C) -> String {
@@ -44,20 +84,41 @@ pub fn now_epoch<C: Clock>(clock: &C) -> i64 {
     clock.now().unix_seconds()
 }
 
-/// Parse a flexible datetime representation:
-/// - If `txt` is Some and text [`Timestamp::parse_rfc3339`] reads -> the
-///   reading it names
-/// - Else if `secs` is Some -> treat as unix epoch seconds
-/// - Else -> None
+/// The reading a row holds as text, as a count of Unix seconds, or not at all.
 ///
-/// A count of seconds outside the range of a [`Timestamp`] is `None`.
-pub fn parse_datetime_flexible(txt: Option<&str>, secs: Option<i64>) -> Option<Timestamp> {
-    if let Some(s) = txt
-        && let Ok(at) = Timestamp::parse_rfc3339(s)
-    {
-        return Some(at);
+/// - `txt`, when there is one, is read by [`Timestamp::parse_rfc3339`],
+///   whatever `secs` is.
+/// - `secs` counts when there is no text.
+/// - `None` is the answer to neither, and to nothing else: a value that is
+///   there and is not read is an error, so an end that cannot be read is not
+///   taken for one that was never set.
+///
+/// # Errors
+///
+/// What [`Timestamp::parse_rfc3339`] answers for a text it does not read, and
+/// [`TimeError::OutOfRange`] for a count outside the range of a [`Timestamp`].
+///
+/// ```
+/// use axess_clock::{TimeError, Timestamp, parse_datetime_flexible};
+///
+/// let end = parse_datetime_flexible(None, Some(0))?;
+/// assert_eq!(end, Some(Timestamp::UNIX_EPOCH));
+/// assert_eq!(parse_datetime_flexible(None, None)?, None);
+/// let unread = parse_datetime_flexible(Some("2026-01-01T12:34:60Z"), None);
+/// assert_eq!(unread, Err(TimeError::OutOfRange));
+/// # Ok::<(), TimeError>(())
+/// ```
+pub fn parse_datetime_flexible(
+    txt: Option<&str>,
+    secs: Option<i64>,
+) -> Result<Option<Timestamp>, TimeError> {
+    match (txt, secs) {
+        (Some(text), _) => Timestamp::parse_rfc3339(text).map(Some),
+        (None, Some(secs)) => Timestamp::from_unix_seconds(secs)
+            .map(Some)
+            .ok_or(TimeError::OutOfRange),
+        (None, None) => Ok(None),
     }
-    secs.and_then(Timestamp::from_unix_seconds)
 }
 
 /// Convert epoch seconds -> RFC 3339 text in UTC with the numeric offset

@@ -2,10 +2,12 @@
 //! the failure and skips the capacity eviction rather than evict live
 //! mappings on a transient error.
 
-use super::super::helpers::compute_claim_lock;
+use super::claim_lock::leave_finished;
 use crate::authn::ids::{TenantId, UserId};
 use crate::authn::service::AuthnService;
-use crate::federation::sid_map::{DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidMap};
+use crate::federation::sid_map::{
+    DisplacedSid, RestoreOutcome, SidEntry, SidKey, SidLookup, SidMap, SubjectSession,
+};
 use crate::federation::sid_store::{SidFuture, SidStore, SidStoreError};
 use crate::session::id::SessionKey;
 use crate::session::{MemorySessionRegistry, store::SessionRegistry};
@@ -16,7 +18,7 @@ use crate::testing::{
 };
 use axess_clock::Timestamp;
 use axess_clock::testing::MockClock;
-use axess_factors::oauth::{OAuthClaims, types::keys as oauth_keys};
+use axess_factors::oauth::OAuthClaims;
 use axess_testing::mock_tracing::TracingCapture;
 use std::sync::Arc;
 
@@ -76,11 +78,12 @@ impl SidStore for Uncountable {
         &'a self,
         issuer: &'a str,
         subject: &'a str,
+        sid: Option<&'a str>,
         tenant: Option<TenantId>,
         user: UserId,
         session: SessionKey,
     ) -> SidFuture<'a, ()> {
-        SidStore::register_subject_session(&self.0, issuer, subject, tenant, user, session)
+        SidStore::register_subject_session(&self.0, issuer, subject, sid, tenant, user, session)
     }
 
     fn forget_subject_session<'a>(
@@ -97,7 +100,7 @@ impl SidStore for Uncountable {
         issuer: &'a str,
         subject: &'a str,
         scope: Option<&'a TenantId>,
-    ) -> SidFuture<'a, Vec<(UserId, SessionKey)>> {
+    ) -> SidFuture<'a, Vec<SubjectSession>> {
         SidStore::subject_sessions(&self.0, issuer, subject, scope)
     }
 
@@ -112,12 +115,21 @@ impl SidStore for Uncountable {
         SidStore::remove_session(&self.0, session)
     }
 
-    fn evict_inserted_before(
+    fn mappings_before(
         &self,
         cutoff: Timestamp,
         max: usize,
     ) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
-        SidStore::evict_inserted_before(&self.0, cutoff, max)
+        SidStore::mappings_before(&self.0, cutoff, max)
+    }
+
+    fn renew_mapping<'a>(
+        &'a self,
+        key: &'a SidKey,
+        session: &'a SessionKey,
+        at: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        SidStore::renew_mapping(&self.0, key, session, at)
     }
 
     fn evict_oldest(&self, max: usize) -> SidFuture<'_, Vec<(SidKey, SidEntry)>> {
@@ -126,6 +138,36 @@ impl SidStore for Uncountable {
 
     fn mapping_count(&self) -> SidFuture<'_, usize> {
         Box::pin(async { Err(SidStoreError("the count is unavailable".to_string())) })
+    }
+
+    fn look_up<'a>(
+        &'a self,
+        key: &'a SidKey,
+        scope: Option<&'a TenantId>,
+    ) -> SidFuture<'a, SidLookup> {
+        SidStore::look_up(&self.0, key, scope)
+    }
+
+    fn note_logout<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: Option<&'a str>,
+        scope: Option<&'a TenantId>,
+        at: Timestamp,
+    ) -> SidFuture<'a, ()> {
+        SidStore::note_logout(&self.0, issuer, sid, subject, scope, at)
+    }
+
+    fn logout_noted_after<'a>(
+        &'a self,
+        issuer: &'a str,
+        sid: Option<&'a str>,
+        subject: &'a str,
+        tenant: Option<&'a TenantId>,
+        after: Timestamp,
+    ) -> SidFuture<'a, bool> {
+        SidStore::logout_noted_after(&self.0, issuer, sid, subject, tenant, after)
     }
 }
 
@@ -171,10 +213,7 @@ async fn a_failed_mapping_count_is_logged_and_counted_and_evicts_nothing() {
     for sid in ["sid-1", "sid-2", "sid-3"] {
         let session = test_session();
         let c = claims(sid);
-        let lock = compute_claim_lock("test", &c.subject, &session).await;
-        session
-            .set_custom(oauth_keys::CLAIM_LOCK, serde_json::Value::String(lock))
-            .await;
+        leave_finished(&svc, &session, "test", &c.subject, None, None).await;
         req.complete_oauth_login(&user, &c, &session)
             .await
             .expect("login");

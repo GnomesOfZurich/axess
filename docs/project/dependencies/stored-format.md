@@ -6,13 +6,15 @@ Every session store (SQLite, PostgreSQL, MySQL, Valkey) writes a session as
 MessagePack, sealed with AES-256-GCM when the store holds a
 `SessionCrypto`: `SessionCodec::encode_bytes` serialises with
 `rmp_serde::to_vec_named` on every write. A read accepts MessagePack and
-nothing else: `SessionCodec::decode_payload` reads the schema version first and
-decodes with `rmp_serde::from_slice`, in the shape the library writes. A
+nothing else: `SessionCodec::decode_payload` decodes with
+`rmp_serde::from_slice`, in the shape the library writes, and then reads the
+schema version. A
 SQL store reads the binary column only. A row whose binary column is NULL
 fails with `SqlStoreError::Decode` and loads no session, whatever its text
-column holds; so does a row in any other encoding or shape. A row below the
-current schema version is not decoded at all: the store hands up its
-version, and the session layer refuses it (see *Schema migration*).
+column holds; so does a row in any other encoding or shape. A row that does
+not decode is read once more for its version alone. Where that is below the
+current one, the store hands it up, and the session layer refuses the row, as
+it does one that decodes and is below it (see *Schema migration*).
 
 `LegacyBlobs` does not apply to a session: a stored session is opened in
 the current sealed form only (`axess.session.v2`, bound to the session's
@@ -30,7 +32,7 @@ load, or let them expire with their TTL.
 
 ## rkyv
 
-The `rkyv` features of `axess-core`, `axess-events`, `axess-identity` and
+The `rkyv` features of `axess`, `axess-core`, `axess-events`, `axess-identity` and
 `axess-strings` derive archive implementations on the ids, the events and
 the types of an audit event. No store of the library writes or reads rkyv:
 the derives serve an application that encodes these types itself, as the

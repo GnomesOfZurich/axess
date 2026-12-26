@@ -8,10 +8,7 @@ use axess_clock::testing::Shift;
 use proptest::prelude::*;
 
 fn keys(seed: u8) -> KeyCookieKeys {
-    KeyCookieKeys {
-        current: [seed; 32],
-        previous: None,
-    }
+    KeyCookieKeys::new(&[seed; 32], None)
 }
 
 fn proven(tenant: u8, device: u8, thumbprint: [u8; 32]) -> ProvenKey {
@@ -24,7 +21,9 @@ fn proven(tenant: u8, device: u8, thumbprint: [u8; 32]) -> ProvenKey {
 
 proptest! {
     /// A proof cookie is accepted exactly while the clock is inside its
-    /// window, and then as the key it was minted for.
+    /// window and no further before its end than the longest lifetime there
+    /// is and what the clocks of two nodes may differ by, and then as the key
+    /// it was minted for.
     #[test]
     fn a_proof_is_accepted_exactly_inside_its_window(
         tenant in 0u8..4,
@@ -43,7 +42,10 @@ proptest! {
             start.plus(SignedDuration::seconds(elapsed)),
             std::time::Duration::from_secs(grace.unsigned_abs()),
         );
-        if elapsed < ttl + grace {
+        let longest = (DeviceKeyConfig::PROOF_TTL_RANGE.1 + DeviceKeyConfig::NODE_CLOCK_ALLOWANCE)
+            .as_secs()
+            .cast_signed();
+        if elapsed < ttl + grace && ttl - elapsed <= longest {
             prop_assert_eq!(read, Some(key));
         } else {
             prop_assert_eq!(read, None);

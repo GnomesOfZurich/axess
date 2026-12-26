@@ -103,11 +103,10 @@ step "Changelog form" "$AXESS_DIR/scripts/check-changelog.sh"
 # and the release workflow runs it on the tag.
 step "Release version and dated changelog" "$AXESS_DIR/scripts/check-release-version.sh"
 
-# Also sub-second, and the only gate that reads the book's names. Every
-# Rust block in the book is ```rust,ignore, so "Book code compiles" below
-# compiles none of them and a chapter can name a type that does not exist
-# with every other check green; one sweep found 59 such names, including
-# an import in the getting-started tutorial.
+# Also sub-second, and the only gate that reads the names in the book's prose
+# and in the blocks no doctest compiles yet: a chapter can name a type that
+# does not exist with every other check green; one sweep found 59 such names,
+# including an import in the getting-started tutorial.
 step "Crafted cases for the documented-identifier check" "$AXESS_DIR/scripts/check-doc-identifiers-tests.sh"
 step "Documented identifiers" "$AXESS_DIR/scripts/check-doc-identifiers.sh"
 
@@ -227,6 +226,8 @@ step "Newest Hardening and Mutants runs on main (a report)" bash -c 'cd "$0" && 
 # place.
 step "Crafted cases for the ignore-reason check" "$AXESS_DIR/scripts/check-ignore-reasons-tests.sh"
 step "Every ignored test gives its reason" "$AXESS_DIR/scripts/check-ignore-reasons.sh"
+step "Crafted cases for the uncompiled-example check" "$AXESS_DIR/scripts/check-uncompiled-examples-tests.sh"
+step "Every Rust block nothing compiles gives its reason" "$AXESS_DIR/scripts/check-uncompiled-examples.sh"
 
 # Every member takes the workspace's lint table, which denies cargo's
 # unused-dependency lint and sets no lint to allow.
@@ -363,6 +364,14 @@ step "Validation helpers without dev-dependencies (mirrors ci.yml)" bash -c '
   cargo run --locked -p axess-check-validation-no-dev-deps
 ' "$AXESS_DIR"
 
+# CI's device_keys_browser job: the device keys against a real browser.
+# AXESS_CHROMIUM names the Chromium or Chrome to run; without it the check
+# refuses, as every step here does whose tool is missing.
+step "Device keys in a browser (mirrors ci.yml)" bash -c '
+  cd "$0" &&
+  cargo run --locked -p axess-check-device-keys-browser
+' "$AXESS_DIR"
+
 # The book is built only by the docs workflow, so a book.toml the pinned
 # mdBook rejects fails nowhere local. Building it here catches content and
 # config errors; it cannot catch a version skew, which is what this step
@@ -404,19 +413,11 @@ step "Book builds" bash -c '
   echo "OK: mdbook build docs (local mdbook $local_v)."
 ' "$AXESS_DIR"
 
-# The docs job's last step and the CI "Book" job: build what the book's code
-# imports, then compile every block not marked `ignore` against it
-# (scripts/book-test.sh says how it finds the libraries and counts the
-# blocks, so a pass over none of them cannot read as coverage).
-step "Book code compiles" bash -c '
-  set -euo pipefail
-  if ! command -v mdbook >/dev/null 2>&1; then
-    pinned=$(sed -n "s/^MDBOOK_VERSION=//p" "$0/scripts/install-mdbook.sh")
-    echo "ERROR: mdbook not installed. Run: cargo install mdbook --version $pinned --locked" >&2
-    exit 1
-  fi
-  "$0/scripts/book-test.sh"
-' "$AXESS_DIR"
+# The docs job's last step and the CI "Book" job: compile every Rust block of
+# the book not marked `ignore` against the facade, and run it unless it is
+# marked `no_run` (scripts/book-test.sh counts the blocks, so a pass over
+# none of them cannot read as coverage).
+step "Book code compiles" "$AXESS_DIR/scripts/book-test.sh"
 
 step "Clippy" cargo clippy --manifest-path "$AXESS_DIR/Cargo.toml" --workspace --all-features --all-targets -- -D warnings
 # Clippy refuses an unused dependency through the lint table; the probe
@@ -429,6 +430,9 @@ step "Workspace tests" cargo test --manifest-path "$AXESS_DIR/Cargo.toml" --work
 # red. The script refuses without its five URLs; it never passes over an
 # empty run.
 step "Live-store tests (Valkey, Valkey cluster, PostgreSQL, MySQL, Keycloak)" "$AXESS_DIR/scripts/check-live-stores.sh"
+# The walks `cargo test` ignores for their length and the live-store step
+# leaves out: they need no server, and an optimised build.
+step "Every order of three requests on the session layer" "$AXESS_DIR/scripts/walk-session-orders.sh"
 # `cargo doc -p axess -p axess-core` with warnings allowed documents two
 # crates of the workspace and treats an unresolved intra-doc link as
 # advice. The script covers the whole workspace under -D warnings and

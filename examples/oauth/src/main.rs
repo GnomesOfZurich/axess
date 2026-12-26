@@ -81,17 +81,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `OAUTH_PROVISIONING=linked-only` turns just-in-time creation off: only
     // identities linked beforehand sign in.
     let provisioning = Provisioning::from_env(std::env::var("OAUTH_PROVISIONING"))?;
+    // A provider only asserts an address it has verified (`email_verified`
+    // in the ID token); an unverified one can be any address the person
+    // typed, including another user's, so it must not create or match an
+    // account. A provider that never sets the claim cannot provision users
+    // unless `OAUTH_EMAIL_VERIFICATION=not-required`, which this example can
+    // offer because it keeps no address and matches no account on one.
+    let email_verification =
+        EmailVerification::from_env(std::env::var("OAUTH_EMAIL_VERIFICATION"))?;
 
     info!("Discovering OIDC configuration from {}...", provider.issuer);
     let app = app::build(Config {
         providers: vec![provider],
         provisioning,
-        // A provider only asserts an address it has verified (`email_verified`
-        // in the ID token); an unverified one can be any address the person
-        // typed, including another user's, so it must not create or match an
-        // account. A provider that never sets the claim cannot provision
-        // users under this setting, which is the intended refusal.
-        email_verification: EmailVerification::Required,
+        email_verification,
         // `Secure` unless `AXESS_DEV_INSECURE_COOKIES=1` in a debug build.
         secure_cookies: axess_example_dev_env::secure_cookies(),
     })

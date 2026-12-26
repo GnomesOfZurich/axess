@@ -2,19 +2,31 @@
 //! response, merging this request's changes onto a row a concurrent request
 //! wrote, and capping the custom data on whatever is written.
 
+use crate::session::age::is_ahead;
 use crate::session::config::SessionConfig;
-use crate::session::data::{SessionData, cap_custom, merge_rotating};
+use crate::session::data::{LoginClaim, merge_rotating_within};
 use crate::session::id::SessionKey;
 use crate::session::layer::audit::{LayerSessionEnded, SessionEndAudit, SessionEndReason};
-use crate::session::layer::handle::SessionHandle;
+use crate::session::layer::entries::RowFate;
+use crate::session::layer::handle::{Arrived, SessionHandle, SignIn};
+use crate::session::layer::held::HeldData;
+use crate::session::layer::lost_write::{note_lost_write, note_row_too_large};
 use crate::session::layer::signing::CookieSession;
 use crate::session::layer::swap::{StoreError, Swap, Swapped, swap_merging};
 use crate::session::store::{ConditionalUpdate, CycleOutcome, SessionStore};
 use axess_clock::Clock;
 use axess_rng::SecureRng;
 
-use super::ending::{Ended, Ending, end_stored, ended_record, entries_left};
-use super::{FinalizeOutcome, Reporting, Rotation};
+use super::ending::{Ended, Ending, end_stored};
+use super::unverified::leave_unverified;
+use super::{Anchor, FinalizeOutcome, Reporting, Rotation};
+
+mod failed_rotation;
+pub(crate) use failed_rotation::record_ending;
+use failed_rotation::{Failed, fail_rotation, login_not_kept};
+mod moving;
+pub(crate) use moving::end_signed_out_rows;
+use moving::{Move, leaves_a_trace, move_session, sign_out_where_it_went, went_on_to};
 
 /// Decide save vs cycle vs fail-closed for the response, enforcing the
 /// custom-data size cap on whatever is written.
@@ -40,8 +52,9 @@ use super::{FinalizeOutcome, Reporting, Rotation};
 /// stashed `pre_cycle` (binding-mismatch reset) mints fresh here.
 ///
 /// Cycle failure: fail closed by clearing the session to Guest, deleting
-/// the rows under both ids (best effort) and sending the cookie of the
-/// new id, which no row backs, so the next request is a guest's. The old
+/// the rows under both ids (best effort) and, unless the old row is another
+/// request's, sending the cookie of the new id, which no row backs, so the next
+/// request is a guest's. The old
 /// id is never re-issued: keeping it with the new data would bypass
 /// session fixation prevention. A session that ends this way is told to
 /// the audit sink first (see `fail_rotation`).
@@ -59,17 +72,29 @@ where
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
     let mut guard = handle.0.write().await;
+    if guard.unverified.is_some() {
+        return leave_unverified(handle, &mut guard);
+    }
     if let Some(owed) = guard.owed_ending.take() {
         let at = (clock.now(), config.ttl);
-        return end_owed(store, reporting.audit, &guard, owed, at).await;
+        // Boxed, as every ending on this path is: its state is several
+        // kilobytes, and a request that ends nothing would carry the room for
+        // it wherever the finish is moved.
+        return Box::pin(end_owed(store, reporting.audit, &mut guard, owed, at)).await;
     }
+    let given_up = guard.sign_in == SignIn::GivenUp;
+    if guard.has_none() {
+        return FinalizeOutcome {
+            session: guard.session,
+            session_changed: false,
+            rotation: None,
+            row: RowFate::Elsewhere,
+        };
+    }
+    let stored = stored && guard.arrived == Arrived::Carried;
     // No row is written with a key binding made for, or a device resolved
     // for, another person than the one at the session's browser now.
     guard.drop_not_in_force();
-    // A write that leaves no custom data where the request left some was
-    // cleared by the cap (here, or in a merge with a concurrent write): it
-    // did not store the session as the request left it.
-    let held_custom = !guard.data.custom.is_null();
 
     // A request without a trusted session persists the fresh guest and sets a
     // cookie only when something needs it (a modification, a CSRF token bound
@@ -88,8 +113,15 @@ where
     if session_changed {
         // The custom-data cap applies to every write, the idle refresh of
         // loaded data included: data loaded from the store can be
-        // oversized too.
-        cap_custom(&mut guard.data.custom, config.max_custom_bytes);
+        // oversized too. A write that may merge a concurrent request's
+        // applies it to what it writes, after the merge: cleared here, every
+        // key of the bag would read as one this request removed, and what
+        // the other request stored under it be lost.
+        if !stored || touch_due {
+            guard.custom_lost |= config
+                .custom_limits()
+                .clear_past_cap(&mut guard.data.custom);
+        }
         // Every write moves the revision and the refresh stamp. A write of a
         // stored session that keeps its id is a compare-and-swap on the
         // revision the request loaded (or last wrote), so it sees any
@@ -107,17 +139,20 @@ where
 
     // Whether the session stands stored as the request left it; a request
     // that writes nothing leaves the stored state as it is.
-    let (mut rotation, mut released, mut landed) = (None, Vec::new(), true);
+    let (mut rotation, mut landed) = (None, true);
+    let mut row = RowFate::Stands(*guard.session.key());
     let session = if session_changed {
         if guard.regenerate {
             let turn = Turn {
                 stored,
                 now,
-                audit: reporting.audit,
+                reporting,
             };
-            let cycled = cycle_session(store, config, &mut guard, turn, rng).await;
+            // Boxed, as the endings are: a rotation's state is kilobytes, and
+            // the finish of every request would carry the room for it.
+            let cycled = Box::pin(cycle_session(store, config, &mut guard, turn, rng)).await;
             rotation = cycled.rotation;
-            released = cycled.released;
+            row = cycled.row;
             session_changed = cycled.cookie;
             landed = cycled.written;
             cycled.session
@@ -126,38 +161,26 @@ where
                 touch_due,
                 loaded_revision,
             };
-            session_changed = write_stored(store, config, &mut guard, write).await;
+            row = write_stored(store, config, reporting.metrics, &mut guard, write).await;
+            session_changed = matches!(row, RowFate::Stands(_));
             landed = session_changed;
             guard.session
         } else {
-            // A fresh guest: `stored` is `false`, so its id was minted
-            // safely by `load_session` (never the client-supplied cookie id:
-            // session fixation is prevented there and, on privilege change, by
-            // the `regenerate` branch above). Keeping it, rather than minting
-            // a second, different id for the response cookie, is what lets a
-            // CSRF token minted *during* this request (bound to the same id)
-            // still validate on the client's next request. Minting a fresh id
-            // here would orphan both the token and any handler-time work keyed
-            // to the session, and every subsequent state-changing request would
-            // 403 until the cookie expired.
-            if let Err(e) = store
-                .save(guard.session.key(), &guard.data, config.ttl)
-                .await
-            {
-                tracing::warn!(
-                    error = %e,
-                    "session store save failed; session changes may be lost"
-                );
-                // No row names this id, so no cookie does either.
+            // No row names an id that was not stored, so no cookie does either.
+            landed = store_fresh(store, config, reporting.metrics, &guard).await;
+            if !landed {
                 session_changed = false;
-                landed = false;
+                row = RowFate::Retired;
             }
             guard.session
         }
     } else {
         guard.session
     };
-    if landed && (!held_custom || !guard.data.custom.is_null()) {
+    // Custom data lost to the limits (cleared here, or in a merge with a
+    // concurrent write) is not stored as the request left it. Nor is what a
+    // request put in the session of a login that was given up.
+    if landed && !guard.custom_lost && !given_up {
         handle.note_persisted();
     }
 
@@ -165,35 +188,88 @@ where
         session,
         session_changed,
         rotation,
-        released,
+        row,
     }
+}
+
+/// Store the row of a fresh guest and say whether it is stored.
+///
+/// It keeps the id `load_session` minted, which a CSRF token minted during the
+/// request, and work a handler keyed to the session, are bound to
+/// ([`finalize_session`]).
+async fn store_fresh<S>(
+    store: &S,
+    config: &SessionConfig,
+    metrics: Option<&crate::metrics::MetricSinks>,
+    fresh: &crate::session::layer::handle::SessionInner,
+) -> bool
+where
+    S: SessionStore,
+    S::Error: std::fmt::Display,
+{
+    let saved = store
+        .save(fresh.session.key(), &fresh.data, config.ttl)
+        .await;
+    if let Err(e) = &saved {
+        note_lost_write(
+            metrics,
+            e,
+            "session store save failed; session changes may be lost",
+        );
+    }
+    saved.is_ok()
 }
 
 /// End the stored session a handler asked the layer to end (the handle's
 /// `owed_ending`): that ending is all the request writes. Ended, the response replaces the
 /// client's cookie with one no row backs, and the session's registry
-/// entries are handed to the finish to remove; kept (another request holds
+/// entries are the finish's to remove; kept (another request holds
 /// its claim, or the sink failed), or moved or ended by another request
-/// meanwhile, no cookie is set and nothing is recorded here.
+/// meanwhile, no cookie is set and nothing is recorded here. A session that
+/// is kept keeps its registry entry, so that the next request finds the same
+/// reason to end it.
+///
+/// A session asked to end because the registry does not hold it, and whose
+/// row is gone too, was moved or ended by that other request, and nobody
+/// asked here for more than that. Its entry is left alone, since the registry
+/// follows a move and a release would end the session under its new key. An
+/// ending for another reason follows the session and ends it there.
 async fn end_owed<S>(
     store: &S,
     audit: &dyn SessionEndAudit,
-    guard: &tokio::sync::RwLockWriteGuard<'_, crate::session::layer::handle::SessionInner>,
-    owed: LayerSessionEnded,
+    guard: &mut tokio::sync::RwLockWriteGuard<'_, crate::session::layer::handle::SessionInner>,
+    mut owed: LayerSessionEnded,
     (now, ttl): (axess_clock::Timestamp, std::time::Duration),
 ) -> FinalizeOutcome
 where
     S: SessionStore + Send + Sync + 'static,
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
-    let loaded = guard.consume.as_ref().and_then(|c| c.loaded.as_ref());
-    let entries = loaded.map_or_else(Vec::new, |row| entries_left(row, owed.session_key));
-    let ended = end_stored_session(store, audit, owed, now, ttl).await == RowEnding::Ended;
+    let unheld = owed.reason == SessionEndReason::NotRegistered;
+    let old = owed.session_key;
+    let mut ending = end_stored_session(store, audit, owed.clone(), now, ttl).await;
+    while ending == RowEnding::Missing
+        && !unheld
+        && let Some(next) = went_on_to(store, guard, &owed.user_id, (&old, &owed.session_key)).await
+    {
+        owed.session_key = next;
+        ending = end_stored_session(store, audit, owed.clone(), now, ttl).await;
+    }
+    let row = match ending {
+        RowEnding::Ended => RowFate::Retired,
+        RowEnding::Kept => RowFate::Kept,
+        RowEnding::Missing => {
+            if !unheld {
+                guard.entries.sign_out();
+            }
+            RowFate::Elsewhere
+        }
+    };
     FinalizeOutcome {
         session: guard.session,
-        session_changed: ended,
+        session_changed: ending == RowEnding::Ended,
         rotation: None,
-        released: if ended { entries } else { Vec::new() },
+        row,
     }
 }
 
@@ -204,8 +280,8 @@ struct StoredWrite {
     loaded_revision: u64,
 }
 
-/// Write the stored session a request ran under, and answer whether it
-/// stands stored as the request left it (and the response sets its cookie).
+/// Write the stored session a request ran under, and answer what became of its
+/// row; the response sets the cookie of one that stands as the request left it.
 ///
 /// The row is replaced only while it is still stored, and only from the
 /// revision the request loaded. A delete that landed while the request ran
@@ -217,9 +293,10 @@ struct StoredWrite {
 async fn write_stored<S>(
     store: &S,
     config: &SessionConfig,
+    metrics: Option<&crate::metrics::MetricSinks>,
     guard: &mut tokio::sync::RwLockWriteGuard<'_, crate::session::layer::handle::SessionInner>,
     write: StoredWrite,
-) -> bool
+) -> RowFate
 where
     S: SessionStore + Send + Sync + 'static,
     S::Error: std::fmt::Display + Send + Sync + 'static,
@@ -241,26 +318,37 @@ where
     } else {
         write_changes(store, config, guard, loaded_revision).await
     };
+    let stands = RowFate::Stands(*guard.session.key());
     match written {
-        Ok(ConditionalUpdate::Written) => true,
-        Ok(ConditionalUpdate::Conflict) if touch_due => true,
+        Ok(ConditionalUpdate::Written) => stands,
+        // A concurrent write re-armed the row, or a rotation left its trace.
+        Ok(ConditionalUpdate::Conflict) if touch_due => {
+            match super::load_current(store, guard.session.key()).await {
+                Ok(None) => {
+                    guard.data = HeldData::default();
+                    RowFate::Elsewhere
+                }
+                Ok(Some(_)) | Err(_) => stands,
+            }
+        }
         Ok(ConditionalUpdate::Conflict) => {
             tracing::warn!(
                 "concurrent requests kept writing the session; this request's changes are discarded"
             );
-            false
+            RowFate::Kept
         }
         Ok(ConditionalUpdate::Gone) => {
-            tracing::info!("session was ended while its request ran; changes discarded");
-            guard.data = SessionData::default();
-            false
+            tracing::info!("session was ended or rotated while its request ran; changes discarded");
+            guard.data = HeldData::default();
+            RowFate::Elsewhere
         }
         Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "session store update failed; session changes may be lost"
+            note_lost_write(
+                metrics,
+                &*e,
+                "session store update failed; session changes may be lost",
             );
-            false
+            RowFate::Kept
         }
     }
 }
@@ -281,22 +369,27 @@ where
     S: SessionStore + Send + Sync + 'static,
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
-    let base = guard.consume.as_ref().and_then(|c| c.loaded.clone());
+    let guard = &mut **guard;
     let session = guard.session;
     let swap = Swap {
         row: session.key(),
-        base: base.as_ref(),
+        base: guard.consume.as_ref().and_then(|c| c.loaded.as_deref()),
         local: &guard.data,
         expected: loaded_revision,
         ttl: config.ttl,
-        max_custom_bytes: config.max_custom_bytes,
+        limits: config.custom_limits(),
     };
     Ok(match swap_merging(store, swap, |_| true).await? {
-        Swapped::Written(data) => {
+        Swapped::Written {
+            merged: written,
+            cleared,
+        } => {
+            guard.custom_lost |= written.custom_lost || cleared;
+            let data = HeldData::from(written.data);
             if let Some(target) = guard.consume.as_mut() {
-                target.loaded = Some((*data).clone());
+                target.loaded = Some(data.clone());
             }
-            guard.data = *data;
+            guard.data = data;
             ConditionalUpdate::Written
         }
         Swapped::Gone => ConditionalUpdate::Gone,
@@ -320,38 +413,53 @@ async fn merge_concurrent_writes<S>(
     config: &SessionConfig,
     guard: &mut tokio::sync::RwLockWriteGuard<'_, crate::session::layer::handle::SessionInner>,
     old: &SessionKey,
+    now: axess_clock::Timestamp,
 ) -> Result<OldRow, StoreError>
 where
     S: SessionStore + Send + Sync + 'static,
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
-    let Some(base) = guard.consume.as_ref().and_then(|c| c.loaded.clone()) else {
+    let guard = &mut **guard;
+    let Some(base) = guard.consume.as_ref().and_then(|c| c.loaded.as_deref()) else {
         return Ok(OldRow::Unread);
     };
     let fresh = match super::load_current(store, old).await? {
         // Whatever its revision: a take of a one-shot value by this request
         // may have written onto the claimed row and learned its revision.
-        Some(fresh) if fresh.ending.is_some() => {
+        Some(fresh) if moving::held_by_an_ending(&fresh, guard.entries.signed_out()) => {
             tracing::warn!(
                 "the session is being ended by another request: its id is not rotated, \
                  and this request's changes are discarded"
             );
-            return Ok(OldRow::BeingEnded);
+            return Ok(OldRow::Held);
+        }
+        // A sign-out does not wait for a login that is being finished.
+        Some(fresh)
+            if !guard.entries.signed_out() && guard.claim_of_another(&fresh, now).is_some() =>
+        {
+            tracing::info!(
+                "another request finishes a login on the session: its id is not rotated, \
+                 and this request's changes are discarded"
+            );
+            return Ok(OldRow::Held);
         }
         Some(fresh) if fresh.revision != base.revision => fresh,
-        _ => return Ok(OldRow::At(base.revision)),
+        Some(_) => return Ok(OldRow::At(base.revision)),
+        None => return Ok(OldRow::Gone),
     };
     let touched_at = guard.data.touched_at.max(fresh.touched_at);
-    let mut merged = merge_rotating(&base, &guard.data, &fresh);
-    merged.revision = fresh.revision.wrapping_add(1);
-    merged.touched_at = touched_at;
-    cap_custom(&mut merged.custom, config.max_custom_bytes);
-    guard.data = merged;
+    let limits = config.custom_limits();
+    let mut merged = merge_rotating_within(base, &guard.data, &fresh, limits);
+    merged.data.revision = fresh.revision.wrapping_add(1);
+    merged.data.touched_at = touched_at;
+    merged.custom_lost |= limits.clear_past_cap(&mut merged.data.custom);
+    guard.custom_lost |= merged.custom_lost;
+    guard.data = merged.data.into();
     // A further round merges onto what was just read, so what it carries over
     // is this request's own change and not the other request's.
     let revision = fresh.revision;
     if let Some(target) = guard.consume.as_mut() {
-        target.loaded = Some(fresh);
+        target.loaded = Some(fresh.into());
     }
     Ok(OldRow::At(revision))
 }
@@ -363,16 +471,22 @@ enum OldRow {
     Unread,
     /// The revision the data the rotation carries now stands on.
     At(u64),
-    /// A concurrent request claimed the row to end the session (see
-    /// [`SessionData::ending`]). The session is ended under the id its
-    /// claim was written on: nothing is carried to the new id, where the
-    /// request that ends it would not find it.
-    BeingEnded,
+    /// A concurrent request claimed the row, to end the session (see
+    /// [`SessionData::ending`]) or to finish a login on it
+    /// ([`LoginClaim`](crate::session::data::LoginClaim)). The row is that
+    /// request's: nothing is carried to the new id, where it would not find
+    /// it.
+    Held,
+    /// No row is stored under the old id: another request ended or rotated
+    /// the session before this one touched it. The store is not asked to
+    /// rotate, since a failure of that call would pass for the loss of a row
+    /// this request removed.
+    Gone,
 }
 
 /// How many times a rotation re-reads the old row after a concurrent write
 /// beat it to the removal, before it gives up and fails closed.
-const CYCLE_ATTEMPTS: usize = 4;
+pub(super) const CYCLE_ATTEMPTS: usize = 4;
 
 /// What [`cycle_session`] did.
 struct Cycled {
@@ -380,8 +494,8 @@ struct Cycled {
     session: CookieSession,
     /// The registry entry to move, for a session that stayed authenticated.
     rotation: Option<Rotation>,
-    /// The registry entries of the stored session a failed rotation ended.
-    released: Vec<super::Entry>,
+    /// What became of the row.
+    row: RowFate,
     /// Whether the response sets a cookie: a row is stored under `id`, or the
     /// client's cookie must be replaced so a retired id is never presented
     /// again.
@@ -397,8 +511,9 @@ struct Turn<'a> {
     stored: bool,
     /// The layer's clock at the finish.
     now: axess_clock::Timestamp,
-    /// Told of a session the rotation ends.
-    audit: &'a dyn SessionEndAudit,
+    /// Told of a session the rotation ends, and of a store that refuses the
+    /// row.
+    reporting: Reporting<'a>,
 }
 
 /// Write a rotated session under its new id and retire the old row, failing
@@ -414,8 +529,11 @@ where
     S: SessionStore + Send + Sync + 'static,
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
-    let Turn { stored, now, audit } = turn;
-    let mut rotation = None;
+    let Turn {
+        stored,
+        now,
+        reporting: Reporting { metrics, audit },
+    } = turn;
     let old = guard.pre_cycle.take().unwrap_or_else(|| {
         let prev = *guard.session.key();
         guard.session = CookieSession::mint(rng);
@@ -428,21 +546,44 @@ where
     // must not be undone by moving the data to the new id.
     let require_old = stored;
     let mut cycled: Result<CycleOutcome, StoreError> = Ok(CycleOutcome::Conflict);
+    // What this round cleared for the cap, for a next round to merge.
+    let mut cleared = None;
+    let mut failed = Failed {
+        old,
+        new,
+        asked: false,
+    };
     for _ in 0..CYCLE_ATTEMPTS {
+        if let Some(custom) = cleared.take() {
+            guard.data.custom = custom;
+        }
         let merged = if stored {
-            merge_concurrent_writes(store, config, guard, &old).await
+            merge_concurrent_writes(store, config, guard, &old, now).await
         } else {
             Ok(OldRow::Unread)
         };
+        failed.asked = merged.is_ok();
+        // A claim is the old row's, and goes with it.
+        LoginClaim::take_off(&mut guard.data.custom);
+        guard.data.ending = None;
+        cleared = config.custom_limits().take_past_cap(&mut guard.data.custom);
         // The removal of the old row is conditional on the revision the
         // merge read, so a write that lands after the read is a conflict, not
         // a loss: it is merged and the rotation tried again.
         cycled = match merged {
-            Ok(OldRow::BeingEnded) => Ok(CycleOutcome::SessionGone),
-            Ok(OldRow::At(revision)) => store
-                .cycle_if_revision(&old, &new, &guard.data, config.ttl, require_old, revision)
-                .await
-                .map_err(StoreError::from),
+            Ok(OldRow::Held | OldRow::Gone) => Ok(CycleOutcome::SessionGone),
+            Ok(OldRow::At(revision)) => {
+                let trace = leaves_a_trace(guard);
+                let moving = Move {
+                    old: &old,
+                    new: &new,
+                    data: &guard.data,
+                    revision,
+                    now,
+                    ttl: config.ttl,
+                };
+                move_session(store, moving, trace).await
+            }
             Ok(OldRow::Unread) => store
                 .cycle(&old, &new, &guard.data, config.ttl, require_old)
                 .await
@@ -453,45 +594,31 @@ where
             break;
         }
     }
-    match cycled {
-        Ok(CycleOutcome::Rotated) => {
-            if let Some(signed_in) = guard.data.auth_state.signed_in()
-                && old != new
-            {
-                // Signed in as the user the response names, a step-up of
-                // that session included: a step-up is the signed-in session
-                // it began from and holds its registry entry. The entry
-                // this request knows of counts only when it is that user's:
-                // a handler that changed who the session is (a login of
-                // another person, the start of an impersonation) registered
-                // the new key for the new user itself.
-                rotation = Some(Rotation {
-                    user_id: *signed_in.user_id,
-                    tenant_id: *signed_in.tenant_id,
-                    impersonator: signed_in.impersonator.map(|imp| imp.admin),
-                    arrived: old,
-                    new,
-                    held: guard.held_for(signed_in.user_id),
-                    anchor: signed_in
-                        .impersonator
-                        .map(|imp| (imp.admin, imp.registry_anchor(signed_in.user_id))),
-                });
-            }
-            Cycled {
-                session,
-                rotation,
-                released: Vec::new(),
-                cookie: true,
-                written: true,
-            }
-        }
+    guard.custom_lost |= cleared.is_some();
+    let cycled = match cycled {
+        Ok(CycleOutcome::Rotated) => Cycled {
+            session,
+            rotation: rotation_of(guard, old, new),
+            row: RowFate::Stands(new),
+            cookie: true,
+            written: true,
+        },
         Ok(CycleOutcome::Conflict) => {
             // Other requests kept writing the session for every round: fail
             // closed as for a store that cannot rotate.
             tracing::error!(
                 "concurrent requests kept writing the session; clearing it (fail closed)"
             );
-            fail_rotation(store, audit, guard, (old, new), (now, config.ttl)).await
+            // A conflict wrote nothing.
+            failed.asked = false;
+            Box::pin(fail_rotation(
+                store,
+                audit,
+                guard,
+                failed,
+                (now, config.ttl),
+            ))
+            .await
         }
         Ok(CycleOutcome::SessionGone) => {
             // Nothing was written: the old row was already gone, or a
@@ -499,14 +626,16 @@ where
             // cookie names nothing that this request may carry over, and no
             // new one is set.
             tracing::info!(
-                "session was ended while its request ran; \
+                "session was ended or rotated while its request ran; \
                      not carrying it over to the rotated id"
             );
-            guard.data = SessionData::default();
+            let unborn = login_not_kept(guard, SessionEndReason::RevokedDuringRotation);
+            record_ending(audit, unborn.as_ref()).await;
+            guard.data = HeldData::default();
             Cycled {
                 session,
                 rotation: None,
-                released: Vec::new(),
+                row: RowFate::Elsewhere,
                 cookie: false,
                 written: false,
             }
@@ -518,161 +647,54 @@ where
             // carries the new id, which no row backs, so the next request
             // is a guest. The cookie is set although no row was written,
             // because it replaces the retired id in the client's jar.
+            note_row_too_large(metrics, &*e);
             tracing::error!(
                 error = %e,
                 "session store cycle failed; clearing session (fail closed)"
             );
-            fail_rotation(store, audit, guard, (old, new), (now, config.ttl)).await
-        }
-    }
-}
-
-/// The sessions a failed rotation ends.
-///
-/// `stored` is the authenticated session the request arrived with, under
-/// its old id: it ends because the layer removes its row. `unborn` is the
-/// session the request leaves, under its new id, when it is another one (a
-/// login, the start or the end of an impersonation): no row ever held it,
-/// and the row says so for a login the audit trail already shows.
-///
-/// A request that leaves a guest ended its session itself (a logout): that
-/// is the handler's act and its row, and the layer has none to add.
-struct FailedRotation {
-    stored: Option<LayerSessionEnded>,
-    unborn: Option<LayerSessionEnded>,
-}
-
-impl FailedRotation {
-    fn of(
-        loaded: Option<&SessionData>,
-        left: &SessionData,
-        old: SessionKey,
-        new: SessionKey,
-    ) -> Self {
-        let reason = SessionEndReason::RotationFailed;
-        let Some(unborn) = ended_record(left, new, reason) else {
-            return Self {
-                stored: None,
-                unborn: None,
-            };
-        };
-        let stored = loaded.and_then(|row| ended_record(row, old, reason));
-        // The same user's session under a new id is one session, the stored
-        // one: it is recorded once, under the id the audit trail knows.
-        let same = stored
-            .as_ref()
-            .is_some_and(|stored| stored.user_id == unborn.user_id);
-        Self {
-            stored,
-            unborn: (!same).then_some(unborn),
-        }
-    }
-}
-
-/// Tell `audit` of an ending a failed rotation makes, and say whether the
-/// row was written. A failure is logged at `error`.
-async fn record_ending(audit: &dyn SessionEndAudit, ended: Option<&LayerSessionEnded>) -> bool {
-    let Some(ended) = ended else {
-        return true;
-    };
-    match audit.session_ended(ended).await {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                reason = ended.reason.as_str(),
-                "session layer: the audit row of an ending could not be written"
-            );
-            false
-        }
-    }
-}
-
-/// Fail a rotation closed: the session the request leaves cannot be stored
-/// under its new id, so it ends here.
-///
-/// The stored session, when the request ends one ([`FailedRotation`]), is
-/// ended as the load ends a session: claimed, recorded, removed
-/// ([`end_stored`]). So its audit row is written before it goes, a sink
-/// that fails leaves it stored as it was (and no cookie is set, so the
-/// client keeps the session it had without the request's changes), and a
-/// store that then fails the removal leaves it claimed, which the next
-/// request that presents it finishes. One thing cannot be kept that way: a
-/// store that rotates in two steps has already removed the row. Its ending
-/// is recorded after the fact, and an `Err` from the sink is logged.
-///
-/// The session the request leaves, when no row ever held it, is told to
-/// the sink as well; it cannot be kept whatever the sink answers.
-///
-/// Then the row under the new id is deleted (best effort; a store that
-/// failed may have written it all the same), and the cookie of the new id,
-/// which no row backs, replaces the client's.
-async fn fail_rotation<S>(
-    store: &S,
-    audit: &dyn SessionEndAudit,
-    guard: &mut tokio::sync::RwLockWriteGuard<'_, crate::session::layer::handle::SessionInner>,
-    (old, new): (SessionKey, SessionKey),
-    (now, ttl): (axess_clock::Timestamp, std::time::Duration),
-) -> Cycled
-where
-    S: SessionStore + Send + Sync + 'static,
-    S::Error: std::fmt::Display + Send + Sync + 'static,
-{
-    let loaded = guard.consume.as_ref().and_then(|c| c.loaded.as_ref());
-    let ending = FailedRotation::of(loaded, &guard.data, old, new);
-    let entries = loaded.map_or_else(Vec::new, |row| entries_left(row, old));
-    guard.data = SessionData::default();
-    let stored_ended = match ending.stored {
-        Some(ended) => match end_stored_session(store, audit, ended.clone(), now, ttl).await {
-            RowEnding::Ended => true,
-            RowEnding::Kept => false,
-            RowEnding::Missing => {
-                // A store that rotates in two steps removed the row before
-                // it failed: this request knows the row was there and that
-                // its own rotation removed it. The session is gone; all
-                // that is left is to say so.
-                if !record_ending(audit, Some(&ended)).await {
-                    tracing::error!(
-                        "the rotation failed after the store had removed the session, and \
-                         its ending could not be recorded: the session is gone without an \
-                         audit row"
-                    );
-                }
-                true
-            }
-        },
-        None => {
-            // No authenticated session of the layer's to end: the row of a
-            // guest, or of a session the handler ended itself, is retired.
-            if let Err(e) = store.delete(&old).await {
-                tracing::error!(
-                    error = %e,
-                    "session store delete after a failed rotation also failed; \
-                     the old session id may be presented until its TTL"
-                );
-            }
-            true
+            Box::pin(fail_rotation(
+                store,
+                audit,
+                guard,
+                failed,
+                (now, config.ttl),
+            ))
+            .await
         }
     };
-    record_ending(audit, ending.unborn.as_ref()).await;
-    if let Err(e) = store.delete(&new).await {
-        tracing::error!(
-            error = %e,
-            "session store delete of the new id after a failed rotation also failed"
-        );
+    if cycled.row == RowFate::Elsewhere && guard.entries.signed_out() {
+        sign_out_where_it_went(store, guard, old, (now, config.ttl)).await;
     }
-    Cycled {
-        // The session the request leaves with, which no row backs.
-        session: guard.session,
-        rotation: None,
-        // The stored session is gone when it was ended (or removed by a
-        // two-step store before it failed); a session kept as it was
-        // stored keeps its entries.
-        released: if stored_ended { entries } else { Vec::new() },
-        // A stored session that was not ended keeps its cookie.
-        cookie: stored_ended,
-        written: false,
-    }
+    cycled
+}
+
+/// The move of a signed-in session from `old` to `new`, for the finish to
+/// settle with the registry; `None` when nobody is signed in or the key is
+/// the same.
+///
+/// Signed in as the user the response names, a step-up of that session
+/// included: a step-up is the signed-in session it began from and holds its
+/// registry entry. The entry this request knows of counts only when it is
+/// that user's: a handler that changed who the session is (a login of another
+/// person, the start of an impersonation) registered the new key for the new
+/// user itself.
+fn rotation_of(
+    guard: &crate::session::layer::handle::SessionInner,
+    old: SessionKey,
+    new: SessionKey,
+) -> Option<Rotation> {
+    let signed_in = guard.data.auth_state.signed_in()?;
+    (old != new).then(|| Rotation {
+        user_id: *signed_in.user_id,
+        tenant_id: *signed_in.tenant_id,
+        impersonator: signed_in.impersonator.map(|imp| imp.admin),
+        arrived: old,
+        new,
+        held: guard.entries.held_beside(signed_in.user_id, new),
+        pending: guard.entries.to_stand(&guard.data, new),
+        limit: guard.entries.limit(),
+        anchor: Anchor::of(&guard.entries, &guard.data),
+    })
 }
 
 /// What became of the ending of a stored session.
@@ -683,7 +705,7 @@ pub(super) enum RowEnding {
     Ended,
     /// The session is kept as it was stored: another request holds its
     /// ending, its ending could not be recorded (the claim is taken back),
-    /// or its row could not be read.
+    /// its row could not be read, or others kept writing it.
     Kept,
     /// No row is stored under the record's key. Nothing was recorded and
     /// nothing removed: what that means is the caller's to say.
@@ -692,8 +714,9 @@ pub(super) enum RowEnding {
 
 /// End the stored session named by `ended`, under the key of its row,
 /// through the ending protocol: read the row, claim it, tell the sink,
-/// remove it ([`end_stored`]). The caller runs in a task the request only
-/// waits for, as the finish does.
+/// remove it ([`end_stored`]). A claim another request's write beat is made
+/// again on the row that request left. The caller runs in a task the request
+/// only waits for, as the finish does.
 ///
 /// A row that is gone is [`RowEnding::Missing`] and records nothing here.
 /// Only a failed rotation knows its own store removed the row and records
@@ -712,45 +735,51 @@ where
     S: SessionStore + Send + Sync + 'static,
     S::Error: std::fmt::Display + Send + Sync + 'static,
 {
-    // The record names the session by the key of its row.
-    match super::load_current(store, &ended.session_key).await {
-        // Another request is ending it already: the ending is its to make.
-        Ok(Some(row)) if row.ending.is_some() => RowEnding::Kept,
-        Ok(Some(row)) => {
-            let what = Ending {
-                row,
-                ended,
-                now,
-                ttl,
-                resumed: false,
-            };
-            match end_stored(store, audit, what).await {
-                Ended::Done => RowEnding::Ended,
-                Ended::Deferred => {
-                    tracing::error!(
-                        "the stored session could not be ended with its audit row: it is \
-                         left as it was stored"
-                    );
-                    RowEnding::Kept
-                }
+    for _ in 0..CYCLE_ATTEMPTS {
+        // The record names the session by the key of its row.
+        let row = match super::load_current(store, &ended.session_key).await {
+            // Another request is ending it already: the ending is its to make.
+            Ok(Some(row)) if row.ending.is_some() => return RowEnding::Kept,
+            Ok(Some(row)) => row,
+            Ok(None) => return RowEnding::Missing,
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "the stored session to end could not be read: it is left to the store, \
+                     unended and unrecorded"
+                );
+                return RowEnding::Kept;
             }
-        }
-        Ok(None) => RowEnding::Missing,
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                "the stored session to end could not be read: it is left to the store, \
-                 unended and unrecorded"
-            );
-            RowEnding::Kept
+        };
+        let what = Ending {
+            row,
+            ended: ended.clone(),
+            now,
+            ttl,
+            resumed: false,
+        };
+        match end_stored(store, audit, what).await {
+            Ended::Done => return RowEnding::Ended,
+            Ended::Deferred => {
+                tracing::error!(
+                    "the stored session could not be ended with its audit row: it is \
+                     left as it was stored"
+                );
+                return RowEnding::Kept;
+            }
+            Ended::Overtaken => {}
         }
     }
+    tracing::error!(
+        "concurrent requests kept writing the session to end: it is left as it was stored"
+    );
+    RowEnding::Kept
 }
 
 /// Whether a stored session that only read has gone half its lifetime
 /// without its row being re-armed. A session that carries no stamp (stored
-/// before the stamp existed) is due at once; a stamp in the future (a clock
-/// step) is not.
+/// before the stamp existed) is due at once, and so is one whose stamp
+/// [is ahead](is_ahead) of the clock, which was set back since.
 fn touch_is_due(
     touched_at: Option<axess_clock::Timestamp>,
     now: axess_clock::Timestamp,
@@ -762,7 +791,7 @@ fn touch_is_due(
     let Ok(half) = axess_clock::SignedDuration::try_from(ttl / 2) else {
         return false;
     };
-    now.since(touched_at) >= half
+    is_ahead(touched_at, now) || now.since(touched_at) >= half
 }
 
 #[cfg(test)]

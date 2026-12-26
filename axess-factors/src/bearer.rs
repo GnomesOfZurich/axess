@@ -64,10 +64,26 @@ use std::sync::Arc;
 /// read of it there does not compile. Hold it by value, across an `.await`
 /// included: its accessors hand out owned values.
 ///
-/// ```ignore
+/// ```
+/// use axess_factors::bearer::BearerWorkload;
+///
 /// async fn handler(workload: BearerWorkload) -> String {
 ///     format!("request from {}", workload.subject())
 /// }
+/// # use axess_factors::bearer::{BearerConfig, BearerIssuerConfig, validate_bearer_token};
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_issuer/mod.rs"));
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let idp = ExampleIssuer::new()?;
+/// # let jwks = std::sync::Arc::new(idp.jwks()?);
+/// # let issuer = BearerIssuerConfig::new("https://idp.example.com", "example-api", jwks);
+/// # let clock = std::sync::Arc::new(axess_clock::testing::MockClock::at_reference());
+/// # let config = BearerConfig::new(vec![issuer]).with_clock(clock);
+/// # let header = format!("Bearer {}", idp.token(serde_json::json!({ "sub": "billing" }))?);
+/// # let workload = validate_bearer_token(Some(&header), &config)?.ok_or("no token")?;
+/// # assert_eq!(handler(workload).await, "request from billing");
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// It serialises as its subject, issuer, audiences and claims, for an audit
@@ -440,6 +456,34 @@ impl std::fmt::Debug for BearerConfig {
 /// Returns `Ok(Some(identity))` on success, `Ok(None)` when no bearer
 /// token is present, `Err` on validation failure, including a header that
 /// names the Bearer scheme and carries no token.
+///
+/// ```
+/// use axess_factors::bearer::{BearerConfig, BearerIssuerConfig, validate_bearer_token};
+/// use std::sync::Arc;
+///
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_issuer/mod.rs"));
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let idp = ExampleIssuer::new()?;
+/// # let jwks = Arc::new(idp.jwks()?);
+/// # let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+/// # let token = idp.token(serde_json::json!({ "sub": "billing", "namespace": "payments" }))?;
+/// // `jwks` is the issuer's key set, which you fetch and refresh.
+/// let issuer = BearerIssuerConfig::new("https://idp.example.com", "example-api", jwks)
+///     .with_extra_claims(["namespace"]);
+/// let config = BearerConfig::new(vec![issuer]).with_clock(clock);
+///
+/// let header = format!("Bearer {token}");
+/// let workload = validate_bearer_token(Some(&header), &config)?.ok_or("no token")?;
+/// assert_eq!(workload.subject(), "billing");
+/// assert_eq!(workload.claims()["namespace"], "payments");
+///
+/// // No bearer token is no workload; a token that does not verify is an error.
+/// assert!(validate_bearer_token(None, &config)?.is_none());
+/// let foreign = ExampleIssuer::new()?.token(serde_json::json!({ "sub": "billing" }))?;
+/// assert!(validate_bearer_token(Some(&format!("Bearer {foreign}")), &config).is_err());
+/// # Ok(())
+/// # }
+/// ```
 pub fn validate_bearer_token(
     authorization_header: Option<&str>,
     config: &BearerConfig,

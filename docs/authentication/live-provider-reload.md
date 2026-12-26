@@ -25,10 +25,10 @@ are audited (see [Who changed it](#who-changed-it)). A change a
   tenant registry, keyed by `(tenant, name)`.
 - `kind` is the `FederatedProvider` every login through the provider
   records, as `AuthnServiceBuilder::with_oauth_provider_of_kind` names it:
-  `FederatedProvider::Google`, or `FederatedProvider::Custom(name)`. Every
-  path names it (construction, reload, `BuiltProvider::OAuth { provider, kind }`
-  from a source); it is never read from the issuer URL, and a reload
-  replaces the name's kind with its provider.
+  `FederatedProvider::Google`, or `FederatedProvider::Custom(name)`, which is
+  what `with_oauth_provider` records. Every reload names it
+  (`BuiltProvider::OAuth { provider, kind }` from a source); it is never
+  read from the issuer URL, and a reload replaces the name's kind with its provider.
 - `reload_fido2_as(actor, candidate)` and `reload_ldap_as(actor, candidate)`
   replace the single FIDO2 and LDAP providers; `remove_fido2_as(actor)` and
   `remove_ldap_as(actor)` remove them.
@@ -37,7 +37,8 @@ are audited (see [Who changed it](#who-changed-it)). A change a
 
 With the FIDO2 or LDAP provider removed:
 
-- the FIDO2 ceremony steps answer `AuthnError::NoFlow`;
+- the FIDO2 ceremony steps answer `AuthnError::NoFlow`, but for
+  `prepare_factor`, which answers `Ready` with no challenge;
 - a `Fido2` or `LdapBind` step of a factor chain answers
   `InvalidCredential`;
 - registered passkeys stay in the store;
@@ -119,6 +120,19 @@ ceremony, so the user restarts the login.
   verification (the origin check, or the RP id hash). An attested-passkey
   ceremony finishes only against a trust anchor the new provider holds.
 - An LDAP bind is one request and holds no state.
+- A back-channel logout handler reads tenant providers at each logout; which
+  global ones it follows is the next section's.
+
+## Logout tokens after a reload
+
+A back-channel logout handler built with
+`BackChannelLogoutHandler::for_live_providers(authn.live_oauth_providers(), ..)`
+reads the global slot for each token. A provider installed by a reload has its
+tokens verified from the next one on, and the tokens of a provider that was
+removed, or that moved to another issuer or client id, are refused: end the
+sessions it opened with `invalidate_user` or let them lapse. A handler built
+with `BackChannelLogoutHandler::new` holds the providers it was given and
+follows no reload.
 
 ## The tenant-supplied IdP
 
@@ -130,9 +144,12 @@ the tenant source, and call `reload_tenant_oauth_provider_as`.
 - A reload for tenant A replaces exactly `(A, name)`; tenant B's provider of
   the same name is never touched.
 - `providers_for_issuer` serves back-channel logout from the same snapshot.
-- One `(issuer, client_id)` pair belongs to one provider. A reload whose
-  pair another provider holds is refused as `ProviderReloadError::PairHeld`,
-  since two providers of one client make its logout tokens ambiguous.
+- One `(issuer, client_id)` pair belongs to one provider. A tenant's reload
+  whose pair another tenant's provider or a global one holds is refused as
+  `ProviderReloadError::PairHeld`, since two providers of one client make its
+  logout tokens ambiguous. A reload of a global provider is not checked: the
+  global provider wins, and a handler that reads the global slot gives it the
+  logout tokens of the pair.
 - The registry asks for no proof of ownership. The operator who installs a
   provider checks it, and the audit row names them.
 
@@ -163,24 +180,28 @@ On a notice, on a lagged receiver, and every `poll_every`, the follower
 calls `desired()`, builds and installs what moved, and removes what it
 installed earlier and the source no longer lists. It applies nothing from a
 notice, and never removes a provider the source never named (providers
-registered at construction stay). A failure is counted, logged and retried
-next time. `ProviderFollower::reads(ReadCause)` counts reads by cause
+registered at construction stay). A refused provider is counted as a refusal, and
+every failure is logged and retried next time.
+`ProviderFollower::reads(ReadCause)` counts reads by cause
 (`Start`, `Notice`, `Lagged`, `Poll`), to show whether notices arrive.
 
 Each follower change writes an audit row: `MethodEnabled` for an install,
 `MethodDisabled` for a removal, naming the provider (an OAuth provider by
 its kind) and the tenant. It has no `actor_id` and carries the reason
 `PROVIDER_SOURCE_REASON` (`provider_source`). A change whose row cannot be
-written is undone and retried.
+written is undone and retried. One whose row the store sheds stands, since
+the source accounts for it. The undo has a
+row as an administrator's has, with no `actor_id`.
 
 ## Metrics
 
 `ProviderRegistryMetrics`, over a closed `ProviderCategory` (`oauth`,
 `fido2`, `ldap`), has `provider_reloaded(category)`,
 `provider_removed(category)` and `provider_reload_refused(category)`, each
-a no-op by default. The sqlite example exports them as
-`axess_provider_reloads_total`, `axess_provider_removals_total` and
-`axess_provider_reload_refusals_total`, with `category` the only label. The
+a no-op by default. The sqlite example exports them, summed over the
+categories, as `axess_provider_reloads_total`,
+`axess_provider_removals_total` and `axess_provider_reload_refusals_total`,
+with no label. The
 provider name and tenant are in the event, not labels.
 
 ## Who changed it
@@ -198,20 +219,63 @@ and write one audit row per change:
   user agent from the audit context;
 - an OAuth provider is named by its kind (`factor_kind`);
 - a refused change writes a failure row with the refusal;
-- if the row cannot be written, the swap is undone and the method returns
-  `ProviderChangeError::Audit`.
+- if the row cannot be written, the audit store sheds it
+  (`AuditOutcome::Shed`), or the store does not answer within
+  `with_provider_validation_timeout`, the swap is undone and the method returns
+  `ProviderChangeError::Audit`. A caller that goes away before the row is
+  written has its swap undone too. The undone change can still have its row,
+  when the store wrote it and did not confirm it in time, so the undo writes
+  one of its own: a failure of the same type, naming the same administrator,
+  provider and tenant, with the reason `PROVIDER_CHANGE_UNDONE_REASON`
+  (`provider_change_undone`) and a time no earlier. It is written after the
+  answer, in the background, and a store that is still failing does not take
+  it: after an `Audit` answer the previous provider serves, whatever the
+  rows say.
 
-```rust,ignore
+Changes are made one at a time, a follower's included: from its swap until
+its row is written or the swap undone, no other change is made, and a change
+waits up to one validation timeout for each change before it. Candidates are
+built and checked side by side before that. The turn is one service's: two
+services built over the same `LiveTenantOAuthProviders` do not wait for each
+other, so give each registry one service. Poll the future of a change to its
+end or drop it: one that is kept and not polled holds its turn.
+
+```rust
+use axess::authn::FederatedProvider;
+use axess::authn::provider_reload::ProviderChangeKind;
+# use axess::authn::{AuditContext, AuthEventType, AuthnService, RequestAudit};
+# use axess::federation::oauth::LiveTenantOAuthProviders;
+# use axess::testing::{MockFactorStore, MockIdentityStore, MockOAuthProvider, tenant, user};
+# use std::{convert::Infallible, sync::Arc};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (store, tenant) = (MockIdentityStore::new(), tenant("acme"));
+# let live = Arc::new(LiveTenantOAuthProviders::new());
+# let authn = AuthnService::builder(store.clone(), MockFactorStore::new())
+#     .with_live_tenant_oauth_providers(live.clone())
+#     .build();
+# let (admin, audit) = (user("admin"), RequestAudit::for_test(AuditContext::default()));
+# let candidate = async { Ok::<_, Infallible>(MockOAuthProvider::new("sso")) };
+
+// `admin` is the administrator's `UserId`, `candidate` the future that builds
+// the provider: `OAuthProviderBuilder::build`.
 let request = authn.with_audit_context(audit);
-request
+let change = request
     .reload_tenant_oauth_provider_as(
-        &admin.id,
+        &admin,
         &tenant,
         "sso",
         FederatedProvider::Microsoft,
         candidate,
     )
     .await?;
+assert_eq!(change.kind, ProviderChangeKind::Added);
+assert!(live.get(&tenant, "sso").is_some(), "the next login uses it");
+# let events = store.events();
+# let row = events.iter().find(|row| row.event_type == AuthEventType::MethodEnabled);
+# assert!(row.is_some_and(|row| row.actor_id == Some(admin)));
+# Ok(())
+# }
 ```
 
 ## Invariants
@@ -223,7 +287,9 @@ request
 4. A tenant's reload touches that tenant's entry only.
 5. A notice never installs anything; the receiver builds from its source.
 6. A login in flight across a swap finishes only against the same issuer.
-7. A change made through an `_as` method stands only with its audit row.
+7. A change made through an `_as` method stands only once the audit store has
+   written its row; it serves while the row is being written. A row the store
+   sheds is not written. A follower's change stands when its row is shed.
 
 ## Failure modes
 
@@ -237,6 +303,7 @@ request
 | tenant method with no live registry | `NoTenantRegistry` |
 | tenant provider whose issuer and client id another provider or a global one holds | `PairHeld`; previous provider serves |
 | source built a provider of another category than its key | `WrongCategory`; previous provider serves |
+| audit store fails, sheds the row, or does not answer within the deadline | `Audit`; the swap is undone, previous provider serves |
 | coordinator down at announce | reload stands, `announced` is false, the followers' poll covers it |
 | notice lost or receiver lagged | the follower re-reads the source; convergence by poll |
 | source unreadable | warn, previous providers serve |

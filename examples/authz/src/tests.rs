@@ -6,7 +6,7 @@
 
 use crate::app_state;
 use crate::handlers::{self, AppError, RequestFacts};
-use axess::authorization::AuthzError;
+use axess::authorization::{AuthzError, AuthzRefusal};
 use axum::extract::{Path, Query, State};
 
 fn facts(mfa: Option<bool>) -> Query<RequestFacts> {
@@ -35,7 +35,25 @@ async fn a_viewer_views_and_cannot_edit() {
     assert!(viewed.is_ok(), "bob is a viewer");
 
     let edited = handlers::edit_document(State(state), doc("bob", "doc-1"), facts(None)).await;
-    assert!(matches!(edited, Err(AppError::Denied)));
+    assert!(matches!(
+        edited,
+        Err(AppError::Refused(AuthzRefusal::Denied))
+    ));
+}
+
+/// The provider denies a document that does not exist, so a viewer who may
+/// not edit cannot tell it from one he may not edit.
+#[tokio::test]
+async fn a_document_that_does_not_exist_is_refused_as_a_forbidden_one() {
+    let state = app_state().expect("the example's policies load");
+    for document in ["doc-1", "doc-404"] {
+        let edited =
+            handlers::edit_document(State(state.clone()), doc("bob", document), facts(None)).await;
+        assert!(
+            matches!(edited, Err(AppError::Refused(AuthzRefusal::Denied))),
+            "{document}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -56,7 +74,10 @@ async fn an_admin_deletes_only_with_mfa() {
             facts(unverified),
         )
         .await;
-        assert!(matches!(refused, Err(AppError::Denied)), "{unverified:?}");
+        assert!(
+            matches!(refused, Err(AppError::Refused(AuthzRefusal::Denied))),
+            "{unverified:?}"
+        );
     }
 
     let deleted =

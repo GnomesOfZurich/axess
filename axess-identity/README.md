@@ -28,7 +28,7 @@ let user = UserId::new(&SystemRng);
 let parsed: TenantId = "0193...".parse()?; // FromStr from the hyphenated form
 
 // An application defines its own id types the same way:
-define_id!(InvoiceId);
+define_id!(pub InvoiceId);
 ```
 
 ## Licence

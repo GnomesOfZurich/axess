@@ -48,9 +48,11 @@ fn test_router() -> Router {
 }
 
 async fn set_handler(session: AuthSession) -> impl IntoResponse {
-    session
-        .set_custom("test_key", serde_json::json!("hello"))
-        .await;
+    assert!(
+        session
+            .set_custom("test_key", serde_json::json!("hello"))
+            .await
+    );
     "set"
 }
 
@@ -291,10 +293,12 @@ async fn oversized_custom_data_is_cleared_on_save() {
     async fn fat_set(session: AuthSession) -> impl IntoResponse {
         // A small write marks the session modified; the ~256 byte payload is
         // comfortably above the 32-byte clamp.
-        session.set_custom("k", serde_json::json!(1)).await;
-        session
-            .set_custom("payload", serde_json::Value::String("x".repeat(256)))
-            .await;
+        assert!(session.set_custom("k", serde_json::json!(1)).await);
+        assert!(
+            !session
+                .set_custom("payload", serde_json::Value::String("x".repeat(256)))
+                .await
+        );
         "fat-set"
     }
     async fn read_payload(session: AuthSession) -> impl IntoResponse {
@@ -373,9 +377,11 @@ async fn max_custom_bytes_zero_disables_clamp() {
     .with_max_custom_bytes(0); // disabled
 
     async fn fat_set(session: AuthSession) -> impl IntoResponse {
-        session
-            .set_custom("payload", serde_json::Value::String("y".repeat(2048)))
-            .await;
+        assert!(
+            session
+                .set_custom("payload", serde_json::Value::String("y".repeat(2048)))
+                .await
+        );
         "fat-set"
     }
     async fn read_payload(session: AuthSession) -> impl IntoResponse {
@@ -432,25 +438,27 @@ async fn max_custom_bytes_zero_disables_clamp() {
 
 // ── Session binding tests ───────────────────────────────────────────────────
 
-fn binding_router() -> Router {
+fn binding_sessions() -> Sessions<MemorySessionStore> {
     let clock = common::test_clock();
     let store = MemorySessionStore::new().with_clock(std::sync::Arc::new(clock.clone()));
     let signing_key = axess_core::testing::test_key(42);
-    let session_layer = Sessions::without_registry_insecure(
+    Sessions::without_registry_insecure(
         store,
         axess_core::session::SigningKey::try_from(signing_key).unwrap(),
         axess_core::session::UnrecordedSessionEnds::insecure(),
     )
-    .with_clock(clock.clone())
+    .with_clock(clock)
     .with_ttl(Duration::from_secs(3600))
     .with_secure(false)
-    .with_binding(UserAgentBinding);
+    .with_binding(UserAgentBinding)
+}
 
+fn binding_router() -> Router {
     axess_core::testing::fixtures::serve_session_only(
         Router::new()
             .route("/login", post(login_handler))
             .route("/check", get(check_handler)),
-        session_layer,
+        binding_sessions(),
     )
 }
 
@@ -632,6 +640,53 @@ async fn binding_holds_for_a_session_that_logged_in_without_a_user_agent() {
         .await
         .unwrap();
     assert_eq!(same.status(), StatusCode::OK);
+}
+
+/// A handler that clears a bound session and signs somebody in within the
+/// same request leaves a session bound to that request's client: a replay
+/// from another client fails.
+#[tokio::test]
+async fn binding_survives_a_clear_and_a_login_in_one_request() {
+    let app = axess_core::testing::fixtures::serve_session_only(
+        Router::new()
+            .route("/login", post(login_handler))
+            .route(
+                "/switch",
+                post(|session: AuthSession| async move {
+                    session.clear().await;
+                    login_handler(session).await
+                }),
+            )
+            .route("/check", get(check_handler)),
+        binding_sessions(),
+    );
+    let send = |request: Request<Body>| app.clone().oneshot(request);
+    let with = |builder: axum::http::request::Builder, ua: &str, cookie: &str| {
+        builder
+            .header(header::USER_AGENT, ua)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let first = send(with(Request::post("/login"), "Owner/1.0", ""))
+        .await
+        .unwrap();
+    let cookie = extract_cookie(&first);
+    let switched = send(with(Request::post("/switch"), "Owner/1.0", &cookie))
+        .await
+        .unwrap();
+    assert_eq!(switched.status(), StatusCode::OK);
+    let cookie = extract_cookie(&switched);
+
+    let thief = send(with(Request::get("/check"), "Thief/1.0", &cookie))
+        .await
+        .unwrap();
+    assert_eq!(
+        thief.status(),
+        StatusCode::UNAUTHORIZED,
+        "a session signed in after a clear was stored bound to no client"
+    );
 }
 
 /// An authenticated session stored before binding was turned on has no
@@ -1043,4 +1098,30 @@ mod device_resolver_wiring {
             "a device stamp must not by itself create a stored session"
         );
     }
+}
+
+/// The session cookie is read whatever cookies stand beside it. The CSRF and
+/// device cookies are read by the same function.
+#[tokio::test]
+async fn a_session_is_found_beside_any_cookie_a_browser_may_send() {
+    let app = test_router();
+    let set = Request::get("/set").body(Body::empty()).unwrap();
+    let answer = app.clone().oneshot(set).await.unwrap();
+    let sid = answer.headers()[header::SET_COOKIE].to_str().unwrap();
+    let sid = sid.split(';').next().unwrap();
+
+    let mut lost = Vec::new();
+    for sent in axess_testing::cookie_fields::beside(sid) {
+        let mut request = Request::get("/get");
+        for field in &sent.fields {
+            request = request.header(header::COOKIE, field.as_slice());
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await;
+        if body.unwrap() != "got: \"hello\"" {
+            lost.push(sent.name);
+        }
+    }
+    assert!(lost.is_empty(), "the session is lost beside: {lost:#?}");
 }

@@ -1,6 +1,7 @@
 //! Ending sessions on purpose: an administrator's kick, a suspension, a
 //! password reset. Every public entry point names who acted.
 
+use super::detached::run_to_end;
 use super::{AuthnService, RequestAuthnService};
 use crate::authn::{
     error::AuthnError,
@@ -10,7 +11,7 @@ use crate::authn::{
 };
 use crate::session::{
     id::SessionKey,
-    store::{CutOff, MissedNotice, RevocationError},
+    store::{CutOff, MissedNotice, RevocationError, SessionRegistryHandle},
 };
 
 /// Who performs an administrative action, as its audit row records it.
@@ -21,8 +22,9 @@ use crate::session::{
 pub enum Actor<'a> {
     /// An administrator; the row names them.
     Admin(&'a UserId),
-    /// The system itself (a back-channel logout, a scheduled sweep, an
-    /// automated lock): the row carries no actor.
+    /// No administrator: a user who acts for themselves ("sign out
+    /// everywhere"), or the system (a back-channel logout, a scheduled
+    /// sweep, an automated lock). The row names the user and no actor.
     System,
 }
 
@@ -61,7 +63,9 @@ pub enum OtherSessionsError<E: std::error::Error + Send + Sync + 'static> {
     #[error(transparent)]
     Refused(AuthnError<E>),
     /// The registry did not confirm that it ended the other sessions
-    /// (`cause`), so they may still be live. The refresh tokens were
+    /// (`cause`), so they may still be live: it failed, or the session to
+    /// keep was itself ended by another request after the call had begun
+    /// ([`AuthnError::NoFlow`]). The refresh tokens were
     /// attempted all the same: `refresh_tokens` holds why they were not
     /// revoked, when they were not. A failed row naming
     /// [`OTHER_SESSIONS_NOT_ENDED_REASON`] was written, unless `audit` holds
@@ -176,7 +180,7 @@ where
             Vec::new()
         });
         let revoked = reg.invalidate_user(user_id).await;
-        self.delete_session_rows(&live).await;
+        self.delete_session_rows(reg.as_ref(), &live).await;
         revoked.map_err(RevokeFailure::Registry)
     }
 
@@ -232,23 +236,36 @@ where
             return Err(RevokeFailure::NotHeld);
         };
         let revoked = reg.invalidate_session(user_id, &current).await;
-        self.delete_session_rows(std::slice::from_ref(&current))
-            .await;
+        // A rotation may have moved the session since it was asked for.
+        let under = revoked.as_ref().ok().copied().flatten();
+        let ended = under.unwrap_or(current);
+        self.delete_session_rows(reg.as_ref(), &[ended]).await;
         revoked.map_err(RevokeFailure::Registry)?;
-        Ok(current)
+        Ok(ended)
     }
 
     /// Delete the stored rows of sessions the registry no longer holds, when a
-    /// session store was wired. Best effort: a row that stays is refused on
-    /// its next request by a layer that consults the registry, and expires
-    /// with its TTL otherwise.
-    async fn delete_session_rows(&self, keys: &[SessionKey]) {
+    /// session store was wired, and end the entries that impersonations among
+    /// them stand on, under their administrators: with its row gone, no
+    /// request of the session does. Best effort: a row that stays is refused
+    /// on its next request by a layer that consults the registry, and expires
+    /// with its TTL otherwise, as an entry does.
+    async fn delete_session_rows(&self, reg: &dyn SessionRegistryHandle, keys: &[SessionKey]) {
         let Some(rows) = &self.inner.session_rows else {
             return;
         };
         for key in keys {
-            if let Err(e) = rows.delete_row(key).await {
-                tracing::warn!(error = %e, "deleting a revoked session's row failed");
+            let beside = rows.delete_row(key).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "a revoked session's row was not read or not deleted");
+                None
+            });
+            if let Some((admin, anchor)) = beside
+                && let Err(e) = reg.invalidate_session(&admin, &anchor).await
+            {
+                tracing::warn!(
+                    error = %e,
+                    "the entry of a revoked impersonation, under its administrator, was not ended"
+                );
             }
         }
     }
@@ -272,6 +289,47 @@ where
     /// [`AuthnError::ExternalService`] when the registry backend failed (the
     /// sessions may still be valid, and no audit row claims otherwise), and
     /// `Store` when the audit write fails after the sessions were ended.
+    ///
+    /// # Example
+    ///
+    /// An administrator signs a user out everywhere:
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "testing"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "testing")]
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # use axess_core::authn::{Actor, AuditContext, AuthEventType, AuthnService, RequestAudit, UserId};
+    /// # use axess_core::testing::test_session;
+    /// # use axess_core::{InMemoryBackend, MemorySessionRegistry};
+    /// # let backend = InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme Inc.")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// # let authn = AuthnService::builder_from_backend(backend.clone())
+    /// #     .with_registry(MemorySessionRegistry::new())
+    /// #     .build();
+    /// # // In a handler: `authn.with_audit_context(audit)`, `audit` its extractor.
+    /// # let service = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let (laptop, phone) = (test_session(), test_session());
+    /// # let admin = UserId::new(&axess_rng::SystemRng);
+    /// service.login_with_password("alice", "acme", "Sample2+", &laptop).await?;
+    /// service.login_with_password("alice", "acme", "Sample2+", &phone).await?;
+    /// let alice = laptop.user_id().await.ok_or("signed in")?;
+    ///
+    /// service.invalidate_user_sessions(&alice, Actor::Admin(&admin)).await?;
+    ///
+    /// assert!(service.active_sessions(&alice).await?.is_empty());
+    /// # let rows = backend.identity_store().events();
+    /// # let row = rows.iter().find(|row| row.event_type == AuthEventType::SessionInvalidated);
+    /// # assert_eq!(row.and_then(|row| row.actor_id), Some(admin));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A session layer built from the service
+    /// ([`AuthnService::sessions`](crate::authn::service::AuthnService::sessions))
+    /// refuses each of them at its next request.
     pub async fn invalidate_user_sessions(
         &self,
         user_id: &UserId,
@@ -323,13 +381,19 @@ where
     ///
     /// Change the credential first, then call this. What is ended:
     ///
+    /// The refresh tokens are revoked first: one redeemed until then
+    /// registers its session before the others are ended, and ends with
+    /// them.
+    ///
     /// - **Every session the registry holds for the user but `keep`**, in
     ///   one step of the registry
     ///   ([`SessionRegistry::invalidate_other_sessions`](crate::session::store::SessionRegistry::invalidate_other_sessions)):
     ///   a session that registers or moves to a new key while this runs is
-    ///   ended with the rest or came after the step. A sign-in that began
-    ///   before the credential changed and registers after the step is
-    ///   refused by its own check of the credentials it began against. The
+    ///   ended with the rest or came after the step. A refresh or a sign-in
+    ///   whose checks ran before the step and that registers after it is
+    ///   refused by the registry, and a sign-in that began before the
+    ///   credential changed by its own check of the credentials it began
+    ///   against as well. The
     ///   stored rows of the ended sessions are deleted when the service was
     ///   built with
     ///   [`with_session_store`](crate::authn::service::AuthnServiceBuilder::with_session_store).
@@ -376,6 +440,45 @@ where
     /// row not written, or everything done with the caller's own session
     /// ended too. A failed audit write never hides what happened to the
     /// sessions and the tokens: it is carried beside it.
+    ///
+    /// Once the registry was found to hold `keep`, the call runs to its end in
+    /// a task of its own, whatever becomes of the caller.
+    ///
+    /// # Example
+    ///
+    /// After a password change, the session that made it stays and the others
+    /// end:
+    ///
+    /// ```
+    /// # #[cfg(not(feature = "testing"))]
+    /// # fn main() {}
+    /// # #[cfg(feature = "testing")]
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # use axess_core::authn::{Actor, AuditContext, AuthnService, RequestAudit};
+    /// # use axess_core::testing::test_session;
+    /// # use axess_core::{InMemoryBackend, MemorySessionRegistry};
+    /// # let backend = InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme Inc.")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// # let authn = AuthnService::builder_from_backend(backend.clone())
+    /// #     .with_registry(MemorySessionRegistry::new())
+    /// #     .build();
+    /// # // In a handler: `authn.with_audit_context(audit)`, `audit` its extractor.
+    /// # let service = authn.with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let (laptop, phone) = (test_session(), test_session());
+    /// service.login_with_password("alice", "acme", "Sample2+", &phone).await?;
+    /// service.login_with_password("alice", "acme", "Sample2+", &laptop).await?;
+    /// let alice = laptop.user_id().await.ok_or("signed in")?;
+    ///
+    /// // On the laptop, once the new password is stored:
+    /// let keep = laptop.registered_key().await;
+    /// service.invalidate_other_sessions(&alice, &keep, Actor::System).await?;
+    ///
+    /// assert_eq!(service.active_sessions(&alice).await?, [keep]);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn invalidate_other_sessions(
         &self,
         user_id: &UserId,
@@ -422,34 +525,80 @@ where
                 RevokeFailure::NoRegistry.into_authn(),
             ));
         };
+        // Nothing is touched for a session to keep the registry does not
+        // hold. A registry that cannot answer is asked again by the step,
+        // whose failure is the one reported.
+        if let Ok(None) = reg.current_key(user_id, keep).await {
+            return Err(Self::nothing_to_keep(user_id, keep));
+        }
+        let service = self.clone();
+        let (user_id, keep, actor) = (*user_id, *keep, actor.id().copied());
+        let revoked_with = matches!(refresh_tokens, RefreshTokens::Revoke);
+        run_to_end("ending the other sessions", async move {
+            let actor = actor.as_ref().map_or(Actor::System, Actor::Admin);
+            service
+                .cut_off(&user_id, &keep, actor, refresh_tokens)
+                .await
+        })
+        .await
+        .unwrap_or_else(|cause| {
+            // Neither the tokens nor the row can be said to be done.
+            let unknown = || {
+                let why = "the task that does it did not finish".to_owned();
+                Box::new(AuthnError::Internal(why))
+            };
+            Err(OtherSessionsError::SessionsNotEnded {
+                cause,
+                refresh_tokens: revoked_with.then(unknown),
+                audit: Some(unknown()),
+            })
+        })
+    }
+
+    /// End the sessions of `user_id` but `keep`, revoke the refresh tokens
+    /// when they go too, and write the row.
+    async fn cut_off(
+        &self,
+        user_id: &UserId,
+        keep: &SessionKey,
+        actor: Actor<'_>,
+        refresh_tokens: RefreshTokens,
+    ) -> Result<(), OtherSessionsError<I::Error>> {
+        let Some(reg) = &self.inner.registry else {
+            return Err(OtherSessionsError::Refused(
+                RevokeFailure::NoRegistry.into_authn(),
+            ));
+        };
+        // The tokens go first, as for every other ending: one redeemed until
+        // then registers its session before the step, which ends it. They
+        // are revoked whether or not the registry answers: a registry outage
+        // is no reason to leave them live as well.
+        if matches!(refresh_tokens, RefreshTokens::Revoke) {
+            self.revoke_refresh_tokens_early(user_id).await;
+        }
         // Whether the caller's own session was ended with the rest: another
         // request had moved it, and the step ended it (see `CutOff`).
         let mut caller_ended = false;
         let sessions = match reg.invalidate_other_sessions(user_id, keep).await {
             Ok(CutOff::KeptOne { ended, missed }) => {
-                self.delete_session_rows(&ended).await;
+                self.delete_session_rows(reg.as_ref(), &ended).await;
                 note_missed(user_id, missed);
                 Ok(())
             }
             Ok(CutOff::KeptNone { ended, missed }) => {
                 caller_ended = true;
-                self.delete_session_rows(&ended).await;
+                self.delete_session_rows(reg.as_ref(), &ended).await;
                 note_missed(user_id, missed);
                 Ok(())
             }
-            Ok(CutOff::NotHeld) => {
-                tracing::warn!(
-                    user_id = %user_id,
-                    session_id = %keep.prefix(),
-                    "ending the other sessions refused: the registry does not hold \
-                     the session to keep for this user"
-                );
-                return Err(OtherSessionsError::Refused(AuthnError::NoFlow));
+            // Ended since it was looked for, by another request.
+            Ok(CutOff::NotHeld) if matches!(refresh_tokens, RefreshTokens::Keep) => {
+                return Err(Self::nothing_to_keep(user_id, keep));
             }
+            Ok(CutOff::NotHeld) => Err(RevokeFailure::NotHeld.into_authn()),
             Err(e) => Err(RevokeFailure::Registry(e).into_authn()),
         };
-        // The tokens are revoked whether or not the registry answered: a
-        // registry outage is no reason to leave them live as well.
+        // And those issued in between, to a session that has now ended.
         let tokens = match refresh_tokens {
             RefreshTokens::Revoke => self.revoke_refresh_tokens(user_id).await,
             RefreshTokens::Keep => Ok(()),
@@ -480,6 +629,18 @@ where
                     .await,
             }),
         }
+    }
+
+    /// The refusal of a session to keep that the registry does not hold for
+    /// `user_id`, logged.
+    fn nothing_to_keep(user_id: &UserId, keep: &SessionKey) -> OtherSessionsError<I::Error> {
+        tracing::warn!(
+            user_id = %user_id,
+            session_id = %keep.prefix(),
+            "ending the other sessions refused: the registry does not hold \
+             the session to keep for this user"
+        );
+        OtherSessionsError::Refused(AuthnError::NoFlow)
     }
 
     /// Write the failed `SessionInvalidated` row naming `reason`, and return

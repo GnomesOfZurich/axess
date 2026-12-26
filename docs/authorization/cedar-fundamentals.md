@@ -33,16 +33,31 @@ it caches entity graphs (see
 
 ## Loading policies
 
-```rust,ignore
+```rust
 use std::sync::Arc;
 use axess::authz::{AuthzStore, PolicyStore};
+# use axess_check_book::setup::authorization::Documents;
 
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let provider = Documents;
 let policy_text = std::fs::read_to_string("./policies/app.cedar")?;
 let schema_json = std::fs::read_to_string("./policies/app.cedarschema.json")?;
 // Parses both and validates the policies against the schema.
 let policy_store = Arc::new(PolicyStore::from_text(&policy_text, &schema_json)?);
 
+// `provider` is your entity provider; it is checked against the schema.
 let authz_store = Arc::new(AuthzStore::try_new(policy_store, Arc::new(provider), "MyApp")?);
+# assert!(authz_store.policy_digest().is_some());
+# let misspelt = policy_text.replace("mfa_verified", "mfa_verifed");
+# assert!(PolicyStore::from_text(&misspelt, &schema_json).is_err());
+# Ok(())
+# }
+```
+
+The policies of this chapter's examples, `app.cedar`:
+
+```cedar
+{{#include ../../checks/book/policies/app.cedar}}
 ```
 
 - `PolicyStore::from_text` takes one string. Join policies kept in several
@@ -54,6 +69,10 @@ let authz_store = Arc::new(AuthzStore::try_new(policy_store, Arc::new(provider),
 - The schema names principal types (`User`, `Workload`, `Role`, `Group`),
   actions, resource types and parent relationships. The Cedar
   documentation covers schema authoring.
+- The store holds, beside the whole set, a copy of the policies each
+  action can meet, up to sixteen times the set in all, so 2,000 policies
+  of 1 KB of which most name no action in their scope can take 32 MB more:
+  name the action in the scope where a policy has one.
 
 ### Depth limits
 
@@ -81,19 +100,39 @@ startup and on reload.
 
 ## Evaluating
 
-```rust,ignore
-// One `AuthzStore` for the process, built from the policy set, the
-// schema and your entity provider. It is held in an `Arc`.
-let session = authz_store.for_user_id_with_context(
-    &user_id.to_string(),
-    StandardRequestContext::new(mfa_verified, client_ip),
-)?;
+```rust
+use axess::authn::UserId;
+use axess::authz::{AuthzStore, StandardRequestContext};
+use std::{net::IpAddr, sync::Arc};
+# use axess::testing::user;
+# use axess_check_book::setup::authorization::{AppError, Documents, documents};
 
-if session.is_permitted("View", &doc_id).await {
-    proceed()
-} else {
-    render_forbidden()
+/// Whether the page shows the document. The process holds one
+/// `Arc<AuthzStore<..>>`, built from the policies and your entity provider,
+/// here `Documents`.
+async fn shows(
+    authz_store: &Arc<AuthzStore<Documents>>,
+    user_id: UserId,
+    mfa_verified: bool,
+    client_ip: Option<IpAddr>,
+    doc_id: &String,
+) -> Result<bool, AppError> {
+    let session = authz_store.for_user_id_with_context(
+        &user_id.to_string(),
+        StandardRequestContext::new(mfa_verified, client_ip),
+    )?;
+    Ok(session.is_permitted("View", doc_id).await?)
 }
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (store, report) = (documents()?, "report".to_string());
+# let shows = async |id, mfa| shows(&store, id, mfa, None, &report).await.map_err(|e| format!("{e:?}"));
+# assert!(shows(user("alice"), false).await?, "the owner");
+# assert!(shows(user("bob"), false).await?, "a viewer");
+# assert!(!shows(user("carol"), true).await?, "neither");
+# assert!(matches!(store.for_user_id("carol"), Err(axess::authz::AuthzError::ContextRequired)));
+# Ok(())
+# }
 ```
 
 ### Beginning a session
@@ -106,7 +145,8 @@ if session.is_permitted("View", &doc_id).await {
 - `for_user_in_tenant`, `for_user_in_tenant_with_context` and
   `for_session` add a tenant. `for_session` reads the user and tenant from
   a `ReadOnlySession` and refuses one that is not authenticated with
-  `AuthzError::NoPrincipal`.
+  `AuthzError::NoPrincipal`, and one that a store could not check with
+  `AuthzError::SessionUnverified`.
 - `for_principal` and `for_principal_with_context` take a `Principal`, a
   human or a workload, as the `axess::Human` or `axess::Workload` entity
   of [The principal model](../authentication/principal.md), in the
@@ -117,7 +157,8 @@ When the policies in force read `context`, `for_user_id` and
 nothing, as does `NoContext` passed to a form that takes a context: on an
 empty context a `forbid` guarded with `context has ..` stops applying, and
 the `permit` beside it allows. A session still held when a reload adds a
-read of `context` has its next check denied.
+read of `context` is not decided from then on: its next check is
+`AuthzUndecided::Context`.
 
 `StandardRequestContext::new(mfa_verified, ip_address)` covers the common
 keys. For more, implement `BuildRequestContext`; the session is generic
@@ -131,35 +172,79 @@ an action in your schema. The session caches entities per
 ### The four checks
 
 All four are async, since the provider usually reads a database. A denial
-is never an `AuthzError`.
+is never an `AuthzError`, and a check that could not be made, because the
+provider could not answer, is never a denial (see
+[A denial, or no answer](cedar-providers.md#a-denial-or-no-answer)).
 
-- `require(action, resource)` returns `Result<(), AuthzDenied>`, so a
-  handler can `?` it into a 403. `AuthzDenied` is a unit type and says
-  nothing about why, since the reason is what an attacker probing policies
-  wants. Log detail on your side.
-- `require_with_step_up(action, resource)` returns
-  `Result<(), AuthzRefusal>`: `AuthzRefusal::StepUpRequired` when the
+- `require(action, resource)` returns `Result<(), AuthzRefusal>`, so a
+  handler can `?` it into a response: `AuthzRefusal::Denied` is a 403,
+  `AuthzRefusal::Undecided` a 503 with a `Retry-After`. Neither says why in
+  the response, since the reason is what an attacker probing policies
+  wants. The log and the decision event do.
+- `require_with_step_up(action, resource)` is the same with one answer
+  more: `AuthzRefusal::StepUpRequired` when the
   policies would permit after the step-up their `@step_up` annotations
-  name, `AuthzRefusal::Denied` otherwise. It needs a context with
+  name. It needs a context with
   `assurance` (see [Authentication assurance and ceremonies](assurance.md)).
-- `is_permitted(action, resource)` returns a `bool`, for code that branches
-  (hiding a button, listing what a user may do).
+- `is_permitted(action, resource)` returns `Result<bool, AuthzUndecided>`,
+  for code that branches (hiding a button, listing what a user may do).
+  `AuthzUndecided` is a 503 as a response; a button may be hidden on it
+  with `.unwrap_or(false)`.
 - `batch_check(&[(action, resource)])` returns
-  `Vec<(String, AuthzDecision)>`, sharing the session's entity cache.
+  `Vec<(String, Result<AuthzDecision, AuthzUndecided>)>`, sharing the
+  session's entity cache.
 
-```rust,ignore
-let authz = authz_store.for_session(&session, context).await?;
+```rust
+use axess::authn::FactorKind;
+use axess::authz::{AuthzStore, StandardRequestContext};
+use axess::client_address::ClientAddress;
+use axess::{App, AuthSession};
+use axum::extract::Path;
+use axum::http::StatusCode;
+use std::sync::Arc;
+# use axess_check_book::setup::authorization::{Alice, AppError, Documents, documents, site};
+# use axum::{Router, routing::delete};
 
-// Stop on a denial.
-authz.require("Delete", &doc_id).await?;
+/// `DELETE /documents/{id}`: only for a caller the policies let delete it.
+async fn delete_document(
+    session: AuthSession,
+    address: ClientAddress,
+    App(authz_store): App<Arc<AuthzStore<Documents>>>,
+    Path(doc_id): Path<String>,
+) -> Result<StatusCode, AppError> {
+    let mfa = session.has_completed_factor(&FactorKind::Totp).await;
+    let context = StandardRequestContext::new(mfa, Some(address.ip()));
+    // Refuses a session that is not signed in, with `AuthzError::NoPrincipal`.
+    let authz = authz_store.for_session(&session, context).await?;
 
-// Branch on the answer.
-let can_create = authz.is_permitted("Create", &template_id).await;
+    // Stop on a denial.
+    authz.require("Delete", &doc_id).await?;
+    // Delete it here.
+    Ok(StatusCode::NO_CONTENT)
+}
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let routes = Router::new().route("/documents/{id}", delete(delete_document));
+# let site = site(documents()?, routes).await?;
+# assert_eq!(site.delete(Alice::Unknown, "/documents/report").await?, 401);
+# assert_eq!(site.delete(Alice::ByPassword, "/documents/report").await?, 403);
+# assert_eq!(site.delete(Alice::ByTwoFactors, "/documents/report").await?, 204);
+# Ok(())
+# }
 ```
 
-There is no wildcard resource. `template_id` is a `ResourceId` like any
-other, and "may the user create documents at all?" holds only if your
-provider and policies give it that meaning.
+`AppError` stands for your own handler error. It hands on the response of
+`AuthzRefusal` (403 for a denial, 503 for a check that could not be made)
+and, in the same way, that of `AuthzError::SessionUnverified` (503). It
+answers 401 for `AuthzError::NoPrincipal`, and 500 for the other variants of
+`AuthzError`, which are faults of the application.
+
+To branch instead of stopping, take the answer as a `bool`:
+`let can_edit = authz.is_permitted("Edit", &doc_id).await?;`.
+
+There is no wildcard resource. "May the user create documents at all?" is
+asked of a resource your provider and policies give that meaning, such as a
+folder or a template.
 
 ## What policies are not for
 

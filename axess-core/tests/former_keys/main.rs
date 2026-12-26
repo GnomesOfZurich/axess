@@ -14,5 +14,6 @@
 #[cfg(feature = "valkey")]
 mod live;
 mod memory;
+mod relogin;
 mod scenarios;
 mod world;

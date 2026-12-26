@@ -10,7 +10,7 @@
 
 use axess::App;
 use axess::authn::{FactorCredential, FactorOutcome, PrepareOutcome, RequestAudit, StepUp};
-use axess::authz::{AuthzError, RequestEntityProvider, merge_assurance_schema};
+use axess::authz::{AuthzError, ProviderError, RequestEntityProvider, merge_assurance_schema};
 use axess::{AuthSession, ReadOnlySession};
 use axum::Json;
 use axum::extract::Path;
@@ -68,7 +68,7 @@ impl RequestEntityProvider for NoEntities {
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         let _ = session;
         tracing::trace!(%principal, %action, %resource, "no entities for the request");

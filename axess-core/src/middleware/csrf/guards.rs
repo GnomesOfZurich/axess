@@ -1,7 +1,11 @@
 //! Request and configuration guards of the CSRF layer: origin matching, the
 //! WebSocket upgrade test and the cookie-name prefix rules.
 
-use axum::{body::Body, extract::Request, http::header};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{Method, header},
+};
 use cookie::SameSite;
 use std::sync::Arc;
 use url::Url;
@@ -125,8 +129,15 @@ pub(crate) fn origin_is_own_host(req: &Request<Body>, secure: bool) -> bool {
 }
 
 /// Whether `req` asks to upgrade to a WebSocket: `Upgrade: websocket` with
-/// `Connection` listing `upgrade`, both compared case-insensitively.
+/// `Connection` listing `upgrade`, both compared case-insensitively, or the
+/// `CONNECT` of HTTP/2 and HTTP/3, which carries neither (RFC 8441, RFC 9220).
+/// A `CONNECT` is what a server hands an application for an extended connect
+/// only, and is judged by the method alone: one for another protocol is as
+/// much a tunnel a browser opens with the user's cookies.
 pub(crate) fn is_websocket_upgrade(req: &Request<Body>) -> bool {
+    if req.method() == Method::CONNECT {
+        return true;
+    }
     let headers = req.headers();
     let names = |name: header::HeaderName, token: &str| {
         headers.get_all(name).iter().any(|value| {

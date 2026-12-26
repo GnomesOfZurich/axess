@@ -187,6 +187,11 @@ impl DeviceStore for MemoryDeviceStore {
 
     type Error = MemoryDeviceStoreError;
 
+    /// The rows are held as values, so every one of them reads.
+    fn is_unreadable_row(_: &Self::Error) -> bool {
+        false
+    }
+
     async fn load(
         &self,
         tenant_id: &TenantId,
@@ -275,6 +280,15 @@ impl DeviceStore for MemoryDeviceStore {
             .collect();
         hits.sort_by(order_newest_first);
         Ok(hits)
+    }
+
+    async fn find_ids_by_refresh_family(
+        &self,
+        tenant_id: &TenantId,
+        family_id: &str,
+    ) -> Result<Vec<DeviceId>, Self::Error> {
+        let bound = self.find_by_refresh_family(tenant_id, family_id).await?;
+        Ok(bound.into_iter().map(|device| device.id).collect())
     }
 
     async fn save(&self, device: &Device, now: Timestamp) -> Result<(), Self::Error> {

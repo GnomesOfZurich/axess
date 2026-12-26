@@ -113,35 +113,27 @@ async fn a_huge_token_endpoint_error_body_keeps_its_truncation_suffix() {
     );
 }
 
+/// An answer with no `access_token` and nothing else wrong is refused, and
+/// the refusal names the missing field. `missing_expires_in_defaults_to_one_hour`
+/// takes an answer that has it.
 #[tokio::test]
 async fn malformed_token_response_rejected() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/oauth2/token"))
-        .respond_with(
-            // 200 but no `access_token` field.
-            ResponseTemplate::new(200).set_body_json(json!({
-                "expires_in": 3600,
-            })),
-        )
-        .mount(&server)
-        .await;
-    let client = loopback_new(
-        token_url(&server),
-        ClientAuthMethod::ClientSecretBasic {
-            client_id: "axess".into(),
-            client_secret: "shh".into(),
-        },
-    )
-    .expect("an HTTPS or loopback token URL");
+    let server = token_server_returning(json!({
+        "token_type": "Bearer",
+        "expires_in": 3600,
+    }))
+    .await;
+    let client = loopback_new(token_url(&server), basic())
+        .expect("an HTTPS or loopback token URL")
+        .with_clock(Arc::new(MockClock::at(t0())));
     let err = client
         .get_access_token()
         .await
         .expect_err("missing access_token must reject");
-    assert!(
-        matches!(err, OAuthClientError::MalformedResponse(_)),
-        "expected MalformedResponse, got {err:?}"
-    );
+    let OAuthClientError::MalformedResponse(text) = &err else {
+        panic!("expected MalformedResponse, got {err:?}");
+    };
+    assert!(text.contains("missing field `access_token`"), "{text}");
 }
 
 #[tokio::test]

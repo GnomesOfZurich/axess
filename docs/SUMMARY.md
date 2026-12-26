@@ -78,6 +78,7 @@
 - [Behind an mTLS terminator](production/mtls.md)
 - [Operations runbook](production/operations.md)
 - [Migration guide](production/migrating.md)
+  - [0.21.0 to 0.22.0](production/migrating/0.21.0-to-0.22.0.md)
   - [0.20.0 to 0.21.0](production/migrating/0.20.0-to-0.21.0.md)
   - [0.19.0 to 0.20.0](production/migrating/0.19.0-to-0.20.0.md)
   - [0.18.0 to 0.19.0](production/migrating/0.18.0-to-0.19.0.md)

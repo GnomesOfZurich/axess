@@ -46,6 +46,7 @@ async fn issue_bound_under(
             tenant_id: &fixture_tenant(),
             device_info: device_info.map(str::to_owned),
             device_id,
+            tenant_provider: None,
         },
         config,
         store,

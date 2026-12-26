@@ -250,3 +250,15 @@ fn an_id_token_rsa_floor_above_the_verifiers_ceiling_is_refused() {
         resolve_jws_policies(Some(&ceiling), None, &[O::RsaSsaPkcs1V15Sha256], false).unwrap();
     assert_eq!(id_token, [O::RsaSsaPkcs1V15Sha256]);
 }
+
+/// The verifier gets each algorithm of a policy under its own name: a
+/// mix-up would verify ID tokens under an algorithm nobody asked for.
+#[test]
+fn each_algorithm_of_a_policy_reaches_the_verifier_under_its_own_name() {
+    for algorithm in every_algorithm() {
+        let jose = serde_json::to_value(&algorithm).expect("a JOSE name");
+        let pin = pin(&[serde_json::from_value(jose).expect("the same name")]);
+        let (_, named) = resolve_jws_policies(Some(&pin), None, &every_algorithm(), false).unwrap();
+        assert_eq!(named, [algorithm]);
+    }
+}

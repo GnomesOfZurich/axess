@@ -7,8 +7,8 @@
 //! the account's standing. After `n` consecutive failures under one key, a
 //! guess before `last_failure + min(first_delay * 2^(n-1), max_delay)` is
 //! refused with the time left; it is a refusal, never a sleep, so a
-//! throttled request holds no connection and runs no verifier. A right
-//! guess clears the key. The per-account lock stays the ceiling: an
+//! throttled request holds no connection and runs no verifier. A login that
+//! completes clears the key. The per-account lock stays the ceiling: an
 //! attacker cycling addresses still meets it.
 
 use crate::authn::ids::{TenantId, UserId};
@@ -119,13 +119,18 @@ impl Throttle {
     }
 
     /// Whether `state` is older than [`forget_after`](Self::forget_after)
-    /// at `now`.
+    /// at `now`, or stamped later than `now` by more than `max_delay`. Only a
+    /// clock that was set back since leaves such a stamp, and waiting for the
+    /// clock to reach it again would lock the owner out for as long as it was
+    /// set back.
     pub fn is_stale(&self, state: &ThrottleState, now: axess_clock::Timestamp) -> bool {
-        match axess_clock::SignedDuration::try_from(self.forget_after()) {
-            Ok(keep) => now.since(state.last_failure_at) > keep,
-            // A span too long to represent is never exceeded.
-            Err(_) => false,
-        }
+        let age = now.since(state.last_failure_at);
+        // A span too long to represent is never exceeded.
+        let exceeds = |age: axess_clock::SignedDuration, span: Duration| {
+            axess_clock::SignedDuration::try_from(span).is_ok_and(|span| age > span)
+        };
+        exceeds(age, self.forget_after())
+            || exceeds(state.last_failure_at.since(now), self.max_delay)
     }
 
     /// How long a guess at `now` must wait under `state`, or `None` when it
@@ -133,7 +138,9 @@ impl Throttle {
     ///
     /// The refusal is strict: at the retry time itself the guess runs. The
     /// duration carries the exact remainder; the HTTP mapping rounds it up
-    /// to whole seconds.
+    /// to whole seconds. It is never longer than `max_delay`, also where the
+    /// failure is stamped a little later than `now`, by another instance or
+    /// before the clock was set back.
     pub fn retry_after(
         &self,
         state: Option<&ThrottleState>,
@@ -156,7 +163,8 @@ impl Throttle {
         if now >= retry_at {
             None
         } else {
-            Some(Duration::try_from(retry_at.since(now)).unwrap_or(wait))
+            let left = Duration::try_from(retry_at.since(now)).unwrap_or(wait);
+            Some(left.min(self.max_delay))
         }
     }
 

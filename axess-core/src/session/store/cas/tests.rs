@@ -49,6 +49,17 @@ impl CasRow for Scripted {
     ) -> Result<CasWrite, Self::Error> {
         Ok(self.next_write("replace"))
     }
+
+    async fn move_if(
+        &self,
+        _: &SessionKey,
+        _: &(),
+        _: &SessionKey,
+        _: &SessionData,
+        _: Duration,
+    ) -> Result<CasWrite, Self::Error> {
+        Ok(self.next_write("move"))
+    }
 }
 
 const TTL: Duration = Duration::from_secs(60);
@@ -125,4 +136,134 @@ async fn a_zero_ttl_removes_the_matched_row_and_reports_it_gone() {
     let row = Scripted::new(vec![Some(4)], vec![CasWrite::Done]);
     assert_eq!(run(&row, Duration::ZERO).await, ConditionalUpdate::Gone);
     assert_eq!(*row.ran.lock().unwrap(), ["delete"]);
+}
+
+/// The memory store, whose conditional removal always comes too late, as if
+/// another request had ended the session first. A rotation that removes the
+/// row it is to replace is therefore told the session is gone.
+#[derive(Clone)]
+struct RemovesNothing(crate::session::store::MemorySessionStore);
+
+impl SessionStore for RemovesNothing {
+    type Error = std::convert::Infallible;
+
+    fn is_unreadable_row(never: &Self::Error) -> bool {
+        match *never {}
+    }
+
+    async fn load(&self, key: &SessionKey) -> Result<Option<SessionData>, Self::Error> {
+        self.0.load(key).await
+    }
+
+    async fn save(
+        &self,
+        key: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<(), Self::Error> {
+        self.0.save(key, data, ttl).await
+    }
+
+    async fn delete(&self, key: &SessionKey) -> Result<(), Self::Error> {
+        self.0.delete(key).await
+    }
+
+    async fn update(
+        &self,
+        key: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<bool, Self::Error> {
+        self.0.update(key, data, ttl).await
+    }
+
+    async fn update_if_revision(
+        &self,
+        key: &SessionKey,
+        expected_revision: u64,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<ConditionalUpdate, Self::Error> {
+        cas_by_revision(self, key, expected_revision, data, ttl).await
+    }
+
+    async fn cycle(
+        &self,
+        old: &SessionKey,
+        new: &SessionKey,
+        data: &SessionData,
+        ttl: Duration,
+        require_old: bool,
+    ) -> Result<CycleOutcome, Self::Error> {
+        self.0.cycle(old, new, data, ttl, require_old).await
+    }
+
+    async fn prune_expired(&self) -> Result<u64, Self::Error> {
+        self.0.prune_expired().await
+    }
+
+    async fn find_sessions_for_user(
+        &self,
+        user_id: &crate::authn::ids::UserId,
+        limit: usize,
+    ) -> Result<Vec<(SessionKey, SessionData)>, Self::Error> {
+        self.0.find_sessions_for_user(user_id, limit).await
+    }
+}
+
+impl CasRow for RemovesNothing {
+    type Seen = u64;
+    type Error = std::convert::Infallible;
+
+    async fn read(&self, key: &SessionKey) -> Result<Option<(u64, u64)>, Self::Error> {
+        CasRow::read(&self.0, key).await
+    }
+
+    async fn delete_if(&self, _: &SessionKey, _: &u64) -> Result<CasWrite, Self::Error> {
+        Ok(CasWrite::Gone)
+    }
+
+    async fn replace_if(
+        &self,
+        key: &SessionKey,
+        seen: &u64,
+        data: &SessionData,
+        ttl: Duration,
+    ) -> Result<CasWrite, Self::Error> {
+        CasRow::replace_if(&self.0, key, seen, data, ttl).await
+    }
+
+    async fn move_if(
+        &self,
+        _: &SessionKey,
+        _: &u64,
+        _: &SessionKey,
+        _: &SessionData,
+        _: Duration,
+    ) -> Result<CasWrite, Self::Error> {
+        Ok(CasWrite::Gone)
+    }
+}
+
+/// A rotation to the key the row is under already replaces it in place: the
+/// row is never removed first, so no other request finds the session missing
+/// in between.
+#[tokio::test]
+async fn a_rotation_to_the_same_key_replaces_the_row_in_place() {
+    let store = RemovesNothing(crate::session::store::MemorySessionStore::new());
+    let key = id();
+    let row = |revision| SessionData {
+        revision,
+        ..SessionData::default()
+    };
+    store.save(&key, &row(1), TTL).await.unwrap();
+
+    assert_eq!(
+        cycle_by_revision(&store, &key, &key, &row(2), TTL, true, 1)
+            .await
+            .unwrap(),
+        CycleOutcome::Rotated
+    );
+    let stored = store.load(&key).await.unwrap().expect("the row is there");
+    assert_eq!(stored.revision, 2);
 }

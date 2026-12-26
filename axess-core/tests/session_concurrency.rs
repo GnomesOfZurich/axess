@@ -46,8 +46,10 @@ async fn concurrent_read_write_no_corruption() {
                     }
                     1 => {
                         // Write custom data.
-                        s.set_custom(format!("writer-{i}"), serde_json::json!(j))
-                            .await;
+                        assert!(
+                            s.set_custom(format!("writer-{i}"), serde_json::json!(j))
+                                .await
+                        );
                     }
                     _ => {
                         // Re-set identifying state (exercises write lock).

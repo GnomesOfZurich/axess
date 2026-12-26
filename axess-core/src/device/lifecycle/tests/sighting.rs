@@ -167,3 +167,44 @@ async fn an_older_request_does_not_move_the_last_sighting_back() {
         "the later sighting stands"
     );
 }
+
+/// Behind a cache too a device is written once per window: the request
+/// after the one that recorded a sighting does not record another.
+#[tokio::test]
+async fn a_cached_device_is_written_once_per_granularity_window() {
+    let backing = MemoryDeviceStore::new();
+    let (tenant, user) = (testing::tenant("t"), testing::user("u"));
+    let device = device_of(user, "d", fp(1), at());
+    backing.save(&device, at()).await.unwrap();
+    let clock = std::sync::Arc::new(axess_clock::testing::MockClock::at(at()));
+    let cached = crate::device::CachedDeviceStore::new(backing.clone()).with_clock(clock.clone());
+    let svc = DeviceLifecycleService::new(cached);
+    let rng = crate::testing::mock_random::MockRng::new(1);
+
+    // Cached just inside the five-minute window, and twice more past it
+    // while the entry is still fresh.
+    for seconds in [290, 310, 320] {
+        let now = at().plus(SignedDuration::seconds(seconds));
+        clock.set(now);
+        let request = DeviceRequest {
+            tenant: &tenant,
+            user: Some(&user),
+            fingerprint: None,
+            presented: &[],
+            session_device: Some(&device.id),
+            keys: crate::device_key::KeyEnforcement::none_for_tests(),
+        };
+        let kept = svc
+            .resolve_or_keep(request, now, &rng, || unreachable!())
+            .await
+            .unwrap();
+        assert_eq!(kept, Some(ResolvedOrKept::Kept(device.id)));
+    }
+
+    let row = backing.load(&tenant, &device.id).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_seen_at,
+        at().plus(SignedDuration::seconds(310)),
+        "the sighting at 310 s opened a new window"
+    );
+}

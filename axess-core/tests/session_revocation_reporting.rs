@@ -199,8 +199,8 @@ async fn a_login_clears_what_the_visitor_planted_and_keeps_registered_keys() {
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
     let session = test_session();
-    session.set_custom("cart", serde_json::json!([1, 2])).await;
-    session.set_custom("locale", serde_json::json!("sv")).await;
+    assert!(session.set_custom("cart", serde_json::json!([1, 2])).await);
+    assert!(session.set_custom("locale", serde_json::json!("sv")).await);
 
     svc.begin_login("alice", "default", &session).await.unwrap();
     let cred = FactorCredential::Password(ZeroizedString::new("Sample2+"));

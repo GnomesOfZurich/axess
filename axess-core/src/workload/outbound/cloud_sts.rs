@@ -2,22 +2,22 @@
 //! (K8s SA, GitHub Actions OIDC, axess `LocalIdP`, any other JWT-shaped
 //! workload credential) for cloud-provider temporary credentials.
 //!
-//! Where [`super::oauth_client`] handles axess as an OAuth client
-//! against a generic 3rd-party AS, and [`super::mtls_client`] handles
+//! Where `outbound::oauth_client` handles axess as an OAuth client
+//! against a generic 3rd-party AS, and `outbound::mtls_client` handles
 //! axess presenting an X509 client cert, these adapters specifically
 //! target the **cloud STS** flows that turn a federated OIDC token
 //! into provider-native credentials usable by the cloud's SDKs / IAM
 //! enforcement:
 //!
-//! - [`aws`] (feature `aws-sts`): AWS STS `AssumeRoleWithWebIdentity`.
+//! - `aws` (feature `aws-sts`): AWS STS `AssumeRoleWithWebIdentity`.
 //!   Returns short-lived `(AccessKeyId, SecretAccessKey, SessionToken,
 //!   Expiration)` per IAM role. The federated token is the credential
 //!   with no transport-layer auth.
-//! - [`gcp`] (feature `gcp-wif`): GCP Workload Identity
+//! - `gcp` (feature `gcp-wif`): GCP Workload Identity
 //!   Federation. RFC 8693 token exchange (reuses
-//!   [`crate::delegated::exchange`]) plus optional service-account
+//!   `delegated::exchange`) plus optional service-account
 //!   impersonation.
-//! - [`azure`] (feature `azure-fic`): Azure AD Federated
+//! - `azure` (feature `azure-fic`): Azure AD Federated
 //!   Identity Credentials. OAuth `client_credentials` grant with
 //!   `client_assertion_type=jwt-bearer` and the federated token as
 //!   `client_assertion`.

@@ -30,14 +30,18 @@ const MAX_REFRESH_SKEW: std::time::Duration = std::time::Duration::from_secs(86_
 /// holds more than this many keys.
 const REFRESH_LOCK_PRUNE_THRESHOLD: usize = 1024;
 
+/// How long a refused refresh waits before it reads the row the last time:
+/// what another instance needs to store the answer it was given.
+const SECOND_READ_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The process-wide default HTTP client, believing the operating system's
 /// trust store: built once, so every session that names no other anchors
 /// and does not call [`StoredDelegationSession::with_client_settings`]
 /// shares one connection pool. A clone is a reference-count bump.
 ///
 /// A build failure (no crypto provider installed, or a trust store that
-/// holds no certificate) is returned, not remembered, so the next session
-/// tries again. No client stands in for it:
+/// cannot be read or holds no certificate) is returned, not remembered, so
+/// the next session tries again. No client stands in for it:
 /// the refresh POST carries the client credentials and the refresh token,
 /// and a stock `reqwest::Client` would follow a 307 or 308 with them and
 /// wait for ever.
@@ -141,12 +145,16 @@ where
     /// The trust anchors are the operating system's store
     /// ([`TrustAnchors::platform`](axess_factors::egress::TrustAnchors::platform));
     /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names others.
+    /// The first session of a process on that store builds the client the
+    /// others share, which reads the store on the calling thread: make one at
+    /// start, and a session made while a request is served reads nothing. A
+    /// session with anchors or settings of its own builds its own client.
     ///
     /// # Errors
     ///
     /// [`DelegatedError::ClientBuild`] when the default HTTP client cannot be
     /// built: the process installed no rustls crypto provider, or the
-    /// operating system's trust store holds no certificate (a Linux host or
+    /// operating system's trust store cannot be read or holds no certificate (a Linux host or
     /// container with no CA bundle;
     /// [`new_with_trust_anchors`](Self::new_with_trust_anchors) names other
     /// anchors). No client with the protections missing is built in its
@@ -171,7 +179,7 @@ where
     ///
     /// [`DelegatedError::ClientBuild`] when the HTTP client cannot be built:
     /// the process installed no rustls crypto provider, or `trust_anchors`
-    /// are the operating system's and its store holds no certificate.
+    /// are the operating system's and its store cannot be read or holds no certificate.
     pub fn new_with_trust_anchors(
         provider: Arc<DelegatedProvider>,
         store: Arc<S>,
@@ -256,6 +264,85 @@ where
     /// asked to redeem the token, the redeem-and-save step runs to the end in
     /// its own task that holds the single-flight lock, whether or not anyone
     /// is still waiting for the result.
+    ///
+    /// That lock is one per process. Two instances may redeem one token at
+    /// once; the one the IdP refuses reads the row again, for the last time
+    /// half a second later, and serves what the other stored. An IdP that
+    /// ends the whole grant when a spent token is replayed ends it for both:
+    /// have one instance refresh a user's credential where yours does.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use axess_core::delegated::stored::{
+    ///     DelegatedCredentialStore, DelegatedProvider, GrantRegistration,
+    ///     MemoryDelegatedCredentialStore, StoredDelegation, StoredDelegationSession,
+    /// };
+    /// use std::sync::Arc;
+    ///
+    /// # use axess_clock::{Clock, SignedDuration, testing::MockClock};
+    /// # use axess_core::delegated::error::DelegatedError;
+    /// # use wiremock::{Mock, ResponseTemplate, matchers::{body_string_contains, method, path}};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # axess_core::tls::install_default_provider()?;
+    /// # let server = wiremock::MockServer::start().await;
+    /// # Mock::given(method("POST"))
+    /// #     .and(path("/token"))
+    /// #     .and(body_string_contains("refresh_token=refresh-1"))
+    /// #     .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    /// #         "access_token": "access-2",
+    /// #         "refresh_token": "refresh-2",
+    /// #         "token_type": "Bearer",
+    /// #         "expires_in": 3600,
+    /// #         "scope": "mail.read",
+    /// #     })))
+    /// #     .mount(&server)
+    /// #     .await;
+    /// # let idp = server.uri();
+    /// # let clock = MockClock::at_reference();
+    /// # let tenant = axess_identity::testing::tenant("acme");
+    /// # let user = axess_identity::testing::user("alice");
+    /// # let provider = DelegatedProvider::new(
+    /// #     "mail",
+    /// #     format!("{idp}/authorize").parse()?,
+    /// #     format!("{idp}/token").parse()?,
+    /// #     "example-api",
+    /// #     "example-secret",
+    /// #     "https://app.example.org/connect/callback".parse()?,
+    /// # )
+    /// # .with_default_scopes(["mail.read", "offline_access"]);
+    /// let store = Arc::new(MemoryDelegatedCredentialStore::new());
+    /// // What `complete_grant` answered when the user connected the account.
+    /// # let expires_at = clock.now().checked_add(SignedDuration::seconds(3600));
+    /// let credential = StoredDelegation {
+    ///     provider: provider.name.clone(),
+    ///     registration: Some(GrantRegistration::of(&provider)),
+    ///     access_token: "access-1".into(),
+    ///     refresh_token: Some("refresh-1".into()),
+    ///     expires_at,
+    ///     scopes: vec!["mail.read".into()],
+    ///     token_type: "Bearer".into(),
+    /// };
+    /// store.save(&tenant, &user, credential).await?;
+    ///
+    /// let session = StoredDelegationSession::new(Arc::new(provider), store, tenant, user)?
+    ///     .with_clock(Arc::new(clock.clone()));
+    /// // Still fresh: the stored token, and no request.
+    /// assert_eq!(session.get_access_token().await?, "access-1");
+    ///
+    /// // An hour later the token is refreshed, and the result stored.
+    /// clock.advance_secs(3600);
+    /// assert_eq!(session.get_access_token().await?, "access-2");
+    /// assert_eq!(session.get_access_token().await?, "access-2");
+    ///
+    /// // The user disconnected the account.
+    /// session.revoke().await?;
+    /// let gone = session.get_access_token().await;
+    /// assert!(matches!(gone, Err(DelegatedError::NotConnected)));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn get_access_token(&self) -> Result<String, DelegatedError> {
         let job = self.job();
         let skew = self.refresh_skew;
@@ -368,27 +455,34 @@ where
     }
 
     /// Redeem `cred`'s refresh token and persist the result. The caller
-    /// holds the single-flight lock.
+    /// holds the single-flight lock, which is this process's own: another
+    /// instance may redeem the same token at the same time, and the slower
+    /// one is refused. So a refusal reads the row again, at once and once
+    /// more after [`SECOND_READ_AFTER`], in which the faster one stores its
+    /// answer. The rejected token is not sent again.
     async fn redeem_and_save(
         &self,
         cred: StoredDelegation,
         skew: std::time::Duration,
     ) -> Result<String, DelegatedError> {
-        match self.refresh(&cred).await {
-            Err(DelegatedError::RefreshRejected) => {
-                // Another node may have rotated the token since we
-                // loaded it. Reload once before giving up.
-                let latest = self.load_credential().await?;
-                if latest.is_fresh(self.clock.now(), skew) {
-                    return bearer(&latest);
-                }
-                if latest.refresh_token.as_deref() != cred.refresh_token.as_deref() {
-                    return self.refresh(&latest).await;
-                }
-                Err(DelegatedError::RefreshRejected)
+        let mut answer = self.refresh(&cred).await;
+        let mut rejected = cred;
+        for pause in [std::time::Duration::ZERO, SECOND_READ_AFTER] {
+            let sent_none = rejected.refresh_token.is_none() && !pause.is_zero();
+            if sent_none || !matches!(answer, Err(DelegatedError::RefreshRejected)) {
+                break;
             }
-            other => other,
+            tokio::time::sleep(pause).await;
+            let latest = self.load_credential().await?;
+            if latest.is_fresh(self.clock.now(), skew) {
+                return bearer(&latest);
+            }
+            if latest.refresh_token.as_deref() != rejected.refresh_token.as_deref() {
+                answer = self.refresh(&latest).await;
+                rejected = latest;
+            }
         }
+        answer
     }
 
     /// Redeem `cred`'s refresh token, persist the result, and return
@@ -401,6 +495,9 @@ where
             .refresh_token
             .as_deref()
             .ok_or(DelegatedError::RefreshRejected)?;
+        // Asked before the token is sent: a provider that rotates it spends
+        // it with its answer, and an answer that cannot be saved is lost.
+        self.store.can_save().await.map_err(store_err)?;
 
         let refreshed =
             refresh_token_grant(&self.provider, refresh_token, &self.http, &*self.clock).await?;
@@ -410,12 +507,17 @@ where
         // valid (omit it). Preserve the original on omission. The same
         // section says an omitted `scope` means the scope is unchanged, so
         // the stored scopes survive a response that does not restate them.
+        // Nor does a token bound to a key become a bearer token because the
+        // response names no type.
         let final_credential = StoredDelegation {
             refresh_token: refreshed
                 .credential
                 .refresh_token
                 .or_else(|| cred.refresh_token.clone()),
             scopes: refreshed.scope.unwrap_or_else(|| cred.scopes.clone()),
+            token_type: refreshed
+                .token_type
+                .unwrap_or_else(|| cred.token_type.clone()),
             ..refreshed.credential
         };
         // Saved before the token type is judged: the IdP has already rotated
@@ -452,3 +554,6 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod lock_tests;

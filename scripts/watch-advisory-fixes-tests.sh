@@ -108,28 +108,26 @@ case_ "a range with no end is a hit" openidconnect-rsa 0 "hit=true"
 
 # ── A watch for a dependency to be dropped ────────────────────────
 # chrono has no fixed release: each watch waits for its dependent to drop it.
-record cedar-policy-core 4.15.0 "[$OTHER,$(dep chrono '^0.4.40')]"
-case_ "a dependent still on chrono is waiting" cedar-policy-core-chrono 0 "hit=false"
-record cedar-policy-core 4.15.0 "[$OTHER,$(dep chrono '^0.4.40')]"
-case_ "the summary of a dropped watch says no release fixes the advisory" cedar-policy-core-chrono 0 \
-  'summary=RUSTSEC-2026-0543: cedar-policy-core 4.15.0 requires chrono `^0.4.40`, and no release of chrono fixes the advisory.'
-record cedar-policy-core 4.16.0 "[$OTHER]"
-case_ "a dependent without chrono is a hit" cedar-policy-core-chrono 0 "hit=true"
-record cedar-policy-core 4.16.0 "[$OTHER]"
-case_ "a dropped watch's hit says what it lets axess do" cedar-policy-core-chrono 0 \
-  "summary=RUSTSEC-2026-0543: cedar-policy-core 4.16.0 no longer depends on chrono: cedar-policy-core leaves the advisory's \`allow\` list once the workspace takes that release."
+record oauth2 5.0.0 "[$OTHER,$(dep chrono '^0.4.31')]"
+case_ "a dependent still on chrono is waiting" oauth2-chrono 0 "hit=false"
+record oauth2 5.0.0 "[$OTHER,$(dep chrono '^0.4.31')]"
+case_ "the summary of a dropped watch says no release fixes the advisory" oauth2-chrono 0 \
+  'summary=RUSTSEC-2026-0543: oauth2 5.0.0 requires chrono `^0.4.31`, and no release of chrono fixes the advisory.'
+record oauth2 5.1.0 "[$OTHER]"
+case_ "a dependent without chrono is a hit" oauth2-chrono 0 "hit=true"
+record oauth2 5.1.0 "[$OTHER]"
+case_ "a dropped watch's hit says what it lets axess do" oauth2-chrono 0 \
+  "summary=RUSTSEC-2026-0543: oauth2 5.1.0 no longer depends on chrono: oauth2 leaves the advisory's \`allow\` list once the workspace takes that release."
 record oauth2 5.1.0 "[$OTHER,$(dep chrono '>=0.5')]"
 case_ "a requirement past every release so far still waits" oauth2-chrono 0 "hit=false"
-record oauth2 5.0.0 "[$OTHER,$(dep chrono '^0.4.31')]"
-case_ "oauth2 on chrono is waiting" oauth2-chrono 0 "requires chrono \`^0.4.31\`, and no release of chrono fixes the advisory."
 record oauth2 5.1.0 "[$OTHER,$(dep chrono '^0.4.31' dev)]"
 case_ "a chrono dev-dependency does not hold a dropped watch" oauth2-chrono 0 "oauth2 5.1.0 no longer depends on chrono"
 record openidconnect 4.2.0 "[$OTHER,$(dep rsa '^0.10.0'),$(dep chrono '^0.4')]"
 case_ "the chrono watch of openidconnect reads chrono, not rsa" openidconnect-chrono 0 "hit=false"
 record openidconnect 4.2.0 "[$OTHER,$(dep rsa '^0.10.0')]"
 case_ "openidconnect without chrono is a hit" openidconnect-chrono 0 "openidconnect 4.2.0 no longer depends on chrono"
-record cedar-policy-core 4.15.0 "[$OTHER,$(dep chrono 'latest')]"
-case_ "a dropped watch refuses a requirement it cannot read" cedar-policy-core-chrono 1 "cannot read requirement part 'latest'"
+record oauth2 5.0.0 "[$OTHER,$(dep chrono 'latest')]"
+case_ "a dropped watch refuses a requirement it cannot read" oauth2-chrono 1 "cannot read requirement part 'latest'"
 
 # ── How a requirement is read ─────────────────────────────────────
 record openidconnect 4.2.0 "[$OTHER,$(dep rsa '~0.9.6')]"
@@ -188,7 +186,7 @@ case_ "a dependency that is no object fails" openidconnect-rsa 1 "a dependency o
 record openidconnect 4.1.0 "[$OTHER,{\"crate_id\":\"rsa\",\"kind\":\"normal\"}]"
 case_ "a dependency without a requirement fails" openidconnect-rsa 1 "a rsa dependency of openidconnect 4.1.0 in the answer has no requirement"
 record openidconnect 4.1.0 "[$OTHER,$(dep rsa '^0.9.2')]"
-case_ "an unknown watch prints the usage" rsa 2 "usage: watch-advisory-fixes.sh openidconnect-rsa|crypto-glue-kbkdf|cedar-policy-core-chrono|oauth2-chrono|openidconnect-chrono|--all"
+case_ "an unknown watch prints the usage" rsa 2 "usage: watch-advisory-fixes.sh openidconnect-rsa|crypto-glue-kbkdf|oauth2-chrono|openidconnect-chrono|--all"
 
 # ── Every watch at once ───────────────────────────────────────────
 # all_ NAME EXPECTED_EXIT FRAGMENT HITS: run --all over the recorded answers
@@ -213,23 +211,22 @@ record_all() {
   record openidconnect 4.1.0 "[$OTHER,$(dep rsa '^0.9.2'),$(dep chrono '^0.4')]"
   record crypto-glue 0.2.3 "[$OTHER,$(dep rsa '^0.10.0'),$(dep kbkdf '^0.1.0-rc.1')]"
   record kbkdf 0.0.1 "[$OTHER]"
-  record cedar-policy-core 4.15.0 "[$OTHER,$(dep chrono '^0.4.40')]"
   record oauth2 5.0.0 "[$OTHER,$(dep chrono '^0.4.31')]"
 }
 OIDC_ALL_HIT='{"watch":"openidconnect-rsa","kind":"advisory","summary":"RUSTSEC-2023-0071: openidconnect 4.2.0 requires rsa `^0.10.0`, which admits 0.10.0: an `oauth` build no longer carries rsa 0.9."}'
 KBKDF_ALL_HIT='{"watch":"crypto-glue-kbkdf","kind":"pre-release","summary":"the kbkdf pre-release: crypto-glue 0.2.3 requires kbkdf `^0.1.0-rc.1`, which admits 0.1.0: a `fido2` build moves from the kbkdf release candidate to the release."}'
-CEDAR_ALL_HIT='{"watch":"cedar-policy-core-chrono","kind":"dropped","summary":"RUSTSEC-2026-0543: cedar-policy-core 4.16.0 no longer depends on chrono: cedar-policy-core leaves the advisory'"'"'s `allow` list once the workspace takes that release."}'
+OAUTH2_ALL_HIT='{"watch":"oauth2-chrono","kind":"dropped","summary":"RUSTSEC-2026-0543: oauth2 5.1.0 no longer depends on chrono: oauth2 leaves the advisory'"'"'s `allow` list once the workspace takes that release."}'
 record_all
 all_ "every watch waiting writes no hit" 0 "openidconnect-rsa: waiting: RUSTSEC-2023-0071" "[]"
 record_all
 record openidconnect 4.2.0 "[$OTHER,$(dep rsa '^0.10.0'),$(dep chrono '^0.4')]"
 all_ "a hit is written with its watch, its kind and its summary" 0 "openidconnect-rsa: hit:" "[$OIDC_ALL_HIT]"
 record_all
-record cedar-policy-core 4.16.0 "[$OTHER]"
-all_ "a dropped dependency is a hit of its own kind" 0 "cedar-policy-core-chrono: hit:" "[$CEDAR_ALL_HIT]"
+record oauth2 5.1.0 "[$OTHER]"
+all_ "a dropped dependency is a hit of its own kind" 0 "oauth2-chrono: hit:" "[$OAUTH2_ALL_HIT]"
 record_all
-record cedar-policy-core 4.16.0 "[$OTHER]"
-all_ "a dropped watch still waiting is written as waiting" 0 "oauth2-chrono: waiting: RUSTSEC-2026-0543: oauth2 5.0.0 requires chrono" "[$CEDAR_ALL_HIT]"
+record oauth2 5.1.0 "[$OTHER]"
+all_ "a dropped watch still waiting is written as waiting" 0 "openidconnect-chrono: waiting: RUSTSEC-2026-0543: openidconnect 4.1.0 requires chrono" "[$OAUTH2_ALL_HIT]"
 record_all
 record openidconnect 4.2.0 "[$OTHER,$(dep rsa '^0.10.0'),$(dep chrono '^0.4')]"
 record kbkdf 0.1.0 "[$OTHER]"
@@ -309,8 +306,8 @@ KBKDF_HIT='{"watch":"crypto-glue-kbkdf","kind":"pre-release","summary":"the kbkd
 KBKDF_TITLE='A pre-release the lockfiles hold can move to its release: crypto-glue-kbkdf'
 # A dependent that drops an unmaintained advisory's crate: its issue asks
 # for the bump and the `allow` entry, and keeps the ignore.
-CEDAR_HIT='{"watch":"cedar-policy-core-chrono","kind":"dropped","summary":"RUSTSEC-2026-0543: cedar-policy-core 4.16.0 no longer depends on chrono."}'
-CEDAR_TITLE='A dependent no longer holds an accepted advisory'"'"'s crate: cedar-policy-core-chrono'
+OAUTH2_HIT='{"watch":"oauth2-chrono","kind":"dropped","summary":"RUSTSEC-2026-0543: oauth2 5.1.0 no longer depends on chrono."}'
+OAUTH2_TITLE='A dependent no longer holds an accepted advisory'"'"'s crate: oauth2-chrono'
 
 # issue_ NAME HITS ISSUES EXPECTED_CREATES FRAGMENT [UNWANTED [EXPECTED_EXIT]]:
 # run the step for HITS while `gh issue list` finds ISSUES; it ends with
@@ -365,12 +362,12 @@ issue_ "a pre-release's issue asks for its PRE_RELEASES entry to go, not an igno
   "PRE_RELEASES in scripts/lib/lock_age.py and every text that names" "the ignore lists in .cargo/audit.toml"
 issue_ "a pre-release's issue is searched by its own title" "[$KBKDF_HIT]" \
   "[{\"number\":4,\"state\":\"OPEN\",\"title\":\"$KBKDF_TITLE\"}]" 0 "Tracking issue #4 is already open for crypto-glue-kbkdf."
-issue_ "a dropped dependency's hit opens an issue titled as such, not as a fixed advisory" "[$CEDAR_HIT]" '[]' 1 \
-  "[--title] [$CEDAR_TITLE]" "An accepted advisory can be fixed"
-issue_ "a dropped dependency's issue asks for the allow entry to go and keeps the ignore" "[$CEDAR_HIT]" '[]' 1 \
+issue_ "a dropped dependency's hit opens an issue titled as such, not as a fixed advisory" "[$OAUTH2_HIT]" '[]' 1 \
+  "[--title] [$OAUTH2_TITLE]" "An accepted advisory can be fixed"
+issue_ "a dropped dependency's issue asks for the allow entry to go and keeps the ignore" "[$OAUTH2_HIT]" '[]' 1 \
   "the advisory's \`allow\` list in deny.toml (cargo deny refuses a" "PRE_RELEASES"
-issue_ "a dropped dependency's issue is searched by its own title" "[$CEDAR_HIT]" \
-  "[{\"number\":6,\"state\":\"OPEN\",\"title\":\"$CEDAR_TITLE\"}]" 0 "Tracking issue #6 is already open for cedar-policy-core-chrono."
+issue_ "a dropped dependency's issue is searched by its own title" "[$OAUTH2_HIT]" \
+  "[{\"number\":6,\"state\":\"OPEN\",\"title\":\"$OAUTH2_TITLE\"}]" 0 "Tracking issue #6 is already open for oauth2-chrono."
 issue_ "a hit of a kind the step does not know fails it, and opens nothing" \
   '[{"watch":"crypto-glue-kbkdf","kind":"other","summary":"s"}]' '[]' 0 \
   "::error::a hit of a kind this step does not know: crypto-glue-kbkdf (other)" "" 1

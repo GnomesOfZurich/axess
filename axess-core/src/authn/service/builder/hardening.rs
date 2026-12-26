@@ -201,13 +201,6 @@ where
         self
     }
 
-    /// The opt-out under its earlier name.
-    #[deprecated(note = "renamed to `without_previous_argon2_costs`")]
-    #[must_use]
-    pub fn without_previous_argon2_cost(self) -> Self {
-        self.without_previous_argon2_costs()
-    }
-
     /// The lifetime `begin_password_reset_with_default_ttl` gives a reset
     /// token. Not set by default: that method refuses until it is, and
     /// `begin_password_reset` keeps taking the lifetime from its caller.

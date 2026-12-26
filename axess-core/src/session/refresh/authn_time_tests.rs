@@ -27,6 +27,7 @@ async fn issue_at_login(store: &MemoryRefreshTokenStore, rng: &MockRng) -> Strin
             tenant_id: &fixture_tenant(),
             device_info: None,
             device_id: None,
+            tenant_provider: None,
         },
         &test_config(),
         store,
@@ -78,6 +79,36 @@ async fn refreshed_session_keeps_the_login_time_across_a_long_rotation_chain() {
     assert!(now.since(login_time()) > SignedDuration::days(20));
 }
 
+/// A token of a sign-in dated ahead of the clock, which was set back since,
+/// has spent an unknown part of the family's lifetime: past the minute by
+/// which the clocks of two instances may differ it is refused as one past
+/// that lifetime is. With no lifetime set nothing is asked.
+#[tokio::test]
+async fn a_token_dated_ahead_of_the_clock_is_past_the_lifetime_of_its_family() {
+    let capped = test_config();
+    let mut uncapped = test_config();
+    uncapped.max_lifetime = None;
+    let far = SignedDuration::milliseconds(60_001);
+    for (what, config, ahead, refreshed) in [
+        ("near", &capped, SignedDuration::minutes(1), true),
+        ("far", &capped, far, false),
+        ("far, no lifetime", &uncapped, far, true),
+    ] {
+        let store = store_at_login();
+        let rng = MockRng::new(9);
+        let plaintext = issue_at_login(&store, &rng).await;
+        let answer = Refresh::any_tenant(&plaintext, |_| async { true })
+            .without_device_check()
+            .run(&store, config, &rng, login_time().minus(ahead))
+            .await;
+        match answer {
+            Ok(_) => assert!(refreshed, "{what}: refreshed"),
+            Err(RefreshError::Expired) => assert!(!refreshed, "{what}: refused"),
+            Err(other) => panic!("{what}: {other}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_row_without_authn_time_reads_as_its_issue_time() {
     let store = store_at_login();
@@ -116,6 +147,7 @@ async fn an_extreme_ttl_never_panics_issuance() {
                 tenant_id: &fixture_tenant(),
                 device_info: None,
                 device_id: None,
+                tenant_provider: None,
             },
             &config,
             &store_at_login(),

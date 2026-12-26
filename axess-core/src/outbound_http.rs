@@ -45,7 +45,8 @@ pub(crate) fn require_https_or_loopback(url: &Url) -> Result<(), &'static str> {
 /// stored delegation, the cloud STS adapters) could not be built: the
 /// process installed no rustls crypto provider, or the TLS configuration was
 /// refused (a root or client certificate that does not parse, or trust
-/// anchors from an operating system store that holds no certificate).
+/// anchors from an operating system store that cannot be read or holds no
+/// certificate).
 /// Nothing is sent: the alternative, a stock `reqwest::Client`,
 /// follows redirects and has no timeouts, so it would carry the credentials
 /// wherever a redirect points and hang on a stalled endpoint, and it would
@@ -73,7 +74,8 @@ pub use axess_factors::egress::ClientBuildError;
 ///
 /// [`ClientBuildError`] when the client cannot be built (no crypto
 /// provider installed, or the TLS configuration refused, as when the trust
-/// anchors are the operating system's and its store holds no certificate);
+/// anchors are the operating system's and its store cannot be read or holds
+/// no certificate);
 /// it is never swallowed.
 pub(crate) fn hardened_client(
     trust_anchors: &axess_factors::egress::TrustAnchors,

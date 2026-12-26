@@ -126,3 +126,18 @@ async fn the_throttle_records_nothing_and_reads_nothing() {
     }
     assert!(wrapped.clear_throttle(&key).await.is_ok());
 }
+
+/// Every guess is granted and counted as none, however many came before and
+/// under a policy of one attempt: nothing is stored, so no limit is reached.
+#[tokio::test]
+async fn reserving_a_guess_is_always_granted_at_a_count_of_zero() {
+    let wrapped = NoopAuthnLog(MockIdentityStore::new());
+    let uid = axess_identity::testing::user("noop-victim");
+    let one = LockoutPolicy {
+        max_attempts: 1,
+        ..LockoutPolicy::default()
+    };
+    for _ in 0..3 {
+        assert_eq!(wrapped.reserve_attempt(&uid, &one).await.unwrap(), Some(0));
+    }
+}

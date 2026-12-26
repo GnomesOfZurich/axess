@@ -214,3 +214,25 @@ fn a_stored_policy_a_constructor_refuses_does_not_read() {
         assert_eq!(error.to_string(), refused.to_string(), "{stored}");
     }
 }
+
+/// A list that names an algorithm twice, as a joined configuration may,
+/// names it: a repetition never takes it out again.
+#[test]
+fn an_algorithm_named_twice_is_held_once() {
+    let twice = [Algorithm::PS256, Algorithm::ES256, Algorithm::PS256];
+    let held = vec![Algorithm::PS256, Algorithm::ES256];
+    assert_eq!(listed(&JwsPolicy::new(twice).unwrap()), held);
+    assert_eq!(
+        listed(&JwsPolicy::fapi2().restrict_to(twice).unwrap()),
+        held
+    );
+}
+
+#[test]
+fn debug_shows_the_algorithms_and_the_floor() {
+    let policy = JwsPolicy::new([Algorithm::ES384]).unwrap();
+    assert_eq!(
+        format!("{policy:?}"),
+        "JwsPolicy { algorithms: [ES384], min_rsa_bits: 2048 }"
+    );
+}

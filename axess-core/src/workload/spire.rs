@@ -20,8 +20,8 @@
 //! - **Sources**, each a watcher task and a slot: [`X509Source`],
 //!   [`JwtSvidSource`], [`X509BundleSource`] and [`JwtBundleSource`]. A read
 //!   never waits for the agent, a failed refresh keeps serving what is
-//!   still valid, an SVID is never served before its `notBefore` or after
-//!   its expiry, a bundle authority is trusted only within its own
+//!   still valid, an SVID is never served more than a minute before its
+//!   `notBefore` or after its expiry, a bundle authority is trusted only within its own
 //!   validity, a bundle set the agent
 //!   has stopped confirming is served only up to a maximum age, and what
 //!   the agent withdraws is served no longer.
@@ -50,9 +50,9 @@
 //! stack would bring more code into the build than it would replace. The
 //! fake agent below writes the field numbers in encoders of its own, so the
 //! tests show that the two agree, and tests hold the five method paths and
-//! the metadata key to their literal values. No test runs against a
-//! SPIRE agent; the book page on the client lists what such a test would
-//! confirm.
+//! the metadata key to their literal values. The ignored tests of
+//! `tests/spire_live.rs` run against a SPIRE server and agent; the book page
+//! on the client says what they cover.
 //!
 //! The connection is clear text and the agent is not authenticated: the
 //! socket is the boundary. [`Endpoint`] says what that means for a TCP

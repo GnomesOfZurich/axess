@@ -4,6 +4,7 @@
 
 use axess_clock::testing::Shift;
 use axess_core::session::SessionKey;
+use axess_core::session::store::SessionRegistry;
 use axess_core::testing::fixtures as common;
 
 use axess_clock::Clock;
@@ -24,14 +25,11 @@ use super::fixture::*;
 
 // ── The gaps around the refusals ────────────────────────────────────────────
 
-/// A registry that refuses every registration but the administrator's when
-/// `admin` names one.
-fn refusing_registry(admin: Option<axess_core::authn::UserId>) -> RegistryDouble {
+/// A registry that refuses every registration.
+fn refusing_registry() -> RegistryDouble {
     RegistryDouble::new().before(move |call, _| async move {
         match call {
-            RegistryCall::Register { user, .. } if Some(user) != admin => {
-                Step::Fail("registry unreachable")
-            }
+            RegistryCall::Register { .. } => Step::Fail("registry unreachable"),
             _ => Step::Forward,
         }
     })
@@ -55,11 +53,9 @@ fn entries(
 /// ended, and the refusal leaves a failed audit row.
 #[tokio::test]
 async fn a_registry_that_refuses_the_session_leaves_a_failed_row() {
-    let r = rig_with(|b| b.with_registry(refusing_registry(None)));
-    let session = test_session();
-    session
-        .set_authenticated(r.admin.id, r.admin.tenant_id, r.clock.now())
-        .await;
+    let registry = refusing_registry();
+    let r = rig_with(|b| b.with_registry(registry.clone()));
+    let session = signed_in(&r, registry.inner()).await;
 
     let res = r
         .svc
@@ -191,18 +187,28 @@ async fn a_tenant_whose_timed_suspension_has_lapsed_admits_an_impersonation() {
     assert_eq!(session.impersonator().await, Some(admin.id));
 }
 
-/// A tenant that does not load is neither a cross-tenant attempt nor in a
-/// state: it is unknown, and the impersonation is refused.
+/// The tenant `t2`, active, beside the administrator's own.
+fn other_tenant() -> axess_core::authn::types::Tenant {
+    let mut tenant = test_tenant();
+    tenant.id = common::tid("t2");
+    tenant.identifier = "other".into();
+    tenant
+}
+
+/// A target's tenant that does not load is neither a cross-tenant attempt
+/// nor in a state: it is unknown, and the impersonation is refused. The
+/// administrator's own tenant is active, so the refusal is the target's.
 #[tokio::test]
 async fn a_tenant_that_does_not_load_refuses_an_impersonation_as_unknown() {
     let clock = common::test_clock();
     let admin = test_user("admin", "ops");
-    let target = test_user("u2", "bob");
+    let target = common::test_user_in_tenant("u9", "zed", "t2");
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
+        .with_tenant(test_tenant())
         .with_user(admin.clone())
         .with_user(target.clone());
-    let svc = AuthnService::builder(identity, MockFactorStore::new())
+    let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
@@ -211,30 +217,40 @@ async fn a_tenant_that_does_not_load_refuses_an_impersonation_as_unknown() {
         .set_authenticated(admin.id, admin.tenant_id, clock.now())
         .await;
 
-    let res = svc.begin_impersonation(&admin, &target, &session).await;
+    let res = svc
+        .begin_impersonation_across_tenants(&admin.id, &target, &session)
+        .await;
 
     assert!(matches!(res, Err(AuthnError::UnknownTenant)), "{res:?}");
     assert_eq!(session.impersonator().await, None);
+
+    // Once the tenant loads, the same call goes through.
+    identity.with_tenant(other_tenant());
+    let res = svc
+        .begin_impersonation_across_tenants(&admin.id, &target, &session)
+        .await;
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(session.impersonator().await, Some(admin.id));
 }
 
-/// A suspended administrator with a session that is still open cannot
-/// take another identity through it.
-/// The tenant's status gates impersonation as it gates a login: no one is
-/// impersonated into a suspended tenant.
+/// The status of the target's tenant gates impersonation as it gates a
+/// login: no one is impersonated into a suspended tenant, though the
+/// administrator's own is active.
 #[tokio::test]
 async fn no_one_is_impersonated_into_a_suspended_tenant() {
     use axess_core::authn::types::{EntityState, StatusDetail};
     let clock = common::test_clock();
     let admin = test_user("admin", "ops");
-    let target = test_user("u2", "bob");
-    let mut tenant = test_tenant();
-    tenant.status = EntityState::Suspended(StatusDetail::administrative("hold", clock.now()));
+    let target = common::test_user_in_tenant("u9", "zed", "t2");
+    let mut suspended = other_tenant();
+    suspended.status = EntityState::Suspended(StatusDetail::administrative("hold", clock.now()));
     let identity = MockIdentityStore::new()
         .with_clock(clock.clone())
-        .with_tenant(tenant)
+        .with_tenant(test_tenant())
+        .with_tenant(suspended)
         .with_user(admin.clone())
         .with_user(target.clone());
-    let svc = AuthnService::builder(identity, MockFactorStore::new())
+    let svc = AuthnService::builder(identity.clone(), MockFactorStore::new())
         .with_clock(clock.clone())
         .build()
         .with_audit_context(RequestAudit::for_test(AuditContext::default()));
@@ -243,7 +259,9 @@ async fn no_one_is_impersonated_into_a_suspended_tenant() {
         .set_authenticated(admin.id, admin.tenant_id, clock.now())
         .await;
 
-    let res = svc.begin_impersonation(&admin, &target, &session).await;
+    let res = svc
+        .begin_impersonation_across_tenants(&admin.id, &target, &session)
+        .await;
 
     assert!(matches!(res, Err(AuthnError::NotActive(_))), "{res:?}");
     assert_eq!(session.impersonator().await, None);
@@ -252,8 +270,18 @@ async fn no_one_is_impersonated_into_a_suspended_tenant() {
         Some(admin.id),
         "the session stays the admin's"
     );
+
+    // Once the tenant is active, the same call goes through.
+    identity.with_tenant(other_tenant());
+    let res = svc
+        .begin_impersonation_across_tenants(&admin.id, &target, &session)
+        .await;
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(session.impersonator().await, Some(admin.id));
 }
 
+/// A suspended administrator with a session that is still open cannot
+/// take another identity through it.
 #[tokio::test]
 async fn a_suspended_admin_cannot_impersonate() {
     use axess_core::authn::types::{EntityState, StatusDetail};
@@ -345,12 +373,9 @@ async fn a_nested_impersonation_is_refused_as_nested_whoever_the_caller_names() 
 /// the impersonated session: the cookie is cleared either way.
 #[tokio::test]
 async fn a_refused_impersonation_still_ends_the_administrators_session_id() {
-    let registry = refusing_registry(None);
+    let registry = refusing_registry();
     let r = rig_with(|b| b.with_registry(registry.clone()));
-    let session = test_session();
-    session
-        .set_authenticated(r.admin.id, r.admin.tenant_id, r.clock.now())
-        .await;
+    let session = signed_in(&r, registry.inner()).await;
     let admin_sid = session.session_key().await;
 
     let res = r
@@ -359,13 +384,14 @@ async fn a_refused_impersonation_still_ends_the_administrators_session_id() {
         .await;
 
     assert!(matches!(res, Err(AuthnError::NoFlow)), "{res:?}");
-    assert!(
-        entries(&registry, RegistryOp::InvalidateSession)
-            .iter()
-            .any(|(_, ended)| *ended == admin_sid),
+    let own = registry.inner().current_key(&r.admin.id, &admin_sid).await;
+    assert_eq!(
+        own.unwrap(),
+        None,
         "the administrator's old session id is not left in the registry"
     );
 }
+
 /// What authorisation sees of an impersonated session: the principal names
 /// the administrator, so a policy can forbid or require it.
 #[cfg(feature = "authz")]
@@ -426,18 +452,15 @@ async fn the_administrators_stored_tenant_gates_impersonation_not_the_sessions()
     assert_eq!(session.impersonator().await, None);
 }
 
-/// An impersonation that fails after the administrator's anchor entry was
-/// registered ends that entry too: nothing of it is left to count against
+/// An impersonation that fails after the administrator's entry became its
+/// anchor ends that entry too: nothing of it is left to count against
 /// the administrator's sessions.
 #[tokio::test]
 async fn a_failed_impersonation_leaves_no_anchor_under_the_administrator() {
     let admin = test_user("admin", "ops").id;
-    let registry = refusing_registry(Some(admin));
+    let registry = refusing_registry();
     let r = rig_with(|b| b.with_registry(registry.clone()));
-    let session = test_session();
-    session
-        .set_authenticated(r.admin.id, r.admin.tenant_id, r.clock.now())
-        .await;
+    let session = signed_in(&r, registry.inner()).await;
 
     let res = r
         .svc
@@ -445,16 +468,18 @@ async fn a_failed_impersonation_leaves_no_anchor_under_the_administrator() {
         .await;
 
     assert!(matches!(res, Err(AuthnError::NoFlow)), "{res:?}");
-    let taken: Vec<_> = entries(&registry, RegistryOp::Register)
-        .into_iter()
-        .filter(|(user, _)| *user == admin)
-        .collect();
+    let moved = registry.calls().into_iter().find_map(|call| match call {
+        RegistryCall::MoveSession { user, new, .. } => Some((user, new)),
+        _ => None,
+    });
+    let anchor = moved.expect("the administrator's entry was moved");
     let ended = entries(&registry, RegistryOp::InvalidateSession);
-    assert_eq!(taken.len(), 1, "the anchor was registered: {taken:?}");
     assert!(
-        ended.contains(&taken[0]),
-        "the anchor {taken:?} outlived the failed impersonation: {ended:?}"
+        ended.contains(&anchor),
+        "the anchor {anchor:?} outlived the failed impersonation: {ended:?}"
     );
+    let left = registry.inner().active_sessions(&admin).await.unwrap();
+    assert_eq!(left, [], "nothing is left of the administrator's session");
 }
 
 /// An administrator cannot impersonate themselves: the session would carry an

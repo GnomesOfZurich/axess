@@ -21,7 +21,8 @@ pub enum AuditOutcome {
     Recorded,
     /// The event was deliberately dropped under load.
     ///
-    /// The flow continues and `AuditMetrics::audit_event_shed` fires. A
+    /// The flow continues and `AuditMetrics::audit_event_shed` fires, except
+    /// for a provider change an administrator makes, which is undone. A
     /// gap in the trail is the cost; it is bounded and observable, where
     /// an exhausted store is neither.
     Shed,
@@ -34,12 +35,14 @@ pub enum AuditOutcome {
 /// Required by `AuthnService::new`; any backend that drives a live login
 /// flow must implement this tier. SCIM-provisioned deployments that handle
 /// user lifecycle out-of-band still implement this so login can record
-/// audit + enforce lockout, but skip [`IdentityAdmin`](super::IdentityAdmin) entirely.
+/// audit + enforce lockout. The service asks for
+/// [`IdentityAdmin`](super::IdentityAdmin) as well, whose methods such a
+/// deployment answers with an error.
 ///
-/// Adopters that explicitly do NOT want audit / lockout / throttle /
-/// last-login can wrap their [`IdentityLookup`] in
-/// [`NoopAuthnLog`](super::NoopAuthnLog) (see the testing module) to satisfy
-/// the bound with no-op behaviour.
+/// Code of your own that is bounded on this tier alone, and wants no audit,
+/// lockout, throttle or last-login, can wrap its [`IdentityLookup`] in
+/// [`NoopAuthnLog`](super::NoopAuthnLog). That is no store for an
+/// `AuthnService`, which needs all three tiers.
 pub trait IdentityAuthnLog: IdentityLookup {
     /// Record an authentication event (audit log).
     ///
@@ -48,7 +51,9 @@ pub trait IdentityAuthnLog: IdentityLookup {
     /// it for a sink that is genuinely broken.
     ///
     /// Returning [`AuditOutcome::Shed`] says the event was deliberately
-    /// dropped under load, and the flow continues. That is the valve for
+    /// dropped under load, and the flow continues (a provider change an
+    /// administrator makes is undone, as its row is the only account of it).
+    /// That is the valve for
     /// the one hazard this design creates: every failed login writes a row,
     /// including for identifiers that do not exist, so an unauthenticated
     /// caller can drive writes at your storage, and with no way to shed,
@@ -229,7 +234,8 @@ pub trait IdentityAuthnLog: IdentityLookup {
 
     /// Record the timestamp of a successful authentication for a user.
     ///
-    /// Called automatically by `complete_factor_step` when all factors pass.
+    /// Called when a login is complete: when its last factor has passed, or
+    /// when a login at a provider is completed.
     /// A store without a "last login" column answers `Ok(())`; a decorator
     /// forwards to the store it wraps.
     fn record_last_login(

@@ -1,0 +1,20 @@
+<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <SubjectFromWebIdentityToken>system:serviceaccount:default:axess</SubjectFromWebIdentityToken>
+    <Audience>sts.amazonaws.com</Audience>
+    <AssumedRoleUser>
+      <Arn>arn:aws:sts::123456789012:assumed-role/axess-worker/test-session</Arn>
+      <AssumedRoleId>AROAEXAMPLE:test-session</AssumedRoleId>
+    </AssumedRoleUser>
+    <Provider>https://oidc.example.com</Provider>
+    <Credentials>
+      <SessionToken>session-token-value</SessionToken>
+      <SecretAccessKey>secret-access-key-value</SecretAccessKey>
+      <AccessKeyId>ASIAEXAMPLEKEY</AccessKeyId>
+      <Expiration>2030-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleWithWebIdentityResult>
+  <ResponseMetadata>
+    <RequestId>example-request-id</RequestId>
+  </ResponseMetadata>
+</AssumeRoleWithWebIdentityResponse>

@@ -318,3 +318,10 @@ fn an_account_is_limited_once_the_table_is_full() {
     }
     assert_eq!(ok, 2, "ten attempts on one account, two admitted");
 }
+
+/// The hard cap is the number the documentation sizes the table by: 192 full
+/// address groups of 1,024 buckets are three quarters of it.
+#[test]
+fn the_hard_cap_is_the_documented_number_of_buckets() {
+    assert_eq!(HARD_BUCKET_CAP, 262_144);
+}

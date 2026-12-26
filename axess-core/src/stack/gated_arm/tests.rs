@@ -14,6 +14,9 @@ fn a_placeholder_the_path_names_passes() {
         ("/settings", "Platform:tenant"),
         ("/files/{{id}}/{id}", "File:{id}"),
         ("/files/{{{{x}}}}/{id}", "File:{id}"),
+        ("/files/{{x/{id}", "File:{id}"),
+        ("/files/{{x}}{id}", "File:{id}"),
+        ("/docs/{a}}b}/{id}", "Doc:{id}"),
     ] {
         assert_eq!(placeholder_fault(path, template), None, "{path} {template}");
     }
@@ -31,6 +34,9 @@ fn a_placeholder_the_path_does_not_name_is_refused() {
         ("/docs", "Doc:{id}"),
         ("/docs/{idx}", "Doc:{id}"),
         ("/docs/{i}", "Doc:{id}"),
+        ("/docs/{ix}", "Doc:{id}"),
+        ("/docs/{}", "Doc:{id}"),
+        ("/docs/{doc}", "{id}"),
         ("/docs/id", "Doc:{id}"),
         ("/docs/{id", "Doc:{id}"),
         ("/docs/{*idx}", "Doc:{id}"),
@@ -46,6 +52,21 @@ fn a_placeholder_the_path_does_not_name_is_refused() {
             "{fault}"
         );
     }
+}
+
+/// `route_gate!` runs this check beside the template's own, in a `const` of
+/// its own, so it answers for a template that check refuses too.
+#[test]
+fn a_template_whose_brace_is_never_closed_has_no_placeholder() {
+    assert_eq!(placeholder_fault("/docs", "Doc:{id"), None);
+}
+
+/// The check `route_gate!` makes in a `const` panics, which is the compile
+/// error there.
+#[test]
+#[should_panic(expected = "not a parameter of the route's path")]
+fn the_check_of_a_path_without_the_placeholder_panics() {
+    assert_placeholders_in_path("/docs/{doc}", "Doc:{id}");
 }
 
 /// An arm with no authorization gate is routed as it is, and arms of

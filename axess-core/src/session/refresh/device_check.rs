@@ -71,6 +71,60 @@ impl<'a, F> Refresh<'a, F> {
     /// same device id, so `revoke_device` revokes it when its insert landed
     /// before the revocation's statement, and the next device-checked
     /// refresh refuses it otherwise.
+    ///
+    /// # Example
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::device::{DeviceStore, DeviceTrustLevel};
+    /// use axess_core::session::refresh::{
+    ///     IssueRequest, Refresh, RefreshError, RefreshTokenConfig, issue_refresh_token,
+    /// };
+    ///
+    /// # use axess_core::device::{DeviceLifecycleService, FingerprintHash, MemoryDeviceStore};
+    /// # use axess_core::testing::{MemoryRefreshTokenStore, MockClock, MockRng};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let tenant = axess_identity::testing::tenant("acme");
+    /// # let user = axess_identity::testing::user("alice");
+    /// # let now = MockClock::reference_time();
+    /// # let clock = std::sync::Arc::new(MockClock::at(now));
+    /// # let (config, rng) = (RefreshTokenConfig::default(), MockRng::new(1));
+    /// # let devices = MemoryDeviceStore::new();
+    /// # let tokens = MemoryRefreshTokenStore::new().with_clock(clock);
+    /// # let fingerprint = FingerprintHash::from_bytes([1; 32]);
+    /// # let new_id = || axess_identity::testing::device("laptop");
+    /// # let laptop = DeviceLifecycleService::new(devices.clone())
+    /// #     .ensure_device(&tenant, Some(&user), fingerprint, now, new_id)
+    /// #     .await?;
+    /// let request = IssueRequest {
+    ///     user_id: &user,
+    ///     tenant_id: &tenant,
+    ///     device_info: None,
+    ///     device_id: Some(laptop),
+    ///     tenant_provider: None,
+    /// };
+    /// let (token, _) = issue_refresh_token(request, &config, &tokens, &rng, now).await?;
+    ///
+    /// // The closure loads the account and answers whether it may refresh.
+    /// let (session, rotated) = Refresh::new(&token, &tenant, |_| async { true })
+    ///     .device_store(&devices)
+    ///     .run(&tokens, &config, &rng, now)
+    ///     .await?;
+    /// assert_eq!(session.device_id, Some(laptop));
+    /// let (token, _) = rotated.ok_or("rotation is on by default")?;
+    ///
+    /// // The device's row is marked revoked, and its tokens are not.
+    /// devices.set_trust_level(&tenant, &laptop, DeviceTrustLevel::Revoked, now).await?;
+    ///
+    /// let refused = Refresh::new(&token, &tenant, |_| async { true })
+    ///     .device_store(&devices)
+    ///     .run(&tokens, &config, &rng, now)
+    ///     .await;
+    /// assert!(matches!(refused, Err(RefreshError::DeviceRevoked)));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn device_store<D: DeviceStore>(
         self,
         devices: &'a D,

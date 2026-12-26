@@ -11,7 +11,7 @@ services:
     image: docker.io/library/mongo@sha256:b415b12f638e2685d06c58ab7fb5943577c50fadec6d9340ef67d21aeac72070
     container_name: axess-conformance-mongodb
   server:
-    image: registry.gitlab.com/openid/conformance-suite@sha256:ad39ddfcab955805327f3a4c75fc4f2999dfe6b740ca5cc87a96b2690ea98009
+    image: registry.gitlab.com/openid/conformance-suite@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961
     container_name: axess-conformance-server
     environment:
       BASE_URL: http://localhost:9080

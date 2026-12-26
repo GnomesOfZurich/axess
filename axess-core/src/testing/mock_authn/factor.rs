@@ -58,6 +58,12 @@ pub struct MockFactorStore {
     /// Number of upcoming `resolve_factor` calls that fail with
     /// [`MockStoreError::Unavailable`].
     resolve_failures_remaining: Arc<std::sync::atomic::AtomicUsize>,
+    /// How long each `save_factor` takes before it stores; see
+    /// [`arm_save_factor_delay`](Self::arm_save_factor_delay).
+    save_factor_delay: Arc<Mutex<Option<std::time::Duration>>>,
+    /// Whether `save_factor` fails; see
+    /// [`arm_save_factor_failure`](Self::arm_save_factor_failure).
+    fail_save_factor: Arc<std::sync::atomic::AtomicBool>,
     /// Number of upcoming `load_factor` calls that report no row even
     /// when one exists: a read that happened before a concurrent first
     /// write landed. Unit-test only.
@@ -167,6 +173,21 @@ impl MockFactorStore {
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Each `save_factor` from here on takes `delay` before it stores: a store
+    /// that is still writing when a handler's own timeout ends. Waited on the
+    /// runtime's clock, which a test pauses.
+    pub fn arm_save_factor_delay(&self, delay: std::time::Duration) {
+        *lock(&self.save_factor_delay) = Some(delay);
+    }
+
+    /// Each `save_factor` from here on fails with
+    /// [`MockStoreError::Unavailable`] and stores nothing, after the delay
+    /// that is armed.
+    pub fn arm_save_factor_failure(&self) {
+        self.fail_save_factor
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn take_armed_resolve_failure(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         let dec = |a: &std::sync::atomic::AtomicUsize| {
@@ -260,6 +281,16 @@ impl FactorStore for MockFactorStore {
         scope: &AuthnScope,
         config: FactorConfig,
     ) -> Result<(), Self::Error> {
+        let delay = *lock(&self.save_factor_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        if self
+            .fail_save_factor
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(MockStoreError::Unavailable);
+        }
         let key = Self::config_key(scope, &config.kind());
         lock(&self.configs).insert(key, config);
         Ok(())
@@ -478,10 +509,22 @@ impl FactorStore for MockFactorStore {
 /// via [`crate::testing::user_record`], while `identifier` is the
 /// human-readable login string (e.g. an email).
 ///
-/// ```ignore
-/// use axess_core::testing::mock_authn::make_password_service;
-/// let svc = make_password_service("u1", "alice@example.com", "hunter2");
-/// // ... drive svc.begin_login("alice@example.com", "t1", &session) ...
+/// ```
+/// use axess_core::authn::{FactorCredential, FactorOutcome, LoginOutcome};
+/// use axess_core::testing::{mock_authn::make_password_service, test_session};
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let service = make_password_service("u1", "alice@example.com", "hunter2");
+/// let session = test_session();
+///
+/// let login = service.begin_login("alice@example.com", "t1", &session).await?;
+/// assert!(matches!(login, LoginOutcome::FactorRequired(_)));
+/// let password = FactorCredential::Password("hunter2".into());
+/// let outcome = service.verify_factor(&password, &session).await?;
+/// assert!(matches!(outcome, FactorOutcome::Authenticated));
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// The service, its identity store and the records run on the system

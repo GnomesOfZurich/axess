@@ -89,9 +89,13 @@ pub enum DeviceTrustLevel {
     /// `WebAuthn` binding of attestation class ≠ `none`.
     Trusted,
 
-    /// The device is no longer trusted. Sessions bound to a `Revoked`
-    /// device must be invalidated; the row remains for the configured
-    /// grace window before the sweep job purges it.
+    /// The device is no longer trusted, and no request is recognised as it
+    /// once every copy of its row in a cache has expired (see
+    /// [`CachedDeviceStore`](super::cache::CachedDeviceStore)).
+    /// Setting this level ends no session: end the user's sessions through
+    /// the session registry (see
+    /// [`revoke_device`](super::cascade::revoke_device)). The row remains for
+    /// the configured grace window before the sweep job purges it.
     Revoked,
 }
 
@@ -102,7 +106,7 @@ pub enum DeviceTrustLevel {
 /// A device may carry multiple bindings: typically the `Cookie` binding of
 /// the token issued when the device was created, one `WebAuthn` per passkey
 /// registered on the physical device, and one `Refresh` per refresh-token
-/// family the device takes part in.
+/// family the application recorded on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum DeviceBinding {
@@ -131,9 +135,10 @@ pub enum DeviceBinding {
     WebAuthn {
         /// WebAuthn credential id (opaque to axess).
         credential_id: String,
-        /// One of `"none"`, `"self"`, `"basic"`, `"attca"`, `"anonca"` per
-        /// the WebAuthn registration ceremony. `"none"` does NOT meet the
-        /// PSD2 RTS Art 4 possession-factor bar; basic/attca/anonca do.
+        /// How the authenticator was attested at registration, stored as
+        /// `"none"`, `"self_"`, `"basic"`, `"att_ca"` or `"anon_ca"`.
+        /// `"none"` does not meet the PSD2 RTS Art 4 possession-factor bar;
+        /// `"basic"`, `"att_ca"` and `"anon_ca"` do.
         attestation_class: AttestationClass,
         /// When the credential was registered against this device.
         bound_at: Timestamp,
@@ -143,11 +148,14 @@ pub enum DeviceBinding {
 
     /// Reference to a refresh-token family this device participates in.
     ///
-    /// Recorded when a refresh-token family is created in the context of
-    /// a session that already has a `device_id`. Lets
+    /// The application records it when it issues a refresh token for a
+    /// session with a `device_id`. The library writes none, since each token
+    /// names its device
+    /// ([`RefreshToken::device_id`](crate::session::refresh::RefreshToken::device_id)).
+    /// It lets
     /// [`cascade_revoke_by_refresh_family_and_tokens`](super::cascade::cascade_revoke_by_refresh_family_and_tokens)
-    /// find every `Device` to revoke, with its tokens, when a
-    /// refresh-token-family theft is detected (rotated-out token reuse).
+    /// find every `Device` to revoke, with its tokens, from a compromised
+    /// family alone.
     ///
     /// A device can carry multiple `Refresh` bindings, one per family it
     /// has been associated with, so cycling refresh-token families
@@ -298,15 +306,21 @@ mod tests {
         assert_eq!(DeviceTrustLevel::default(), DeviceTrustLevel::Unknown);
     }
 
-    // ── nibble / hex_decode ──────────────────────────────────────────────
-    //
-    // The tests below decode digits, lowercase and uppercase letters, so
-    // every arm of `fingerprint_serde::nibble` runs (`b'0'..=b'9'`,
-    // `b'a'..=b'f'`, `b'A'..=b'F'`) and each arm's offset is pinned.
-    //
-    // In `(hi << 4) | lo`, `|` and `^` give the same result for
-    // nibble-bounded inputs (`hi << 4` only sets bits 4-7, `lo` only sets
-    // bits 0-3), so no test tells the two apart: no value can.
+    /// The text of each class in a stored binding.
+    #[test]
+    fn attestation_classes_are_stored_under_their_names() {
+        for (class, text) in [
+            (AttestationClass::None, "none"),
+            (AttestationClass::Self_, "self_"),
+            (AttestationClass::Basic, "basic"),
+            (AttestationClass::AttCa, "att_ca"),
+            (AttestationClass::AnonCa, "anon_ca"),
+        ] {
+            assert_eq!(serde_json::to_value(class).unwrap(), text);
+        }
+    }
+
+    // ── hexadecimal text ─────────────────────────────────────────────────
 
     #[test]
     fn fingerprint_hash_as_bytes_returns_stored_value() {
@@ -321,10 +335,6 @@ mod tests {
 
     #[test]
     fn fingerprint_hash_round_trips_digit_only_payload() {
-        // Drives the `b'0'..=b'9'` match arm in nibble; kills:
-        //  * `delete match arm b'0'..= b'9'` (no decode path covers digits)
-        //  * `b - b'0' -> +` (would yield ~97 for '1', not 1)
-        //  * `b - b'0' -> /` (would yield 1 for every digit)
         let bytes = [0x12u8; 32];
         let h = FingerprintHash::from_bytes(bytes);
         let json = serde_json::to_string(&h).unwrap();
@@ -336,11 +346,6 @@ mod tests {
 
     #[test]
     fn fingerprint_hash_decodes_uppercase_hex_payload() {
-        // Drives the `b'A'..=b'F'` match arm; kills:
-        //  * `delete match arm b'A'..= b'F'`
-        //  * `b - b'A' -> +` (would overflow / produce wrong byte)
-        //  * `b - b'A' -> /` (would map every letter to the same value)
-        //  * `+ 10 -> - 10` (would underflow on 'A')
         let upper = format!("\"{}\"", "AB".repeat(32));
         let h: FingerprintHash = serde_json::from_str(&upper).unwrap();
         assert_eq!(h.as_bytes(), &[0xab; 32]);
@@ -348,9 +353,7 @@ mod tests {
 
     #[test]
     fn fingerprint_hash_decodes_full_nibble_range() {
-        // Smoke-test every nibble value 0..=15 in a single 32-byte
-        // payload. Confirms hex_decode handles boundary digits ('0',
-        // '9'), lowercase ('a', 'f'), and that hi/lo combine correctly.
+        // Every digit value 0..=15, in both places, in one payload.
         let mut payload = [0u8; 32];
         for (i, b) in payload.iter_mut().enumerate() {
             // hi nibble = (i % 16), lo nibble = (15 - (i % 16))
@@ -366,8 +369,6 @@ mod tests {
 
     #[test]
     fn fingerprint_hash_rejects_non_hex_byte() {
-        // The `_` arm of `nibble` returns Err. A 64-char string of 'z'
-        // forces every byte through that arm.
         let bad = format!("\"{}\"", "z".repeat(64));
         assert!(serde_json::from_str::<FingerprintHash>(&bad).is_err());
     }

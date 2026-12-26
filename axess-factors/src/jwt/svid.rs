@@ -61,26 +61,45 @@ struct SvidCustomClaims {
 /// Construction is per-request; the wrapped [`JwtVerifier`] is the
 /// long-lived shared instance.
 ///
-/// ```ignore
+/// ```
+/// use axess_factors::jwt::svid::JwtSvidResolver;
+/// use axess_factors::jwt::verifier::JwtVerifier;
+/// use axess_identity::{Principal, PrincipalResolver, TrustDomain};
+/// use std::collections::HashMap;
+/// use std::sync::{Arc, RwLock};
+///
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_issuer/mod.rs"));
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let idp = ExampleIssuer::new()?;
+/// # let jwks_handle = Arc::new(RwLock::new(idp.jwks()?));
+/// # let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+/// # let acme = axess_identity::testing::tenant("acme");
+/// # let tenants = HashMap::from([("acme".to_owned(), acme)]);
+/// # let token = idp.token(serde_json::json!({
+/// #     "sub": "spiffe://example.org/billing/acme", "tid": acme.to_string(),
+/// # }))?;
 /// // At process startup:
 /// let verifier = Arc::new(
 ///     JwtVerifier::new(jwks_handle)
+/// #         .with_clock(clock)
 ///         .with_issuer("https://idp.example.com")
-///         .with_audience("axess-platform"),
+///         .with_audience("example-api"),
 /// );
 /// let trust_domain = TrustDomain::new("example.org")?;
 ///
-/// // Per request:
-/// let token = bearer_token_from_headers(&headers)?;
-/// let resolver = JwtSvidResolver::new(
-///     verifier.clone(),
-///     trust_domain.clone(),
-///     token,
-/// )
-/// // The slug in `sub` and the `tid` claim are cross-checked against your
-/// // tenant registry; `without_tenant_cross_check()` is the named waiver.
-/// .with_tenant_lookup(|slug| tenants.id_of(slug));
-/// let principal = resolver.resolve().await?;
+/// // Per request, with the bearer token of the request:
+/// let resolver = JwtSvidResolver::new(verifier.clone(), trust_domain.clone(), token)
+///     // The slug in `sub` and the `tid` claim are cross-checked against your
+///     // tenant registry; `without_tenant_cross_check()` is the named waiver.
+///     .with_tenant_lookup(move |slug| tenants.get(slug).copied());
+/// let Principal::Workload(workload) = resolver.resolve().await? else {
+///     return Err("not a workload".into());
+/// };
+/// assert_eq!(workload.workload_id.to_string(), "spiffe://example.org/billing/acme");
+/// assert_eq!(workload.tenant_id, acme);
+/// # Ok(())
+/// # }
 /// ```
 pub struct JwtSvidResolver<R: JtiReplayStore = NoReplay> {
     verifier: Arc<JwtVerifier<R>>,
@@ -108,6 +127,40 @@ impl<R: JtiReplayStore> JwtSvidResolver<R> {
     /// [`without_tenant_cross_check`](Self::without_tenant_cross_check). A
     /// resolver with neither refuses every token, as the verifier refuses
     /// one it cannot pin.
+    ///
+    /// ```
+    /// # use axess_factors::jwt::{svid::JwtSvidResolver, verifier::JwtVerifier};
+    /// # use axess_identity::{IdentityError, PrincipalResolver, TrustDomain};
+    /// # use std::sync::{Arc, RwLock};
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/doc_issuer/mod.rs"));
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let idp = ExampleIssuer::new()?;
+    /// # let clock = Arc::new(axess_clock::testing::MockClock::at_reference());
+    /// # let verifier = JwtVerifier::new(Arc::new(RwLock::new(idp.jwks()?))).with_clock(clock)
+    /// #     .with_issuer("https://idp.example.com").with_audience("example-api");
+    /// # let verifier = Arc::new(verifier);
+    /// # let acme = axess_identity::testing::tenant("acme");
+    /// # let token = idp.token(serde_json::json!({
+    /// #     "sub": "spiffe://example.org/billing/acme", "tid": acme.to_string(),
+    /// # }))?;
+    /// let resolver = |domain| JwtSvidResolver::new(verifier.clone(), domain, token.clone());
+    /// let ours = TrustDomain::new("example.org")?;
+    ///
+    /// // Neither a registry nor the waiver: refused.
+    /// let refused = resolver(ours.clone()).resolve().await;
+    /// assert!(matches!(refused, Err(IdentityError::NotAuthenticated)));
+    ///
+    /// // With the registry the token resolves.
+    /// let registry = move |slug: &str| (slug == "acme").then_some(acme);
+    /// assert!(resolver(ours).with_tenant_lookup(registry).resolve().await.is_ok());
+    ///
+    /// // A token of another trust domain does not.
+    /// let theirs = TrustDomain::new("example.net")?;
+    /// assert!(resolver(theirs).with_tenant_lookup(registry).resolve().await.is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new(
         verifier: Arc<JwtVerifier<R>>,
         expected_trust_domain: TrustDomain,
@@ -160,7 +213,8 @@ impl<R: JtiReplayStore + 'static> PrincipalResolver for JwtSvidResolver<R> {
         //    the verifier's JWS policy, replay-store check if
         //    configured). Failure is mapped to NotAuthenticated; the
         //    underlying JwtError detail is logged for operators but
-        //    not surfaced to callers; the trait surface is
+        //    not surfaced to callers (a replay store that did not answer
+        //    is Unavailable: nothing rejected the token); the trait surface is
         //    intentionally opaque about which check rejected the
         //    token, mirroring the Authn user-enumeration discipline.
         // 0. A JWT-SVID is only meaningful for the audience it names, and
@@ -185,7 +239,7 @@ impl<R: JtiReplayStore + 'static> PrincipalResolver for JwtSvidResolver<R> {
             .await
             .map_err(|e| {
                 tracing::debug!(error = %e, "JwtSvidResolver: JWT verification failed");
-                IdentityError::NotAuthenticated
+                e.into_identity_error()
             })?;
 
         // 2. Parse the SPIFFE ID out of `sub`. A missing `sub` rejects as

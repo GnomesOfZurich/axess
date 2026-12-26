@@ -13,6 +13,7 @@
 mod callback_route;
 mod helpers;
 mod provider_kind;
+mod refreshed_session;
 mod revocation_audit;
 mod scoped_audit;
 mod world;

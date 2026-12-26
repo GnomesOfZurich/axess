@@ -167,6 +167,7 @@ async fn a_failed_request_names_no_url() {
 /// memory to its end.
 #[tokio::test]
 async fn an_answer_past_the_bound_is_refused() {
+    assert_eq!(MAX_CLIENT_ANSWER_BYTES, 1_048_576, "one mebibyte");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/token"))

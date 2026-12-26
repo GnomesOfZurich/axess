@@ -362,6 +362,14 @@ mod tests {
             token_with_header(&format!(r#"{{"alg":"RS256","typ":"dpop+jwt"{padding}}}"#));
         assert!(oversized.len() > crate::jwt::claims::MAX_JWT_BYTES);
         assert_eq!(logout_typ_refusal(&oversized, false), None);
+
+        // One of exactly the bound is read, and refused for its type.
+        let bound = crate::jwt::claims::MAX_JWT_BYTES;
+        let header_bytes = (bound - ".e30.c2ln".len()) * 3 / 4;
+        let header = r#"{"alg":"RS256","typ":"dpop+jwt"}"#;
+        let at_bound = token_with_header(&format!("{header:header_bytes$}"));
+        assert_eq!(at_bound.len(), bound);
+        assert!(logout_typ_refusal(&at_bound, false).is_some());
         assert_eq!(
             logout_typ_refusal(&token_with_header(r#"{"alg":"RS256","typ":"JWT"}"#), false),
             None

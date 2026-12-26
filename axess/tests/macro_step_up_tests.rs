@@ -14,7 +14,7 @@ use axess::authz::{
 use axess::{MemorySessionStore, ReadOnlySession, SessionOnly, Sessions, Stacked};
 use axess_core::authn::assurance::FactorAssurance;
 use axess_core::authn::factor::FactorKind;
-use axess_core::authz::AuthzError;
+use axess_core::authz::ProviderError;
 use axum::{
     Router,
     body::Body,
@@ -98,7 +98,7 @@ impl RequestEntityProvider for NoEntities {
         resource: &'a EntityUid,
         action: &'a EntityUid,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Entities, AuthzError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<Entities, ProviderError>> + Send + 'a>,
     > {
         let _ = (session, principal, resource, action);
         Box::pin(async { Ok(Entities::empty()) })

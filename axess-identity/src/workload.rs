@@ -1,10 +1,9 @@
 //! Workload principals: services, batch jobs, agents, CI runners.
 //!
-//! Identified by a SPIFFE-ID URI from day one (`spiffe://<trust-domain>/<path>`),
-//! even when resolved from a non-SPIFFE source. The format choice is
-//! forward-compatible: when [`Issuer::JwtSvid`](crate::Issuer) and
-//! friends land, the on-wire identity string does not change; only
-//! the [`crate::Issuer`] variant flips.
+//! Identified by a SPIFFE-ID URI (`spiffe://<trust-domain>/<path>`) whatever
+//! vouched for them: a workload named on the command line today and by a
+//! JWT-SVID tomorrow keeps its identity string, and only its
+//! [`crate::Issuer`] changes.
 
 use std::collections::BTreeMap;
 
@@ -173,16 +172,13 @@ impl WorkloadId {
     pub fn components(&self) -> Result<WorkloadIdComponents<'_>, IdentityError> {
         let (_, path) = self.authority_and_path();
         let mut segments = path.split('/');
+        // No segment is empty: both constructors refuse one.
         match (segments.next(), segments.next(), segments.next()) {
-            (Some(service), Some(tenant_slug), None)
-                if !service.is_empty() && !tenant_slug.is_empty() =>
-            {
-                Ok(WorkloadIdComponents {
-                    trust_domain: self.trust_domain(),
-                    service,
-                    tenant_slug,
-                })
-            }
+            (Some(service), Some(tenant_slug), None) => Ok(WorkloadIdComponents {
+                trust_domain: self.trust_domain(),
+                service,
+                tenant_slug,
+            }),
             // The identifier is the presenter's text, up to `MAX_LEN` bytes
             // of it: the refusal quotes it cut.
             _ => Err(IdentityError::InvalidSpiffeId(format!(

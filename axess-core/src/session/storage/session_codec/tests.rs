@@ -319,22 +319,23 @@ fn earlier_subkeyed(key: &SessionKey, plaintext: &[u8]) -> Vec<u8> {
     blob
 }
 
-/// A session an earlier release stored opens for its row and is marked for
-/// a re-seal, and the re-seal writes the current form, which opens without
-/// one.
+/// A session an earlier release stored in that layout is refused by a load
+/// with an error that names the sweep, and the sweep's re-seal gives the
+/// current form for its own row alone.
 #[test]
-fn a_session_sealed_in_the_earlier_subkeyed_layout_loads_and_is_resealed() {
+fn a_session_sealed_in_the_earlier_subkeyed_layout_is_refused_and_resealed() {
     let blob = earlier_subkeyed(&id(1), &rmp_serde::to_vec_named(&sample()).unwrap());
-    let Decoded { data, reseal } = codec()
-        .decode_bytes_checked(&id(1), &blob)
-        .expect("a session of the earlier layout loads");
-    assert_eq!(data.custom, sample().custom);
-    assert!(reseal, "a session of the earlier layout is re-sealed");
-    assert!(codec().decode_bytes(&id(2), &blob).is_err());
+    let Err(error) = codec().decode_bytes_checked(&id(1), &blob) else {
+        panic!("a session of the earlier layout loaded");
+    };
+    assert!(matches!(error, SqlStoreError::Crypto(_)), "{error:?}");
+    assert!(error.to_string().contains("reseal_earlier_rows"), "{error}");
 
-    let resealed = codec().encode_bytes(&id(1), &data).unwrap();
+    assert!(codec().reseal_bytes(&id(2), &blob).is_err());
+    let resealed = codec().reseal_bytes(&id(1), &blob).unwrap().expect("due");
     assert_ne!(resealed[..4], *b"AXS\x82");
-    let Decoded { reseal, .. } = codec().decode_bytes_checked(&id(1), &resealed).unwrap();
+    let Decoded { data, reseal } = codec().decode_bytes_checked(&id(1), &resealed).unwrap();
+    assert_eq!(data.custom, sample().custom);
     assert!(!reseal);
 }
 
@@ -408,11 +409,94 @@ fn a_read_never_reseals_a_row_from_a_newer_release() {
         SessionCrypto::new(crate::testing::test_key(9))
             .with_previous_key(crate::testing::test_key(8)),
     );
+    let Decoded { data, reseal } = rotated.decode_bytes_checked(&id(1), &blob).unwrap();
+    assert_eq!(data.version, SESSION_DATA_VERSION + 1);
+    assert_eq!(data.custom, sample().custom);
+    assert!(!reseal, "a read re-sealed a row a newer release wrote");
+
+    // The sweep carries the session byte for byte, so it moves such a row
+    // without giving it this release's version.
     let earlier = earlier_subkeyed(&id(1), &newer);
-    for (codec, blob) in [(rotated, blob), (codec(), earlier)] {
-        let Decoded { data, reseal } = codec.decode_bytes_checked(&id(1), &blob).unwrap();
-        assert_eq!(data.version, SESSION_DATA_VERSION + 1);
-        assert_eq!(data.custom, sample().custom);
-        assert!(!reseal, "a read re-sealed a row a newer release wrote");
+    let carried = codec()
+        .reseal_bytes(&id(1), &earlier)
+        .unwrap()
+        .expect("due");
+    let data = codec().decode_bytes(&id(1), &carried).unwrap();
+    assert_eq!(data.version, SESSION_DATA_VERSION + 1);
+}
+
+/// Every error of a store's codec that is of the one row it read, and those
+/// that are not.
+fn errors() -> (Vec<SqlStoreError>, Vec<SqlStoreError>) {
+    use crate::session::crypto::CryptoError;
+    let undecodable = rmp_serde::from_slice::<SessionData>(b"\xc1").unwrap_err();
+    (
+        vec![
+            SqlStoreError::Decode(undecodable),
+            SqlStoreError::Crypto(CryptoError::Failed),
+            SqlStoreError::Crypto(CryptoError::EarlierForm),
+        ],
+        vec![
+            SqlStoreError::PayloadTooLarge { size: 2, max: 1 },
+            SqlStoreError::Unsupported("a method"),
+        ],
+    )
+}
+
+/// Holds the SQL store `S` to the rule the session layer reads: an error of
+/// one row signs its user out, and every other one is an outage.
+#[cfg(any(
+    feature = "sqlite",
+    feature = "sqlite-unbundled",
+    feature = "postgres",
+    feature = "mysql"
+))]
+fn tells_a_row_from_the_store<S: crate::session::store::SessionStore<Error = SqlStoreError>>() {
+    let (of_a_row, others) = errors();
+    for error in of_a_row {
+        assert!(S::is_unreadable_row(&error), "{error:?}");
+    }
+    let silent = SqlStoreError::Db(sqlx::Error::PoolTimedOut);
+    for error in others.into_iter().chain([silent]) {
+        assert!(!S::is_unreadable_row(&error), "{error:?}");
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "sqlite-unbundled"))]
+#[test]
+fn the_sqlite_store_tells_an_unreadable_row_from_an_outage() {
+    tells_a_row_from_the_store::<crate::session::storage::sqlite::SqliteSessionStore>();
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn the_postgres_store_tells_an_unreadable_row_from_an_outage() {
+    tells_a_row_from_the_store::<crate::session::storage::postgres::PostgresSessionStore>();
+}
+
+#[cfg(feature = "mysql")]
+#[test]
+fn the_mysql_store_tells_an_unreadable_row_from_an_outage() {
+    tells_a_row_from_the_store::<crate::session::storage::mysql::MysqlSessionStore>();
+}
+
+#[cfg(feature = "valkey")]
+#[test]
+fn the_valkey_store_tells_an_unreadable_row_from_an_outage() {
+    use crate::session::storage::valkey::{ValkeySessionStore, ValkeyStoreError};
+    use crate::session::store::SessionStore;
+
+    let (of_a_row, others) = errors();
+    for error in of_a_row.into_iter().map(ValkeyStoreError::Codec) {
+        assert!(ValkeySessionStore::is_unreadable_row(&error), "{error:?}");
+    }
+    let silent = fred::error::Error::new(fred::error::ErrorKind::Timeout, "no answer");
+    let others = others.into_iter().map(ValkeyStoreError::Codec);
+    for error in others.chain([
+        ValkeyStoreError::Connection(silent),
+        ValkeyStoreError::PayloadTooLarge { size: 2, max: 1 },
+        ValkeyStoreError::Unsupported("a method"),
+    ]) {
+        assert!(!ValkeySessionStore::is_unreadable_row(&error), "{error:?}");
     }
 }

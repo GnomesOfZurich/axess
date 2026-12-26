@@ -56,11 +56,71 @@ where
 /// returned. Returns the number of tokens revoked.
 ///
 /// Sessions already issued to the device are not touched: a session ends
-/// at its own expiry or when it is revoked through the session store, and
-/// carries the device id (`SessionData::device_id`) for an application that
-/// wants to check the device on each request. A session bound to the
+/// at its own expiry or when it is revoked through the session registry (end
+/// the user's sessions with it when the device is lost). Checking the trust
+/// level of the device a request names finds nothing under
+/// [`LifecycleDeviceResolver`](super::lifecycle_resolver::LifecycleDeviceResolver):
+/// a revoked device is not recognised, and the session's next request carries
+/// a new `Unknown` device, which a rule that asks for a `Trusted` one
+/// refuses. An instance that holds the row in a
+/// [`CachedDeviceStore`](super::cache::CachedDeviceStore) still recognises the
+/// device until that copy expires. A session bound to the
 /// device's key stops being served once its last proof runs out: the
 /// revoked device refreshes none, and a request proof is refused at once.
+///
+/// # Example
+///
+#[cfg_attr(feature = "testing", doc = "```")]
+#[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+/// use axess_core::device::revoke_device;
+///
+/// # use axess_core::session::refresh::{
+/// #     IssueRequest, Refresh, RefreshError, RefreshTokenConfig, issue_refresh_token,
+/// # };
+/// # use axess_core::device::{DeviceLifecycleService, FingerprintHash, MemoryDeviceStore};
+/// # use axess_core::testing::{MemoryRefreshTokenStore, MockClock, MockRng};
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let tenant = axess_identity::testing::tenant("acme");
+/// # let user = axess_identity::testing::user("alice");
+/// # let now = MockClock::reference_time();
+/// # let clock = std::sync::Arc::new(MockClock::at(now));
+/// # let (config, rng) = (RefreshTokenConfig::default(), MockRng::new(1));
+/// # let devices = MemoryDeviceStore::new();
+/// # let tokens = MemoryRefreshTokenStore::new().with_clock(clock);
+/// # let new_id = || axess_identity::testing::device("laptop");
+/// # let laptop = DeviceLifecycleService::new(devices.clone())
+/// #     .ensure_device(&tenant, Some(&user), FingerprintHash::from_bytes([1; 32]), now, new_id)
+/// #     .await?;
+/// # let new_id = || axess_identity::testing::device("phone");
+/// # let phone = DeviceLifecycleService::new(devices.clone())
+/// #     .ensure_device(&tenant, Some(&user), FingerprintHash::from_bytes([2; 32]), now, new_id)
+/// #     .await?;
+/// # let mut issued = Vec::new();
+/// # for device in [laptop, phone] {
+/// #     let request = IssueRequest {
+/// #         user_id: &user, tenant_id: &tenant, device_info: None, device_id: Some(device),
+/// #         tenant_provider: None,
+/// #     };
+/// #     issued.push(issue_refresh_token(request, &config, &tokens, &rng, now).await?.0);
+/// # }
+/// # let (laptop_token, phone_token) = (&issued[0], &issued[1]);
+/// // The laptop is lost. One refresh token was issued to it.
+/// let revoked = revoke_device(&devices, &tokens, &tenant, &laptop, now).await?;
+/// assert_eq!(revoked, 1);
+///
+/// let refresh = async |token: &str| {
+///     Refresh::new(token, &tenant, |_| async { true })
+///         .device_store(&devices)
+///         .run(&tokens, &config, &rng, now)
+///         .await
+/// };
+/// assert!(matches!(refresh(laptop_token).await, Err(RefreshError::Revoked)));
+/// // The user's phone stays signed in.
+/// assert!(refresh(phone_token).await.is_ok());
+/// # Ok(())
+/// # }
+/// ```
 pub async fn revoke_device<D, R>(
     device_store: &D,
     refresh_store: &R,
@@ -267,23 +327,33 @@ where
 /// Revoke every device bound to a given refresh-token family, and every
 /// refresh token bound to those devices.
 ///
-/// Composes [`DeviceStore::find_by_refresh_family`] +
-/// [`cascade_revoke_devices_and_tokens`]: the canonical wiring for
-/// refresh-token-family compromise, called from an override of
-/// [`RefreshTokenStore::on_token_compromise`] once a rotated-out refresh
-/// token is detected being reused. A token of another family issued to the
+/// Composes [`DeviceStore::find_ids_by_refresh_family`] +
+/// [`cascade_revoke_devices_and_tokens`], for a caller that knows a
+/// compromised family and not its devices. A token of another family issued to the
 /// same device is revoked with it, so the thief holding a second family on
 /// the device does not keep access.
 ///
-/// Only devices of `tenant_id` are acted on: a device of another tenant
-/// that the store answers, against the lookup's contract, is left as it is
-/// and named in a `warn` line.
+/// It finds only devices the application recorded the family on, as a
+/// [`DeviceBinding::Refresh`](crate::device::DeviceBinding::Refresh): the
+/// library writes none. A family recorded on no device revokes nothing,
+/// answers `Ok(0)` and is named in a `warn` line. The hook
+/// [`RefreshTokenStore::on_token_compromise`] needs no such record: its
+/// `compromised_devices` come from the tokens, for
+/// [`cascade_revoke_devices_and_tokens`], and that is what
+/// [`CascadingRefreshStore`](crate::device::CascadingRefreshStore) runs.
+///
+/// Only devices of `tenant_id` are acted on: the id of another tenant's
+/// device, answered against the lookup's contract, names no device of this
+/// tenant, so that device is left as it is and the id is logged. A device
+/// whose row the store does not read is named with the rest, and revoked
+/// where the store can revoke it unread; where it cannot, the store's error
+/// is logged and the device is not counted.
 ///
 /// Returns `Ok(count)`, the number of devices whose row and tokens were both
 /// revoked. A lookup error is propagated; a failure on one device is logged
 /// and counted as a miss. A refresh store that cannot revoke by device
 /// ([`DeviceTokenRevocation::Unsupported`]) fails every device; compose
-/// [`DeviceStore::find_by_refresh_family`] with [`cascade_revoke_devices`]
+/// [`DeviceStore::find_ids_by_refresh_family`] with [`cascade_revoke_devices`]
 /// there, knowing the tokens of the devices' other families stay live.
 /// `family_id` is a `&str` rather than
 /// [`TokenFamilyId`](crate::session::refresh::TokenFamilyId) to keep the
@@ -299,21 +369,18 @@ where
     D: DeviceStore,
     R: RefreshTokenStore,
 {
-    let devices = device_store
-        .find_by_refresh_family(tenant_id, family_id)
-        .await?;
-    let mut targets: Vec<(TenantId, DeviceId)> = Vec::with_capacity(devices.len());
-    for device in &devices {
-        if device.tenant_id == *tenant_id {
-            targets.push((device.tenant_id, device.id));
-        } else {
-            tracing::warn!(
-                %tenant_id,
-                device_tenant_id = %device.tenant_id,
-                device_id = %device.id,
-                "the refresh-family lookup answered a device of another tenant; it was left alone"
-            );
-        }
+    let targets: Vec<(TenantId, DeviceId)> = device_store
+        .find_ids_by_refresh_family(tenant_id, family_id)
+        .await?
+        .into_iter()
+        .map(|id| (*tenant_id, id))
+        .collect();
+    if targets.is_empty() {
+        tracing::warn!(
+            %tenant_id,
+            family_id,
+            "no device records the compromised refresh family; no device was revoked"
+        );
     }
     Ok(cascade_revoke_devices_and_tokens(device_store, refresh_store, &targets, now).await)
 }

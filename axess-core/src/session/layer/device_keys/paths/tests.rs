@@ -3,6 +3,7 @@
 //! the registration window as the registration path and the offer read it.
 
 use super::*;
+use crate::session::layer::entries::RowFate;
 use axess_clock::testing::Shift;
 use proptest::prelude::*;
 
@@ -86,8 +87,8 @@ fn a_presented_proof_is_read_quoted_or_bare() {
 
 /// An answer of a key path may not be embedded or read by another origin.
 #[test]
-fn a_key_path_answer_is_not_embeddable() {
-    let response = not_embeddable(refused());
+fn a_key_path_answer_is_for_its_client_alone() {
+    let response = for_its_client_alone(refused());
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         response.headers()["cross-origin-resource-policy"],
@@ -144,12 +145,20 @@ fn gate_at(now: Timestamp) -> Arc<KeyGate> {
 }
 
 /// [`gate_at`] over the devices `store` holds.
-fn gate_over(store: crate::device::store::MemoryDeviceStore, now: Timestamp) -> Arc<KeyGate> {
+fn gate_over<S: crate::device::DeviceStore>(store: S, now: Timestamp) -> Arc<KeyGate> {
     let service = crate::device_key::DeviceKeyService::new(
         store,
         crate::device_key::DeviceKeyConfig::new("https://app.example"),
     )
     .expect("the default configuration");
+    gate_of(service, now)
+}
+
+/// The gate of a key service, whose clock reads `now`.
+fn gate_of<S: crate::device::DeviceStore>(
+    service: crate::device_key::DeviceKeyService<S>,
+    now: Timestamp,
+) -> Arc<KeyGate> {
     let keys: Arc<dyn ErasedDeviceKeys> = Arc::new(service);
     let ring = SigningKeyRing::from_master(&crate::testing::test_key(5));
     let ending = LayerEnding {
@@ -267,13 +276,78 @@ async fn offered(gate: &KeyGate, session: &AuthSession, due: OfferDue) -> Option
         session: session.handle().0.read().await.session,
         session_changed: true,
         rotation: None,
-        released: Vec::new(),
+        row: RowFate::Kept,
     };
     let mut response = axum::http::Response::new(());
     offer(Some(gate), session.handle(), &finalized, due, &mut response).await;
     let value = response.headers().get(draft::REGISTRATION_HEADER)?;
-    // `(ES256);path="<path>";challenge="<offer>"`
+    // `(<algorithms>);path="<path>";challenge="<offer>"`
     value.to_str().ok()?.split('"').nth(3).map(str::to_owned)
+}
+
+/// An offer goes to a device this request proved, inside the login's window,
+/// and to no other: a device the session only names is offered nothing, and
+/// a proven one is offered nothing past the window.
+#[tokio::test]
+async fn an_unproven_device_or_a_past_window_carries_no_offer() {
+    let signing_in = || OfferDue {
+        signed_in_at_before: None,
+        device_changed: false,
+    };
+    for (proven, now, carries) in [
+        (true, WINDOW, true),
+        (true, WINDOW + 1, false),
+        (false, 0, false),
+        (false, WINDOW + 1, false),
+    ] {
+        let session = session_in(authenticated(0));
+        session.handle().0.write().await.data.device_proven = proven;
+        let made = offered(&gate_at(at(now)), &session, signing_in()).await;
+        assert_eq!(made.is_some(), carries, "proven {proven}, at {now} s");
+    }
+}
+
+/// A proof on a key path answers a challenge and is judged there alone: it
+/// is not read as a proof of the request too, which would count it twice
+/// and serve a bound session on the strength of it. Every other request's
+/// proof is read, where the service takes such proofs at all.
+#[test]
+fn a_proof_on_a_key_path_is_no_request_proof() {
+    use axum::http::Method;
+
+    let service = || {
+        crate::device_key::DeviceKeyService::new(
+            crate::device::store::MemoryDeviceStore::new(),
+            crate::device_key::DeviceKeyConfig::new("https://app.example"),
+        )
+        .expect("the default configuration")
+    };
+    let taking = service()
+        .with_request_proofs(
+            crate::replay::MemoryJtiReplayStore::new(),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("a store that records, a lifetime in bounds");
+    let (taking, refusing) = (gate_of(taking, at(0)), gate_of(service(), at(0)));
+    let config = taking.keys.config();
+    let (registration, refresh) = (config.registration_path(), config.refresh_path());
+    let guest = crate::session::SessionData::default();
+    let read = |gate: &KeyGate, method: Method, path: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(draft::SESSION_ID_HEADER, identifier(&tenant(), &device()))
+            .header(APP_PROOF_HEADER, "a.b.c")
+            .body(Body::empty())
+            .expect("a request");
+        super::super::RidingProof::of(gate, &guest, &request).is_some()
+    };
+    assert!(read(&taking, Method::GET, "/orders"));
+    assert!(read(&taking, Method::POST, "/orders"));
+    assert!(read(&taking, Method::GET, refresh), "not the key route");
+    assert!(!read(&taking, Method::POST, refresh));
+    assert!(!read(&taking, Method::POST, registration));
+    assert!(!read(&refusing, Method::GET, "/orders"), "none are taken");
 }
 
 /// A registration window or an acceptance grace too long to hold never
@@ -286,10 +360,7 @@ fn a_window_or_a_grace_too_long_to_hold_never_ends() {
     use std::time::Duration;
 
     let (start, latest) = (at(0), Timestamp::MAX);
-    let keys = KeyCookieKeys {
-        current: [1; 32],
-        previous: None,
-    };
+    let keys = KeyCookieKeys::new(&[1; 32], None);
     let rng = crate::testing::mock_random::MockRng::new(7);
     let session = SessionKey::of(&crate::session::id::SessionId::new(&rng));
     let proven = ProvenKey {
@@ -328,6 +399,10 @@ fn a_window_or_a_grace_too_long_to_hold_never_ends() {
     let fits = Duration::from_secs(WINDOW.unsigned_abs());
     assert!(window_holds(start, fits, at(WINDOW)));
     assert!(!window_holds(start, fits, at(WINDOW + 1)));
+    // A login a clock that ran ahead dated is inside while it is no further
+    // ahead than the window is long.
+    assert!(window_holds(at(WINDOW), fits, start));
+    assert!(!window_holds(at(WINDOW + 1), fits, start));
     let offer = key_cookie::mint_offer(
         &keys,
         &session,
@@ -407,31 +482,22 @@ async fn a_step_up_carries_no_offer() {
 
 // ── A bind after the handler ─────────────────────────────────────────────
 
-/// A session signed in as the owner of a keyed device, on a request that
-/// proved that device by its key, still holds a binding made for another
-/// person (as a row a sign-out raced with a bind could hold): that binding
-/// is not in force and does not stand in the way, so the session is bound
-/// to the key of the person signed in now, for that person.
-#[tokio::test]
-async fn a_binding_made_for_another_person_does_not_stop_a_bind() {
+/// A session signed in at 10 s as the owner of a keyed device, on a request
+/// that proved that device by its key; the store the device is in, and the
+/// proven key.
+async fn signed_in_on_a_proven_key() -> (
+    crate::device::store::MemoryDeviceStore,
+    ProvenKey,
+    crate::session::extractor::AuthSession,
+) {
     use crate::device::store::consistency;
     use crate::device::{DeviceStore, DeviceTrustLevel};
 
-    let now = consistency::at(10);
     let store = crate::device::store::MemoryDeviceStore::new();
     let mut row = consistency::device("keyed", 1, DeviceTrustLevel::Seen, consistency::at(0));
     row.bindings = vec![crate::device::store::key_contract::key_binding(1, 1)];
     store.save(&row, consistency::at(0)).await.unwrap();
-    let gate = gate_over(store, now);
 
-    let owner = consistency::user();
-    let earlier = crate::device_key::SessionKeyBinding {
-        owner: crate::authn::ids::testing::user("someone-else"),
-        tenant_id: tenant(),
-        device_id: device(),
-        thumbprint: KeyThumbprint::from_bytes([3; 32]),
-        bound_at: consistency::at(0),
-    };
     let proven = ProvenKey {
         tenant: consistency::tenant(),
         device: consistency::dev_id("keyed"),
@@ -441,10 +507,10 @@ async fn a_binding_made_for_another_person_does_not_stop_a_bind() {
     {
         let mut inner = session.handle().0.write().await;
         inner.data.auth_state = AuthState::Authenticated {
-            user_id: owner,
+            user_id: consistency::user(),
             tenant_id: consistency::tenant(),
-            authn_time: now,
-            signed_in_at: now,
+            authn_time: consistency::at(10),
+            signed_in_at: consistency::at(10),
             factors_completed: Vec::new(),
             impersonator: None,
             ldap_groups: None,
@@ -453,8 +519,74 @@ async fn a_binding_made_for_another_person_does_not_stop_a_bind() {
         inner.data.device_id = Some(proven.device);
         inner.data.device_proven = true;
         inner.data.device_key = Some(proven);
-        inner.data.key_binding = Some(earlier);
     }
+    (store, proven, session)
+}
+
+/// A key proven for another tenant's device, or for another device of the
+/// tenant than the session's, binds nothing, and the device it names is not
+/// claimed for the person signed in: each of the two alone is enough.
+#[tokio::test]
+async fn a_key_proven_for_another_tenant_or_device_binds_and_claims_nothing() {
+    use crate::device::DeviceStore;
+    use crate::device::store::consistency;
+
+    let elsewhere = crate::authn::ids::testing::tenant("other");
+    for (what, tenant, device) in [
+        ("tenant", elsewhere, consistency::dev_id("keyed")),
+        (
+            "device",
+            consistency::tenant(),
+            consistency::dev_id("other"),
+        ),
+    ] {
+        let (store, proven, session) = signed_in_on_a_proven_key().await;
+        // The device the proof names has that very key and no owner, so a
+        // claim of it would succeed.
+        let mut row = consistency::device(
+            "keyed",
+            2,
+            crate::device::DeviceTrustLevel::Seen,
+            consistency::at(0),
+        );
+        (row.id, row.tenant_id, row.user_id) = (device, tenant, None);
+        row.bindings = vec![crate::device::store::key_contract::key_binding(1, 1)];
+        store.save(&row, consistency::at(0)).await.unwrap();
+        session.handle().0.write().await.data.device_key = Some(ProvenKey {
+            tenant,
+            device,
+            ..proven
+        });
+
+        let gate = gate_over(store.clone(), consistency::at(10));
+        super::super::bind_after_handler(&gate, session.handle()).await;
+
+        let inner = session.handle().0.read().await;
+        assert_eq!(inner.data.key_binding, None, "another {what}: not bound");
+        let after = store.load(&tenant, &device).await.unwrap().expect("a row");
+        assert_eq!(after.user_id, None, "another {what}: not claimed");
+    }
+}
+
+/// A session signed in as the owner of a keyed device, on a request that
+/// proved that device by its key, still holds a binding made for another
+/// person (as a row a sign-out raced with a bind could hold): that binding
+/// is not in force and does not stand in the way, so the session is bound
+/// to the key of the person signed in now, for that person.
+#[tokio::test]
+async fn a_binding_made_for_another_person_does_not_stop_a_bind() {
+    use crate::device::store::consistency;
+
+    let (store, proven, session) = signed_in_on_a_proven_key().await;
+    let gate = gate_over(store, consistency::at(10));
+    session.handle().0.write().await.data.key_binding =
+        Some(crate::device_key::SessionKeyBinding {
+            owner: crate::authn::ids::testing::user("someone-else"),
+            tenant_id: tenant(),
+            device_id: device(),
+            thumbprint: KeyThumbprint::from_bytes([3; 32]),
+            bound_at: consistency::at(0),
+        });
 
     super::super::bind_after_handler(&gate, session.handle()).await;
 
@@ -467,10 +599,79 @@ async fn a_binding_made_for_another_person_does_not_stop_a_bind() {
             bound.device_id,
             bound.thumbprint
         ),
-        (owner, proven.tenant, proven.device, proven.thumbprint),
+        (
+            consistency::user(),
+            proven.tenant,
+            proven.device,
+            proven.thumbprint
+        ),
         "the binding is the key of the person signed in now, made for them"
     );
     assert!(inner.modified);
+}
+
+/// While the store is asked who owns the proven device, the session comes
+/// to be signed in as another user, in another tenant, or under an
+/// administrator: each of the three alone leaves it unbound, because the
+/// owner was asked about for the person the session had before. A session
+/// that stayed as it was across the same store read is bound.
+#[tokio::test]
+async fn a_session_that_changed_while_its_device_was_claimed_is_not_bound() {
+    use crate::device::store::consistency;
+    use crate::device::store::interleaving::Interleaved;
+    use crate::session::data::Impersonation;
+
+    type Change = fn(&mut UserId, &mut TenantId, &mut Option<Impersonation>);
+    let cases: [(&str, Change, bool); 4] = [
+        ("nothing", |_, _, _| {}, true),
+        (
+            "user",
+            |user, _, _| *user = crate::authn::ids::testing::user("other"),
+            false,
+        ),
+        (
+            "tenant",
+            |_, tenant, _| *tenant = crate::authn::ids::testing::tenant("other"),
+            false,
+        ),
+        (
+            "administrator",
+            |_, _, by| {
+                *by = Some(Impersonation {
+                    admin: crate::authn::ids::testing::user("admin"),
+                    since: consistency::at(10),
+                });
+            },
+            false,
+        ),
+    ];
+    for (what, change, binds) in cases {
+        let (store, _, session) = signed_in_on_a_proven_key().await;
+        // Every call on this store lets the change below run first, so the
+        // change falls between the session's two readings.
+        let gate = gate_over(Interleaved(store), consistency::at(10));
+        let changing = async {
+            let mut inner = session.handle().0.write().await;
+            assert_eq!(inner.data.key_binding, None, "{what}: not bound yet");
+            let AuthState::Authenticated {
+                user_id,
+                tenant_id,
+                impersonator,
+                ..
+            } = &mut inner.data.auth_state
+            else {
+                panic!("the session is signed in");
+            };
+            change(user_id, tenant_id, impersonator);
+        };
+        tokio::join!(
+            super::super::bind_after_handler(&gate, session.handle()),
+            changing
+        );
+        let inner = session.handle().0.read().await;
+        assert_eq!(inner.data.key_binding.is_some(), binds, "changed: {what}");
+        assert_eq!(inner.modified, binds, "changed: {what}");
+    }
 }
 
 /// A session that, while its registration was stored, came to be signed in
@@ -549,4 +750,50 @@ async fn a_registrant_whose_session_changed_during_the_write_is_not_bound() {
         (user(), tenant(), device(), thumbprint)
     );
     assert!(inner.modified);
+}
+
+/// The answer to a registration describes the cookie the browser then gets:
+/// a browser that is told another name or other attributes than the cookie
+/// has finds it missing, and refreshes before every request.
+#[test]
+fn a_registration_describes_the_cookie_it_sets() {
+    use crate::device_key::{DeviceKeyConfig, DeviceKeyService};
+
+    for config in [
+        DeviceKeyConfig::new("https://app.example"),
+        DeviceKeyConfig::insecure_for_local_development("http://localhost:3000"),
+    ] {
+        let secure = config.secure();
+        let store = crate::device::store::MemoryDeviceStore::new();
+        let gate = gate_of(DeviceKeyService::new(store, config).unwrap(), at(0));
+        let whose = (&tenant(), &device());
+
+        let set = gate.proof_cookie(whose, "proof".into(), 600).unwrap();
+        let (pair, attributes) = set.to_str().unwrap().split_once("; ").unwrap();
+        let set: std::collections::BTreeSet<_> = attributes
+            .split("; ")
+            .filter(|attribute| *attribute != "Max-Age=600")
+            .collect();
+        assert_eq!(set.contains("Secure"), secure, "{attributes}");
+
+        let described = gate.description("t.d", whose, "https://app.example");
+        let told = described["credentials"][0]["attributes"].as_str().unwrap();
+        assert_eq!(
+            told.split("; ").collect::<std::collections::BTreeSet<_>>(),
+            set
+        );
+        assert_eq!(
+            described,
+            serde_json::json!({
+                "session_identifier": "t.d",
+                "refresh_url": gate.keys.config().refresh_path(),
+                "scope": { "origin": "https://app.example", "include_site": false },
+                "credentials": [{
+                    "type": "cookie",
+                    "name": pair.strip_suffix("=proof").unwrap(),
+                    "attributes": told,
+                }],
+            })
+        );
+    }
 }

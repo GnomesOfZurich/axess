@@ -84,8 +84,14 @@ pub enum JtiReplayError {
     #[error("JWT `jti` already used: {0}")]
     AlreadyUsed(ReplayedJti),
 
+    /// The sender holds all the records the store keeps for one sender, so
+    /// this one was not recorded. It says something about the sender and
+    /// nothing about the store, which answers every other.
+    #[error("the sender holds its share of the JTI replay store")]
+    SenderFull,
+
     /// Storage failure independent of replay detection (e.g. backend
-    /// connection lost). Treated as a verification failure to fail closed.
+    /// connection lost). The token is refused, as [`JwtError::ReplayStore`].
     #[error("JTI replay store error: {0}")]
     Backend(String),
 }
@@ -122,12 +128,14 @@ impl JtiReplayError {
 ///
 /// The sender names who sent the value: [`JwtVerifier`] hands in the
 /// token's issuer, its length before it; the DPoP verifier the proof's key
-/// thumbprint; device-key request proofs the tenant and the key. Each ends
-/// with a separator or starts with a length, so a store that keeps one key
-/// per record keys it by the sender and the `jti` joined. A store that
-/// bounds what it holds bounds what one sender may hold apart, so one
+/// thumbprint; device-key request proofs their own namespace and the key's
+/// thumbprint, and no tenant, since one key may be registered in several.
+/// Each ends with a separator or starts with a length, so a store that keeps
+/// one key per record keys it by the sender and the `jti` joined. A store
+/// that bounds what it holds bounds what one sender may hold apart, so one
 /// sender cannot fill it for every other (`MemoryJtiReplayStore` in
-/// axess-core does).
+/// axess-core does), and refuses a sender at its share with
+/// [`JtiReplayError::SenderFull`].
 ///
 /// The sender and the `jti` are the token's own text, as long as the token
 /// made them. A store that logs them, or puts them in a
@@ -245,25 +253,18 @@ pub struct VerifiedClaims<C> {
 pub struct JwtVerifier<R = NoReplay> {
     jwks: Arc<RwLock<JwkSet>>,
     policy: JwsPolicy,
-    expected_issuer: Option<String>,
-    expected_audience: Option<String>,
-    clock_skew: Duration,
-    require_nbf: bool,
-    /// Whether a token must carry `exp`. On by default: a token that never
-    /// expires is a credential with no end, and the replay store cannot
-    /// bound it.
-    require_exp: bool,
+    /// The pinned issuer and audience or the caller's choice to accept any
+    /// (see [`allow_any_audience`](JwtVerifier::allow_any_audience) and
+    /// [`allow_any_issuer`](JwtVerifier::allow_any_issuer)), the clock skew,
+    /// and which time claims a token must carry. `exp` is one by default: a
+    /// token that never expires is a credential with no end, and the replay
+    /// store cannot bound it.
+    rules: ValidationConfig,
     /// The JOSE `typ` a token must carry; `None` does not read it.
     expected_typ: Option<String>,
     /// The longest a token may stay valid; `None` bounds nothing but `exp`.
     max_lifetime: Option<Duration>,
     replay: Option<R>,
-    /// The caller chose to accept any audience (see
-    /// [`allow_any_audience`](JwtVerifier::allow_any_audience)).
-    audience_waived: bool,
-    /// The caller chose to accept any issuer (see
-    /// [`allow_any_issuer`](JwtVerifier::allow_any_issuer)).
-    issuer_waived: bool,
     /// Injected clock; drives `exp` / `nbf` validation and replay-store
     /// TTL computation. Defaults to [`SystemClock`]. Set a
     /// `MockClock`-backed `Arc<dyn Clock>` via `with_clock` for DST tests.
@@ -278,16 +279,10 @@ impl JwtVerifier<NoReplay> {
         Self {
             jwks,
             policy: JwsPolicy::default(),
-            expected_issuer: None,
-            expected_audience: None,
-            clock_skew: Duration::from_secs(60),
-            require_nbf: false,
-            require_exp: true,
+            rules: ValidationConfig::new(),
             expected_typ: None,
             max_lifetime: None,
             replay: None,
-            audience_waived: false,
-            issuer_waived: false,
             clock: Arc::new(SystemClock),
         }
     }
@@ -337,13 +332,13 @@ impl<R> JwtVerifier<R> {
 
     /// Pin the expected `iss` claim; mismatches are rejected.
     pub fn with_issuer(mut self, iss: impl Into<String>) -> Self {
-        self.expected_issuer = Some(iss.into());
+        self.rules.issuer = Some(iss.into());
         self
     }
 
     /// Pin the expected `aud` claim; jsonwebtoken validates against it.
     pub fn with_audience(mut self, aud: impl Into<String>) -> Self {
-        self.expected_audience = Some(aud.into());
+        self.rules.audience = Some(aud.into());
         self
     }
 
@@ -363,7 +358,7 @@ impl<R> JwtVerifier<R> {
     /// against an audience.
     #[must_use]
     pub fn allow_any_audience(mut self) -> Self {
-        self.audience_waived = true;
+        self.rules.allow_any_audience = true;
         self
     }
 
@@ -379,29 +374,29 @@ impl<R> JwtVerifier<R> {
     /// named by the key set of the trust domain in its `sub`.
     #[must_use]
     pub fn allow_any_issuer(mut self) -> Self {
-        self.issuer_waived = true;
+        self.rules.allow_any_issuer = true;
         self
     }
 
     /// Whether an `iss` is pinned.
     pub fn has_issuer(&self) -> bool {
-        self.expected_issuer.is_some()
+        self.rules.issuer.is_some()
     }
 
     /// Whether accepting any issuer was stated by name, with
     /// [`allow_any_issuer`](Self::allow_any_issuer).
     pub fn allows_any_issuer(&self) -> bool {
-        self.issuer_waived
+        self.rules.allow_any_issuer
     }
 
     /// Whether an `aud` is pinned.
     pub fn has_audience(&self) -> bool {
-        self.expected_audience.is_some()
+        self.rules.audience.is_some()
     }
 
     /// The clock-skew tolerance applied to `exp` and `nbf` (default 60 s).
     pub fn clock_skew(&self) -> Duration {
-        self.clock_skew
+        self.rules.leeway
     }
 
     /// The JOSE `typ` a token must carry, set by [`with_typ`](Self::with_typ);
@@ -419,13 +414,13 @@ impl<R> JwtVerifier<R> {
     /// leeway, since a fraction would be dropped and a skew that large keeps
     /// an expired token valid for as long as it says.
     pub fn with_clock_skew(mut self, skew: Duration) -> Self {
-        self.clock_skew = skew;
+        self.rules.leeway = skew;
         self
     }
 
     /// Require the `nbf` claim to be present.
     pub fn require_nbf(mut self, required: bool) -> Self {
-        self.require_nbf = required;
+        self.rules.require_nbf = required;
         self
     }
 
@@ -433,7 +428,7 @@ impl<R> JwtVerifier<R> {
     /// bound on a token's life turns this off; a token without `exp` is
     /// otherwise valid forever and replayable without limit.
     pub fn require_exp(mut self, required: bool) -> Self {
-        self.require_exp = required;
+        self.rules.require_exp = required;
         self
     }
 
@@ -487,16 +482,10 @@ impl<R> JwtVerifier<R> {
         JwtVerifier {
             jwks: self.jwks,
             policy: self.policy,
-            expected_issuer: self.expected_issuer,
-            expected_audience: self.expected_audience,
-            clock_skew: self.clock_skew,
-            require_nbf: self.require_nbf,
-            require_exp: self.require_exp,
+            rules: self.rules,
             expected_typ: self.expected_typ,
             max_lifetime: self.max_lifetime,
             replay: Some(store),
-            audience_waived: self.audience_waived,
-            issuer_waived: self.issuer_waived,
             clock: self.clock,
         }
     }
@@ -515,9 +504,10 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
     /// Verify `token` and deserialise the custom claims into `C`.
     ///
     /// Returns [`VerifiedClaims<C>`] on success. Failures map to
-    /// [`JwtError`]; replay-store errors are folded into
-    /// [`JwtError::VerificationFailed`] so callers can treat them
-    /// uniformly with signature failures. A token without a `kid` header is
+    /// [`JwtError`]: a `jti` seen before is
+    /// [`JwtError::VerificationFailed`], as a bad signature is, and a replay
+    /// store that did not answer or has no room for the issuer is
+    /// [`JwtError::ReplayStore`]. A token without a `kid` header is
     /// [`JwtError::MissingKid`].
     pub async fn verify<C: DeserializeOwned>(
         &self,
@@ -531,7 +521,8 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
     /// algorithm both this verifier's policy and `algorithms` hold is
     /// accepted, under the policy's RSA floor, and a token without a `kid`
     /// is verified against each key of the set ([`KeyChoice::EachKey`])
-    /// instead of refused. Crate-private, so no other path verifies a token
+    /// instead of refused. A `typ` other than `JWT` or `JOSE` is refused
+    /// (JWT-SVID section 2.3). Crate-private, so no other path verifies a token
     /// that names no key.
     #[cfg(feature = "jwt-svid")]
     pub(crate) async fn verify_for_svid<C: DeserializeOwned>(
@@ -549,6 +540,20 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
                     self.policy
                 ))
             })?;
+        super::validation::check_length(token)?;
+        // Before the token is verified, which spends its `jti`: one of another
+        // kind is still to be used by whoever it is for.
+        let typ = jsonwebtoken::decode_header(token)
+            .map_err(|e| JwtError::InvalidHeader(crate::remote_text::error_text(&e)))?
+            .typ;
+        if typ.is_some_and(|typ| {
+            !typ.eq_ignore_ascii_case("JWT") && !typ.eq_ignore_ascii_case("JOSE")
+        }) {
+            return Err(JwtError::VerificationFailed(
+                "the token is of another kind: a JWT-SVID's `typ` is JWT or JOSE when it has one"
+                    .to_string(),
+            ));
+        }
         self.verify_with(token, KeyChoice::EachKey, &policy).await
     }
 
@@ -560,7 +565,7 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
         choice: KeyChoice,
         policy: &JwsPolicy,
     ) -> Result<VerifiedClaims<C>, JwtError> {
-        if self.expected_audience.is_none() && !self.audience_waived {
+        if self.rules.audience.is_none() && !self.rules.allow_any_audience {
             return Err(JwtError::VerificationFailed(
                 "no audience is pinned: a token minted for any other service of the same \
                  issuer would verify. Call with_audience, or allow_any_audience to state \
@@ -568,7 +573,7 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
                     .to_string(),
             ));
         }
-        if self.expected_issuer.is_none() && !self.issuer_waived {
+        if self.rules.issuer.is_none() && !self.rules.allow_any_issuer {
             return Err(JwtError::VerificationFailed(
                 "no issuer is pinned: a token signed by any key in the set would verify. \
                  Call with_issuer, or allow_any_issuer to state that accepting any issuer \
@@ -576,16 +581,6 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
                     .to_string(),
             ));
         }
-        let config = ValidationConfig {
-            issuer: self.expected_issuer.clone(),
-            audience: self.expected_audience.clone(),
-            leeway: self.clock_skew,
-            require_nbf: self.require_nbf,
-            require_exp: self.require_exp,
-            allow_any_audience: self.audience_waived,
-            allow_any_issuer: self.issuer_waived,
-        };
-
         let raw = {
             // Hold the read lock only across the synchronous decode;
             // never across `.await`.
@@ -596,7 +591,7 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
             verify_jwt_choosing(
                 token,
                 &guard,
-                &config,
+                &self.rules,
                 policy,
                 &*self.clock,
                 self.expected_typ.as_deref(),
@@ -621,14 +616,21 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
         let jti = raw.get("jti").and_then(|v| v.as_str()).map(String::from);
 
         self.check_lifetime(exp, iat)?;
-        self.record_jti(iss.as_deref(), jti.as_deref(), exp).await?;
-
-        let custom: C = serde_json::from_value(raw).map_err(|e| {
+        // With a replay store, read once before the `jti` is recorded: a
+        // token the caller cannot use is not used up. What is read then is
+        // dropped, so that the claims are not held across the store's answer
+        // and need not be `Send`.
+        let unreadable = |e: &serde_json::Error| {
             JwtError::VerificationFailed(format!(
                 "deserialise custom claims: {}",
-                crate::remote_text::parse_error(&e)
+                crate::remote_text::parse_error(e)
             ))
-        })?;
+        };
+        if self.replay.is_some() {
+            C::deserialize(&raw).map(drop).map_err(|e| unreadable(&e))?;
+        }
+        self.record_jti(iss.as_deref(), jti.as_deref(), exp).await?;
+        let custom: C = serde_json::from_value(raw).map_err(|e| unreadable(&e))?;
 
         Ok(VerifiedClaims {
             iss,
@@ -682,17 +684,24 @@ impl<R: JtiReplayStore> JwtVerifier<R> {
                 "replay store configured but token has no `jti` claim".into(),
             )
         })?;
-        let ttl = compute_replay_ttl(exp, self.clock_skew, &*self.clock);
+        let ttl = compute_replay_ttl(exp, self.rules.leeway, &*self.clock);
         store
             .check_and_record(&replay_sender(iss), jti, ttl)
             .await
             // The store's text may quote the key it was handed, which is the
             // token's: escaped and cut as every other remote text.
             .map_err(|e| {
-                JwtError::VerificationFailed(format!(
-                    "jti replay: {}",
-                    crate::remote_text::error_text(&e)
-                ))
+                let text = crate::remote_text::error_text(&e);
+                match e {
+                    JtiReplayError::AlreadyUsed(_) => {
+                        JwtError::VerificationFailed(format!("jti replay: {text}"))
+                    }
+                    // The sender here is the issuer, whose share all its
+                    // tokens fill: no fault of the one that finds it full.
+                    JtiReplayError::SenderFull | JtiReplayError::Backend(_) => {
+                        JwtError::ReplayStore(text)
+                    }
+                }
             })
     }
 }

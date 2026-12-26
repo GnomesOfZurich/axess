@@ -63,3 +63,32 @@ async fn a_file_that_is_only_a_torn_line_is_emptied_first() {
 
     assert_clean(&path, 1);
 }
+
+/// The last newline is looked for from the end of the file in pieces of
+/// 8 KiB: a day file longer than one piece, with a torn line shorter or
+/// longer than one, is cut back to its last whole line and takes the batch.
+#[tokio::test]
+async fn a_torn_line_of_any_length_is_cut_from_a_file_longer_than_one_read() {
+    let tmp = tempdir();
+    let archiver = FilesystemAuditArchiver::new(tmp.path());
+    let many: Vec<_> = (0..60).map(|_| make_event(2026, 5, 19)).collect();
+    archiver.archive_batch(&bid("many"), &many).await.unwrap();
+    let path = day_file(&archiver);
+    assert!(std::fs::metadata(&path).unwrap().len() > 8192, "the case");
+
+    let mut whole = many.len();
+    for torn in [1, 9_000, 20_000] {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &vec![b'{'; torn]).unwrap();
+        drop(file);
+        archiver
+            .archive_batch(&bid(&format!("after {torn}")), &[make_event(2026, 5, 19)])
+            .await
+            .unwrap();
+        whole += 1;
+        assert_clean(&path, whole);
+    }
+}

@@ -15,8 +15,8 @@ use axess::authn::{
 use axess::client_address::TrustedProxies;
 use axess::federation::oauth::OAuthCallbackRoute;
 use axess::federation::oauth::{
-    BackChannelLogoutHandler, ClientAssertionSigner, DpopKey, EgressPolicy, JwsPolicy, OAuthError,
-    OAuthLoginOptions, OAuthProvider, OAuthProviderConfig,
+    Algorithm, BackChannelLogoutHandler, ClientAssertionSigner, DpopKey, EgressPolicy, JwsPolicy,
+    OAuthError, OAuthLoginOptions, OAuthProviderConfig,
 };
 use axess::profile::SecurityProfile;
 use axess::testing::{MockFactorStore, MockIdentityStore};
@@ -32,7 +32,6 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use jsonwebtoken::Algorithm;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -349,32 +348,25 @@ pub async fn build_on(config: Config, clock: Arc<dyn Clock>) -> Result<App, Buil
         ))
         .with_clock(clock.clone())
         .with_registry(registry.clone());
-    let mut for_logout = Vec::new();
     for settings in &config.providers {
-        let discover = |s: &ProviderSettings| {
-            let (s, clock) = (s.clone(), clock.clone());
-            async move {
-                s.discover_on(clock)
-                    .await
-                    .map_err(|e| BuildError::Provider(s.name.clone(), e))
-            }
-        };
-        builder = builder.with_oauth_provider(discover(settings).await?);
-        let provider: Arc<dyn OAuthProvider> = Arc::new(discover(settings).await?);
-        for_logout.push(provider);
+        let provider = settings
+            .discover_on(clock.clone())
+            .await
+            .map_err(|e| BuildError::Provider(settings.name.clone(), e))?;
+        builder = builder.with_oauth_provider(provider);
     }
     let authn = Arc::new(builder.build());
 
     // IdP-initiated logout: the IdP POSTs a signed logout token here and the
-    // sessions it names end. The handler shares the service's `sid` map, which
-    // every login fills, and its registry, which the session layer consults.
-    let backchannel = BackChannelLogoutHandler::new(
-        &for_logout,
+    // sessions it names end. The handler shares the service's providers, its
+    // `sid` map, which every login fills, and its registry, which the session
+    // layer consults.
+    let backchannel = BackChannelLogoutHandler::for_live_providers(
+        authn.live_oauth_providers(),
         Arc::new(SessionRegistryAdapter(registry.clone())),
         authn.sid_map(),
         clock.clone(),
     )
-    .ok_or_else(|| BuildError::Setup("no provider advertises an issuer".into()))?
     .with_audit(authn.backchannel_logout_audit());
 
     let identities = Arc::new(MemoryFederatedIdentities::new());
@@ -693,19 +685,19 @@ async fn callback(
 
     // Becoming authenticated cleared the session's custom data; keep what
     // logout needs. The ID token is the `id_token_hint` of RP-initiated logout.
-    session
-        .set_custom(
-            SESSION_PROVIDER,
-            serde_json::Value::String(claims.provider.to_string()),
+    keep_for_logout(
+        &session,
+        SESSION_PROVIDER,
+        serde_json::Value::String(claims.provider.to_string()),
+    )
+    .await;
+    if let Some(hint) = &claims.id_token_hint {
+        keep_for_logout(
+            &session,
+            SESSION_ID_TOKEN_HINT,
+            serde_json::Value::String(String::from(&**hint)),
         )
         .await;
-    if let Some(hint) = &claims.id_token_hint {
-        session
-            .set_custom(
-                SESSION_ID_TOKEN_HINT,
-                serde_json::Value::String(String::from(&**hint)),
-            )
-            .await;
     }
     if let Some(refresh) = &claims.refresh_token {
         state.refresh_tokens.insert(
@@ -717,14 +709,14 @@ async fn callback(
             },
             state.clock.now(),
         );
-        session
-            .set_custom(
-                SESSION_SUBJECT,
-                serde_json::Value::String(claims.subject.clone()),
-            )
-            .await;
+        keep_for_logout(
+            &session,
+            SESSION_SUBJECT,
+            serde_json::Value::String(claims.subject.clone()),
+        )
+        .await;
         if let Some(nonce) = claims.additional_claims.get("nonce") {
-            session.set_custom(SESSION_NONCE, nonce.clone()).await;
+            keep_for_logout(&session, SESSION_NONCE, nonce.clone()).await;
         }
     }
     let landing = match resolution {
@@ -732,6 +724,15 @@ async fn callback(
         Resolution::Found(_) => "/profile",
     };
     Redirect::to(landing).into_response()
+}
+
+/// Keep `value` under `key` for the logout. The session refuses a value it
+/// has no room for beside the rest, an ID token of unusual size say: the
+/// login stands, and the logout goes without it.
+async fn keep_for_logout(session: &AuthSession, key: &str, value: serde_json::Value) {
+    if !session.set_custom(key, value).await {
+        tracing::warn!(key, "the session has no room for what the logout needs");
+    }
 }
 // ANCHOR_END: callback
 
@@ -756,9 +757,21 @@ async fn logout(
     // through, so the scope is read before the session is cleared.
     let oauth = authn.oauth_for_session(&session).await;
     state.refresh_tokens.remove(&session.session_key().await);
-    if let Err(e) = authn.logout(&session).await {
+    match authn.logout(&session).await {
+        Ok(()) => {}
+        // No store could be asked about the session, or the request did not
+        // prove the key it is bound to, so it is still there: the person is
+        // not told that they are signed out. An application in production keeps
+        // the `UncheckedSession` the first error carries and gives it to
+        // `end_unchecked_session` once the stores answer.
+        Err(
+            unended @ (axess::authn::AuthnError::SessionNotEnded(_)
+            | axess::authn::AuthnError::BoundSessionNotEnded),
+        ) => {
+            return unended.into_response();
+        }
         // The session is ended whatever the audit store did.
-        tracing::error!(error = %e, "logout audit failed");
+        Err(e) => tracing::error!(error = %e, "logout audit failed"),
     }
     // The IdP hands `state` back on the post-logout redirect. The landing
     // page is static and has nothing to protect, so it is not checked; an

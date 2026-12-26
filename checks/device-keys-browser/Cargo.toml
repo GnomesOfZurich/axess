@@ -1,0 +1,47 @@
+# The browser front-end of the device keys, run by a real browser.
+#
+# Every other test of `device-keys` signs with a software key and speaks the
+# wire format this repository wrote down from the draft. This crate is the
+# one place where a browser reads that format: it serves an application with
+# device keys over TLS on the loopback address, starts Chromium or Chrome on
+# it, and checks from the server's side what the browser registered,
+# refreshed and was served as.
+#
+#   AXESS_CHROMIUM=/usr/bin/chromium cargo run -p axess-check-device-keys-browser
+#
+# Without AXESS_CHROMIUM it refuses, and does not report success. It needs no
+# TPM and no Secure Enclave: Chromium's own switch for manual testing keeps
+# the keys in software. CI runs it in a job of its own
+# (`device_keys_browser` in .github/workflows/ci.yml).
+[package]
+name = "axess-check-device-keys-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axess-clock = { workspace = true }
+# `testing` for the sign-in without a factor, the fixed keys and the
+# assembly of a test application.
+axess-core = { workspace = true, features = ["device-keys", "jwt-aws-lc", "memory", "testing"] }
+axess-factors = { workspace = true, features = ["key-proof", "jwt-aws-lc"] }
+axum = { workspace = true, features = ["http1", "tokio"] }
+base64 = { workspace = true }
+# Mints the certificate of the loopback server. Chromium reads the headers of
+# a device-bound session on a TLS connection alone. On aws-lc-rs, as the
+# server is: the default features bring in ring, which deny-production.toml
+# keeps out of every graph without dev-dependencies.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+# A profile directory of its own for each browser started.
+tempfile = "3.27.0"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "sync", "time", "fs", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tower = { version = "0.5.3", features = ["util"] }

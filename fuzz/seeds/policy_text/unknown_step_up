@@ -1,0 +1,2 @@
+@step_up("sms")
+permit (principal, action, resource);

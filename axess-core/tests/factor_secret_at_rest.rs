@@ -5,9 +5,11 @@
 #![cfg(feature = "testing")]
 
 mod hotp_code;
+mod totp_code;
 use axess_clock::testing::Shift;
 use axess_core::testing::fixtures as common;
 use hotp_code::generate_hotp_code;
+use totp_code::generate_totp_code;
 
 use axess_clock::Clock;
 use axess_clock::testing::MockClock;
@@ -18,7 +20,7 @@ use axess_core::authn::error::AuthnError;
 use axess_core::authn::factor_secret::{FactorSecretBinding, FactorSecretCipher};
 use axess_core::{
     authn::{
-        factor::{FactorConfig, FactorCredential, FactorKind, HotpConfig},
+        factor::{FactorConfig, FactorCredential, FactorKind, HotpConfig, TotpConfig},
         service::{AuthnService, FactorOutcome},
         store::{AuthMethod, FactorStore},
         types::AuthnScope,
@@ -110,6 +112,7 @@ async fn stored(factors: &MockFactorStore, scope: &AuthnScope) -> Option<FactorC
 fn secret_of(config: &FactorConfig) -> &FactorSecret {
     match config {
         FactorConfig::Hotp(cfg) => &cfg.secret,
+        FactorConfig::Totp(cfg) => &cfg.secret,
         _ => unreachable!(),
     }
 }
@@ -375,4 +378,87 @@ async fn a_tenant_template_is_copied_to_the_user_row_sealed_for_that_user() {
         login(&svc, 1).await.unwrap(),
         FactorOutcome::Authenticated
     ));
+}
+
+/// One authenticator app for `alice`, with `secret` as her row holds it.
+fn authenticator(secret: FactorSecret) -> MockFactorStore {
+    MockFactorStore::new()
+        .with_factor(
+            user_scope(),
+            FactorConfig::Totp(TotpConfig {
+                secret,
+                ..TotpConfig::default()
+            }),
+        )
+        .with_method(
+            &uid("u1"),
+            AuthMethod::sequential("totp", vec![FactorKind::Totp], user_scope()),
+        )
+}
+
+async fn login_with_an_authenticator(
+    svc: &axess_core::authn::service::RequestAuthnService<MockIdentityStore, MockFactorStore>,
+    clock: &MockClock,
+) -> Result<
+    FactorOutcome,
+    AuthnError<<MockIdentityStore as axess_core::authn::store::IdentityLookup>::Error>,
+> {
+    let session = test_session();
+    svc.begin_login("alice", "default", &session).await.unwrap();
+    let code = generate_totp_code(SECRET, clock.now().try_into().unwrap());
+    svc.verify_factor(&FactorCredential::OtpCode(code.into()), &session)
+        .await
+}
+
+async fn authenticator_row(factors: &MockFactorStore) -> FactorConfig {
+    factors
+        .load_factor(&user_scope(), FactorKind::Totp)
+        .await
+        .unwrap()
+        .expect("the row is there")
+}
+
+/// An authenticator app's secret is under the same rules as a hardware
+/// token's: a plain one is refused by default and its row left as it was.
+#[tokio::test]
+async fn a_plain_authenticator_secret_is_refused_by_default() {
+    let clock = common::test_clock();
+    let factors = authenticator(SECRET.into());
+    let svc = service(&clock, factors.clone(), Some(cipher(&clock, KEY_A)));
+
+    let err = login_with_an_authenticator(&svc, &clock).await.unwrap_err();
+    assert!(
+        matches!(&err, AuthnError::Internal(text) if text.contains("plain text")),
+        "{err:?}"
+    );
+    assert!(!secret_of(&authenticator_row(&factors).await).is_sealed());
+}
+
+#[tokio::test]
+async fn an_authenticator_secret_is_sealed_by_a_login_and_stays_sealed() {
+    let clock = common::test_clock();
+    let factors = authenticator(SECRET.into());
+    let cipher = cipher(&clock, KEY_A).with_plain_secrets(LegacyBlobs::AcceptUntil(future()));
+    let svc = service(&clock, factors.clone(), Some(cipher));
+
+    let outcome = login_with_an_authenticator(&svc, &clock).await.unwrap();
+    assert!(
+        matches!(outcome, FactorOutcome::Authenticated),
+        "{outcome:?}"
+    );
+    let sealed = authenticator_row(&factors).await;
+    assert!(secret_of(&sealed).is_sealed(), "still plain at rest");
+
+    clock.advance(SignedDuration::minutes(5));
+    let outcome = login_with_an_authenticator(&svc, &clock).await.unwrap();
+    assert!(
+        matches!(outcome, FactorOutcome::Authenticated),
+        "a sealed secret opens for the next code: {outcome:?}"
+    );
+    let after = authenticator_row(&factors).await;
+    assert_eq!(
+        serde_json::to_value(secret_of(&after)).unwrap(),
+        serde_json::to_value(secret_of(&sealed)).unwrap(),
+        "an unchanged secret is not sealed again"
+    );
 }

@@ -202,6 +202,73 @@ async fn finish_oauth_login_caps_the_callback_provider_name() {
     );
 }
 
+/// The callback's `iss` is held to the same cap: one byte over is refused as
+/// an invalid parameter, exactly the cap passes and fails later.
+#[tokio::test]
+async fn finish_oauth_login_caps_the_callback_issuer() {
+    use axess_core::validation::MAX_OAUTH_PARAM_BYTES;
+    use axess_factors::oauth::OAuthError;
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let authn = AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(clock)
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let session = test_session();
+    let finish = async |len: usize| {
+        let iss = "i".repeat(len);
+        let route = OAuthCallbackRoute::global("size-idp5");
+        authn
+            .finish_oauth_login(route, "short-code", "short-state", Some(&iss), &session)
+            .await
+    };
+
+    let over = finish(MAX_OAUTH_PARAM_BYTES + 1).await;
+    assert!(
+        matches!(over, Err(OAuthError::InvalidParameter)),
+        "{over:?}"
+    );
+    let at_cap = finish(MAX_OAUTH_PARAM_BYTES).await;
+    assert!(matches!(at_cap, Err(OAuthError::NoFlow)), "{at_cap:?}");
+}
+
+/// A signed response is taken up to 16 KiB and the callback's provider name up
+/// to the cap of the other parameters; a byte more of either is refused as an
+/// invalid parameter. What is within both fails later, with no login begun.
+#[tokio::test]
+async fn finish_oauth_login_jarm_caps_the_response_and_the_provider_name() {
+    use axess_core::validation::MAX_OAUTH_PARAM_BYTES;
+    use axess_factors::oauth::OAuthError;
+    let clock = common::test_clock();
+    let identity = MockIdentityStore::new()
+        .with_clock(clock.clone())
+        .with_tenant(test_tenant());
+    let authn = AuthnService::builder(identity, MockFactorStore::new())
+        .with_clock(clock)
+        .build()
+        .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    let session = test_session();
+    for (response, name, refused) in [
+        (16 * 1024, MAX_OAUTH_PARAM_BYTES, false),
+        (16 * 1024 + 1, 1, true),
+        (1, MAX_OAUTH_PARAM_BYTES + 1, true),
+    ] {
+        let (response, name) = ("r".repeat(response), "p".repeat(name));
+        let route = OAuthCallbackRoute::global(&name);
+        let res = authn
+            .finish_oauth_login_jarm(route, &response, &session)
+            .await;
+        let case = format!("response of {}, name of {}", response.len(), name.len());
+        match res {
+            Err(OAuthError::InvalidParameter) => assert!(refused, "{case}"),
+            Err(OAuthError::NoFlow) => assert!(!refused, "{case}"),
+            other => panic!("{case}: {other:?}"),
+        }
+    }
+}
+
 /// `is_oauth_expired` boundary: at exactly the configured
 /// `ceremony_timeout`, the ceremony is NOT yet expired. Pins the
 /// `>` comparison: `>=`/`==`/`<` would all flip the verdict at the

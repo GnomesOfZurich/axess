@@ -24,9 +24,10 @@ const MAX_SECONDS: i64 = MAX_DAYS * SECONDS_PER_DAY + (SECONDS_PER_DAY - 1);
 /// # Range
 ///
 /// From [`Timestamp::MIN`], `-262143-01-01T00:00:00Z`, to
-/// [`Timestamp::MAX`], `+262142-12-31T23:59:59.999999999Z`. Every
-/// constructor refuses a value outside it, so every stored value reads as
-/// itself. The two ends are the ends of the range and mean nothing else: an
+/// [`Timestamp::MAX`], `+262142-12-31T23:59:59.999999999Z`. A constructor
+/// refuses a value outside it, so every stored value reads as itself; the
+/// two that take the nearest reading instead say so
+/// ([`Timestamp::new_saturating`], [`Timestamp::from_system_time`]). The two ends are the ends of the range and mean nothing else: an
 /// end that may never come is an [`Until`](crate::Until).
 ///
 /// # Arithmetic
@@ -84,6 +85,53 @@ impl Timestamp {
             return None;
         }
         Some(Timestamp { secs, nanos })
+    }
+
+    /// The reading nearest to `nanos` nanoseconds past the Unix second
+    /// `secs`: what [`Timestamp::new`] gives wherever it gives one, and
+    /// never a refusal.
+    ///
+    /// - A second before the range is [`Timestamp::MIN`] and one after it is
+    ///   [`Timestamp::MAX`], whatever `nanos` is.
+    /// - A `nanos` of a whole second or more is the last nanosecond of
+    ///   `secs`. It is not carried into the next second: a library that
+    ///   keeps a leap second as such a fraction means the second before it.
+    ///
+    /// The order is kept: of two pairs, the later one never gives the
+    /// earlier reading.
+    ///
+    /// For code that must have a reading and has no way to refuse, such as a
+    /// log stamp. A value that may be wrong is read with [`Timestamp::new`],
+    /// which says so. A second after the range reads as [`Timestamp::MAX`],
+    /// which is [`Until::LEGACY_FOREVER`]: an end computed from it is
+    /// `Forever`.
+    ///
+    /// [`Until::LEGACY_FOREVER`]: crate::Until::LEGACY_FOREVER
+    ///
+    /// ```
+    /// use axess_clock::Timestamp;
+    ///
+    /// assert_eq!(Some(Timestamp::new_saturating(60, 5)), Timestamp::new(60, 5));
+    /// assert_eq!(Timestamp::new_saturating(i64::MAX, 0), Timestamp::MAX);
+    /// assert_eq!(Timestamp::new_saturating(i64::MIN, 0), Timestamp::MIN);
+    /// assert_eq!(
+    ///     Timestamp::new_saturating(59, 1_500_000_000).to_rfc3339(),
+    ///     "1970-01-01T00:00:59.999999999Z"
+    /// );
+    /// ```
+    pub const fn new_saturating(secs: i64, nanos: u32) -> Timestamp {
+        if secs < MIN_SECONDS {
+            return Timestamp::MIN;
+        }
+        if secs > MAX_SECONDS {
+            return Timestamp::MAX;
+        }
+        let nanos = if nanos < NANOS_PER_SECOND {
+            nanos
+        } else {
+            NANOS_PER_SECOND - 1
+        };
+        Timestamp { secs, nanos }
     }
 
     /// The reading at a count of whole seconds since the Unix epoch, or

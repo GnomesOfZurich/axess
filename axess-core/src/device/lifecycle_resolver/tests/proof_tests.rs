@@ -295,6 +295,9 @@ async fn a_valid_cookie_does_not_open_another_users_device() {
     assert_ne!(resolved, id, "alice's cookie names alice's device only");
 }
 
+/// Neither the signed-in owner nor a guest is given a revoked device for
+/// its token. A guest's request records no sighting, so nothing after the
+/// load would report the revocation.
 #[tokio::test]
 async fn a_revoked_device_is_not_recognised_by_its_token() {
     let resolver = resolver_for(Some("alice"));
@@ -314,6 +317,13 @@ async fn a_revoked_device_is_not_recognised_by_its_token() {
         .unwrap()
         .1
         .to_string();
+    let parts = with_cookie(req_with(Some("UA"), Some(tenant()), None), &value);
+    let guest = resolver.clone().with_user_fn(|_| None);
+    assert_eq!(
+        guest.resolve(&parts.cx()).await.unwrap().map(|b| b.id()),
+        Some(id),
+        "before the revocation the token names the device to a guest"
+    );
     resolver
         .lifecycle
         .store()
@@ -326,7 +336,7 @@ async fn a_revoked_device_is_not_recognised_by_its_token() {
         .await
         .unwrap();
 
-    let parts = with_cookie(req_with(Some("UA"), Some(tenant()), None), &value);
+    assert_eq!(guest.resolve(&parts.cx()).await.unwrap(), None);
     let resolved = resolver
         .resolve(&parts.cx())
         .await

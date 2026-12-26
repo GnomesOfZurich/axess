@@ -7,3 +7,17 @@
 pub use axess_factors::outbound_oauth_client::{
     ClientAuthMethod, OAuthClientError, OutboundOAuthClient,
 };
+
+/// The signer of [`ClientAuthMethod::PrivateKeyJwt`], the stored shape of its
+/// settings, and why one could not be built.
+pub use axess_factors::client_assertion::{
+    ClientAssertionError, ClientAssertionSigner, SignerSpec,
+};
+
+/// The algorithm a [`ClientAssertionSigner`] signs with.
+pub use axess_factors::jwt::Algorithm;
+
+/// The policy of [`OutboundOAuthClient::new_screened`], why it refused a
+/// token URL, and the settings of
+/// [`OutboundOAuthClient::with_client_settings`].
+pub use axess_factors::egress::{ClientSettings, EgressPolicy, EgressRefusal};

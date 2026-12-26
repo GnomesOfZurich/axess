@@ -9,16 +9,24 @@ and an account's live reset links are bounded.
 
 An impersonation session lasts only while the administrator who began it
 is in good standing. Suspending or deleting them, or ending their sessions,
-ends it on its next request.
+ends it on its next request. So does ending the one session it was begun
+on, by any key that session had: a provider's logout token for the login, or
+a kick.
 
 **How.** The session is registered under the target, so the target's own
-revocations reach it. `begin_impersonation` also registers an entry under
+revocations reach it. A second entry stands under
 the administrator, keyed by the SHA-256 of a dedicated tag, the
 administrator, the target and the start time
-(`Impersonation::registry_anchor`). The key does not change when the
+(`Impersonation::registry_anchor`). It is the entry of the session the
+impersonation was begun on, moved to that key in one step as a rotation moves
+one, so an ending by an earlier key follows it, and a session that was ended
+meanwhile leaves nothing to move and refuses the impersonation. The key does not change when the
 session rotates and names no session row. On every request of an
 impersonated session, the session layer asks the registry about both
-entries and ends the session when either is gone. `suspend_user`,
+entries and ends the session when either is gone. `AuthGate::live` and the
+authorization gates ask the same, so it holds under a layer built without a
+registry as well, and a socket under a `RevocationAwareSocket` watches both
+entries. `suspend_user`,
 `delete_user` and `invalidate_user_sessions` end every entry under the
 administrator, the anchor included; `end_impersonation` removes it.
 
@@ -32,13 +40,27 @@ to the registry.
   `UnknownLiveness` policy decides, as for any session.
 - A registry that holds entries for a bounded time keeps the anchor alive
   while the impersonation is in use.
+- An impersonation registers two entries: the anchor, under the administrator,
+  and the session itself, under the target. The target's session limit is not
+  applied when it begins; at the target's next login it counts as one of their
+  sessions.
 - The anchor counts as one of the administrator's sessions for
-  `with_max_sessions_per_user`; evicting it ends the impersonation.
+  `with_max_sessions_per_user`, in place of the session the impersonation was
+  begun on and with that session's age; evicting it ends the impersonation. Under a limit, a registry that
+  cannot list the administrator's sessions refuses the impersonation (`NoFlow`,
+  audit reason `session_not_registered`).
 
 **Who may begin one.**
 
 - An administrator cannot impersonate themselves (`NoFlow`, audit reason
   `self_impersonation`).
+- Of two requests that begin an impersonation on the same session one does.
+  The other leaves the session as it was (`NoFlow`, reason
+  `session_not_claimed`); `ExternalService` with that reason says that the
+  session store did not answer.
+- An administrator whose session was ended since cannot begin one: the service
+  asks its registry where the session layer has none, ends the session and
+  refuses (`NoFlow`, reason `session_not_claimed`).
 - `AuthnServiceBuilder::with_impersonation_max_authn_age(window)` refuses
   an administrator whose authentication is older than `window` (`NoFlow`,
   reason `authn_too_old`); they step up and retry. There is no limit by
@@ -60,7 +82,8 @@ The issuer URL a tenant writes, and every URL its discovery document
 names, are checked before they are fetched, and every connection is
 checked again at the address it resolves to. Plain HTTP and any loopback,
 private, link-local, unique-local, shared-address, metadata, unspecified
-or multicast destination are refused by name.
+or multicast destination are refused by name, an IPv6 address that carries a
+reserved IPv4 one included.
 
 ### The policy
 
@@ -156,8 +179,10 @@ token exchange, stored delegation and the cloud STS adapters.
   builds; `ClientSettings::trust_anchors` for one client;
   `ClientSettings::root_certificate` adds one root beside them.
 - An empty set is refused when made (`TrustAnchorsError::NoCertificate`),
-  and an empty platform store when a client is built
-  (`ClientBuildError::Tls`).
+  and a platform store that is empty or cannot be read when a client is
+  built (`ClientBuildError::Tls`); see
+  [Security posture](../production/security-posture.md#trust-anchors) for
+  what each system's store distrusts.
 - The TLS configuration is built from the installed provider and the
   anchors and handed to the HTTP client whole.
 
@@ -173,8 +198,11 @@ refused. openidconnect is built without an HTTP client of its own.
 
 ### Failure modes
 
-- A refusal is an `OAuthError::Config` naming the setting and the range,
-  never the URL.
+- A URL the policy refuses is a configuration error naming the setting and
+  the range, not the URL (`OAuthError::Config`, `SocialError::Config`,
+  `OAuthClientError::EgressRefused`). A plain-HTTP endpoint in the discovery
+  document, and a name that resolves to a refused address, come out as a
+  failed discovery or key fetch, whose text may name the URL.
 - A screened client never follows `HTTP_PROXY`, `HTTPS_PROXY` or
   `ALL_PROXY`, since a proxy that resolves names would hide the
   destination. Behind such a proxy, use `unscreened()` (which follows
@@ -202,7 +230,8 @@ audit row) and the same single Argon2id hash, which the taken path drops.
 - Send the verification mail off the request path (a queue or a spawned
   task), or the mail server's time tells free from taken.
 - An identifier another account took between begin and complete answers
-  as a wrong secret and creates nothing.
+  as a wrong secret and creates nothing (or as `AuthnError::Store`, when it
+  is taken while the account is being created).
 - A passkey is enrolled after completion, from the authenticated session;
   a session pending a signup cannot enrol one.
 

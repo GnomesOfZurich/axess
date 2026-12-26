@@ -356,8 +356,11 @@ impl OAuthProviderConfig {
                 crate::remote_text::parse_error(&e)
             ))
         })?;
-        if let Some(signer) = dpop {
-            Self::check_bound_token(&token.token_type, &token.access_token, signer.key)?;
+        match dpop {
+            Some(signer) => {
+                Self::check_bound_token(&token.token_type, &token.access_token, signer.key)?;
+            }
+            None => Self::check_bearer(&token.token_type)?,
         }
         Ok(token)
     }
@@ -434,23 +437,44 @@ impl OAuthProviderConfig {
             .ok_or_else(|| OAuthError::Config("no token endpoint in metadata".to_string()))
     }
 
-    /// A DPoP-bound response says so, and an access token that is a JWT with
-    /// a `cnf.jkt` carries the thumbprint of the key that signed the proof.
-    pub(super) fn check_bound_response(
+    /// The token of a response is of the type the request asked for: bound to
+    /// `key` when a proof was sent ([`check_bound_token`](Self::check_bound_token)),
+    /// and a bearer token otherwise ([`check_bearer`](Self::check_bearer)).
+    pub(super) fn check_token_type(
         response: &openidconnect::core::CoreTokenResponse,
-        key: &DpopKey,
+        key: Option<&DpopKey>,
     ) -> Result<(), OAuthError> {
         use openidconnect::OAuth2TokenResponse;
         let token_type = OAuth2TokenResponse::token_type(response);
-        Self::check_bound_token(
-            AsRef::<str>::as_ref(token_type),
-            OAuth2TokenResponse::access_token(response).secret(),
-            key,
-        )
+        let token_type = AsRef::<str>::as_ref(token_type);
+        match key {
+            Some(key) => Self::check_bound_token(
+                token_type,
+                OAuth2TokenResponse::access_token(response).secret(),
+                key,
+            ),
+            None => Self::check_bearer(token_type),
+        }
     }
 
-    /// [`check_bound_response`](Self::check_bound_response) on the two
-    /// members it reads, for a response parsed outside openidconnect.
+    /// A client must not use a token of a type it does not understand
+    /// (RFC 6749 section 7.1): a request that carried no proof is answered
+    /// with a bearer token, bound to the client certificate or not. The type
+    /// is compared without regard to case.
+    pub(super) fn check_bearer(token_type: &str) -> Result<(), OAuthError> {
+        if token_type.eq_ignore_ascii_case("bearer") {
+            return Ok(());
+        }
+        Err(OAuthError::TokenExchange(format!(
+            "the token response is of a type this client did not ask for (token_type is {}, \
+             not Bearer)",
+            crate::http_body::log_safe(token_type, crate::http_body::ERROR_BODY_BYTES)
+        )))
+    }
+
+    /// A DPoP-bound response says so, and an access token that is a JWT with
+    /// a `cnf.jkt` carries the thumbprint of the key that signed the proof.
+    /// One too large to be read is refused, since its key cannot be.
     pub(super) fn check_bound_token(
         token_type: &str,
         access: &str,
@@ -461,8 +485,15 @@ impl OAuthProviderConfig {
                 "the token response is not DPoP-bound (token_type is not DPoP)".to_string(),
             ));
         }
+        if access.len() > crate::oidc::logout_token::MAX_ID_TOKEN_BYTES {
+            return Err(OAuthError::TokenExchange(
+                "the access token is too large for its key binding to be read".to_string(),
+            ));
+        }
+        // An access token can carry as many claims as an ID token: read under
+        // the ID token's cap.
         if access.matches('.').count() == 2
-            && let Ok(payload) = crate::oidc::logout_token::decode_jwt_payload(access)
+            && let Ok(payload) = crate::oidc::logout_token::decode_id_token_payload(access)
             && let Some(jkt) = payload
                 .get("cnf")
                 .and_then(|c| c.get("jkt"))
@@ -493,7 +524,9 @@ impl OAuthProviderConfig {
             ("redirect_uri".to_string(), self.redirect_url.to_string()),
         ];
         let response = self.token_grant(&mut form, dpop, "token request").await?;
-        let mut claims = self.extract_claims_from_response(&response, &nonce).await?;
+        let mut claims = self
+            .extract_claims_from_response(&response, Some(&nonce))
+            .await?;
         claims.dpop_key = dpop.map(|s| Arc::new(s.key.duplicate()));
         Ok(claims)
     }
@@ -517,7 +550,8 @@ impl OAuthProviderConfig {
     }
 
     /// POST a grant to the token endpoint with the client's authentication,
-    /// and parse the answer; with `dpop`, check that it is DPoP-bound.
+    /// and parse the answer; check that its token is of the type asked for,
+    /// DPoP-bound with `dpop` and a bearer token without.
     async fn token_grant(
         &self,
         form: &mut Vec<(String, String)>,
@@ -530,9 +564,7 @@ impl OAuthProviderConfig {
             .post_form_constrained(&token_url, form, basic, dpop, what)
             .await?;
         let response = Self::token_response(status, &body)?;
-        if let Some(signer) = dpop {
-            Self::check_bound_response(&response, signer.key)?;
-        }
+        Self::check_token_type(&response, dpop.map(|signer| signer.key))?;
         Ok(response)
     }
 
@@ -623,6 +655,11 @@ impl OAuthProviderConfig {
         })
     }
 }
+
+#[cfg(test)]
+mod bound_answer_tests;
+#[cfg(test)]
+mod nonce_tests;
 
 #[cfg(test)]
 mod tests {

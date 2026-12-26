@@ -345,3 +345,67 @@ async fn a_session_carrying_assurance_round_trips() {
     let back = store.load(&id).await.unwrap().expect("stored");
     assert_eq!(back.auth_state, data.auth_state);
 }
+
+/// A conditional rotation with a lifetime of zero removes both rows, but
+/// only for the caller that read the row last: under another revision it is
+/// a conflict and nothing is removed.
+#[tokio::test]
+async fn a_rotation_with_no_lifetime_left_removes_only_the_row_it_read() {
+    let store = MemorySessionStore::new().with_clock(Arc::new(MockClock::at_reference()));
+    let [old, new] = [1, 2].map(|byte| SessionKey::from_bytes([byte; 32]));
+    let row = SessionData {
+        revision: 3,
+        ..SessionData::default()
+    };
+    for key in [&old, &new] {
+        store
+            .save(key, &row, Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+
+    for (read, outcome, left) in [
+        (2, CycleOutcome::Conflict, true),
+        (3, CycleOutcome::SessionGone, false),
+    ] {
+        assert_eq!(
+            store
+                .cycle_if_revision(&old, &new, &row, Duration::ZERO, true, read)
+                .await
+                .unwrap(),
+            outcome
+        );
+        for key in [&old, &new] {
+            assert_eq!(store.load(key).await.unwrap().is_some(), left);
+        }
+    }
+}
+
+/// A rotation from a session that has expired, by a caller that does not
+/// require it, writes the new row and takes the expired one with it.
+#[tokio::test]
+async fn a_rotation_from_an_expired_row_takes_the_remnant_with_it() {
+    let clock = Arc::new(MockClock::at_reference());
+    let store = MemorySessionStore::new().with_clock(clock.clone());
+    let [old, new] = [1, 2].map(|byte| SessionKey::from_bytes([byte; 32]));
+    let row = SessionData::default();
+    store
+        .save(&old, &row, Duration::from_secs(10))
+        .await
+        .unwrap();
+    clock.advance_secs(11);
+
+    assert_eq!(
+        store
+            .cycle_if_revision(&old, &new, &row, Duration::from_secs(60), false, 0)
+            .await
+            .unwrap(),
+        CycleOutcome::Rotated
+    );
+    assert!(store.load(&new).await.unwrap().is_some());
+    assert_eq!(
+        store.prune_expired().await.unwrap(),
+        0,
+        "the expired row was left behind"
+    );
+}

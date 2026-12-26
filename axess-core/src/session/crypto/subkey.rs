@@ -15,15 +15,15 @@
 //!
 //! where `key` is the derivation key expanded from the configured key (see
 //! "Key separation" in the `keys` module), never the configured key itself
-//! except to open a blob an earlier release sealed that way.
-//!
+//! except to re-seal a blob 0.20.0 sealed that way (see the `earlier`
+//! module), and
 //! where `salt` is drawn fresh for every seal. The subkey encrypts exactly one
 //! message, so a fixed nonce is safe and the per-key budget never applies; the
 //! only collision that matters is two seals of one row id drawing the same
 //! 128-bit salt. The record's AAD (format label and row id) is part of the
 //! derivation, so a blob also opens only under the row it was sealed for.
 //! The marker `magic'` is the format's marker with the top two bits of its
-//! last byte set (the top bit alone for a blob an earlier release sealed
+//! last byte set (the top bit alone for a blob 0.20.0 sealed
 //! with subkeys derived under the configured key itself), so a reader tells
 //! the layouts apart before decrypting.
 

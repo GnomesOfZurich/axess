@@ -57,16 +57,17 @@ pub mod keys {
     /// Wall-clock time (RFC3339) the ceremony started; used to
     /// detect abandoned flows past the configured TTL.
     pub const STARTED: &str = "axess.oauth.started";
-    /// The tenant a ceremony is bound to, as
-    /// `{"tenant": <id>, "provider_from_tenant": <bool>}`: stashed by
-    /// `begin_oauth_login_in_tenant` (`false`: the global provider) and
-    /// `begin_oauth_login_with_tenant_provider` (`true`: the provider is
-    /// resolved from the tenant's configuration, by the callback too, from
-    /// this key in the server-side session, never from the callback
-    /// request). `complete_oauth_login` refuses a resolved user of another
-    /// tenant and removes the key. A plain tenant-id string under the key is
-    /// read as a binding to the global provider. The key's name is the one
-    /// 0.13 stored the tenant under.
+    /// Whom a ceremony is begun for, as `{"tenant": <id or null>,
+    /// "provider_from_tenant": <bool>, "state": <the ceremony's state>}`,
+    /// written by every begin: `begin_oauth_login` states `null`,
+    /// `begin_oauth_login_in_tenant` the tenant with `false` (the global
+    /// provider) and `begin_oauth_login_with_tenant_provider` with `true` (the
+    /// provider is resolved from the tenant's configuration, by the callback
+    /// too, from this key in the server-side session, never from the callback
+    /// request). `finish_oauth_login` refuses a ceremony without it, or with
+    /// one that names another `state`, removes it with the ceremony and keeps
+    /// the tenant in [`CLAIM_LOCK`]. The key's name is the one 0.13 stored
+    /// the tenant under.
     pub const CEREMONY_TENANT: &str = "axess.oauth.expected_tenant";
 
     /// The tenant provider an authenticated session logged in through:
@@ -78,14 +79,21 @@ pub mod keys {
     /// revocation or a logout URL reaches the provider the login ran against.
     pub const LOGIN_TENANT: &str = "axess.oauth.login_tenant";
 
-    /// Claim-binding token stashed by `finish_oauth_login`, once the
-    /// login attempt's audit row is written, and consumed atomically by
-    /// `complete_oauth_login`. Encodes the SHA-256 of the provider, the
-    /// subject and the session's key, each behind its length, as URL-safe
-    /// base64. The presence of this entry, and its match against the
-    /// claims supplied to `complete_oauth_login`, proves that the
+    /// The finished login stashed by `finish_oauth_login`, once the login
+    /// attempt's audit row is written, and consumed atomically by
+    /// `complete_oauth_login`, as one value: `{"lock", "tenant",
+    /// "provider_from_tenant", "at", "issuer", "kind"}`.
+    ///
+    /// `lock` is the SHA-256 of the provider, the subject and the session's
+    /// key, each behind its length, as URL-safe base64. Its match against
+    /// the claims supplied to `complete_oauth_login` proves that the
     /// caller actually completed `finish_oauth_login` rather than
     /// fabricating a `User`/`OAuthClaims` pair to skip the OIDC verify.
+    /// `tenant` is the tenant the login was begun for, compared with the
+    /// resolved user's, or `null` for a login of no tenant. `at` is when the
+    /// callback arrived, and a logout from the provider later than this
+    /// refuses the completion; `issuer` and `kind` are those of the provider
+    /// that handled it. A value that leaves one of them out is refused.
     /// Stored under the `axess.` namespace which the documentation
     /// reserves to library use.
     pub const CLAIM_LOCK: &str = "axess.oauth.claim_lock";
@@ -117,8 +125,8 @@ pub mod keys {
     /// from the read that found the provider, so the rows of the ceremony
     /// that follow, the login's row and the session's assurance name it and
     /// a change of the provider's configuration after that read cannot have
-    /// them name another. Kept with `CEREMONY_TENANT` until
-    /// `complete_oauth_login` removes it.
+    /// them name another. Cleared with the rest of the ceremony state;
+    /// [`CLAIM_LOCK`] keeps it for `complete_oauth_login`.
     pub const CEREMONY_KIND: &str = "axess.oauth.ceremony_kind";
 }
 
@@ -155,6 +163,8 @@ impl std::fmt::Debug for AuthUrlResult {
 ///
 /// Production: implemented by [`OAuthProviderConfig`](super::super::OAuthProviderConfig) (uses real HTTP).
 /// Tests: `MockOAuthProvider`, behind the `testing` feature (configurable responses, no HTTP).
+/// Your own: for a server without OIDC; the `oauth` example's `social_login`
+/// module implements it over a `SocialProvider`.
 ///
 /// This trait covers the HTTP-dependent parts of the OAuth flow so that
 /// tests can replace them with deterministic behavior.
@@ -171,6 +181,14 @@ pub trait OAuthProvider: Send + Sync + 'static {
     fn name(&self) -> &Arc<str>;
 
     /// OIDC issuer URL for this provider (e.g. `"https://accounts.google.com"`).
+    ///
+    /// A provider that signs users in must name one. The begin keeps it in the
+    /// session and the callback is compared with it, against a mix-up of two
+    /// providers. A service is not built with a provider that answers `None`
+    /// (the default), and a login of one that a reload or a tenant's
+    /// configuration brought in is refused at the callback with
+    /// [`OAuthError::NoFlow`]. An OAuth 2.0
+    /// server without OIDC is named by its RFC 8414 issuer or its origin.
     fn issuer(&self) -> Option<&str> {
         None
     }
@@ -364,7 +382,12 @@ pub trait OAuthProvider: Send + Sync + 'static {
         )))
     }
 
-    /// Request a device code from the IdP's device authorization endpoint.
+    /// Request a device code from the IdP's device authorization endpoint, for
+    /// a device a person cannot sign in on. Show them the
+    /// [`user_code`](DeviceAuthResponse::user_code) and the
+    /// [`verification_uri`](DeviceAuthResponse::verification_uri), and poll
+    /// with [`poll_device_token`](Self::poll_device_token), whose example runs
+    /// the whole grant.
     fn request_device_code<'a>(
         &'a self,
         scopes: &'a [&'a str],
@@ -386,17 +409,74 @@ pub trait OAuthProvider: Send + Sync + 'static {
     /// implementation uses it to compute the new back-off interval to
     /// return on `slow_down` per RFC 8628 §3.5.
     ///
-    /// `nonce` is the value the application supplied when
-    /// initiating the device authorization (or `None` if no nonce was
-    /// generated). When `Some`, the IdP-returned ID token MUST contain
-    /// a matching `nonce` claim or verification fails. RFC 8628 / OIDC
-    /// allow nonce in device flows; passing `None` preserves the prior
-    /// (no-binding) behavior for backends that don't generate one.
+    /// `nonce` is `None` for a grant begun by
+    /// [`request_device_code`](Self::request_device_code): the request of RFC
+    /// 8628 has no nonce, so the ID token carries none, and one that does is
+    /// refused. Name one only when a request of your own sent it to the IdP:
+    /// the ID token must then carry the same `nonce` claim, or verification
+    /// fails.
     ///
     /// `dpop` is the key the tokens will be bound to, for a provider that
     /// binds them: the token request carries a proof signed by it, the
     /// response must say `token_type` `DPoP`, and the returned claims hold
     /// the key. A binding provider refuses `None` before anything is sent.
+    ///
+    /// The grant ends at verified claims, not at a session:
+    /// `AuthnService::complete_oauth_login` takes only the claims of a login
+    /// that `finish_oauth_login` finished in the same session, and refuses
+    /// these.
+    ///
+    /// ```
+    /// use axess_factors::oauth::{DeviceTokenOutcome, OAuthProvider};
+    /// use std::time::Duration;
+    /// # use axess_factors::egress::EgressPolicy;
+    /// # use axess_testing::oauth_wiremock::{oauth_generate_rsa_keypair, oauth_mount_oidc_endpoints};
+    /// # use serde_json::json;
+    /// # use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
+    /// # let idp = MockServer::start().await;
+    /// # let (key, jwk, kid) = oauth_generate_rsa_keypair();
+    /// # oauth_mount_oidc_endpoints(&idp, &jwk).await;
+    /// # let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    /// # header.kid = Some(kid);
+    /// # let claims = json!({ "iss": idp.uri(), "aud": "tv-app", "sub": "alice", "iat": 1, "exp": 4102444800u64 });
+    /// # let key = jsonwebtoken::EncodingKey::from_rsa_der(&key);
+    /// # let id_token = axess_factors::jwt::encode(&header, &claims, &key)?;
+    /// # let codes = json!({ "device_code": "dc-1", "user_code": "WDJB-MJHT", "expires_in": 600,
+    /// #     "verification_uri": "https://idp.example.com/device", "interval": 0 });
+    /// # let granted = json!({ "access_token": "at-1", "token_type": "Bearer", "id_token": id_token });
+    /// # let answer = |status, body| ResponseTemplate::new(status).set_body_json(body);
+    /// # Mock::given(path("/device")).respond_with(answer(200, codes)).mount(&idp).await;
+    /// # let pending = answer(400, json!({ "error": "authorization_pending" }));
+    /// # Mock::given(path("/token")).respond_with(pending).up_to_n_times(1).mount(&idp).await;
+    /// # Mock::given(path("/token")).respond_with(answer(200, granted)).mount(&idp).await;
+    /// # let provider = axess_factors::oauth::OAuthProviderConfig::discover_screened(
+    /// #     "sso", &idp.uri(), "tv-app", "secret", "https://app.example.com/callback",
+    /// #     EgressPolicy::screened_allowing_loopback_http(),
+    /// # ).await?.with_device_authorization_endpoint(format!("{}/device", idp.uri())).build()?;
+    ///
+    /// // The IdP's metadata names its device authorization endpoint; for one
+    /// // that does not, set it: `with_device_authorization_endpoint`.
+    /// let device = provider.request_device_code(&["openid", "email"]).await?;
+    /// println!("Open {} and enter {}", device.verification_uri, device.user_code);
+    ///
+    /// let mut interval = device.interval;
+    /// let claims = loop {
+    ///     tokio::time::sleep(Duration::from_secs(interval)).await;
+    ///     match provider.poll_device_token(&device.device_code, interval, None, None).await? {
+    ///         DeviceTokenOutcome::Authorized(claims) => break claims,
+    ///         DeviceTokenOutcome::Pending => {}
+    ///         DeviceTokenOutcome::SlowDown { new_interval } => interval = new_interval,
+    ///         // Refused, or the device code expired: begin again.
+    ///         DeviceTokenOutcome::Denied(reason) => return Err(reason.into()),
+    ///     }
+    /// };
+    /// assert_eq!(claims.subject, "alice");
+    /// # Ok(())
+    /// # }
+    /// ```
     fn poll_device_token<'a>(
         &'a self,
         device_code: &'a str,
@@ -623,6 +703,37 @@ pub trait OAuthProvider: Send + Sync + 'static {
     /// beside the token and signs every use of it. A binding provider
     /// refuses `None` before anything is sent, since the answer would be a
     /// bearer token where a bound one was asked for.
+    ///
+    /// ```
+    /// use axess_factors::oauth::OAuthProvider;
+    /// # use axess_factors::{egress::EgressPolicy, oauth::OAuthProviderConfig};
+    /// # use axess_testing::oauth_wiremock::oauth_mount_oidc_endpoints;
+    /// # use serde_json::json;
+    /// # use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_string_contains, path}};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
+    /// # let idp = MockServer::start().await;
+    /// # oauth_mount_oidc_endpoints(&idp, &axess_testing::oauth_wiremock::oauth_generate_rsa_keypair().1).await;
+    /// # let granted = json!({ "access_token": "at-1", "token_type": "Bearer",
+    /// #     "expires_in": 300, "scope": "invoices:read" });
+    /// # Mock::given(path("/token")).and(body_string_contains("grant_type=client_credentials"))
+    /// #     .respond_with(ResponseTemplate::new(200).set_body_json(granted)).mount(&idp).await;
+    /// # let provider = OAuthProviderConfig::discover_screened(
+    /// #     "sso", &idp.uri(), "billing-job", "secret", "https://app.example.com/callback",
+    /// #     EgressPolicy::screened_allowing_loopback_http(),
+    /// # ).await?.build()?;
+    ///
+    /// // This provider binds no tokens to a DPoP key, so it takes none.
+    /// let token = provider.client_credentials(&["invoices:read"], None).await?;
+    /// let authorization = format!("{} {}", token.token_type, &*token.access_token);
+    /// assert_eq!(authorization, "Bearer at-1");
+    ///
+    /// // The IdP may grant fewer scopes than were asked for.
+    /// assert_eq!(token.scope.as_deref(), Some("invoices:read"));
+    /// # Ok(())
+    /// # }
+    /// ```
     fn client_credentials<'a>(
         &'a self,
         scopes: &'a [&'a str],
@@ -712,6 +823,14 @@ mod provider_default_methods_tests {
     #[test]
     fn default_client_id_returns_none() {
         assert!(stub().client_id().is_none());
+    }
+
+    /// A provider that says nothing of the authorization response requires
+    /// neither its `iss` nor a signed one.
+    #[test]
+    fn default_authorization_response_requirements_are_none() {
+        assert!(!stub().authorization_response_iss_required());
+        assert!(!stub().authorization_response_jwt_required());
     }
 
     /// The default `verify_logout_jwt` MUST fail closed.

@@ -47,6 +47,11 @@ pub struct OAuthClaims {
     #[serde(skip_serializing)]
     pub id_token_hint: Option<crate::secret::ZeroizedString>,
     /// All additional claims from the ID token as a raw JSON map.
+    ///
+    /// Its `iss` is the issuer a login through a tenant's provider is
+    /// recorded under, which a back-channel logout token must name to end it:
+    /// an [`OAuthProvider`](crate::oauth::OAuthProvider) of your own puts the
+    /// verified issuer here.
     pub additional_claims: serde_json::Value,
     /// The DPoP key the tokens of this login are bound to, for a provider
     /// that [binds to DPoP](crate::oauth::OAuthProvider::binds_to_dpop)

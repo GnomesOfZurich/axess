@@ -56,12 +56,12 @@ async fn a_cut_off_keeping_the_new_key_before_the_move_is_refused() {
     assert_eq!(w.held(&alice()).await.len(), 2);
 }
 
-/// Under a layer without a registry `rotate_session` moves the entry at
-/// once, so a cut-off keeping the key read before it names a former key:
-/// every session of the user ends, the caller's included, and the answer
-/// says so.
+/// Under a layer without a registry too, `rotate_session` leaves the entry
+/// where it is until the row has moved. A cut-off keeping the key read before
+/// it names the key the registry holds: the caller is kept, and only the
+/// user's other sessions end.
 #[tokio::test]
-async fn a_cut_off_keeping_a_key_from_before_the_rotation_ends_every_session() {
+async fn a_cut_off_keeping_a_key_from_before_the_rotation_keeps_the_caller() {
     let w = World::with(Options {
         layer_registry: false,
         ..Options::default()
@@ -70,13 +70,12 @@ async fn a_cut_off_keeping_a_key_from_before_the_rotation_ends_every_session() {
     w.get(&mut me, "/login").await;
     w.get(&mut other, "/login").await;
 
-    assert_eq!(
-        w.get(&mut me, "/rotate-then-cut-earlier-key").await,
-        "caller-ended"
-    );
+    assert_eq!(w.get(&mut me, "/rotate-then-cut-earlier-key").await, "kept");
 
-    assert!(w.held(&alice()).await.is_empty());
+    assert_eq!(w.get(&mut me, "/whoami").await, "user");
     assert_eq!(w.get(&mut other, "/whoami").await, "guest");
+    let mine = w.key(&mut me).await;
+    assert_eq!(w.held(&alice()).await, vec![mine]);
 }
 
 /// Two requests carry one cookie. The first loads the session and waits;

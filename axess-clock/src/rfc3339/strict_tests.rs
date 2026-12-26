@@ -172,8 +172,12 @@ fn a_second_of_sixty_is_read_only_at_a_leap_second() {
         "2016-12-31T23:59:60.999999999+00:01",
     ] {
         assert_eq!(strict(text), Err(TimeError::OutOfRange), "{text}");
-        // The compatible reader keeps reading them, as earlier releases did.
-        assert!(Timestamp::parse_rfc3339(text).is_ok(), "{text}");
+        // The compatible reader holds a second of 60 to the same rule.
+        assert_eq!(
+            Timestamp::parse_rfc3339(text),
+            Err(TimeError::OutOfRange),
+            "{text}"
+        );
     }
 }
 

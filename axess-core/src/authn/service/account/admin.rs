@@ -14,6 +14,7 @@
 //! check, the registry invalidation (suspend only; activate doesn't touch
 //! live sessions), and the audit-event emission.
 
+use crate::authn::service::detached::run_to_end;
 use crate::authn::service::{Actor, RequestAuthnService};
 use crate::authn::{
     error::AuthnError,
@@ -39,12 +40,49 @@ where
     /// session after it. The audit event records `actor` as its `actor_id`
     /// (none for [`Actor::System`]).
     ///
+    /// From the change of the status on, the call runs to its end in a task of
+    /// its own: a caller that goes away leaves nobody suspended and signed in.
+    ///
     /// **Tenant boundary**: refuses with [`AuthnError::CrossTenant`] when the
     /// target user does not belong to `expected_tenant`, and a user that does
     /// not exist gets the same refusal, so the answer does not say which ids
     /// exist elsewhere. Use [`suspend_user_across_tenants`](Self::suspend_user_across_tenants)
     /// only for a platform-operator console where cross-tenant access is the
     /// intent.
+    ///
+    /// # Example
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::authn::{Actor, AuthnError, EntityState, StatusDetail};
+    ///
+    /// # use axess_core::Clock;
+    /// # use axess_core::authn::{AuditContext, AuthnService, IdentityLookup, RequestAudit};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let clock = axess_core::MockClock::at_reference();
+    /// # let backend = axess_core::InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// # let tenant = backend.default_tenant().await?.id;
+    /// # let user = backend.find_user("alice", &tenant).await?.ok_or("alice")?.id;
+    /// # let service = AuthnService::builder_from_backend(backend.clone())
+    /// #     .with_clock(std::sync::Arc::new(clock.clone()))
+    /// #     .build()
+    /// #     .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let admin = axess_identity::testing::user("admin");
+    /// // `admin` is the signed-in administrator of `tenant`.
+    /// let detail = StatusDetail::administrative("unpaid invoices", clock.now());
+    /// service.suspend_user(Actor::Admin(&admin), &user, &tenant, detail.clone()).await?;
+    /// assert!(matches!(backend.account_status(&user).await?, EntityState::Suspended(_)));
+    ///
+    /// // An administrator of another tenant cannot reach the user.
+    /// let other = axess_identity::testing::tenant("other");
+    /// let refused = service.suspend_user(Actor::Admin(&admin), &user, &other, detail).await;
+    /// assert!(matches!(refused, Err(AuthnError::CrossTenant)));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(skip(self, detail))]
     pub async fn suspend_user(
         &self,
@@ -82,6 +120,22 @@ where
             .verify_admin_target_in_tenant(user_id, actor.id(), expected_tenant.as_ref(), "suspend")
             .await?;
 
+        let service = self.clone();
+        let actor = actor.id().copied();
+        run_to_end("a suspension", async move {
+            service.suspend_and_end(&user, actor, detail).await
+        })
+        .await?
+    }
+
+    /// Suspend `user`, end what they are signed in with, and write the row.
+    async fn suspend_and_end(
+        &self,
+        user: &crate::authn::types::User,
+        actor: Option<crate::authn::ids::UserId>,
+        detail: StatusDetail,
+    ) -> Result<(), AuthnError<I::Error>> {
+        let user_id = &user.id;
         self.inner
             .identity
             .suspend_user(user_id, detail)
@@ -92,9 +146,8 @@ where
         // holder could otherwise refresh into a new session the moment the
         // suspension lapsed, or through a path that does not check status.
         // They go before the sessions, so that no token is left to refresh
-        // into a session once the sessions are ended. The failure is returned
-        // after the audit row is written.
-        let revoked = self.revoke_refresh_tokens(user_id).await;
+        // into a session once the sessions are ended, and again after them.
+        self.revoke_refresh_tokens_early(user_id).await;
 
         // Drop every session from the registry. A session is refused on its
         // next request only where the registry is consulted: everywhere when
@@ -104,11 +157,12 @@ where
         // A registry that fails is reported after the audit row below, like a
         // refresh-token revocation that fails.
         let sessions_ended = self.end_user_sessions(user_id).await;
+        let revoked = self.revoke_refresh_tokens(user_id).await;
 
         let mut builder = AuthEventBuilder::success(AuthEventType::AccountSuspended)
             .attributed_to(&user.id, &user.tenant_id);
-        if let Some(actor_id) = actor.id() {
-            builder = builder.with_actor(*actor_id);
+        if let Some(actor_id) = actor {
+            builder = builder.with_actor(actor_id);
         }
 
         self.emit_audit(builder).await?;
@@ -126,6 +180,36 @@ where
     /// target user does not belong to `expected_tenant`; see
     /// [`activate_user_across_tenants`](Self::activate_user_across_tenants)
     /// for the platform-operator form.
+    ///
+    /// # Example
+    ///
+    #[cfg_attr(feature = "testing", doc = "```")]
+    #[cfg_attr(not(feature = "testing"), doc = "```ignore")]
+    /// use axess_core::authn::{Actor, EntityState, StatusDetail};
+    ///
+    /// # use axess_core::Clock;
+    /// # use axess_core::authn::{AuditContext, AuthnService, IdentityLookup, RequestAudit};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let clock = axess_core::MockClock::at_reference();
+    /// # let backend = axess_core::InMemoryBackend::new()
+    /// #     .with_default_tenant("acme", "Acme")
+    /// #     .with_user_password("alice", "acme", "Sample2+");
+    /// # let tenant = backend.default_tenant().await?.id;
+    /// # let user = backend.find_user("alice", &tenant).await?.ok_or("alice")?.id;
+    /// # let service = AuthnService::builder_from_backend(backend.clone())
+    /// #     .with_clock(std::sync::Arc::new(clock.clone()))
+    /// #     .build()
+    /// #     .with_audit_context(RequestAudit::for_test(AuditContext::default()));
+    /// # let admin = axess_identity::testing::user("admin");
+    /// # let detail = StatusDetail::administrative("unpaid invoices", clock.now());
+    /// # service.suspend_user(Actor::Admin(&admin), &user, &tenant, detail).await?;
+    /// // `user` was suspended until the invoices were paid.
+    /// service.activate_user(Actor::Admin(&admin), &user, &tenant).await?;
+    /// assert_eq!(backend.account_status(&user).await?, EntityState::Active);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(skip(self))]
     pub async fn activate_user(
         &self,
@@ -164,6 +248,14 @@ where
     /// row records `actor`. A session or token that could not be ended stops
     /// the erasure before the user is deleted, so no live credential is left
     /// pointing at a user that no longer exists; the administrator retries.
+    /// Both are ended once more after the user is gone, for a login that
+    /// finished in between. An error of a store there is answered after the
+    /// row is written: the user is deleted,
+    /// [`invalidate_user_sessions`](Self::invalidate_user_sessions) ends the
+    /// sessions that are left, and
+    /// [`RefreshTokenStore::revoke_user_tokens`](crate::session::refresh::RefreshTokenStore::revoke_user_tokens)
+    /// the refresh tokens. From the deletion on, the call runs to its end in a
+    /// task of its own, whatever becomes of the caller.
     ///
     /// **Tenant boundary**: refuses with [`AuthnError::CrossTenant`] when the
     /// target user does not belong to `expected_tenant`, and a user that does
@@ -209,22 +301,50 @@ where
         // cannot be reached stops the erasure here, before anything is
         // gone, rather than leaving a live session or token for a user the
         // store no longer knows. The tokens go before the sessions, so that
-        // no token is left to refresh into a session once they are ended.
+        // no token is left to refresh into a session once they are ended,
+        // and again after them.
         self.revoke_refresh_tokens(user_id).await?;
         self.end_user_sessions(user_id).await?;
+        self.revoke_refresh_tokens(user_id).await?;
 
+        let service = self.clone();
+        let actor = actor.id().copied();
+        run_to_end("an erasure", async move {
+            service.erase_and_record(&user, actor).await
+        })
+        .await?
+    }
+
+    /// Erase `user`, end what a login left meanwhile, and write the row.
+    async fn erase_and_record(
+        &self,
+        user: &crate::authn::types::User,
+        actor: Option<crate::authn::ids::UserId>,
+    ) -> Result<(), AuthnError<I::Error>> {
+        let user_id = &user.id;
         self.inner
             .identity
             .delete_user(user_id)
             .await
             .map_err(AuthnError::Store)?;
 
+        // A login that read the account before it was gone may have
+        // registered since the sessions were ended. What fails here is
+        // reported once the erasure is on record.
+        self.revoke_refresh_tokens_early(user_id).await;
+        let sessions_ended = self.end_user_sessions(user_id).await;
+        let revoked = self.revoke_refresh_tokens(user_id).await;
+
         let mut builder = AuthEventBuilder::success(AuthEventType::AccountDeleted)
             .attributed_to(&user.id, &user.tenant_id);
-        if let Some(actor_id) = actor.id() {
-            builder = builder.with_actor(*actor_id);
+        if let Some(actor_id) = actor {
+            builder = builder.with_actor(actor_id);
         }
-        self.emit_audit(builder).await
+        self.emit_audit(builder).await?;
+
+        sessions_ended?;
+        revoked?;
+        Ok(())
     }
 
     async fn activate_user_inner(

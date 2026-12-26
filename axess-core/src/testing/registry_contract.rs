@@ -14,7 +14,9 @@
 
 use crate::authn::ids::UserId;
 use crate::session::id::{SessionId, SessionKey};
-use crate::session::store::{Admission, CutOff, MoveOutcome, RegisterOutcome, SessionRegistry};
+use crate::session::store::{
+    Admission, CutOff, MoveOutcome, RegisterOutcome, SessionRegistry, StandOutcome,
+};
 use axess_rng::SystemRng;
 
 /// A user of the check's own.
@@ -90,11 +92,15 @@ async fn current<R: SessionRegistry>(
     answer(registry.current_key(user, session).await, "current_key")
 }
 
-async fn ended<R: SessionRegistry>(registry: &R, user: &UserId, session: &SessionKey) {
+async fn ended<R: SessionRegistry>(
+    registry: &R,
+    user: &UserId,
+    session: &SessionKey,
+) -> Option<SessionKey> {
     answer(
         registry.invalidate_session(user, session).await,
         "invalidate_session",
-    );
+    )
 }
 
 async fn cut<R: SessionRegistry>(registry: &R, user: &UserId, keep: &SessionKey) -> CutOff {
@@ -108,8 +114,8 @@ async fn cut<R: SessionRegistry>(registry: &R, user: &UserId, keep: &SessionKey)
 /// the service: run it against a fresh registry.
 ///
 /// It runs [`assert_move_contract`], [`assert_current_key_contract`],
-/// [`assert_ending_by_key_contract`], [`assert_cut_off_contract`] and
-/// [`assert_ended_user_contract`].
+/// [`assert_ending_by_key_contract`], [`assert_cut_off_contract`],
+/// [`assert_ended_user_contract`] and [`assert_pending_contract`].
 ///
 /// # Panics
 ///
@@ -120,6 +126,134 @@ pub async fn assert_registry_contract<R: SessionRegistry>(registry: &R) {
     assert_ending_by_key_contract(registry).await;
     assert_cut_off_contract(registry).await;
     assert_ended_user_contract(registry).await;
+    assert_pending_contract(registry).await;
+}
+
+/// A session of `user`, registered as pending.
+async fn pending<R: SessionRegistry>(registry: &R, user: &UserId) -> SessionKey {
+    let session = key();
+    let registered = registry
+        .register_pending(user, &session, Admission::immediate())
+        .await;
+    let outcome = answer(registered, "register_pending");
+    assert_eq!(outcome, RegisterOutcome::Registered);
+    session
+}
+
+async fn stood<R: SessionRegistry>(
+    registry: &R,
+    user: &UserId,
+    session: &SessionKey,
+) -> StandOutcome {
+    answer(registry.stand(user, session).await, "stand")
+}
+
+/// [`SessionRegistry::register_pending`] and [`SessionRegistry::stand`]:
+///
+/// - a pending session is valid and has a current key, and is not listed;
+/// - it is listed once it stands, and standing twice changes nothing;
+/// - a move carries it on as pending, and it stands under the new key only;
+/// - a registration of its key has it stand, and a pending registration of a
+///   session that stands leaves it listed;
+/// - every kind of ending ends it, and an ended session does not stand;
+/// - one admitted before the user's sessions were ended is refused.
+///
+/// # Panics
+///
+/// On the first rule the registry breaks, or on a registry error.
+pub async fn assert_pending_contract<R: SessionRegistry>(registry: &R) {
+    let alice = user();
+    let held = register(registry, &alice).await;
+    let login = pending(registry, &alice).await;
+    assert!(
+        valid(registry, &alice, &login).await,
+        "a pending session is valid"
+    );
+    assert_eq!(current(registry, &alice, &login).await, Some(login));
+    assert_eq!(
+        listed(registry, &alice).await,
+        [held],
+        "a pending session is not listed"
+    );
+
+    let rotated = key();
+    assert_eq!(
+        moved(registry, &alice, &login, &rotated).await,
+        MoveOutcome::Moved
+    );
+    assert!(valid(registry, &alice, &rotated).await);
+    assert_eq!(
+        listed(registry, &alice).await,
+        [held],
+        "a moved pending session is still pending"
+    );
+    assert_eq!(
+        stood(registry, &alice, &login).await,
+        StandOutcome::NotHeld,
+        "a session does not stand under a key it left"
+    );
+    for time in ["first", "second"] {
+        assert_eq!(
+            stood(registry, &alice, &rotated).await,
+            StandOutcome::Stands,
+            "the {time} time"
+        );
+        assert_eq!(
+            sorted(&listed(registry, &alice).await),
+            sorted(&[held, rotated])
+        );
+    }
+
+    let own = pending(registry, &alice).await;
+    let registered = registry.register(&alice, &own, Admission::immediate());
+    answer(registered.await, "register");
+    let again = registry.register_pending(&alice, &held, Admission::immediate());
+    answer(again.await, "register_pending");
+    assert_eq!(
+        sorted(&listed(registry, &alice).await),
+        sorted(&[held, rotated, own]),
+        "a registered session stands, whichever registration came first"
+    );
+    assert_pending_ends(registry, &alice, &held).await;
+}
+
+/// Every kind of ending ends a pending session, as
+/// [`assert_pending_contract`] says; `keep` is a session of `alice` that
+/// stands.
+async fn assert_pending_ends<R: SessionRegistry>(registry: &R, alice: &UserId, keep: &SessionKey) {
+    let by_key = pending(registry, alice).await;
+    ended(registry, alice, &by_key).await;
+    let cut_off = pending(registry, alice).await;
+    let CutOff::KeptOne { ended, .. } = cut(registry, alice, keep).await else {
+        panic!("the session to keep is held");
+    };
+    assert!(
+        ended.contains(&cut_off),
+        "a cut-off names a pending session"
+    );
+    let kicked = pending(registry, alice).await;
+    answer(registry.invalidate_user(alice).await, "invalidate_user");
+    for gone in [by_key, cut_off, kicked, key()] {
+        assert!(!valid(registry, alice, &gone).await);
+        assert_eq!(stood(registry, alice, &gone).await, StandOutcome::NotHeld);
+        assert!(!valid(registry, alice, &gone).await, "it is not made again");
+    }
+    let too_old = key();
+    let late = registry.register_pending(alice, &too_old, an_hour_old());
+    assert_eq!(
+        answer(late.await, "register_pending"),
+        RegisterOutcome::EndedSince
+    );
+    assert!(listed(registry, alice).await.is_empty());
+}
+
+/// Checks that ran an hour before the registration: an age the check
+/// states, so it reads no clock.
+fn an_hour_old() -> Admission {
+    Admission::since(
+        axess_clock::Timestamp::from_unix_seconds(0).expect("in range"),
+        axess_clock::Timestamp::from_unix_seconds(3600).expect("in range"),
+    )
 }
 
 /// [`SessionRegistry::invalidate_user`] and the time it keeps:
@@ -146,12 +280,8 @@ pub async fn assert_ended_user_contract<R: SessionRegistry>(registry: &R) {
     );
 
     let late = key();
-    let an_hour_old = Admission::since(
-        axess_clock::Timestamp::from_unix_seconds(0).expect("in range"),
-        axess_clock::Timestamp::from_unix_seconds(3600).expect("in range"),
-    );
     let outcome = answer(
-        registry.register(&alice, &late, an_hour_old).await,
+        registry.register(&alice, &late, an_hour_old()).await,
         "register",
     );
     assert_eq!(
@@ -181,7 +311,9 @@ pub async fn assert_ended_user_contract<R: SessionRegistry>(registry: &R) {
 ///   the user changes, a session already under the new key included;
 /// - a session moved to a key that was registered already takes the place
 ///   of the key it left, and is held once;
-/// - a move to the same key renews a live entry and is `OldGone` for none.
+/// - a move to the same key renews a live entry and is `OldGone` for none;
+/// - a move made already changes nothing when it is asked for again, whether
+///   the answer is `Moved` or `OldGone`.
 ///
 /// # Panics
 ///
@@ -215,6 +347,19 @@ pub async fn assert_move_contract<R: SessionRegistry>(registry: &R) {
         sorted(&[first, new, last]),
         "a moved session is listed under its new key, with the others"
     );
+
+    // The same move once more: a caller whose first answer was lost.
+    let again = moved(registry, &alice, &old, &new).await;
+    assert!(
+        matches!(again, MoveOutcome::Moved | MoveOutcome::OldGone),
+        "a move made already is made or gone, not {again:?}"
+    );
+    assert_eq!(
+        sorted(&listed(registry, &alice).await),
+        sorted(&[first, new, last]),
+        "a move asked for again changes nothing"
+    );
+    assert_eq!(current(registry, &alice, &old).await, Some(new));
 
     // A session never registered, or revoked, does not move.
     let bob = user();
@@ -388,10 +533,19 @@ pub async fn assert_ending_by_key_contract<R: SessionRegistry>(registry: &R) {
     let other = register(registry, &alice).await;
     let b = key();
     assert_eq!(moved(registry, &alice, &a, &b).await, MoveOutcome::Moved);
-    ended(registry, &alice, &a).await;
+    assert_eq!(
+        ended(registry, &alice, &a).await,
+        Some(b),
+        "an ending by a former key answers the key the session was under"
+    );
     assert!(
         !valid(registry, &alice, &b).await,
         "an ending by a former key ends the session"
+    );
+    assert_eq!(
+        ended(registry, &alice, &a).await,
+        None,
+        "an ending of a session that ended names none"
     );
     assert_eq!(
         listed(registry, &alice).await,
@@ -422,7 +576,11 @@ pub async fn assert_ending_by_key_contract<R: SessionRegistry>(registry: &R) {
         moved(registry, &bob, &second, &third).await,
         MoveOutcome::Moved
     );
-    ended(registry, &bob, &third).await;
+    assert_eq!(
+        ended(registry, &bob, &third).await,
+        Some(third),
+        "an ending by the present key answers it"
+    );
     answer(
         registry
             .register(&bob, &third, crate::Admission::immediate())
@@ -482,6 +640,23 @@ pub async fn assert_cut_off_contract<R: SessionRegistry>(registry: &R) {
         current(registry, &alice, &x0).await,
         None,
         "the cut-off took the records of the sessions it ended"
+    );
+    // A session whose checks ran before the cut-off does not register after
+    // it, and the kept one stays.
+    let late = key();
+    let outcome = answer(
+        registry.register(&alice, &late, an_hour_old()).await,
+        "register",
+    );
+    assert_eq!(
+        outcome,
+        RegisterOutcome::EndedSince,
+        "a session admitted before the cut-off registered after it"
+    );
+    assert!(!valid(registry, &alice, &late).await);
+    assert!(
+        valid(registry, &alice, &keep).await,
+        "the kept session is valid after the cut-off"
     );
 
     // A session to keep that another request moved ends with the rest.

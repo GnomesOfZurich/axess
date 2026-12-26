@@ -36,18 +36,39 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use axess::workload::outbound::cloud_sts::azure::{AzureFicClient, AzureFicRequest};
+//! ```rust
+//! use axess_core::workload::outbound::cloud_sts::azure::{AzureFicClient, AzureFicRequest};
 //!
+//! # use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_string_contains};
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # axess_core::tls::install_default_provider()?;
+//! # let entra = MockServer::start().await;
+//! # let granted = r#"{"access_token":"graph-token","token_type":"Bearer","expires_in":3599}"#;
+//! # Mock::given(body_string_contains("client_assertion=worker-token"))
+//! #     .respond_with(ResponseTemplate::new(200).set_body_string(granted)).mount(&entra).await;
+//! # Mock::given(body_string_contains("client_assertion=another-token"))
+//! #     .respond_with(ResponseTemplate::new(400).set_body_string(r#"{"error":"invalid_client"}"#))
+//! #     .mount(&entra).await;
+//! # let federated_token = "worker-token";
 //! let client = AzureFicClient::new(
-//!     "tenant-guid",
-//!     "azure-app-client-id",
+//!     "00000000-0000-0000-0000-000000000000", // the Azure AD tenant
+//!     "11111111-1111-1111-1111-111111111111", // the application
 //! )?;
+//! # let client = client.with_token_endpoint(entra.uri().parse()?);
 //! let req = AzureFicRequest::new(federated_token)
 //!     .with_scope("https://graph.microsoft.com/.default");
 //! let resp = client.acquire_token(&req).await?;
 //! // resp.access_token is a Bearer token for Microsoft Graph (or
 //! // whatever resource the scope identified).
+//! assert_eq!(resp.token_type, "Bearer");
+//!
+//! // A token the application's federated credential does not name.
+//! let req = AzureFicRequest::new("another-token")
+//!     .with_scope("https://graph.microsoft.com/.default");
+//! assert!(client.acquire_token(&req).await.is_err());
+//! # Ok(())
+//! # }
 //! ```
 
 use std::sync::Arc;
@@ -227,7 +248,7 @@ impl AzureFicClient {
     ///
     /// [`AzureFicError::ClientBuild`] when the default HTTP client cannot be built: the
     /// process installed no rustls crypto provider, or the operating system's
-    /// trust store holds no certificate (a Linux host or container with no CA
+    /// trust store cannot be read or holds no certificate (a Linux host or container with no CA
     /// bundle; [`new_with_trust_anchors`](Self::new_with_trust_anchors) names
     /// other anchors). No client with the protections missing is built in its
     /// place.
@@ -249,7 +270,7 @@ impl AzureFicClient {
     ///
     /// [`AzureFicError::ClientBuild`] when the HTTP client cannot be built: the
     /// process installed no rustls crypto provider, or `trust_anchors` are
-    /// the operating system's and its store holds no certificate.
+    /// the operating system's and its store cannot be read or holds no certificate.
     pub fn new_with_trust_anchors(
         tenant: impl AsRef<str>,
         client_id: impl Into<String>,

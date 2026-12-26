@@ -96,14 +96,32 @@ fn workload_id_parse_rejects_non_spiffe_scheme() {
     assert!(WorkloadId::parse("/example.org/x/y").is_err());
 }
 
-#[test]
-fn workload_id_parse_rejects_userinfo() {
-    assert!(WorkloadId::parse("spiffe://user@example.org/x").is_err());
+/// Why `raw` is refused as a SPIFFE ID.
+fn spiffe_id_refusal(raw: &str) -> String {
+    match WorkloadId::parse(raw) {
+        Err(IdentityError::InvalidSpiffeId(why)) => why,
+        other => panic!("{raw} must be refused as a SPIFFE ID, got {other:?}"),
+    }
 }
 
+/// The refusal names the component, not a character of the trust domain.
+#[test]
+fn workload_id_parse_rejects_userinfo() {
+    assert!(WorkloadId::parse("spiffe://example.org/x").is_ok());
+    assert_eq!(
+        spiffe_id_refusal("spiffe://user@example.org/x"),
+        "userinfo component not permitted"
+    );
+}
+
+/// The refusal names the component, not a character of the trust domain.
 #[test]
 fn workload_id_parse_rejects_port() {
-    assert!(WorkloadId::parse("spiffe://example.org:8443/x").is_err());
+    assert!(WorkloadId::parse("spiffe://example.org/x").is_ok());
+    assert_eq!(
+        spiffe_id_refusal("spiffe://example.org:8443/x"),
+        "port component not permitted"
+    );
 }
 
 #[test]
